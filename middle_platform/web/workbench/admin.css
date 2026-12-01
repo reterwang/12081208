@@ -40,6 +40,9 @@ input.admin-toggle { appearance: none; box-sizing: border-box; width: 34px; min-
 .admin-card-footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .admin-card-footer .muted { font-size: 12px; }
 .admin-card-footer .button { flex-shrink: 0; }
+.admin-reply-card textarea:read-only { background: var(--canvas, #f7f9fa); }
+.admin-reply-card .admin-card-footer { flex-wrap: wrap; }
+.admin-reply-card .actions { flex-wrap: wrap; margin-top: 0; }
 .admin-notice { display: block; padding: 8px 12px; margin: 0 0 20px; border: 0; border-radius: 6px; font-size: 12px; line-height: 20px; }
 .admin-notice-brand { color: var(--brand, #087e8b); background: var(--brand-soft, #e6f4f3); }
 .admin-notice-warning { color: var(--warning, #a66a18); background: var(--warning-soft, #fff5e4); }

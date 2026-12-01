@@ -11,6 +11,7 @@ import pytest
 
 from middle_platform import workbench, workbench_api, workbench_runtime
 from middle_platform.contracts import IntegrationUnavailable
+from middle_platform.store import TradeConflict
 
 
 USERS = {"admin": {"password": "local-admin", "role": "admin"},
@@ -18,7 +19,8 @@ USERS = {"admin": {"password": "local-admin", "role": "admin"},
 ADMIN = {"id": "admin", "name": "admin", "role": "admin"}
 OPERATOR = {"id": "operator", "name": "operator", "role": "operator"}
 OPERATIONS = {"detail", "decide", "inspect_action", "control", "preview_policy", "save_policy", "directory_update",
-              "reset", "message", "advance", "run", "catalog", "export", "buyer_result", "buyer_goods"}
+              "reset", "message", "advance", "run", "catalog", "export", "buyer_result", "buyer_goods",
+              "wecom_reply_templates", "save_wecom_reply_templates"}
 
 
 class ConnectedRuntimeDouble:
@@ -149,6 +151,31 @@ def test_connected_management_keeps_local_admin_authorization(connected, route):
     headers = login(client, "operator")
     assert client.post(route, json={"role": "admin"}, headers=headers).status_code == 403
     assert runtime.calls == []
+
+
+def test_connected_wecom_templates_allow_operator_read_but_require_admin_and_csrf_to_write(connected, monkeypatch):
+    client, runtime, _application = connected
+    route = "/api/settings/wecom-reply-templates"
+    payload = {"matched": "查到：{group_result}{other_result}。", "empty": "查数：{group_result}{other_result}。",
+               "expected_version": 3}
+    assert client.get(route).status_code == 401
+    assert client.put(route, json=payload).status_code == 401
+    operator_headers = login(client, "operator")
+    assert client.get(route).json["operation"] == "wecom_reply_templates"
+    assert client.put(route, json={**payload, "_operator": ADMIN}, headers=operator_headers).status_code == 403
+    admin_headers = login(client)
+    assert client.put(route, json=payload).status_code == 403
+    assert client.put(route, json=payload, headers={"X-CSRF-Token": "wrong"}).status_code == 403
+    saved = client.put(route, json=payload, headers=admin_headers)
+    assert saved.status_code == 200
+    assert saved.json["operation"] == "save_wecom_reply_templates"
+    assert runtime.calls == [("wecom_reply_templates", ()), ("save_wecom_reply_templates", (payload, ADMIN))]
+
+    conflict = Mock(side_effect=TradeConflict("private upstream conflict"))
+    monkeypatch.setattr(runtime, "save_wecom_reply_templates", conflict)
+    response = client.put(route, json=payload, headers=admin_headers)
+    assert response.status_code == 409 and "private upstream" not in response.text
+    conflict.assert_called_once_with(payload, ADMIN)
 
 
 def test_connected_writes_keep_login_csrf_origin_and_loopback_guards(connected):

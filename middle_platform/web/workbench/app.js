@@ -1,4 +1,4 @@
-import { renderAdminPage, handleAdminAction } from './admin.js';
+import { renderAdminPage, handleAdminAction, loadWecomReplyTemplates, saveWecomReplyTemplates } from './admin.js';
 import { environmentFor } from './environment.js';
 
 const WORKBENCH_NAME = '商户运营AI工作台';
@@ -145,6 +145,12 @@ function context(event) {
   return { get state() { return state; }, get session() { return session; }, ui, escape, icon, badge, formatTime, api, refresh, render, toast, openModal, closeModal, showMatter, event };
 }
 
+function policyContext(event) {
+  const ctx = context(event);
+  ctx.render = () => { if (currentPage === 'policies' && session?.authenticated) render(); };
+  return ctx;
+}
+
 function route() {
   const [page, tab] = location.hash.slice(1).split('/');
   currentPage = navigation.some(item => item[0] === page) ? page : 'overview';
@@ -157,6 +163,7 @@ function route() {
   drawerRoot.replaceChildren();
   document.body.style.overflow = '';
   if (state) renderShell();
+  if (currentPage === 'policies' && session?.authenticated) void loadWecomReplyTemplates(policyContext());
 }
 
 function shellNavigation(items) {
@@ -495,6 +502,28 @@ function renderDemandReceipts(demand) {
     </article>`).join('')}</section>`;
 }
 
+function wecomReplyPreview(entity) {
+  const preview = entity.wecom_reply_preview;
+  if (!preview) return '';
+  const { quote } = preview;
+  const event = quote?.event_id ? sourceEvents(entity).find(item => item.event_id === quote.event_id) : null;
+  const originalText = event?.content?.text || event?.text;
+  const messageIdLabel = entity.synthetic === true ? '模拟原消息 ID' : entity.synthetic === false ? '企微原消息 ID' : '原消息 ID';
+  const reason = {
+    native_quote_unverified: '原消息已定位；企微原生引用发送尚未验收，当前不会外发。',
+    quote_source_unverified: '无法核实这条求购的原消息；不会用其他消息替代，不外发。',
+    inventory_unverified: '本次查数暂未核实；不会按“无匹配”回复，不外发。',
+  }[preview.reason] || '仅供工作台查看，不外发。';
+  const template = { matched: '有匹配', empty: '无匹配' }[preview.template];
+  return `<section class="detail-block" aria-labelledby="wecom-reply-preview">
+    <div class="card-header"><h2 id="wecom-reply-preview">企微引用回复预览</h2>${badge(preview.status === 'preview' ? '仅预览，未发送' : '不外发', preview.status === 'preview' ? 'neutral' : 'warning')}</div>
+    ${preview.data_domain === 'sample' ? '<p class="caption muted">库存来源：演练样本，不可作为真实可售或下单依据。</p>' : ''}
+    <p class="muted">${reason}</p>
+    ${quote ? `<div><h3>拟引用的求购原消息</h3>${originalText ? `<p class="source-quote">${escape(originalText)}</p>` : '<p class="muted">详情中未找到此 ID 对应的原文。</p>'}<p class="caption muted source-quote">${messageIdLabel}：${escape(quote.message_id)} · 发送人 ID：${escape(quote.sender_id)} · 会话 ID：${escape(quote.conversation_id)}</p></div>` : ''}
+    ${preview.text ? `<div><h3>回复正文${template ? ` · ${template} v${escape(preview.template_version)}` : ' · 核实提示'}</h3><p class="source-quote">${escape(preview.text)}</p></div>` : ''}
+  </section>`;
+}
+
 function buyerLink(entity) {
   const viewer = environment().synthetic ? `?viewer_id=${encodeURIComponent(entity.merchant_id || 'M01')}` : '';
   return entity.result_id ? `/results/${encodeURIComponent(entity.result_id)}${viewer}` : '';
@@ -611,6 +640,7 @@ function renderDrawer() {
     <div class="drawer-content">${selected.kind === 'issue' && detail.state === 'open' ? `<div class="notice warning"><p>${escape(issueSummary(detail))}</p></div>` : ''}
     ${kind !== 'batch' ? `<section class="detail-block"><div class="card-header"><h2>${kind === 'publication' ? '当前货源条件' : '当前生效条件'}</h2>${!terminal.has(subject.state) ? '<button class="text-button desktop-only" data-action="correct">纠正条件</button>' : ''}</div><dl class="key-values">${fields.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd>${escape(value ?? '未指定')}</dd></div>`).join('')}</dl><p class="caption muted">明确的条件严格匹配；价格保留来源商品原价。</p></section>` : ''}
     ${kind === 'demand' ? renderDemandMatch(subject) : kind === 'publication' ? `<section class="detail-block"><h2>已关联商品</h2>${renderStockRows(products, subject, true) || `<p class="muted">当前未提供商品明细 · 关联编号：${escape(productIds.join(' / ') || '未关联')}</p>`}</section>` : ''}
+    ${kind === 'demand' ? wecomReplyPreview(subject) : ''}
     <section class="detail-block"><div class="card-header"><h2>来源与判断依据</h2><button class="text-button" data-action="trace">展开完整链路</button></div>${sourceContent(subject)}<p class="caption muted">${environment().connected ? '原中台识别与人工决定' : '有限场景规则识别'} · 已保留原文</p></section>
     ${renderSourceRecognition(subject)}
     ${kind === 'demand' ? renderDemandReceipts(subject) : ''}</div>
@@ -801,6 +831,7 @@ async function handleAction(action, element, event) {
   const writeActions = ['scope-control', 'new-matter', 'correct', 'matter-pause', 'complete', 'retry-action', 'inspect-action', 'split', 'merge'];
   if (ui.connectionError && writeActions.includes(action)) throw new Error('当前为上次读取的数据，请先恢复连接再处理');
   if (window.matchMedia('(max-width:700px)').matches && writeActions.includes(action)) { toast('请在电脑端完成业务处理'); return true; }
+  if (action === 'admin-reply-templates-reload') return handleAdminAction(action, element, policyContext(event));
   if (action.startsWith('admin-')) return handleAdminAction(action, element, context(event));
   if (event.type !== 'click' && action !== 'filter') return false;
   if (action === 'navigate') { ui.operation = null; location.hash = element.dataset.page; if (currentPage === element.dataset.page) route(); }
@@ -926,6 +957,7 @@ document.addEventListener('submit', async event => {
     else if (form.dataset.form === 'login') { session = await api('/api/session', { method: 'POST', body: Object.fromEntries(new FormData(form)) }); await refresh(); route(); }
     else if (form.dataset.form === 'correction') await handleCorrection(form);
     else if (form.dataset.form === 'operation') await submitOperation(form);
+    else if (form.dataset.adminForm === 'wecom-reply-templates') await saveWecomReplyTemplates(policyContext(), form);
   } catch (error) {
     if (errorBox?.isConnected) { errorBox.textContent = error.message; errorBox.hidden = false; }
     else toast(error.message, 'error');

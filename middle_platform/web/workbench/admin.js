@@ -10,6 +10,10 @@ const POLICY_FIELDS = {
   unanswered_limit: "连续无回应上限",
 };
 
+const WECOM_REPLY_PATH = "/api/settings/wecom-reply-templates";
+const WECOM_REPLY_FIELDS = {matched: "有匹配", empty: "无匹配"};
+const WECOM_REPLY_LIMIT = 500;
+const WECOM_REPLY_RESULTS = ["{group_result}", "{other_result}"];
 const PRODUCT_STATES = {available: "在售", sold: "已售完", unlisted: "未上架"};
 const ROLE_LABELS = {admin: "管理员", operator: "运营人员", buyer: "买家", seller: "卖家", both: "买卖双方"};
 const SCENE_ORDER = ["overview", "matching", "changes", "review", "control", "empty"];
@@ -140,6 +144,56 @@ function historyContent(ctx, records) {
   }).join("")}</div>`;
 }
 
+function replyTemplatesState(ctx) {
+  return ui(ctx).wecomReplyTemplates ||= {};
+}
+
+function applyReplyTemplates(store, values) {
+  if (!Number.isSafeInteger(values?._version) || values._version < 0
+      || Object.keys(WECOM_REPLY_FIELDS).some((name) => typeof values[name] !== "string")) {
+    throw new Error("未收到可用的企微回复文案版本。");
+  }
+  store.values = values;
+  store.draft = {matched: values.matched, empty: values.empty};
+  store.conflicted = false;
+}
+
+export async function loadWecomReplyTemplates(ctx, reload = false) {
+  const store = replyTemplatesState(ctx);
+  if (store.loading || store.saving || !reload && (store.values || store.error)) return;
+  store.loading = true;
+  store.error = "";
+  ctx.render();
+  try {
+    applyReplyTemplates(store, await ctx.api(WECOM_REPLY_PATH));
+  } catch (error) {
+    store.error = [404, 405, 501].includes(error.status)
+      ? "当前服务暂不支持读取企微回复文案。原有贸易群策略不受影响。"
+      : "暂时无法读取企微回复文案，请重试。原有贸易群策略不受影响。";
+  } finally {
+    store.loading = false;
+    ctx.render();
+  }
+}
+
+function renderReplyTemplates(ctx) {
+  const store = replyTemplatesState(ctx);
+  const readonly = !admin(ctx) || mobile();
+  const busy = store.loading || store.saving;
+  const version = store.values?._version;
+  return `<form class="card admin-policy-card admin-reply-card" data-admin-form="wecom-reply-templates" aria-labelledby="wecom-reply-title">
+    <div class="admin-card-heading"><div><h2 id="wecom-reply-title">企微求购回复文案</h2><p class="muted">用同一条求购原消息做引用目标；工作台根据已核实的查询结果选择文案。</p></div>${version === undefined ? "" : ctx.badge(`v${version}`, "brand")}</div>
+    <p class="admin-help" id="wecom-reply-help"><code>{group_result}</code> 是本群结果，<code>{other_result}</code> 是可在本群披露的其他货源，两者各保留一次且本群在前。没有获准的其他结果时，系统会把后一个占位替换为空；有结果时自带分隔符。每份最多 ${WECOM_REPLY_LIMIT} 字，不加链接、写死的数量或可售承诺。</p>
+    <p class="admin-help">「无匹配」只用于查数成功且范围完整的情况；查数未知、失败或引用未核实均不外发。样本回复由系统固定添加「仅供演练，不代表真实可售库存，不可下单」声明。</p>
+    ${store.values ? `<div class="admin-field-grid">${Object.entries(WECOM_REPLY_FIELDS).map(([name, label]) => `<label class="field admin-field" for="wecom-reply-${name}"><span>${label}</span><textarea id="wecom-reply-${name}" name="${name}" rows="4" maxlength="${WECOM_REPLY_LIMIT}" aria-describedby="wecom-reply-help" data-action="admin-input" data-draft="wecom-reply-templates" required${readonly || busy ? " readonly" : ""}>
+${escape(ctx, store.draft[name])}</textarea></label>`).join("")}</div>` : ""}
+    ${busy || !store.values && !store.error ? `<p class="admin-help" role="status">${store.saving ? "正在保存企微回复文案…" : "正在读取企微回复文案…"}</p>` : ""}
+    ${store.conflicted ? `<p class="form-error" role="alert">文案已有更新，本次未保存。草稿已保留；可先复制，再载入最新文案核对后重新编辑。</p>` : ""}
+    ${store.error ? `<p class="form-error" role="alert">${escape(ctx, store.error)}</p>` : ""}
+    <footer class="admin-card-footer"><span class="muted">仅电脑端管理员可修改，运营人员可查看。保存文案不会启用外发。</span><div class="actions">${button(ctx, store.error && !store.values ? "重试读取" : "载入最新文案", "admin-reply-templates-reload", {disabled: busy, disabledReason: "正在处理请求"})}${!readonly && store.values ? `<button type="submit" class="button primary admin-desktop-write"${busy || store.conflicted ? " disabled" : ""}>保存文案</button>` : ""}</div></footer>
+  </form>`;
+}
+
 function renderPolicies(ctx) {
   const policy = ctx.state.policies || {};
   const values = policy.values || {};
@@ -183,7 +237,7 @@ function renderPolicies(ctx) {
         <section class="card admin-context-card"><h2>生效范围</h2><p class="muted">版本 v${escape(ctx, policy.version ?? "—")} · ${stateBadge}</p><strong>贸易业务 · 全部已授权群</strong><p class="muted">${rowsFor(ctx, "accounts").length} 个接入账号 / ${rowsFor(ctx, "groups").length} 个群</p><div class="admin-rule"></div><strong>暂停依然有效</strong><p class="admin-help">事项、群、账号与全局的暂停共同约束自动动作；策略启用不会越过暂停范围。</p></section>
         <section class="card admin-context-card"><h2>最近修改</h2><p class="muted">每次生效保留前后值与修改人。</p>${historyContent(ctx, history.slice(0, 3))}${history.length ? button(ctx, "查看全部版本记录", "admin-policy-history", {className: "ghost"}) : ""}</section>
       </aside>
-    </div>`;
+    </div>${renderReplyTemplates(ctx)}`;
 }
 
 function directoryActions(ctx, kind, item) {
@@ -380,6 +434,53 @@ function requireSimulation(ctx) {
 
 function formData(form) {
   return Object.fromEntries(new FormData(form));
+}
+
+function reloadReplyTemplates(ctx) {
+  const store = replyTemplatesState(ctx);
+  if (!store.values || Object.keys(WECOM_REPLY_FIELDS).every((name) => store.values[name] === store.draft[name])) {
+    return loadWecomReplyTemplates(ctx, true);
+  }
+  ctx.openModal({title: "载入最新企微回复文案", subtitle: "此操作不会发送消息", body: notice(ctx, "成功载入后，服务端文案将替换当前未保存的草稿。", "warning"), footer: footer(ctx, "载入最新文案"), onSubmit: async () => {
+    ctx.closeModal();
+    await loadWecomReplyTemplates(ctx, true);
+  }});
+}
+
+export async function saveWecomReplyTemplates(ctx, form) {
+  requireDesktop(ctx);
+  requireAdmin(ctx);
+  const store = replyTemplatesState(ctx);
+  if (!store.values || store.loading || store.saving || store.conflicted) return;
+  const {matched, empty} = formData(form);
+  store.draft = {matched, empty};
+  store.error = "";
+  const [groupResult, otherResult] = WECOM_REPLY_RESULTS;
+  for (const [name, label] of Object.entries(WECOM_REPLY_FIELDS)) {
+    const template = (store.draft[name] || "").trim();
+    if (!template || [...template].length > WECOM_REPLY_LIMIT) {
+      store.error = `「${label}」文案须填写 1 至 ${WECOM_REPLY_LIMIT} 字。`;
+    } else if (template.split(groupResult).length !== 2 || template.split(otherResult).length !== 2
+        || template.indexOf(groupResult) > template.indexOf(otherResult)) {
+      store.error = `「${label}」文案须按 {group_result}、{other_result} 的顺序各保留一次。`;
+    }
+    if (store.error) { ctx.render(); return; }
+  }
+  store.saving = true;
+  ctx.render();
+  try {
+    const body = {matched: matched.trim(), empty: empty.trim(), expected_version: store.values._version};
+    applyReplyTemplates(store, await ctx.api(WECOM_REPLY_PATH, {method: "PUT", body}));
+    ctx.toast("企微回复文案已保存；未启用或执行外发。");
+  } catch (error) {
+    if (error.status === 409) store.conflicted = true;
+    else if (error.status === 400) store.error = "未保存：请检查是否使用了其他占位、写死的数量、链接、可售承诺或不支持的字符。";
+    else if (error.status === 403) store.error = "当前身份无权保存文案，或页面会话已失效。请用管理员身份重新登录。";
+    else store.error = "未能确认文案已保存，草稿保留。请载入最新文案核对后再试。";
+  } finally {
+    store.saving = false;
+    ctx.render();
+  }
 }
 
 function integer(value, title, minimum = 0) {
@@ -630,6 +731,12 @@ async function exportRun(ctx) {
 
 function updateDraft(ctx, element) {
   const value = element.type === "checkbox" ? element.checked : element.value;
+  if (element.dataset.draft === "wecom-reply-templates" && admin(ctx) && !mobile()) {
+    const store = replyTemplatesState(ctx);
+    if (store.draft && !store.loading && !store.saving && Object.hasOwn(WECOM_REPLY_FIELDS, element.name)) {
+      store.draft[element.name] = value;
+    }
+  }
   if (element.dataset.draft === "policy") {
     if (!admin(ctx) || mobile()) return;
     const policy = policyDraft(ctx);
@@ -656,6 +763,7 @@ export async function handleAdminAction(action, element, ctx) {
   }
   if (ctx.event && ctx.event.type !== "click") return true;
   ctx.event?.preventDefault();
+  if (action === "admin-reply-templates-reload") { await reloadReplyTemplates(ctx); return true; }
   if (action === "admin-directory-tab") { ui(ctx).directoryTab = element.dataset.tab; ctx.render(); return true; }
   if (action === "admin-scene-select") { simulationDraft(ctx).scenario_id = element.dataset.id; ctx.render(); return true; }
   if (action === "admin-matter") { await ctx.showMatter(element.dataset.kind, element.dataset.id); return true; }

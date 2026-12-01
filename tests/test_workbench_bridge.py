@@ -229,6 +229,43 @@ def test_bridge_policy_preview_and_save_change_the_original_batch_window(bridge)
     assert bridge.post("/policies", payload).status_code == 409
 
 
+def test_bridge_wecom_templates_save_to_management_only_without_running_pending_trade_work(bridge):
+    route = PREFIX + "/settings/wecom-reply-templates"
+    assert bridge.client.get(route).status_code == 401
+    assert bridge.client.get(route, headers=bridge.token("api")).status_code == 401
+    headers = bridge.login()
+    defaults = bridge.client.get(route)
+    assert defaults.status_code == 200
+    assert set(defaults.json) == {"matched", "empty", "_version"}
+    templates = {"matched": "查到：{group_result}{other_result}。", "empty": "查数：{group_result}{other_result}。"}
+    payload = {**templates, "expected_version": defaults.json["_version"],
+               "_operator": {"id": "local-admin", "role": "admin"}}
+    assert bridge.client.put(route, json=payload).status_code == 403
+    operator = {**payload, "_operator": {"id": "local-operator", "role": "operator"}}
+    assert bridge.client.put(route, json=operator, headers=headers).status_code == 403
+    assert bridge.client.get(route).json == defaults.json
+
+    receipt = bridge.ingest()
+    bridge.clock.advance(31)
+    pending = bridge.store.actions()
+    assert any(action["state"] == "queued" for action in pending)
+    saved = bridge.client.put(route, json=payload, headers=headers)
+    assert saved.status_code == 200, saved.text
+    assert saved.json == {**templates, "_version": defaults.json["_version"] + 1}
+    assert bridge.client.put(route, json=payload, headers=headers).status_code == 409
+    assert bridge.client.get(route).json == saved.json
+
+    management = bridge.application.extensions["workbench_bridge"].management
+    changes = [item["data"] for item in management.evidence() if item["name"] == "wecom_reply_templates_changed"]
+    assert len(changes) == 1
+    assert changes[0]["operator"] == bridge.settings.operator_id + "/local-admin"
+    assert changes[0]["before"] == defaults.json and changes[0]["after"] == saved.json
+    assert bridge.store.get("batch", receipt["batch_id"])["state"] == "waiting"
+    assert bridge.store.actions() == pending
+    assert bridge.backend.queries == bridge.recognizer.calls == bridge.messenger.sends == []
+    assert bridge.notifications.limits == bridge.hub.wakeups == []
+
+
 def test_bridge_decision_updates_original_object_and_only_enqueues_followup(bridge):
     bridge.login()
     receipt = bridge.ingest()

@@ -331,6 +331,16 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
     def save_policy():
         return call_runtime("save_policy", body(), current_operator())
 
+    @application.get("/api/settings/wecom-reply-templates")
+    @require()
+    def wecom_reply_templates():
+        return call_runtime("wecom_reply_templates")
+
+    @application.put("/api/settings/wecom-reply-templates")
+    @require("admin")
+    def save_wecom_reply_templates():
+        return call_runtime("save_wecom_reply_templates", body(), current_operator())
+
     @application.post("/api/workbench/directory/<kind>/<identifier>")
     @require("admin")
     def directory_update(kind, identifier):

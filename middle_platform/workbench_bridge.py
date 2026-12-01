@@ -537,6 +537,20 @@ def register_workbench_bridge(application, service, settings, require, body, run
     def bridge_policy():
         return mutate(manager.save_policy)
 
+    @application.get(PREFIX + "/settings/wecom-reply-templates")
+    @require("operator")
+    def bridge_wecom_reply_templates():
+        with run_lock:
+            return jsonify(manager.wecom_reply_templates())
+
+    @application.put(PREFIX + "/settings/wecom-reply-templates")
+    @require("operator")
+    def bridge_save_wecom_reply_templates():
+        payload = body()
+        operator = actor(payload)
+        with run_lock:
+            return jsonify(manager.save_wecom_reply_templates(payload, operator))
+
     @application.post(PREFIX + "/directory/<kind>/<identifier>")
     @require("operator")
     def bridge_directory(kind, identifier):

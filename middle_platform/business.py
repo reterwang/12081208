@@ -481,8 +481,24 @@ class TradeService:
             self._refresh(demand, initial=True, request_key=key, conversation=batch["conversation_id"], reply_group_id=batch["group_id"])
 
     def _snapshot(self, demand: dict, *, preferred_group_id: str | None = None) -> dict:
-        snapshot = self.backend.query_goods(demand["buyer_id"], demand["filters"])
         group_id = demand["group_id"] if preferred_group_id is None else preferred_group_id
+        sample = getattr(self.backend, "data_source", None) == "sample"
+        dataset = getattr(self.backend, "dataset_id", None) if sample else None
+        if sample and (not group_id or group_id != getattr(self.backend, "group_id", None)
+                       or self.store.scope != getattr(self.backend, "scope", None)
+                       or not isinstance(dataset, str) or not dataset):
+            raise PermissionError("sample inventory is outside the authorized scope or group")
+        snapshot = self.backend.query_goods(demand["buyer_id"], demand["filters"])
+        data_source = snapshot.get("data_source") if isinstance(snapshot, dict) else None
+        if sample != (data_source == "sample") or sample and snapshot.get("dataset_id") != dataset:
+            raise IntegrationUnavailable("sample inventory provenance could not be verified")
+        if sample or isinstance(snapshot, dict) and snapshot.get("synthetic") is True:
+            products = snapshot.get("products")
+            if not isinstance(products, list) or any(
+                not isinstance(product, dict) or not product.get("id") or not product.get("group_id")
+                or sample and product["group_id"] != group_id for product in products
+            ):
+                raise IntegrationUnavailable("sample inventory did not return a complete scoped product list")
         tracking = validate_snapshot(snapshot, demand["filters"])
         prioritized = validate_snapshot(snapshot, demand["filters"], preferred_group_id=group_id) if group_id else tracking
         return {**prioritized, "tracking_products": tracking["products"]}
@@ -512,12 +528,18 @@ class TradeService:
     def _refresh_locked(self, demand: dict, *, initial: bool, request_key: str = "", conversation: str = "", reply_group_id: str | None = None) -> bool | None:
         preferred_group_id = demand["group_id"] if reply_group_id is None else reply_group_id
         snapshot = self._snapshot(demand, preferred_group_id=preferred_group_id)
-        if snapshot.get("data_source") == "sample":
+        sample = snapshot.get("data_source") == "sample"
+        if sample:
             origin = {"data_source": "sample", "dataset_id": snapshot["dataset_id"]}
+            provenance = origin
+        elif snapshot.get("synthetic") is True:
+            origin = {"data_source": "simulation", "dataset_id": self.store.scope}
+            provenance = {**origin, "catalog_version": snapshot.get("catalog_version")}
         else:
-            origin = {"data_source": "simulation" if snapshot.get("synthetic") is True else "platform", "dataset_id": None}
+            origin = {"data_source": "platform", "dataset_id": None}
+            provenance = origin
         checked_at = self.clock()
-        self.store.put("match_check", demand["id"], {**origin, "status": "checked", "permission_checked": True,
+        self.store.put("match_check", demand["id"], {**provenance, "status": "checked", "permission_checked": True,
             "condition_version": demand["condition_version"], "checked_at": checked_at,
             "count": len(snapshot["products"]), "quantity": snapshot["quantity"], "quantity_reliable": snapshot["quantity_reliable"],
             "preferred_group_id": preferred_group_id, "group_count": snapshot["group_match_count"],
@@ -535,22 +557,23 @@ class TradeService:
             no_increase = prior and (type(quantity) is not int or type(prior.get("quantity")) is not int or quantity <= prior["quantity"])
             current[stock] = {**prior, "quantity": quantity} if prior and prior["fingerprint"] == fingerprint and no_increase else {
                 "fingerprint": fingerprint, "quantity": quantity, "token": stable_id(demand["id"], stock, fingerprint, self.clock(), demand["_version"])}
+        plan_reply = self.settings.reply_planning_enabled and not sample
         pending_since = None
-        if self.settings.reply_planning_enabled and any(item["token"] not in demand.get("notified_tokens", []) for item in current.values()):
+        if plan_reply and any(item["token"] not in demand.get("notified_tokens", []) for item in current.values()):
             pending_since = demand.get("pending_since")
             if pending_since is None:
                 pending_since = checked_at
         result_id = stable_id(demand["id"], demand["condition_version"], preferred_group_id)
-        result = self.store.get("result", result_id)
+        result = self.store.get("result", result_id) if plan_reply else None
         demand = self.store.put("demand", demand["id"], {**demand, **origin, "current_matches": current, "pending_since": pending_since,
-                                 "result_id": result_id if result and self.settings.reply_planning_enabled else "", "last_snapshot_at": checked_at,
+                                 "result_id": result_id if result else "", "last_snapshot_at": checked_at,
                                  "match_status": "checked", "match_condition_version": demand["condition_version"], "match_quantity": snapshot["quantity"],
                                  "match_count": len(snapshot["products"]), "quantity_reliable": snapshot["quantity_reliable"],
                                  "group_match_count": snapshot["group_match_count"], "group_match_quantity": snapshot["group_match_quantity"]})
         self.store.audit("match:" + stable_id(demand["id"], checked_at, current), "matching_checked", demand["group_id"],
                          demand["id"], "platform_snapshot", {**origin, "condition_version": demand["condition_version"],
                              "quantity": snapshot["quantity"], "quantity_reliable": snapshot["quantity_reliable"]})
-        if not self.settings.reply_planning_enabled:
+        if not plan_reply:
             return True
         if result is None:
             try:

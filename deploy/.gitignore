@@ -1,0 +1,9 @@
+build-context/
+.context-*/
+artifacts/
+external-secrets/
+smoke-build-context*/
+__pycache__/
+*.env
+!*.env.example
+!example.env

@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>匹配货源 · 商户运营AI工作台</title>
+  <link rel="stylesheet" href="/workbench-assets/goods.css">
+  <script src="/workbench-assets/goods.js" type="module"></script>
+</head>
+<body>
+  <a class="skip-link" href="#goods-main">跳到商品内容</a>
+  <div id="goods-environment" class="simulation-strip">正在核对连接模式与查看权限</div>
+  <header class="site-header">
+    <a id="goods-brand" class="brand" href="/ui#overview" aria-label="返回商户运营AI工作台"><img class="brand-icon" src="/workbench-assets/icons/briefcase.svg" width="20" height="20" alt=""><span>商户运营AI工作台</span></a>
+    <a id="goods-workbench" class="workbench-link" href="/ui#overview">返回工作台</a>
+  </header>
+  <main id="goods-main" class="page-shell">
+    <nav id="goods-breadcrumb" class="breadcrumb" aria-label="当前位置"></nav>
+    <section class="page-heading" aria-labelledby="goods-title">
+      <div class="heading-copy">
+        <p id="goods-eyebrow" class="eyebrow">匹配结果 · 身份待核对</p>
+        <h1 id="goods-title">符合条件的现货</h1>
+        <p id="goods-description" class="heading-description">每次打开重新核对权限与库存。</p>
+      </div>
+      <div id="goods-summary" class="stock-summary" hidden></div>
+    </section>
+    <section class="viewer-panel" aria-label="查看身份与更新">
+      <form id="goods-viewer-form" class="viewer-form">
+        <label id="goods-viewer-label" for="goods-viewer">测试身份</label>
+        <select id="goods-viewer" name="viewer_id">
+          <option value="M01">商户 M01</option>
+          <option value="M02">商户 M02</option>
+          <option value="M03">商户 M03</option>
+          <option value="M04">商户 M04</option>
+          <option value="M05">商户 M05</option>
+        </select>
+        <span id="goods-viewer-identity" hidden></span>
+        <span id="goods-permission" class="permission-label">正在核对查看权限</span>
+        <button id="goods-refresh" class="button button-primary" type="submit"><span id="goods-refresh-label">刷新货源</span></button>
+      </form>
+      <span id="goods-status" class="sr-only" role="status" aria-live="polite">正在查看货源…</span>
+    </section>
+    <section id="goods-conditions-panel" class="conditions-panel" aria-labelledby="goods-conditions-title" hidden>
+      <div class="section-heading"><h2 id="goods-conditions-title">当前求购条件</h2><span id="goods-condition-version" class="condition-version"></span></div>
+      <div id="goods-conditions" class="condition-chips"></div>
+    </section>
+    <div id="goods-notices" class="notices"></div>
+    <section id="goods-content" class="goods-content" aria-label="当前货源" aria-busy="true">
+      <div id="goods-products" class="product-list"></div>
+      <div id="goods-detail" class="product-detail" hidden></div>
+      <div id="goods-empty" class="empty-panel" hidden></div>
+    </section>
+    <footer class="page-footer"><a id="goods-back" href="/ui#overview" hidden>返回匹配结果</a><img id="goods-footer-icon" class="footer-check" src="/workbench-assets/icons/check.svg" width="20" height="20" alt=""><span id="goods-footer-note">每次查询重新核对可见在售商品，并按同一货源去重库存。</span></footer>
+  </main>
+  <noscript><p class="noscript-message">请启用浏览器的 JavaScript 后查看实时货源，或返回工作台查看业务事项。</p></noscript>
+</body>
+</html>

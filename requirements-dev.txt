@@ -1,0 +1,4 @@
+-r middle_platform/requirements.txt
+openpyxl==3.1.5
+pytest==8.4.0
+tzdata==2026.6; sys_platform == "win32"

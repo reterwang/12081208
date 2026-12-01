@@ -1,0 +1,17 @@
+FROM node:24.18.0-alpine3.24@sha256:a0b9bf06e4e6193cf7a0f58816cc935ff8c2a908f81e6f1a95432d679c54fbfd
+
+RUN apk add --no-cache python3 procps
+
+WORKDIR /app
+ADD autoloop.tar /app/
+COPY middle_platform/worker.py /bridge/worker.py
+COPY deploy/bootstrap.mjs /bridge/bootstrap.mjs
+
+ENV AGENT_AUTOLOOP_COMMIT=c9ec4a187cab49627947e7e33db265ec143db3b8 \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+
+LABEL org.opencontainers.image.source="https://github.com/KKKKhazix/agent-autoloop" \
+      org.opencontainers.image.revision="c9ec4a187cab49627947e7e33db265ec143db3b8"
+
+EXPOSE 3350
+CMD ["/bin/sh", "-c", "node /bridge/bootstrap.mjs && exec node /app/bin/agent-autoloop.ts up"]

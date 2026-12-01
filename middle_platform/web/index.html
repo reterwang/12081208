@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>贸易自动化工作台</title><link rel="stylesheet" href="/assets/style.css"><script src="/assets/app.js" defer></script></head>
+<body>
+<header><div><span class="eyebrow">TRADE OPERATIONS</span><h1>贸易自动化工作台</h1><p>从群消息到持续求购，查看每件事的进展与依据。</p></div><div class="header-actions"><a id="simulation-entry" class="button" href="http://127.0.0.1:19460/sandbox" target="_blank" rel="noopener">模拟对话 · 切换买卖家</a><span id="identity"></span></div></header>
+<main>
+<section id="login-panel" class="panel narrow"><h2>登录工作台</h2><p>使用部署时生成的操作员访问口令。</p><form id="login-form"><label>操作员<input id="username" autocomplete="username" value="pilot-operator" required></label><label>访问口令<input id="password" type="password" autocomplete="current-password" required></label><button type="submit">登录</button></form></section>
+<section id="workspace" hidden>
+<div class="toolbar"><div id="scope"></div><div><button id="refresh" class="secondary">刷新</button><button id="logout" class="secondary">退出</button></div></div>
+<section class="panel"><h2>接入与运行状态</h2><div id="readiness" class="chips"></div><p id="orchestrator-status"></p><p class="muted">服务在线、任务执行和业务结果分别记录。缺少接入时会保留待处理事项。</p></section>
+<div id="metrics" class="metrics"></div>
+<nav aria-label="事项分类"><button data-tab="demands" class="selected">持续求购</button><button data-tab="publications">卖家货源</button><button data-tab="issues">待人工处理</button><button data-tab="actions">执行记录</button><button data-tab="batches">消息批次</button></nav>
+<section class="panel"><div class="toolbar"><h2 id="list-title">持续求购</h2><label class="search">筛选<input id="search" placeholder="按状态、条件或编号查找"></label></div><div id="list"></div></section>
+<section class="panel"><h2>编排轮次</h2><p class="muted">查看排队、执行与等待；轮次结束不代表求购已经完成。</p><div id="runs"></div></section>
+<section class="panel"><h2>群日复盘</h2><div id="daily"></div><p class="muted">平台订单、卖家自报售出与买家反馈按来源分开记录。未接入的指标保留为空。</p></section>
+</section>
+<p id="feedback" role="status" aria-live="polite"></p>
+</main>
+<dialog id="detail">
+<div class="toolbar"><h2>事项详情</h2><button id="close-detail" class="secondary">关闭</button></div>
+<div id="detail-summary"></div><div id="source-messages"></div>
+<button id="open-subject" type="button" class="secondary" hidden>查看并处理关联事项</button>
+<details><summary>原始记录与处理依据</summary><pre id="detail-data"></pre></details>
+<form id="decision-form">
+<label>处理方式<select id="decision"><option value="pause">暂停此事项</option><option value="resume">恢复 / 继续</option><option value="correct">纠正求购条件</option><option value="complete">明确完成</option><option value="cancel">取消此事项</option><option value="retry">核实未执行后重试</option><option value="split">拆分求购</option><option value="merge">合并求购</option><option value="associate">纠正关联或理解</option><option value="dismiss">确认无需处理</option></select></label>
+<label>依据或说明<textarea id="reason" maxlength="1000" required></textarea></label>
+<div id="correction-fields" class="field-grid" hidden><label>型号<input id="model"></label><label>容量<input id="capacity"></label><label>成色<input id="condition"></label><label>颜色<input id="color"></label><label>最低价格<input id="price-min" type="number" min="0"></label><label>最高价格<input id="price-max" type="number" min="0"></label><label>目标数量<input id="quantity" type="number" min="1"></label></div>
+<div id="merge-fields" hidden><p>选择同一买家的待合并事项，并在上方填写最终条件。合并保留原记录与提醒额度。</p><div id="merge-options"></div></div>
+<div id="association-fields" hidden><label>正确的商品编号（逗号或换行分隔）<textarea id="product-ids"></textarea></label></div>
+<div id="parts-fields" hidden><p id="parts-hint"></p><div id="parts-list"></div><button id="add-part" type="button" class="secondary">增加一项</button></div>
+<button type="submit">提交决定</button></form></dialog>
+</body></html>

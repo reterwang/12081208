@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>贸易自动化 · 模拟对话测试台</title>
+  <link rel="stylesheet" href="/sandbox-assets/sandbox.css">
+  <script src="/sandbox-assets/sandbox-links.js" defer></script>
+  <script src="/sandbox-assets/sandbox.js" defer></script>
+</head>
+<body>
+  <header class="page-header">
+    <div><span class="eyebrow">TRADE SANDBOX</span><h1>模拟对话测试台</h1><p>扮演买卖家，观察识别、事项变化与调度结果。</p></div>
+    <span class="boundary">合成商户 · 合成执行回执</span>
+  </header>
+  <main>
+    <p class="notice">模型会实际调用公司 TokenHub。消息与平台动作进入隔离后台，收件箱不代表真人收到消息。纯客服回答待接入，目前只观察分流和异常隔离。</p>
+    <p id="feedback" class="feedback" role="status" aria-live="polite"></p>
+    <section id="login-panel" class="panel narrow">
+      <h2>登录测试台</h2><p class="muted">使用隔离实例的操作员访问口令。</p>
+      <form id="login-form">
+        <label>操作员<input id="username" value="e2e-operator" autocomplete="username" readonly required></label>
+        <label>访问口令<input id="password" type="password" autocomplete="current-password" required></label>
+        <button type="submit">登录</button>
+      </form>
+    </section>
+    <div id="workspace" hidden>
+      <section class="panel run-panel">
+        <div class="toolbar"><div><h2>当前运行</h2><p id="run-state" class="muted">尚未建立运行</p></div><div class="button-row"><a class="button secondary" href="/ui" target="_blank" rel="noopener">打开事项工作台</a><button id="refresh" class="secondary" type="button">刷新</button><button id="logout" class="secondary" type="button">退出</button></div></div>
+        <div class="clock-grid"><p>业务时间（北京）<strong id="business-time">—</strong></p><p>真实时间（北京）<strong id="real-time">—</strong></p><p>状态更新<strong id="poll-status">等待连接</strong></p></div>
+        <p id="clock-warning" class="feedback" hidden>业务时钟已冻结（clock_frozen=true），真实等待不会推进合批。可显式加速处理当前输入；需要真实等待或场景回放时，请建立新运行。</p>
+        <details><summary>建立新的独立运行</summary><p class="muted">旧运行的证据保留。新运行默认空货盘；要观察有货匹配，请在“货盘与权限”中添加商品，页面提供最小示例。</p><p id="run-id-help" class="muted">技术ID可留空自动生成；填写时使用1–90位ASCII字母、数字、下划线、短横线或点，以字母或数字开头，不能以点结尾或使用Windows保留名称。</p><form id="reset-form" class="inline-form"><label>运行技术ID（留空自动生成）<input id="run-id" maxlength="90" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,89}" aria-describedby="run-id-help" placeholder="例如 buyer-revision-01"></label><label>起始业务时间（北京时间，可留空）<input id="initial-time" type="datetime-local"></label><button id="new-run" type="submit">建立新运行</button></form></details>
+      </section>
+      <div id="metrics" class="metrics"></div>
+      <nav class="tabs" aria-label="测试内容"><button type="button" data-panel="conversation" class="selected" aria-selected="true">对话与事项</button><button type="button" data-panel="catalog" aria-selected="false">货盘与权限</button><button type="button" data-panel="process" aria-selected="false">事项与过程</button><button type="button" data-panel="scenario" aria-selected="false">场景与证据</button></nav>
+      <section id="panel-conversation" class="panel content-panel">
+        <div class="chat-workspace">
+          <div class="chat-main">
+            <div class="toolbar"><div><h2>切换身份，继续对话</h2><p class="muted">共用当前运行；每个身份、每个会话分别保留本页草稿。</p></div><span id="acting-merchant" class="boundary">正在扮演 M01</span></div>
+            <div class="identity-switch" role="group" aria-label="快速切换发言商户"><button type="button" class="identity-button" data-sender="M01" aria-pressed="true"><strong>M01</strong><span>买家 · 两群</span></button><button type="button" class="identity-button" data-sender="M02" aria-pressed="false"><strong>M02</strong><span>买家 · G01</span></button><button type="button" class="identity-button" data-sender="M03" aria-pressed="false"><strong>M03</strong><span>卖家 · G01</span></button><button type="button" class="identity-button" data-sender="M04" aria-pressed="false"><strong>M04</strong><span>卖家 · G02</span></button><button type="button" class="identity-button" data-sender="M05" aria-pressed="false"><strong>M05</strong><span>商户 · G02</span></button></div>
+            <p id="identity-context" class="muted">群权限将在登录后按当前运行载入。身份说明只是预设，不限制发言类型。</p>
+            <form id="message-form">
+              <div class="field-grid chat-selectors"><label>发言身份<select id="sender"><option value="M01">M01 · 买家（两群）</option><option value="M02">M02 · 买家（G01）</option><option value="M03">M03 · 卖家（G01）</option><option value="M04">M04 · 卖家（G02）</option><option value="M05">M05 · 独立商户（G02）</option></select></label><label>查看与投递的会话<select id="conversation"><option value="G01">G01 · 测试群一</option><option value="G02">G02 · 测试群二</option><option id="private-option" value="DM/M01">DM/M01 · 私聊</option></select></label></div>
+              <div class="chat-heading"><div><h3 id="conversation-title">G01 · 测试群一</h3><p id="conversation-context" class="muted">展示本群各商户的入站消息与合成回复。</p></div><span id="conversation-count" class="muted"></span></div>
+              <div id="chat-timeline" class="chat-timeline" role="region" tabindex="0" aria-label="当前会话消息时间线"><p class="empty">登录后载入当前运行的持久消息。</p></div>
+              <div class="chat-status-row"><p id="chat-status" class="muted" role="status" aria-live="polite">等待载入会话。</p><button id="chat-latest" type="button" class="secondary" hidden>查看最新消息</button></div>
+              <div class="chat-composer">
+              <label id="composer-label" for="message-text">以 M01 发言 · 文字＋商品链接</label><textarea id="message-text" rows="3" maxlength="12000" aria-describedby="message-timing" placeholder="求购可直接写条件；卖货请填写描述，并从“货盘与权限”生成当前运行的测试商品链接。"></textarea>
+              <div id="message-preview" class="message-preview" hidden aria-label="消息链接预览"></div>
+              <p id="message-timing" class="muted">同一商户连续发言后，等待真实 30 秒静默再处理。</p>
+              <details id="media-tools"><summary>图片入口（后置，暂不作为本轮验收范围）</summary><p class="muted">当前主要验证文字＋链接链路。这里保留已有图片专项入口。</p><div class="attachment-tools"><label>内置测试图<select id="media-fixture"><option value="buyer_clear">清晰求购图</option><option value="seller_a">卖家报价图 A</option><option value="seller_b">卖家报价图 B</option><option value="blur">模糊图</option></select></label><button id="add-fixture" class="secondary" type="button" data-run-action>添加测试图</button></div><label>上传原图（PNG / JPEG）<input id="media-upload" type="file" accept="image/png,image/jpeg" multiple data-run-action></label><ul id="attachments" class="attachments" aria-label="已附图片"></ul></details>
+              <details><summary>重复事件等专项输入</summary><label>event_id（通常留空；复用可测试幂等）<input id="event-id" maxlength="200" autocomplete="off"></label></details>
+              <div class="toolbar"><label class="choice"><input id="record-inputs" type="checkbox" checked>记录到当前输入场景</label><button id="send-message" type="submit" data-run-action>发送模拟消息</button></div>
+              </div>
+            </form>
+            <p id="send-status" class="muted" aria-live="polite">入站回显来自服务端持久记录。合成回复和待执行状态分别展示，均不代表真人收到。</p>
+          </div>
+          <aside class="conversation-tracker" aria-labelledby="tracker-title"><div class="toolbar"><h2 id="tracker-title">本会话事项</h2><button id="show-process" type="button" class="secondary">全部过程</button></div><p id="tracker-context" class="muted">保留买卖双方上下文，高亮当前发言商户。</p><div id="conversation-items"></div><p class="muted tracker-footnote">匹配数与数量来自最近一次业务快照；打开商品或结果入口时，以当前发言身份重新鉴权。切换身份不改变其访问权限。</p><a class="button secondary" href="/ui" target="_blank" rel="noopener">到事项工作台处理</a></aside>
+        </div>
+        <details class="outbox-section"><summary>专项查看：合成出站收件箱</summary><div class="toolbar"><h2>合成收件箱</h2><label class="compact">查看商户<select id="inbox-viewer"><option value="">全部</option><option>M01</option><option>M02</option><option>M03</option><option>M04</option><option>M05</option></select></label></div><p class="muted">保留按收件商户筛选的独立视图，不影响聊天时间线。商品与结果入口在本实例重新鉴权；占位 HTTPS 结果地址不代表真实页面可达。</p><div id="inbox" class="inbox"></div></details>
+      </section>
+      <section id="panel-catalog" class="panel content-panel" hidden>
+        <div class="toolbar"><h2>货盘与权限</h2><button id="load-catalog" class="secondary" type="button" data-run-action>载入当前数据</button></div>
+        <p class="muted">编辑服务端合成后台的真实快照。支持 products、replace、permissions、private_channels、quantity_reliable 和 faults；也可直接填写商品数组。不会自动覆盖正在编辑的内容。</p>
+        <details><summary>商品字段示例</summary><pre>[{"id":"P01","stock_id":"ST01","seller_id":"M03","group_id":"G01","model":"15 Pro","condition":"靓机","price":2999,"quantity":2,"status":"available","version":1}]</pre><p class="muted">同一实物跨群展示时保持 stock_id 一致。权限须同时允许查看商户与卖家进入展示群。可售状态使用 available、sold 或 unlisted。</p></details>
+        <form id="catalog-form"><label>JSON 数据<textarea id="catalog-json" class="code-input" rows="18" spellcheck="false">[]</textarea></label><button type="submit" data-run-action>提交货盘与权限变化</button></form>
+        <p id="catalog-status" class="muted"></p>
+        <div class="product-link-tools"><h2>生成可访问的测试商品链接</h2><p class="muted">先把商品加入当前货盘，再输入一个或多个 ID。仅生成当前运行、当前商户可见且在售的商品链接；不是正式小程序协议。复制或填入消息后，由你投递。</p><form id="product-link-form" class="inline-form"><label>商品 ID（多个用英文逗号分隔）<input id="product-link-ids" placeholder="例如 P-A,P-B" required></label><label>核对查看商户<select id="product-link-viewer"><option>M01</option><option>M02</option><option selected>M03</option><option>M04</option><option>M05</option></select></label><button type="submit" data-run-action>生成测试链接</button></form><div id="product-link-result" hidden><label>当前运行的合成商品链接<input id="product-link-value" readonly></label><div class="button-row"><a id="product-link-open" class="button secondary" target="_blank" rel="noopener">打开商品页</a><button id="copy-product-link" type="button" class="secondary" data-run-action>复制链接</button><button id="fill-product-link" type="button" class="secondary" data-run-action>填入消息（不投递）</button></div></div><p id="product-link-status" class="muted" role="status"></p></div>
+      </section>
+      <section id="panel-process" class="content-panel" hidden>
+        <section class="panel"><h2>业务时间与调度</h2><p class="muted">业务时钟正常推进时，普通投递默认等待真实 30 秒静默；冻结时，真实等待不会推进业务时间。这里显式加速隔离业务时钟，再经真实 Hub 手工测试唤醒，会缩短当前等待；冻结状态保持不变，历史加速另行标记。不能据此证明真实静默窗口或自然定时器触发。</p><div class="button-row"><button type="button" data-advance="30" data-run-action>加速业务时间 30 秒并唤醒</button><button type="button" data-advance="1800" data-run-action>加速 30 分钟并唤醒</button><button type="button" data-advance="86400" data-run-action>加速到次日同刻并唤醒</button><button id="wakeup" class="secondary" type="button" data-run-action>仅唤醒 Hub</button></div><form id="clock-form" class="inline-form clock-form"><label>自定义加速秒数<input id="advance-seconds" type="number" min="1" max="2678400" step="1" value="60" required></label><button type="submit" class="secondary" data-run-action>加速并唤醒</button></form></section>
+        <section class="panel"><div class="toolbar"><h2>事项状态</h2><label class="compact">记录类别<select id="business-kind"><option value="demands">持续求购</option><option value="publications">卖家货源</option><option value="batches">消息批次 / 等待</option><option value="issues">异常与人工待办</option><option value="actions">动作与合成回执</option><option value="results">匹配结果版本</option></select></label></div><p class="muted">轮次结束与业务完成分别判断。暂停、纠正、重试等决定请在事项工作台处理。</p><div id="business-records"></div></section>
+        <section class="panel"><div class="toolbar"><h2>模型、工具与执行轨迹</h2><label class="compact">筛选<input id="trace-filter" placeholder="例如 model / tool / wakeup"></label></div><p class="muted">仅展示后台返回的过程证据，不包含模型思考、访问口令或媒体 Base64。最多展示最近 100 条，完整证据可下载。</p><div id="trace-records"></div><details><summary>本运行模型请求与累计预算</summary><pre id="model-requests">暂无记录</pre></details><details><summary>合成平台动作与回执</summary><pre id="operation-records">暂无记录</pre></details></section>
+      </section>
+      <section id="panel-scenario" class="panel content-panel" hidden>
+        <h2>保存输入，重复观察</h2><p class="muted">场景只保存原话、角色、相对发送间隔和图片清单，不含预期答案。合成商品链接只属于生成它的运行；在新运行回放前，请建立对应货盘，并把输入 JSON 中的旧链接替换为新生成链接。完成回放不等于验收通过。</p><p id="scenario-timing" class="muted">业务时钟正常推进时，回放逐条走消息入口，最后等待真实 30 秒静默后唤醒，再观察批次状态；冻结时请建立新运行后再回放。</p>
+        <label>场景名称<input id="scenario-title" maxlength="120" value="我的对话场景"></label>
+        <div class="button-row"><button id="save-scenario" type="button" class="secondary">保存输入 JSON</button><button id="clear-scenario" type="button" class="secondary">清空本页输入记录</button><button id="replay" type="button" data-run-action>在当前运行回放</button><button id="stop-replay" type="button" class="secondary" hidden>停止后续投递</button></div>
+        <div class="field-grid import-grid"><label>导入输入场景 JSON<input id="scenario-import" type="file" accept="application/json,.json"></label><label>补齐场景原图（只需自定义上传图片）<input id="scenario-assets" type="file" accept="image/png,image/jpeg" multiple></label></div>
+        <p id="asset-status" class="muted"></p><p id="replay-status" class="replay-status" aria-live="polite">尚未回放</p><div id="scenario-steps"></div>
+        <div class="evidence-footer"><div><h2>下载当前运行证据</h2><p class="muted">保留业务状态、输入与过程。故障、未处理和待核实状态按原样导出，页面不自动给出“验收通过”。</p></div><button id="download-evidence" type="button" data-run-action>下载运行证据 JSON</button></div>
+      </section>
+    </div>
+  </main>
+  <dialog id="record-dialog"><div class="toolbar"><h2 id="record-title">记录详情</h2><button id="close-record" class="secondary" type="button">关闭</button></div><pre id="record-data"></pre></dialog>
+  <dialog id="result-dialog"><div class="toolbar"><h2>查看当前匹配结果</h2><button id="close-result" class="secondary" type="button">关闭</button></div><form id="result-form" class="inline-form"><label>以商户身份查看<select id="result-viewer"><option>M01</option><option>M02</option><option>M03</option><option>M04</option><option>M05</option></select></label><button type="submit">重新鉴权并查询</button></form><p id="result-status" class="muted" role="status"></p><pre id="result-data"></pre></dialog>
+</body>
+</html>

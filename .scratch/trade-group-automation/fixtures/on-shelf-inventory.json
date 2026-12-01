@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "dataset_id": "q13-on-shelf-v1",
+  "products": [
+    {
+      "id": "mate-x6-collector-16-512", "stock_id": "mate-x6-collector-16-512", "seller_id": "shop-a",
+      "brand": "华为", "model": "华为 Mate X6 典藏版", "memory": "16G", "capacity": "512G",
+      "color": "黑色", "condition": "靓机", "price": 7200, "quantity": 2, "status": "available", "version": 1
+    },
+    {
+      "id": "mate-x6-collector-12-512", "stock_id": "mate-x6-collector-12-512", "seller_id": "shop-a",
+      "brand": "华为", "model": "华为 Mate X6 典藏版", "memory": "12G", "capacity": "512G",
+      "color": "黑色", "condition": "靓机", "price": 6500, "quantity": 3, "status": "available", "version": 1
+    },
+    {
+      "id": "mate-x6-16-512", "stock_id": "mate-x6-16-512", "seller_id": "shop-b",
+      "brand": "华为", "model": "华为 Mate X6", "memory": "16G", "capacity": "512G",
+      "color": "黑色", "condition": "靓机", "price": 6400, "quantity": 1, "status": "available", "version": 1
+    },
+    {
+      "id": "mate-x6-collector-empty", "stock_id": "mate-x6-collector-empty", "seller_id": "shop-b",
+      "brand": "华为", "model": "华为 Mate X6 典藏版", "memory": "16G", "capacity": "512G",
+      "color": "白色", "condition": "靓机", "price": 7000, "quantity": 0, "status": "available", "version": 1
+    },
+    {
+      "id": "mate-x6-collector-unlisted", "stock_id": "mate-x6-collector-unlisted", "seller_id": "shop-b",
+      "brand": "华为", "model": "华为 Mate X6 典藏版", "memory": "16G", "capacity": "512G",
+      "color": "白色", "condition": "靓机", "price": 7000, "quantity": 2, "status": "unlisted", "version": 1
+    },
+    {
+      "id": "iphone-15-pro-256", "stock_id": "iphone-15-pro-256", "seller_id": "shop-a",
+      "brand": "苹果", "model": "iPhone 15 Pro", "capacity": "256G", "color": "黑色", "condition": "靓机",
+      "price": 2900, "quantity": 4, "status": "available", "version": 1
+    },
+    {
+      "id": "iphone-17-pro-max-512", "stock_id": "iphone-17-pro-max-512", "seller_id": "shop-b",
+      "brand": "苹果", "model": "iPhone 17 Pro Max", "capacity": "512G", "color": "银色", "condition": "充新",
+      "price": 7500, "quantity": 1, "status": "available", "version": 1
+    }
+  ]
+}

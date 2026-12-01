@@ -1,0 +1,765 @@
+"""Persistent, network-free application services for the local workbench."""
+from __future__ import annotations
+
+import copy
+import json
+import re
+import threading
+import uuid
+from dataclasses import replace
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+from .business import BEIJING, TERMINAL, TradeService, stable_id
+from .config import Settings
+from .contracts import IntegrationUnavailable
+from .sandbox_runtime import SandboxClock
+from .sandbox_state import GROUPS, MERCHANTS, SandboxBackend, SandboxState
+from .store import TradeConflict, TradeStore
+from .workbench_simulation import DEFAULT_PRODUCTS, DIRECTORY, SCENARIOS, LimitedRecognizer
+
+
+DEFAULT_POLICIES = {
+    "automation_enabled": True,
+    "batch_seconds": 30,
+    "aggregate_seconds": 1800,
+    "followup_daily_limit": 2,
+    "followup_start_hour": 9,
+    "followup_end_hour": 21,
+    "unanswered_limit": 2,
+}
+MATTER_KINDS = frozenset({"demand", "publication", "issue", "batch", "action"})
+
+
+def require_object(value, allowed=None):
+    if not isinstance(value, dict) or allowed is not None and set(value) - set(allowed):
+        raise ValueError("请求字段不符合当前操作要求")
+    return value
+
+
+def require_reason(payload):
+    reason = payload.get("reason")
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
+        raise ValueError("请填写不超过 2000 字的处理原因")
+    return reason.strip()
+
+
+def require_operator(operator, *, admin=False):
+    if (not isinstance(operator, dict) or not isinstance(operator.get("id"), str) or not operator["id"]
+            or operator.get("role") not in {"admin", "operator"} or admin and operator["role"] != "admin"):
+        raise PermissionError("当前角色无权进行此操作")
+    return operator["id"]
+
+
+class WorkbenchBackend(SandboxBackend):
+    @staticmethod
+    def sale_snapshot(state, payload):
+        identifiers = set(payload.get("product_ids", []))
+        stocks = {product.get("stock_id") for product in state["products"] if product["id"] in identifiers}
+        fields = ("id", "stock_id", "seller_id", "group_id", "quantity", "status", "version",
+                  "model", "capacity", "condition", "color", "price")
+        products = [{field: product.get(field) for field in fields} for product in state["products"]
+                    if product["id"] in identifiers or product.get("stock_id") in stocks]
+        return {"products": sorted(products, key=lambda product: product["id"]),
+                "quantity_reliable": state["quantity_reliable"],
+                "seller_permitted": payload.get("group_id") in state["permissions"].get(payload.get("merchant_id"), [])}
+
+    def execute(self, operation, payload, idempotency_key):
+        state = self.state.snapshot()
+        prior = next((item for item in state["operations"] if item["action_key"] == idempotency_key), None)
+        if prior and (prior["applied"] or prior["response"]["state"] == "unknown"):
+            return super().execute(operation, payload, idempotency_key)
+        if operation == "mark_sold" and payload.get("inventory_snapshot") != self.sale_snapshot(state, payload):
+            return {"state": "blocked", "reason": "货盘或权限已变化，原售出范围须人工重新核对",
+                    "definitely_not_executed": True, "synthetic": True, "receiver_visible": False,
+                    "scope": self.state.scope, "action_key": idempotency_key}
+        return super().execute(operation, payload, idempotency_key)
+
+    def product_link(self, product_ids, viewer_id):
+        super().product_link(product_ids, viewer_id)
+        return "/goods/" + ",".join(quote(identifier, safe="") for identifier in product_ids) + "?viewer_id=" + viewer_id
+
+    def result_link(self, result_id, filters, buyer_id):
+        super().result_link(result_id, filters, buyer_id)
+        return "/results/" + quote(result_id, safe="") + "?viewer_id=" + buyer_id
+
+    def resolve_product_reference(self, reference, viewer_id, *, seller_id="", group_id=""):
+        if not isinstance(reference, str) or len(reference) > 4000:
+            raise ValueError("商品引用无效")
+        parsed = urlsplit(reference)
+        if (parsed.scheme, parsed.netloc) not in {("http", "example.local"), ("", "")} or parsed.query or parsed.fragment:
+            raise ValueError("演练只解析 example.local 的商品引用")
+        if not re.fullmatch(r"/goods/[A-Za-z0-9_,.-]+", parsed.path):
+            raise ValueError("商品引用格式无效")
+        identifiers = parsed.path.removeprefix("/goods/").split(",")
+        if len(set(identifiers)) != len(identifiers):
+            raise ValueError("商品引用重复")
+        from .inbound import sandbox_product_reference
+
+        canonical = sandbox_product_reference(self.state.scope, identifiers)
+        result = super().resolve_product_reference(canonical, viewer_id, seller_id=seller_id, group_id=group_id)
+        return {**result, "reference": reference}
+
+
+class WorkbenchStore(TradeStore):
+    def __init__(self, *arguments, runtime, **keywords):
+        self.runtime = runtime
+        super().__init__(*arguments, **keywords)
+
+    def due(self, kinds=None, *, limit=100):
+        eligible = (action for action in self.actions(("queued",)) if action["due_at"] <= self.clock()
+                    and (kinds is None or action["kind"] in kinds) and self.runtime.action_allowed(action))
+        return sorted(eligible, key=lambda action: (action["due_at"], action["action_key"]))[:limit]
+
+    def queue(self, key, kind, subject, payload, due_at=None, group_id="", merchant_id=""):
+        if kind == "backend" and payload.get("operation") == "mark_sold" and "inventory_snapshot" not in payload:
+            prior = self.action(key)
+            if prior is None:
+                payload = {**payload, "inventory_snapshot": WorkbenchBackend.sale_snapshot(self.runtime.sandbox.snapshot(), payload)}
+            elif "inventory_snapshot" in prior["payload"]:
+                payload = {**payload, "inventory_snapshot": prior["payload"]["inventory_snapshot"]}
+        return super().queue(key, kind, subject, payload, due_at, group_id, merchant_id)
+
+    def claim(self, key, lease_seconds=120):
+        action = self.action(key)
+        if action and not self.runtime.action_allowed(action):
+            return None
+        return super().claim(key, lease_seconds)
+
+
+class WorkbenchTradeService(TradeService):
+    def __init__(self, *arguments, runtime, **keywords):
+        self.runtime = runtime
+        super().__init__(*arguments, **keywords)
+
+    def _pending_input(self, merchant_id):
+        for batch in self.store.list("batch"):
+            if (batch["type"] != "wechat.message" or batch["state"] not in {"waiting", "processing", "blocked"}
+                    or batch.get("human_dismissed") or batch.get("manual_hold_event") or batch.get("human_paused")
+                    or not self.runtime.group_allowed(batch["group_id"])):
+                continue
+            try:
+                member = self.backend.resolve_member(batch["sender_id"], batch["group_id"])
+            except IntegrationUnavailable:
+                continue
+            if member.get("approved") is True and member.get("merchant_id") == merchant_id:
+                return True
+        return False
+
+    def _refresh(self, demand, **keywords):
+        if self.runtime.demand_group(demand):
+            return super()._refresh(demand, **keywords)
+
+    def _link_publication(self, publication):
+        if self.runtime.group_allowed(publication.get("group_id", "")):
+            return super()._link_publication(publication)
+
+    def _link_reference_publication(self, publication):
+        if self.runtime.group_allowed(publication.get("group_id", "")):
+            return super()._link_reference_publication(publication)
+
+    def _next_window(self):
+        timestamp = self.clock()
+        now = datetime.fromtimestamp(timestamp, BEIJING)
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        start = midnight + timedelta(hours=self.settings.followup_start_hour)
+        end = midnight + timedelta(hours=self.settings.followup_end_hour)
+        if timestamp < start.timestamp():
+            return start.timestamp()
+        return (start + timedelta(days=1)).timestamp() if timestamp >= end.timestamp() else timestamp
+
+    def _followups(self):
+        if self._next_window() > self.clock():
+            return []
+        day = datetime.fromtimestamp(self.clock(), BEIJING).date().isoformat()
+        grouped = {}
+        queued = []
+        with self.store.transaction():
+            for demand in self.store.list("demand"):
+                group = self.runtime.demand_group(demand)
+                if not group and (demand.get("group_id") or not self.runtime.group_allowed("")):
+                    continue
+                if (demand["state"] != "active" or demand.get("human_paused") or demand.get("pending_notification")
+                        or self._has_unresolved_message(demand["id"]) or self._pending_input(demand["merchant_id"])):
+                    continue
+                pending = demand.get("pending_since")
+                if pending is None or pending + self.settings.aggregate_seconds > self.clock():
+                    continue
+                if self._refresh(demand, initial=False, reply_group_id=group) is not True:
+                    continue
+                demand = self.store.get("demand", demand["id"])
+                if (demand["state"] != "active" or demand.get("human_paused")
+                        or demand.get("quota", {}).get(day, 0) >= self.settings.followup_daily_limit
+                        or demand["unanswered"] >= self.settings.unanswered_limit):
+                    continue
+                result = self.store.get("result", demand.get("result_id", ""))
+                tokens = [item["token"] for item in demand["current_matches"].values() if item["token"] not in demand["notified_tokens"]]
+                if not result or not tokens:
+                    continue
+                try:
+                    private = self.backend.can_private_message(demand["merchant_id"])
+                except IntegrationUnavailable:
+                    private = ""
+                channel = private if isinstance(private, str) and private else group or demand["conversation_id"]
+                grouped.setdefault((demand["merchant_id"], channel, group), []).append((demand, result, tokens))
+            for (merchant, channel, group), items in grouped.items():
+                key = "followup:" + stable_id(merchant, channel, group, self.runtime.policy()["version"],
+                    day, [(demand["id"], tokens, self._summary(demand, result, reply_group_id=group if channel == group else ""))
+                          for demand, result, tokens in items])
+                prior = self.store.action(key)
+                while prior and prior["state"] == "cancelled" and prior["outcome"].get("reason") == "queued_message_reassessment":
+                    key = "followup:" + stable_id(key, "queued_message_reassessment")
+                    prior = self.store.action(key)
+                if prior:
+                    continue
+                entries, texts = [], []
+                for demand, result, tokens in items:
+                    quota = dict(demand["quota"])
+                    quota[day] = quota.get(day, 0) + 1
+                    unanswered = demand["unanswered"] + 1
+                    paused = unanswered >= self.settings.unanswered_limit
+                    self.store.put("demand", demand["id"], {**demand, "quota": quota, "unanswered": unanswered,
+                        "pending_notification": key, "state": "paused" if paused else "active",
+                        "pause_reason": "no_response" if paused else ""})
+                    self.store.put("quota_reservation", stable_id(key, demand["id"]), {"day": day, "state": "held", "demand_id": demand["id"]})
+                    entries.append({"demand_id": demand["id"], "tokens": tokens, "condition_version": demand["condition_version"], "quota_day": day})
+                    texts.append(self._summary(demand, result, reply_group_id=group if channel == group else "")
+                                 + (" 如仍需继续找，请回复；主动跟进已暂停。" if paused else ""))
+                queued.append(self._message(key, items[0][0], channel, "\n".join(texts), entries=entries, followup=True, group_id=group))
+        return queued
+
+    def _reassess_messages(self):
+        reassessed = []
+        for action in self.store.due(("message",), limit=len(self.store.actions(("queued",)))):
+            payload = action["payload"]
+            entries = payload.get("entries", [])
+            if (not entries or self._pending_input(action["merchant_id"])
+                    or (self.store.get("action_hold", action["action_key"]) or {}).get("state") == "active"):
+                continue
+            demands = [self.store.get("demand", entry["demand_id"]) for entry in entries]
+            if any(not demand or demand["state"] in TERMINAL or demand.get("human_paused")
+                   or demand["condition_version"] != entry["condition_version"] for demand, entry in zip(demands, entries)):
+                continue
+            texts, current_entries = [], []
+            for demand, entry in zip(demands, entries):
+                if self._refresh(demand, initial=False, reply_group_id=action["group_id"]) is not True:
+                    break
+                demand = self.store.get("demand", demand["id"])
+                result = self.store.get("result", demand.get("result_id", ""))
+                if demand.get("human_paused") or not result:
+                    break
+                tokens = [item["token"] for item in demand["current_matches"].values()
+                          if not payload.get("followup") or item["token"] not in demand["notified_tokens"]]
+                current_entries.append({**entry, "tokens": tokens,
+                    **({"quota_day": datetime.fromtimestamp(self.clock(), BEIJING).date().isoformat()} if payload.get("followup") else {})})
+                text = self._summary(demand, result, reply_group_id=action["group_id"] if payload["conversation_id"] == action["group_id"] else "")
+                if payload.get("followup") and demand["unanswered"] >= self.settings.unanswered_limit:
+                    text += " 如仍需继续找，请回复；主动跟进已暂停。"
+                texts.append(text)
+            if len(current_entries) != len(entries):
+                outcome = {"state": "blocked", "reason": "发送前无法核验当前货盘或权限，需重新核对", "definitely_not_sent": True,
+                           "synthetic": self.runtime.synthetic, "receiver_visible": False}
+                with self.store.transaction():
+                    if self.store.settle(action["action_key"], "blocked", outcome):
+                        self._release_quota(action)
+                        self._issue("action", action["action_key"], "message_reassessment_unavailable", outcome["reason"], action)
+                continue
+            revised = {**payload, "text": "\n".join(texts), "entries": current_entries}
+            if revised == payload:
+                continue
+            key = action["action_key"]
+            with self.store.transaction():
+                if not self.store.settle(key, "cancelled", {"reason": "queued_message_reassessment", "synthetic": self.runtime.synthetic}):
+                    continue
+                if payload.get("followup"):
+                    self._release_quota(action)
+                    reassessed.append(action)
+                else:
+                    revised["supersedes"] = key
+                    replacement = "reply-reassessed:" + stable_id(key, revised)
+                    self.store.queue(replacement, "message", action["subject"], revised,
+                                     group_id=action["group_id"], merchant_id=action["merchant_id"])
+                    self.store.audit("reassessed:" + key, "queued_message_reassessed", action["group_id"], key,
+                                     "current_synthetic_snapshot" if self.runtime.synthetic else "platform_snapshot",
+                                     {"replacement_action_keys": [replacement], "synthetic": self.runtime.synthetic})
+        if reassessed:
+            replacements = self._followups()
+            for action in reassessed:
+                identifiers = {entry["demand_id"] for entry in action["payload"]["entries"]}
+                keys = [replacement["action_key"] for replacement in replacements
+                        if any(entry["demand_id"] in identifiers for entry in replacement["payload"]["entries"])]
+                self.store.audit("reassessed:" + action["action_key"], "queued_message_reassessed", action["group_id"],
+                                 action["action_key"], "current_synthetic_snapshot" if self.runtime.synthetic else "platform_snapshot",
+                                 {"replacement_action_keys": keys, "synthetic": self.runtime.synthetic})
+
+    def _dispatch(self):
+        self._reassess_messages()
+        super()._dispatch()
+
+    def _merge_demands(self, entity, body, operator):
+        sources = [self.store.get("demand", identifier) for identifier in dict.fromkeys([entity["id"], *body.get("demand_ids", [])])]
+        quantity = body.get("quantity")
+        if quantity is not None:
+            self._quantity(quantity)
+            remaining = sum(source["quantity"] - source["completed_quantity"] for source in sources if source and source.get("quantity") is not None)
+            if any(source is None or source.get("quantity") is None for source in sources) or quantity > remaining:
+                raise ValueError("合并数量必须有原事项的剩余数量依据")
+        merged = super()._merge_demands(entity, body, operator)
+        source_ids = list(dict.fromkeys(identifier for source in sources for identifier in source.get("source_batch_ids", [])))
+        return self.store.put("demand", merged["id"], {**merged, "source_batch_ids": source_ids,
+                              **({"quantity": quantity} if quantity is not None else {})})
+
+
+class WorkbenchRuntime:
+    synthetic = True
+
+    def __init__(self, data_dir, *, initial_scenario="overview"):
+        self.lock = threading.RLock()
+        self.directory = Path(data_dir).resolve()
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.management = TradeStore(self.directory / "management.sqlite3", "workbench-management")
+        with self.management.transaction():
+            if self.management.get("policy", "current") is None:
+                self.management.put("policy", "current", {"version": 1, "values": DEFAULT_POLICIES, "history": []})
+            if self.management.get("directory", "current") is None:
+                self.management.put("directory", "current", copy.deepcopy(DIRECTORY))
+        current = self.management.get("current", "run")
+        if current:
+            self._load(current["run_id"])
+        else:
+            self.reset(initial_scenario, {"id": "system", "role": "admin"})
+
+    def policy(self):
+        return self.management.get("policy", "current")
+
+    def _settings(self, directory, scope):
+        values = {key: value for key, value in self.policy()["values"].items() if key != "automation_enabled"}
+        return Settings(scope=scope, data_dir=str(directory), send_enabled=True, publication_links_required=True,
+                        background_enabled=False, **values)
+
+    def _load(self, run_id):
+        if not isinstance(run_id, str) or re.fullmatch(r"run-[a-f0-9]{24}", run_id) is None:
+            raise ValueError("演练标识无效")
+        directory = self.directory / "runs" / run_id
+        directory.mkdir(parents=True, exist_ok=True)
+        self.run_id = run_id
+        initial = datetime(2026, 11, 18, 10, tzinfo=BEIJING).timestamp()
+        self.clock = SandboxClock(directory / "clock.json", initial=initial)
+        self.clock.freeze(True)
+        self.sandbox = SandboxState(directory, run_id, self.clock)
+        if not self.sandbox.snapshot()["configured"]:
+            self.sandbox.configure({"products": copy.deepcopy(DEFAULT_PRODUCTS)})
+        self.store = WorkbenchStore(directory / "trade.sqlite3", run_id, clock=self.clock, runtime=self)
+        backend = WorkbenchBackend(self.sandbox)
+        self.service = WorkbenchTradeService(self.store, backend, self.sandbox.messenger, LimitedRecognizer(self.store),
+                    self._settings(directory, run_id), clock=self.clock, runtime=self)
+
+    def _audit(self, name, operator, data, *, subject="", group="", management=False):
+        store = self.management if management else self.store
+        store.audit("workbench:" + uuid.uuid4().hex, name, group, subject, "local_operator",
+                    {"operator": operator, "synthetic": self.synthetic, "run_id": self.run_id, **data})
+
+    def _directory(self):
+        stored = self.management.get("directory", "current")
+        value = {key: copy.deepcopy(stored[key]) for key in ("accounts", "groups", "merchants")}
+        permissions = self.sandbox.snapshot()["permissions"]
+        for group in value["groups"]:
+            group["member_ids"] = [merchant for merchant in MERCHANTS if group["id"] in permissions[merchant]]
+            group["blocked_by"] = self._blocked(group["id"])
+            group["effective_paused"] = bool(group["blocked_by"])
+        for account in value["accounts"]:
+            account["group_ids"] = [group["id"] for group in value["groups"] if group["account_id"] == account["id"]]
+            account["synthetic"] = True
+            account["status"] = "simulation"
+        for merchant in value["merchants"]:
+            merchant["groups"] = permissions[merchant["id"]]
+        return value
+
+    def _account(self, group):
+        directory = self.management.get("directory", "current")
+        return next((item["account_id"] for item in directory["groups"] if item["id"] == group), "")
+
+    def _blocked(self, group):
+        blockers = []
+        if not self.policy()["values"]["automation_enabled"]:
+            blockers.append({"scope_type": "policy", "scope_id": "automation_enabled", "reason": "自动化策略已关闭"})
+        account = self._account(group)
+        for control in self.management.list("control"):
+            if control["paused"] and (control["scope_type"] == "global"
+                    or control["scope_type"] == "group" and control["scope_id"] == group
+                    or control["scope_type"] == "account" and control["scope_id"] == account):
+                blockers.append(control)
+        return blockers
+
+    def group_allowed(self, group):
+        return not self._blocked(group)
+
+    def demand_group(self, demand):
+        permissions = self.sandbox.snapshot()["permissions"].get(demand.get("merchant_id"), [])
+        identifiers = list(reversed(demand.get("source_batch_ids", [])))
+        batches = [self.store.get("batch", identifier) for identifier in identifiers]
+        groups = list(dict.fromkeys([batch["group_id"] for batch in batches if batch] + [demand.get("group_id", "")]))
+        return next((group for group in groups if group in permissions and self.group_allowed(group)), "")
+
+    def action_allowed(self, action):
+        if action["kind"] == "refresh":
+            demand = self.store.get("demand", action["subject"])
+            return bool(demand and not demand.get("human_paused") and self.demand_group(demand))
+        if action["kind"] == "batch_work":
+            batch = self.store.get("batch", action["payload"]["batch_id"])
+            return bool(batch and not batch.get("human_paused") and self.group_allowed(batch.get("group_id", "")))
+        if action["kind"] not in {"message", "backend"}:
+            return True
+        if not self.group_allowed(action.get("group_id", "")):
+            return False
+        if action["payload"].get("followup"):
+            if self.service._next_window() > self.clock():
+                return False
+            for entry in action["payload"].get("entries", []):
+                demand = self.store.get("demand", entry["demand_id"])
+                if not demand or not self.demand_group(demand):
+                    return False
+        return True
+
+    def run(self):
+        with self.lock:
+            result = self.service.run({})
+            for action in self.store.actions(("queued",)):
+                if action["kind"] != "orchestrator":
+                    continue
+                batch_id = json.loads(action["payload"].get("detail", "{}")).get("batch_id")
+                batch = self.store.get("batch", batch_id) if batch_id else None
+                if batch and batch["state"] == "processed":
+                    self.store.settle(action["action_key"], "confirmed", {"synthetic": True, "local_execution": True})
+            return {**result, "run_id": self.run_id, "now": self.clock(), "synthetic": True}
+
+    def message(self, payload):
+        with self.lock:
+            require_object(payload, {"text", "sender_id", "group_id", "account_id"})
+            text, sender, group, account = (payload.get(key) for key in ("text", "sender_id", "group_id", "account_id"))
+            if not isinstance(text, str) or not text.strip() or len(text) > 4000:
+                raise ValueError("请填写不超过 4000 字的模拟消息")
+            if group not in GROUPS or account != self._account(group) or sender not in MERCHANTS:
+                raise ValueError("接入账号、群与商户不匹配")
+            if group not in self.sandbox.snapshot()["permissions"][sender]:
+                raise PermissionError("当前商户没有此群的演练权限")
+            identifier = "message-" + uuid.uuid4().hex
+            event = {"event_id": identifier, "message_id": identifier, "scope": self.run_id, "type": "wechat.message",
+                     "conversation_id": group, "sender_id": sender, "group_id": group, "account_id": account,
+                     "occurred_at": self.clock(), "direction": "in", "synthetic": True,
+                     "content": {"text": text, "media": []}}
+            result = self.service.ingest(event)
+            self.run()
+            return {**result, "run_id": self.run_id, "synthetic": True}
+
+    def advance(self, seconds):
+        with self.lock:
+            self.clock.advance(seconds)
+            return self.run()
+
+    def catalog(self, payload):
+        with self.lock:
+            require_object(payload, {"products", "permissions", "private_channels", "quantity_reliable", "faults"})
+            if not payload:
+                raise ValueError("请指定货盘或故障变化")
+            changed = self.sandbox.mutate(payload)
+            if set(payload) - {"faults"}:
+                self.service.ingest({"event_id": "catalog-" + uuid.uuid4().hex, "scope": self.run_id,
+                    "type": "catalog.changed", "occurred_at": self.clock(), "group_id": "", "synthetic": True})
+                self.run()
+            return {"catalog_version": changed["catalog_version"], "synthetic": True, "run_id": self.run_id}
+
+    def reset(self, scenario_id, operator):
+        with self.lock:
+            identifier = require_operator(operator)
+            scenario = next((item for item in SCENARIOS if item["id"] == scenario_id), None)
+            if scenario is None:
+                raise ValueError("演练场景不存在")
+            previous = getattr(self, "run_id", None)
+            run_id = "run-" + uuid.uuid4().hex[:24]
+            self._load(run_id)
+            for step in scenario["steps"]:
+                self.message(step)
+                self.advance(self.service.settings.batch_seconds + 1)
+            self.management.put("run", run_id, {"run_id": run_id, "scenario_id": scenario_id, "synthetic": True,
+                                                "operator": identifier, "previous_run_id": previous})
+            self.management.put("current", "run", {"run_id": run_id})
+            self._audit("simulation_created", identifier, {"scenario_id": scenario_id, "previous_run_id": previous}, management=True)
+            return {"run_id": run_id, "previous_run_id": previous, "synthetic": True}
+
+    def control(self, payload, operator):
+        with self.lock:
+            identifier = require_operator(operator, admin=True)
+            require_object(payload, {"scope_type", "scope_id", "paused", "reason"})
+            reason = require_reason(payload)
+            kind, target = payload.get("scope_type"), payload.get("scope_id")
+            valid = {"global": {"all"}, "group": set(GROUPS), "account": {"A01", "A02"}}
+            if kind not in valid or not isinstance(target, str) or target not in valid[kind] or type(payload.get("paused")) is not bool:
+                raise ValueError("暂停范围或状态无效")
+            key = kind + ":" + target
+            with self.management.transaction():
+                before = self.management.get("control", key)
+                result = self.management.put("control", key, {"scope_type": kind, "scope_id": target,
+                    "paused": payload["paused"], "reason": reason, "operator": identifier, "at": self.clock()})
+                self._audit("scope_control_changed", identifier, {"before": before, "after": result}, subject=key, management=True)
+            if not payload["paused"]:
+                for demand in self.store.list("demand"):
+                    if demand["state"] not in TERMINAL:
+                        self.service._refresh(demand, initial=False)
+                self.run()
+            return {**result, "blocked_by": self._blocked(target if kind == "group" else "G01" if target == "A01" else "G02" if target == "A02" else "")}
+
+    def _policy_values(self, payload):
+        require_object(payload, {"values", "expected_version", "reason"})
+        current = self.policy()
+        if type(payload.get("expected_version")) is not int or payload["expected_version"] != current["version"]:
+            raise TradeConflict("策略版本已变化，请刷新后重新预览")
+        patch = require_object(payload.get("values"), DEFAULT_POLICIES)
+        values = {**current["values"], **patch}
+        for key, value in values.items():
+            if key == "automation_enabled":
+                if type(value) is not bool:
+                    raise ValueError("自动化开关必须为布尔值")
+            elif type(value) is not int:
+                raise ValueError("策略数值必须为整数")
+        replace(self.service.settings, **{key: value for key, value in values.items() if key != "automation_enabled"})
+        if values["followup_daily_limit"] > 100 or values["unanswered_limit"] > 100:
+            raise ValueError("演练触达额度超出允许范围")
+        return current, values
+
+    def preview_policy(self, payload):
+        with self.lock:
+            current, values = self._policy_values(payload)
+            changes = [{"key": key, "before": current["values"][key], "after": value}
+                       for key, value in values.items() if current["values"][key] != value]
+            affected = [action for action in self.store.actions(("queued",)) if action["kind"] in {"batch_work", "message", "backend", "refresh"}]
+            return {"version": current["version"], "values": values, "changes": changes,
+                    "affected_tasks": len(affected) if changes else 0, "affected_action_keys": [action["action_key"] for action in affected] if changes else []}
+
+    def save_policy(self, payload, operator):
+        with self.lock:
+            identifier = require_operator(operator, admin=True)
+            reason = require_reason(require_object(payload))
+            current, values = self._policy_values(payload)
+            preview = self.preview_policy(payload)
+            if not preview["changes"]:
+                return current
+            history = [*current["history"], {"version": current["version"] + 1, "before": current["values"],
+                       "after": values, "changes": preview["changes"], "reason": reason, "operator": identifier, "at": self.clock()}]
+            with self.management.transaction():
+                result = self.management.put("policy", "current", {"version": current["version"] + 1, "values": values, "history": history},
+                                             expected_version=current["_version"])
+                self._audit("policy_changed", identifier, history[-1], management=True)
+            self.service.settings = replace(self.service.settings, **{key: value for key, value in values.items() if key != "automation_enabled"})
+            with self.store.transaction():
+                for batch in self.store.list("batch"):
+                    if batch["state"] != "waiting" or batch["type"] != "wechat.message":
+                        continue
+                    quiet = max(event.get("occurred_at", batch["created_at"]) for event in batch["events"]) + values["batch_seconds"]
+                    self.store.put("batch", batch["id"], {**batch, "quiet_at": quiet})
+                    for action in self.store.actions(("queued",)):
+                        if action["payload"].get("batch_id") == batch["id"] or action["action_key"] == "batch:" + batch["id"]:
+                            self.store.reschedule(action["action_key"], quiet)
+                for action in self.store.actions(("queued",)):
+                    if action["payload"].get("followup"):
+                        self.store.settle(action["action_key"], "cancelled", {"reason": "policy_reassessment", "synthetic": self.synthetic})
+                        self.service._release_quota(action)
+            self.run()
+            return result
+
+    def directory_update(self, kind, target, payload, operator):
+        with self.lock:
+            identifier = require_operator(operator, admin=True)
+            require_object(payload, {"name"})
+            name = payload.get("name")
+            if kind not in {"account", "group", "merchant"} or not isinstance(name, str) or not name.strip() or len(name) > 100:
+                raise ValueError("档案类型或名称无效")
+            with self.management.transaction():
+                directory = self.management.get("directory", "current")
+                collection = {"account": "accounts", "group": "groups", "merchant": "merchants"}[kind]
+                entity = next((item for item in directory[collection] if item["id"] == target), None)
+                if entity is None:
+                    raise KeyError(target)
+                before = dict(entity)
+                entity["name"] = name.strip()
+                self.management.put("directory", "current", directory, expected_version=directory["_version"])
+                self._audit("directory_changed", identifier, {"before": before, "after": entity}, subject=target, management=True)
+            return entity
+
+    def _entity(self, kind, identifier):
+        if kind not in MATTER_KINDS:
+            raise ValueError("事项类型无效")
+        entity = self.store.action(identifier) if kind == "action" else self.store.get(kind, identifier)
+        if entity is None:
+            raise KeyError(identifier)
+        return entity
+
+    def decide(self, kind, identifier, payload, operator):
+        with self.lock:
+            actor = require_operator(operator)
+            require_reason(require_object(payload))
+            entity = self._entity(kind, identifier)
+            if type(payload.get("expected_version")) is not int or payload["expected_version"] != entity["_version"]:
+                raise TradeConflict("事项已变化，请刷新后重新决定")
+            if kind == "issue":
+                target = self._entity(entity["kind"], entity["subject_id"])
+                target_kind = entity["kind"]
+                decision = payload.get("subject_decision", payload.get("decision"))
+                if type(payload.get("subject_expected_version")) is not int:
+                    raise TradeConflict("请同时核对关联事项版本")
+            else:
+                target, target_kind, decision = entity, kind, payload.get("decision")
+            if target_kind == "action":
+                if target["state"] in {"executing", "unknown", "submitted", "confirmed"}:
+                    raise TradeConflict("动作已提交或结果未明，请先核对，不能取消或强制重试")
+                if decision == "retry" and target["outcome"].get("definitely_not_sent") is not True and target["outcome"].get("definitely_not_executed") is not True:
+                    raise TradeConflict("必须有未执行的核对证据才能重试")
+            expected = payload.get("expected_versions", {})
+            if not isinstance(expected, dict) or any(type(version) is not int for version in expected.values()):
+                raise ValueError("合并来源版本必须为整数")
+            parts = payload.get("parts", [])
+            if not isinstance(parts, list) or any(not isinstance(part, dict) for part in parts):
+                raise ValueError("拆分子事项格式无效")
+            result = self.service.decide(kind, identifier, payload, actor)
+            self.run()
+            return self._entity("demand" if decision == "merge" else kind, result.get("id", identifier))
+
+    def inspect_action(self, identifier, payload, operator):
+        with self.lock:
+            actor = require_operator(operator)
+            require_object(payload, {"expected_version", "reason"})
+            reason = require_reason(payload)
+            action = self._entity("action", identifier)
+            if type(payload.get("expected_version")) is not int or payload["expected_version"] != action["_version"]:
+                raise TradeConflict("动作版本已变化，请刷新")
+            if action["kind"] not in {"message", "backend"} or action["state"] not in {"submitted", "unknown", "blocked"}:
+                raise ValueError("此动作当前无需核对")
+            adapter = self.service.messenger if action["kind"] == "message" else self.service.backend
+            outcome = adapter.inspect(action)
+            if outcome.get("state") == "confirmed":
+                self.store.settle(identifier, "confirmed", outcome)
+                self.service._apply_action(self.store.action(identifier))
+            elif outcome.get("definitely_not_sent") is True or outcome.get("definitely_not_executed") is True:
+                self.store.settle(identifier, "blocked", outcome)
+            self._audit("action_inspected", actor, {"reason": reason, "outcome": outcome}, subject=identifier, group=action["group_id"])
+            return self.store.action(identifier)
+
+    def detail(self, kind, identifier):
+        with self.lock:
+            entity = self._entity(kind, identifier)
+            value = self.service.detail(kind, identifier)
+            targets = [(kind, entity)]
+            if kind == "issue":
+                targets.append((entity["kind"], self._entity(entity["kind"], entity["subject_id"])))
+            seen, batch_ids, subjects = set(), set(), {identifier}
+            while targets:
+                target_kind, target = targets.pop()
+                identity = (target_kind, target.get("id", target.get("action_key")))
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                subjects.add(identity[1])
+                batch_ids.update(target.get("source_batch_ids", []))
+                batch_ids.update(candidate for candidate in (target.get("batch_id"), target.get("last_batch_id"), target.get("payload", {}).get("batch_id")) if candidate)
+                if target_kind == "batch":
+                    batch_ids.add(target["id"])
+                for source in [*target.get("merged_from", []), target.get("parent_demand_id")]:
+                    if source and self.store.get("demand", source):
+                        targets.append(("demand", self.store.get("demand", source)))
+                if target_kind == "action":
+                    for entry in target["payload"].get("entries", []):
+                        demand = self.store.get("demand", entry["demand_id"])
+                        if demand:
+                            targets.append(("demand", demand))
+            blockers = self._blocked(entity.get("group_id", ""))
+            return {**value, "synthetic": True, "account_id": self._account(entity.get("group_id", "")), "blocked_by": blockers,
+                    "effective_paused": bool(entity.get("human_paused") or (not self.demand_group(entity) if kind == "demand" else blockers)),
+                    "source_batches": self.service.source_batch_details(batch_ids),
+                    "evidence": [item for item in self.store.evidence() if item["subject"] in subjects or item["subject"] in batch_ids]}
+
+    def buyer_result(self, identifier, viewer):
+        with self.lock:
+            if viewer not in MERCHANTS:
+                raise PermissionError("演练商户身份无效")
+            result = self.store.get("result", identifier)
+            if result is None:
+                raise KeyError(identifier)
+            permissions = self.sandbox.snapshot()["permissions"][viewer]
+            demand = self.store.get("demand", result["demand_id"])
+            groups = {demand.get("group_id")} if demand else set()
+            if demand:
+                groups.update(batch["group_id"] for source in demand.get("source_batch_ids", []) if (batch := self.store.get("batch", source)))
+            if not groups.intersection(permissions):
+                raise PermissionError("当前商户无权查看此求购范围")
+            data = self.service.results(identifier, "viewer:" + viewer)
+            latest_link = urlsplit(data["latest_link"]).path + "?viewer_id=" + viewer if data.get("latest_link") else None
+            return {**data, "latest_link": latest_link, "synthetic": True, "viewer_id": viewer,
+                    "products": [self._product(product) for product in data["products"]]}
+
+    def _product(self, product):
+        directory = self._directory()
+        return {**product, "synthetic": True, "goods_url": "/goods/" + quote(product["id"], safe=""),
+                "seller_name": next((item["name"] for item in directory["merchants"] if item["id"] == product["seller_id"]), product["seller_id"]),
+                "group_name": next((item["name"] for item in directory["groups"] if item["id"] == product["group_id"]), product["group_id"]),
+                "account_id": self._account(product.get("group_id", ""))}
+
+    def buyer_goods(self, identifier, viewer):
+        with self.lock:
+            snapshot = self.sandbox.snapshot()
+            if viewer not in MERCHANTS:
+                raise PermissionError("演练商户身份无效")
+            product = next((item for item in snapshot["products"] if item["id"] == identifier), None)
+            if product is None:
+                raise KeyError(identifier)
+            if not self.service.backend._visible(snapshot, viewer, product):
+                raise PermissionError("当前商户无权查看此商品")
+            return {"product": self._product(product), "synthetic": True, "viewer_id": viewer, "queried_at": self.clock(),
+                    "permission_checked": True, "quantity_reliable": snapshot["quantity_reliable"]}
+
+    def snapshot(self, operator):
+        with self.lock:
+            require_operator(operator)
+            state = self.service.state()
+            for collection in ("demands", "publications", "issues", "batches", "actions"):
+                state[collection] = [{**item, "synthetic": True, "account_id": self._account(item.get("group_id", "")),
+                    "blocked_by": self._blocked(item.get("group_id", "")),
+                    "effective_paused": bool(item.get("human_paused") or (not self.demand_group(item) if collection == "demands" else self._blocked(item.get("group_id", ""))))}
+                    for item in state[collection]]
+            messages = []
+            for batch in self.store.list("batch"):
+                for event in batch["events"]:
+                    if event["type"] == "wechat.message":
+                        messages.append({"id": event["event_id"], "text": event["content"]["text"], "sender_id": event["sender_id"],
+                            "group_id": event["group_id"], "account_id": event["account_id"], "direction": "in", "at": event["occurred_at"],
+                            "batch_id": batch["id"], "synthetic": True})
+            catalog = self.sandbox.snapshot()
+            for entry in catalog["inbox"]:
+                payload = entry["payload"]
+                messages.append({"id": entry["action_key"], "text": payload["text"], "sender_id": "automation",
+                    "group_id": payload.get("group_id", ""), "account_id": self._account(payload.get("group_id", "")),
+                    "conversation_id": payload["conversation_id"], "direction": "out", "at": entry["at"], "synthetic": True,
+                    "receipt": entry["receipt"], "receiver_visible": False})
+            evidence = [*self.store.evidence(), *self.management.evidence()]
+            notifications = [{"id": "issue:" + item["id"], "title": item.get("text", item.get("reason", "需要人工处理")),
+                "kind": "issue", "subject_id": item["id"], "at": item["updated_at"], "state": item["state"], "synthetic": True}
+                for item in state["issues"]]
+            notifications.extend({"id": item["event_key"], "title": {"policy_changed": "自动化策略已更新", "scope_control_changed": "运行范围已更新", "directory_changed": "本地档案已更新", "human_decision": "人工决定已记录"}.get(item["name"], "运行状态已更新"),
+                "kind": item["name"], "subject_id": item["subject"], "at": item["created_at"], "state": "recorded", "synthetic": True}
+                for item in evidence if item["name"] in {"policy_changed", "scope_control_changed", "directory_changed", "human_decision"})
+            return {**state, "mode": "simulation", "synthetic": True, "run_id": self.run_id, "now": self.clock(),
+                "operator": operator, "directory": self._directory(), "results": self.store.list("result"),
+                "permissions": catalog["permissions"],
+                "messages": sorted(messages, key=lambda item: (item["at"], item["id"])), "products": [self._product(item) for item in catalog["products"]],
+                "evidence": evidence, "notifications": sorted(notifications, key=lambda item: item["at"], reverse=True),
+                "policies": self.policy(), "controls": self.management.list("control"), "scenarios": copy.deepcopy(SCENARIOS),
+                "readiness": {"mode": "simulation", "synthetic": True, "recognizer": "finite_local_rules", "external_calls": False,
+                    "platform_configured": False, "messenger_configured": False, "feishu_enabled": False,
+                    "sending_enabled": False, "local_synthetic_execution": True, "receiver_visible": False},
+                "runs": self.management.list("run")}
+
+    def export(self):
+        with self.lock:
+            return {"format": "gewei-workbench-evidence-v1", "synthetic": True,
+                    "state": self.snapshot({"id": "export", "name": "演练导出", "role": "admin"}),
+                    "catalog": self.sandbox.snapshot(), "runs": self.management.list("run")}

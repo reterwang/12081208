@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>合成商品 · 贸易自动化测试</title>
+  <link rel="stylesheet" href="/sandbox-assets/sandbox.css">
+  <script src="/sandbox-assets/sandbox-goods.js" defer></script>
+</head>
+<body>
+  <header class="page-header"><div><span class="eyebrow">TRADE SANDBOX</span><h1>合成商品</h1><p>查看当前运行中的现货与权限。</p></div><a class="button secondary" href="/sandbox">返回测试台</a></header>
+  <main>
+    <p class="notice">这是本机隔离测试商品页，仅用于文字与链接流程验证。合成链接不代表真实平台或小程序协议。每次查询都会按所选商户核对当前货盘与群权限。</p>
+    <section class="panel">
+      <form id="goods-viewer-form" class="inline-form"><label>以商户身份查看<select id="goods-viewer"><option>M01</option><option>M02</option><option>M03</option><option>M04</option><option>M05</option></select></label><button id="goods-refresh" type="submit">重新鉴权并查询</button></form>
+      <p id="goods-status" class="muted" role="status" aria-live="polite">正在核对当前权限……</p>
+      <p id="goods-context" class="muted"></p>
+      <div id="goods-products" class="goods-products"></div>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,736 @@
+import {environmentFor} from "./environment.js";
+
+const POLICY_FIELDS = {
+  automation_enabled: "规则内自动执行",
+  batch_seconds: "消息合批间隔",
+  aggregate_seconds: "跟进间隔",
+  followup_daily_limit: "单事项每日跟进上限",
+  followup_start_hour: "允许发送的开始时间",
+  followup_end_hour: "允许发送的结束时间",
+  unanswered_limit: "连续无回应上限",
+};
+
+const PRODUCT_STATES = {available: "在售", sold: "已售完", unlisted: "未上架"};
+const ROLE_LABELS = {admin: "管理员", operator: "运营人员", buyer: "买家", seller: "卖家", both: "买卖双方"};
+const SCENE_ORDER = ["overview", "matching", "changes", "review", "control", "empty"];
+const ACTIVE_REQUESTS = new Set();
+const SIMULATION_WRITES = new Set(["admin-scene-open", "admin-product-edit", "admin-message-send", "admin-advance", "admin-run"]);
+
+const list = (value) => Array.isArray(value) ? value : [];
+const escape = (ctx, value) => ctx.escape(String(value ?? ""));
+const encoded = (value) => encodeURIComponent(String(value));
+const admin = (ctx) => (ctx.session?.role || ctx.state.operator?.role) === "admin";
+const mobile = () => typeof window !== "undefined" && Boolean(window.matchMedia?.("(max-width: 760px)").matches);
+const roleName = (role) => ROLE_LABELS[role] || "未指定";
+const merchantRole = (item) => item.role ? roleName(item.role) : "按消息表达识别";
+const directory = (ctx) => ctx.state.directory || {};
+const rowsFor = (ctx, kind) => list(directory(ctx)[kind]);
+const entity = (ctx, kind, id) => rowsFor(ctx, kind).find((item) => item.id === id);
+const displayName = (ctx, kind, id) => entity(ctx, kind, id)?.name || id || "—";
+const time = (ctx, value) => value ? escape(ctx, ctx.formatTime(value)) : "—";
+const environment = (ctx) => environmentFor(ctx.state, ctx.session);
+const configuration = (value) => value === true ? "已配置" : value === false ? "未配置" : "未提供";
+const enabledState = (value) => value === true ? "已开启" : value === false ? "已关闭" : "未提供";
+const accountIds = (group) => [...new Set([group?.account_id, ...list(group?.account_ids)].filter(Boolean))];
+const syntheticItem = (ctx, item) => typeof item.synthetic === "boolean" ? item.synthetic : environment(ctx).synthetic;
+
+function ui(ctx) {
+  ctx.ui.admin ||= {};
+  return ctx.ui.admin;
+}
+
+function button(ctx, label, action, options = {}) {
+  const attrs = Object.entries(options.data || {}).map(([key, value]) => ` data-${key}="${escape(ctx, value)}"`).join("");
+  const disabled = options.disabled ? ` disabled title="${escape(ctx, options.disabledReason || "此操作需要管理员权限")}"` : "";
+  return `<button type="button" class="button ${options.className || "secondary"}" data-action="${action}"${attrs}${disabled}>${options.icon ? ctx.icon(options.icon) : ""}${escape(ctx, label)}</button>`;
+}
+
+function notice(ctx, text, tone = "brand") {
+  return `<div class="notice admin-notice admin-notice-${tone}">${escape(ctx, text)}</div>`;
+}
+
+function heading(ctx, title, description, actions = "") {
+  return `<header class="page-heading admin-page-heading"><div><h1>${escape(ctx, title)}</h1><p class="page-subtitle">${escape(ctx, description)}</p></div><div class="admin-heading-actions">${actions}</div></header>`;
+}
+
+function mobileNotice(ctx) {
+  return `<div class="admin-mobile-notice">${ctx.icon("sliders")}<span>手机端可查看当前状态；修改配置、运行演练和处理复杂表单请使用电脑。</span></div>`;
+}
+
+function empty(ctx, title, description = "") {
+  return `<div class="empty-state admin-empty"><strong>${escape(ctx, title)}</strong>${description ? `<p>${escape(ctx, description)}</p>` : ""}</div>`;
+}
+
+function table(ctx, headings, rows, emptyTitle = "当前没有记录") {
+  if (!rows.length) return empty(ctx, emptyTitle, environment(ctx).simulationAllowed ? "这里显示当前运行中服务端保存的记录。" : "当前原中台快照未提供此类记录。");
+  return `<div class="admin-table-scroll"><table class="table admin-table"><thead><tr>${headings.map((label) => `<th scope="col">${escape(ctx, label)}</th>`).join("")}</tr></thead><tbody>${rows.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+}
+
+function field(ctx, label, name, value, options = {}) {
+  const input = options.readonly
+    ? `<div class="admin-readout">${escape(ctx, value || "—")}</div>`
+    : `<input name="${name}" type="${options.type || "text"}" value="${escape(ctx, value)}"${options.required ? " required" : ""}${options.disabled ? " disabled" : ""}${options.min !== undefined ? ` min="${options.min}"` : ""}${options.max !== undefined ? ` max="${options.max}"` : ""}${options.step !== undefined ? ` step="${options.step}"` : ""}${options.maxlength ? ` maxlength="${options.maxlength}"` : ""}${options.draft ? ` data-action="admin-input" data-draft="${options.draft}"` : ""}${options.autocomplete ? ` autocomplete="${options.autocomplete}"` : ""}>`;
+  return `<label class="field admin-field${options.className ? ` ${options.className}` : ""}"><span>${escape(ctx, label)}</span>${options.unit ? `<span class="admin-unit-input">${input}<span>${escape(ctx, options.unit)}</span></span>` : input}${options.hint ? `<small class="admin-field-hint">${escape(ctx, options.hint)}</small>` : ""}</label>`;
+}
+
+function select(ctx, label, name, options, value, attributes = "") {
+  return `<label class="field admin-field"><span>${escape(ctx, label)}</span><select name="${name}" ${attributes}>${options.map((option) => `<option value="${escape(ctx, option.value)}"${String(option.value) === String(value) ? " selected" : ""}>${escape(ctx, option.label)}</option>`).join("")}</select></label>`;
+}
+
+function scopeText(ctx) {
+  const accounts = rowsFor(ctx, "accounts").map((item) => item.id).join("、") || "暂无账号";
+  const groups = rowsFor(ctx, "groups").map((item) => item.id).join("、") || "暂无群";
+  return `${accounts} · ${groups}`;
+}
+
+function controls(ctx) {
+  const value = ctx.state.controls;
+  return Array.isArray(value) ? value : value && typeof value === "object" ? Object.values(value) : [];
+}
+
+function paused(ctx, kind, id) {
+  return controls(ctx).some((item) => item.scope_type === kind && item.scope_id === id && item.paused === true);
+}
+
+function rangeState(ctx, kind, item) {
+  if (paused(ctx, "global", "all")) return {label: "全局已暂停", tone: "warning"};
+  if (kind === "group" && accountIds(item).some((id) => paused(ctx, "account", id))) return {label: "账号已暂停", tone: "warning"};
+  if (paused(ctx, kind, item.id)) return {label: "已暂停", tone: "warning"};
+  if (ctx.state.policies?.values?.automation_enabled === false) return {label: "策略已停用", tone: "warning"};
+  return {label: "运行中", tone: "brand"};
+}
+
+function policyDraft(ctx) {
+  const store = ui(ctx);
+  const policy = ctx.state.policies || {};
+  if (!store.policy || !store.policy.dirty && store.policy.version !== policy.version) {
+    const values = policy.values || {};
+    store.policy = {
+      version: policy.version,
+      dirty: false,
+      reason: "",
+      draft: {
+        automation_enabled: values.automation_enabled === true,
+        batch_seconds: values.batch_seconds ?? "",
+        aggregate_minutes: values.aggregate_seconds === undefined ? "" : values.aggregate_seconds / 60,
+        followup_daily_limit: values.followup_daily_limit ?? "",
+        followup_start_hour: values.followup_start_hour === undefined ? "" : `${String(values.followup_start_hour).padStart(2, "0")}:00`,
+        followup_end_hour: values.followup_end_hour === undefined ? "" : `${String(values.followup_end_hour).padStart(2, "0")}:00`,
+        unanswered_limit: values.unanswered_limit ?? "",
+      },
+    };
+  }
+  return store.policy;
+}
+
+function policyValue(ctx, key, value) {
+  if (value === undefined || value === null) return "未设置";
+  if (key === "automation_enabled") return value ? "启用" : "停用";
+  if (key === "batch_seconds") return `${value} 秒`;
+  if (key === "aggregate_seconds") return Number(value) % 60 === 0 ? `${Number(value) / 60} 分钟` : `${value} 秒`;
+  if (key.endsWith("_hour")) return `${String(value).padStart(2, "0")}:00`;
+  return `${value} 次`;
+}
+
+function historyContent(ctx, records) {
+  if (!records.length) return empty(ctx, "尚无策略修改记录", "第一次确认生效后，保留版本、前后值与修改人。");
+  return `<div class="admin-history">${records.map((item) => {
+    const changes = list(item.changes);
+    return `<article class="admin-history-item"><strong>v${escape(ctx, item.version ?? "—")} <span>· ${time(ctx, item.at || item.updated_at || item.created_at)} ${escape(ctx, item.operator || item.actor || "")}</span></strong>${item.reason ? `<p>${escape(ctx, item.reason)}</p>` : ""}${changes.map((change) => `<p>${escape(ctx, POLICY_FIELDS[change.key] || change.key)} ${escape(ctx, policyValue(ctx, change.key, change.before))} → ${escape(ctx, policyValue(ctx, change.key, change.after))}</p>`).join("")}</article>`;
+  }).join("")}</div>`;
+}
+
+function renderPolicies(ctx) {
+  const policy = ctx.state.policies || {};
+  const values = policy.values || {};
+  const stored = policyDraft(ctx);
+  const draft = stored.draft;
+  const conflict = stored.conflicted || stored.version !== policy.version;
+  const readonly = !admin(ctx) || mobile();
+  const mutable = {draft: "policy", disabled: readonly, required: true};
+  const history = [...list(policy.history)].reverse();
+  const stateBadge = ctx.badge(values.automation_enabled ? "已启用" : "已停用", values.automation_enabled ? "brand" : "warning");
+  const hourAttributes = `data-action="admin-input" data-draft="policy" required${readonly ? " disabled" : ""}`;
+  const hourOptions = (start, count) => Array.from({length: count}, (_, index) => {
+    const label = `${String(index + start).padStart(2, "0")}:00`;
+    return {value: label, label};
+  });
+  return `${mobileNotice(ctx)}${heading(ctx, "自动化策略", "让自动化在明确的时间、频次与业务范围内运行。")}
+    ${!admin(ctx) ? notice(ctx, "运营人员可以查看当前策略；修改与确认生效需要管理员身份。") : ""}
+    ${conflict ? `<div class="admin-conflict notice">本次草稿基于 v${escape(ctx, stored.version)}，服务端当前为 v${escape(ctx, policy.version)}。草稿已保留，请核对最新策略后重新预览。${button(ctx, "载入最新策略", "admin-policy-reload", {className: "ghost"})}</div>` : ""}
+    <div class="admin-policy-layout">
+      <form class="card admin-policy-card" data-admin-form="policy">
+        <div class="admin-card-heading"><div><h2>贸易群业务策略</h2><p class="muted">设置后续自动化判断与跟进方式。</p></div>${ctx.badge(`v${policy.version ?? "—"} · 已生效`, "brand")}</div>
+        <div class="admin-automation-toggle"><div><label for="admin-automation-enabled">规则内自动执行</label><p class="muted">常规登记、匹配与跟进由系统推进；例外交由人工决定。</p></div><label class="admin-toggle-label"><input id="admin-automation-enabled" class="admin-toggle" name="automation_enabled" type="checkbox" data-action="admin-input" data-draft="policy"${draft.automation_enabled ? " checked" : ""}${readonly ? " disabled" : ""}><span>${draft.automation_enabled ? "启用" : "停用"}</span></label></div>
+        <div class="admin-rule"></div>
+        <div class="admin-field-grid">
+          ${field(ctx, "消息合批间隔", "batch_seconds", draft.batch_seconds, {...mutable, type: "number", min: 0, max: 3600, step: 1, unit: "秒"})}
+          ${field(ctx, "跟进间隔", "aggregate_minutes", draft.aggregate_minutes, {...mutable, type: "number", min: 0, max: 1440, step: "any", unit: "分钟"})}
+        </div>
+        <p class="admin-help">同一身份的连续消息按静默间隔合并。跟进前重新核对最新条件与可用货源。</p>
+        <div class="admin-field-grid">
+          ${select(ctx, "允许发送的开始时间", "followup_start_hour", hourOptions(0, 24), draft.followup_start_hour, hourAttributes)}
+          ${select(ctx, "允许发送的结束时间", "followup_end_hour", hourOptions(1, 24), draft.followup_end_hour, hourAttributes)}
+          ${field(ctx, "单事项每日跟进上限", "followup_daily_limit", draft.followup_daily_limit, {...mutable, type: "number", min: 1, max: 100, step: 1, unit: "次", hint: "按单个求购事项分别计算。"})}
+          ${field(ctx, "连续无回应上限", "unanswered_limit", draft.unanswered_limit, {...mutable, type: "number", min: 1, max: 100, step: 1, unit: "次"})}
+        </div>
+        ${field(ctx, "当前执行范围", "scope", scopeText(ctx), {readonly: true})}
+        <div class="admin-rule"></div>
+        <p class="admin-help">新策略影响尚未提交的任务。已使用额度、已提交动作与待核对回执保留原记录。</p>
+        <footer class="admin-card-footer"><span class="muted">仅管理员可修改策略</span>${button(ctx, "预览变更", "admin-policy-preview", {className: "primary admin-desktop-write", disabled: readonly || !policy.version, disabledReason: readonly ? "需要电脑端管理员身份" : "尚未读取策略版本"})}</footer>
+      </form>
+      <aside class="admin-policy-aside">
+        <section class="card admin-context-card"><h2>生效范围</h2><p class="muted">版本 v${escape(ctx, policy.version ?? "—")} · ${stateBadge}</p><strong>贸易业务 · 全部已授权群</strong><p class="muted">${rowsFor(ctx, "accounts").length} 个接入账号 / ${rowsFor(ctx, "groups").length} 个群</p><div class="admin-rule"></div><strong>暂停依然有效</strong><p class="admin-help">事项、群、账号与全局的暂停共同约束自动动作；策略启用不会越过暂停范围。</p></section>
+        <section class="card admin-context-card"><h2>最近修改</h2><p class="muted">每次生效保留前后值与修改人。</p>${historyContent(ctx, history.slice(0, 3))}${history.length ? button(ctx, "查看全部版本记录", "admin-policy-history", {className: "ghost"}) : ""}</section>
+      </aside>
+    </div>`;
+}
+
+function directoryActions(ctx, kind, item) {
+  const readonly = !admin(ctx);
+  const isPaused = paused(ctx, kind, item.id);
+  return `<div class="admin-row-actions">${button(ctx, "编辑档案", "admin-directory-edit", {className: "ghost admin-desktop-write", disabled: readonly, data: {kind, id: item.id}})}${button(ctx, isPaused ? "恢复" : "暂停", "admin-control", {className: `ghost admin-desktop-write${isPaused ? "" : " admin-warning-text"}`, disabled: readonly, data: {kind, id: item.id, paused: String(!isPaused)}})}</div>`;
+}
+
+function accountTable(ctx) {
+  const rows = rowsFor(ctx, "accounts").map((item) => {
+    const groups = rowsFor(ctx, "groups").filter((group) => accountIds(group).includes(item.id));
+    const status = rangeState(ctx, "account", item);
+    const env = environment(ctx);
+    const source = env.connected ? syntheticItem(ctx, item) ? "原中台合成账号" : "原中台观测账号" : "本地演练账号";
+    const connection = env.connected ? syntheticItem(ctx, item) ? "合成接入" : item.status === "observed" ? "已观察到消息" : item.status === "offline" ? "离线记录" : "接入状态未核实" : item.status === "offline" ? "模拟离线" : "模拟接入";
+    return [`<strong>${escape(ctx, item.name || item.id)}</strong><span class="admin-cell-meta">${escape(ctx, item.id)} · ${source}</span>`, groups.map((group) => `${escape(ctx, group.id)} · ${escape(ctx, group.name)}`).join("<br>") || "尚未关联群", ctx.badge(connection, "neutral"), ctx.badge(status.label, status.tone), time(ctx, item.updated_at), directoryActions(ctx, "account", item)];
+  });
+  return `<section class="card admin-directory-card"><div class="admin-table-heading"><h2>接入账号</h2><p class="muted">账号负责接入，商户代表买卖双方身份；观测记录不代表当前在线。</p></div>${table(ctx, ["接入账号", "关联群", "接入状态", "自动化状态", "更新时间", "操作"], rows, "暂无接入账号记录")}</section>`;
+}
+
+function groupTable(ctx) {
+  const rows = rowsFor(ctx, "groups").map((item) => {
+    const members = list(item.member_ids).length ? item.member_ids : rowsFor(ctx, "merchants").filter((merchant) => list(merchant.groups).includes(item.id)).map((merchant) => merchant.id);
+    const status = rangeState(ctx, "group", item);
+    return [`<strong>${escape(ctx, item.name || item.id)}</strong><span class="admin-cell-meta">${escape(ctx, item.id)} · 关联账号 ${escape(ctx, accountIds(item).join("、") || "未提供")}</span>`, members.map((id) => escape(ctx, id)).join(" · ") || "暂无成员记录", `${members.length} 位商户`, ctx.badge(status.label, status.tone), button(ctx, "商户权限", "admin-permissions", {className: "ghost", data: {id: item.id}}), directoryActions(ctx, "group", item)];
+  });
+  return `<section class="card admin-directory-card"><div class="admin-table-heading"><h2>群与运行范围</h2><p class="muted">${environment(ctx).connected && !environment(ctx).synthetic ? "目录来自已观察到的消息，群关系不代表当前成员或货源授权。" : "暂停期间仍然接收并记录入站消息。"}</p></div>${table(ctx, ["群 / 接入账号", "商户关系", "成员", "运行状态", "可见范围", "操作"], rows, "暂无群档案记录")}</section>`;
+}
+
+function permissionMap(ctx) {
+  const explicit = ctx.state.permissions || ctx.state.catalog?.permissions;
+  return explicit && typeof explicit === "object" && !Array.isArray(explicit) ? explicit : null;
+}
+
+function permissionsFor(permissions, merchantId) {
+  return Array.isArray(permissions?.[merchantId]) ? permissions[merchantId] : null;
+}
+
+function merchantTable(ctx) {
+  const permissions = permissionMap(ctx);
+  const rows = rowsFor(ctx, "merchants").map((item) => {
+    const visible = permissionsFor(permissions, item.id);
+    return [`<strong>${escape(ctx, item.name || item.id)}</strong><span class="admin-cell-meta">${escape(ctx, item.id)} · 独立业务身份</span>`, escape(ctx, merchantRole(item)), list(item.groups).map((id) => escape(ctx, displayName(ctx, "groups", id))).join("、") || "未关联", visible ? visible.map((id) => escape(ctx, id)).join("、") || "无可见范围" : "权限快照尚未提供", button(ctx, "编辑名称", "admin-directory-edit", {className: "ghost admin-desktop-write", disabled: !admin(ctx), data: {kind: "merchant", id: item.id}})];
+  });
+  return `<section class="card admin-directory-card"><div class="admin-table-heading"><h2>商户与成员</h2><p class="muted">商户身份与微信接入账号分别管理。</p></div>${table(ctx, ["商户", "业务身份", "关联群", "当前货源可见范围", "操作"], rows, "暂无商户档案记录")}</section>`;
+}
+
+function renderAccounts(ctx) {
+  const selected = ui(ctx).directoryTab || "accounts";
+  const active = controls(ctx).filter((item) => item.paused === true);
+  const tabs = [["accounts", "接入账号"], ["groups", "群与范围"], ["merchants", "商户与成员"]];
+  const firstAccount = rowsFor(ctx, "accounts")[0];
+  const summary = rowsFor(ctx, "merchants").map((item) => `${item.id} ${list(item.groups).join(" / ") || "未关联群"}`).join("；");
+  return `${mobileNotice(ctx)}${heading(ctx, "账号与群", "管理接入账号、群范围和商户关系，明确每个自动动作的归属。", firstAccount ? button(ctx, "编辑本地档案", "admin-directory-edit", {disabled: !admin(ctx), className: "secondary admin-desktop-write", data: {kind: "account", id: firstAccount.id}}) : "")}${!admin(ctx) ? notice(ctx, "运营人员可查看档案和当前权限；编辑档案、权限及大范围控制需要管理员身份。") : ""}<nav class="tabs admin-directory-tabs" aria-label="档案分类">${tabs.map(([value, label]) => `<button type="button" class="${value === selected ? "active" : ""}" data-action="admin-directory-tab" data-tab="${value}" aria-current="${value === selected ? "page" : "false"}">${label}</button>`).join("")}</nav>${notice(ctx, active.length ? `${active.map((item) => `${item.scope_type === "global" ? "全局" : item.scope_id} 已暂停`).join("；")}。入站照常记录，其他获准且未暂停的范围可以继续。` : "暂停群或账号仅限制对应范围的自动动作；入站继续记录，其他获准范围可以继续。", active.length ? "warning" : "brand")}${selected === "merchants" ? merchantTable(ctx) : selected === "groups" ? groupTable(ctx) : `${accountTable(ctx)}${groupTable(ctx)}`}<footer class="admin-directory-footer"><div><strong>商户是独立业务身份</strong><p class="muted">${escape(ctx, summary || "尚无商户与群关联。")}</p></div>${button(ctx, "查看商户与权限", "admin-directory-tab", {data: {tab: "merchants"}})}</footer>`;
+}
+
+function simulationDraft(ctx) {
+  const store = ui(ctx);
+  const groups = rowsFor(ctx, "groups");
+  const group = groups.find((item) => item.id === store.simulation?.group_id) || groups[0];
+  if (!store.simulation) {
+    const run = list(ctx.state.runs).find((item) => item.run_id === ctx.state.run_id);
+    store.simulation = {sender_id: "", group_id: group?.id || "", account_id: group?.account_id || "", text: "", scenario_id: ctx.state.scenario_id || run?.scenario_id || ctx.state.scenario?.id || "overview", minutes: "30"};
+  }
+  if (!store.simulation.sender_id) store.simulation.sender_id = membersFor(ctx, store.simulation.group_id)[0]?.id || "";
+  return store.simulation;
+}
+
+function membersFor(ctx, groupId) {
+  const group = entity(ctx, "groups", groupId);
+  return rowsFor(ctx, "merchants").filter((item) => list(item.groups).includes(groupId) || list(group?.member_ids).includes(item.id));
+}
+
+function messageReferences(ctx, message) {
+  const ids = new Set([message.id, message.event_id].filter(Boolean));
+  const batchIds = [...new Set([message.batch_id, ...list(ctx.state.batches).filter((batch) => list(batch.events).some((event) => ids.has(event.event_id || event.id))).map((batch) => batch.id)].filter(Boolean))];
+  const links = [];
+  if (["out", "outbound"].includes(message.direction)) links.push({kind: "action", id: message.id});
+  for (const [kind, key] of [["demand", "demands"], ["publication", "publications"]]) {
+    for (const item of list(ctx.state[key])) {
+      if (batchIds.includes(item.batch_id) || batchIds.includes(item.last_batch_id) || list(item.source_batch_ids).some((id) => batchIds.includes(id))) links.push({kind, id: item.id});
+    }
+  }
+  if (!links.length && batchIds.length) links.push({kind: "batch", id: batchIds[0]});
+  return links.slice(0, 3).map((link) => button(ctx, {batch: "查看消息批次", demand: "查看求购事项", publication: "查看货源事项", action: "查看执行动作"}[link.kind], "admin-matter", {className: "ghost", data: link})).join("");
+}
+
+function messageFeed(ctx, draft) {
+  const messages = list(ctx.state.messages).filter((item) => !draft.group_id || item.group_id === draft.group_id).slice(-30);
+  if (!messages.length) return empty(ctx, "这个会话还没有消息", environment(ctx).simulationAllowed ? "选择左侧场景，或用下方输入框提交一条模拟消息。" : "当前会话没有可展示的原中台消息记录。");
+  return `<div class="admin-message-feed" data-admin-feed>${messages.map((item) => {
+    const outbound = ["out", "outbound"].includes(item.direction);
+    const identity = outbound ? "自动处理" : `${displayName(ctx, "merchants", item.sender_id)} ${item.sender_id || ""}`;
+    const delivery = item.receiver_visible === true ? "收件端已核实" : item.state === "submitted" ? "已提交 · 送达未核实" : item.state === "confirmed" ? "动作已确认 · 收件端未核实" : "送达未核实";
+    const label = syntheticItem(ctx, item) ? outbound ? "合成出站 · 不表示真实送达" : "合成入站" : outbound ? delivery : "入站记录";
+    return `<article class="admin-message${outbound ? " admin-message-outbound" : ""}"><header><span>${escape(ctx, identity)} · ${escape(ctx, displayName(ctx, "groups", item.group_id))} · ${time(ctx, item.at || item.created_at)} · ${label}</span></header><p>${escape(ctx, item.text || item.content?.text || "无文字消息")}</p>${messageReferences(ctx, item)}</article>`;
+  }).join("")}</div>`;
+}
+
+function renderSimulation(ctx) {
+  const env = environment(ctx);
+  const readiness = ctx.state.readiness || {};
+  const draft = simulationDraft(ctx);
+  const scenarios = [...list(ctx.state.scenarios)].sort((first, second) => SCENE_ORDER.indexOf(first.id) - SCENE_ORDER.indexOf(second.id));
+  const selected = scenarios.find((item) => item.id === draft.scenario_id) || scenarios[0];
+  const group = entity(ctx, "groups", draft.group_id);
+  const merchants = membersFor(ctx, draft.group_id);
+  const senderOptions = merchants.map((item) => ({value: item.id, label: `${item.id} · ${item.name || item.id}`}));
+  const groups = rowsFor(ctx, "groups").map((item) => ({value: item.id, label: `${item.id} · ${item.name || item.id}`}));
+  const steps = list(selected?.steps);
+  const run = list(ctx.state.runs).find((item) => item.run_id === ctx.state.run_id);
+  const currentScene = run?.scenario_id || ctx.state.scenario_id || "empty";
+  const demand = list(ctx.state.demands).find((item) => item.merchant_id === draft.sender_id && item.group_id === draft.group_id && item.result_id);
+  const resultLink = demand ? `<a class="button ghost" href="/results/${encoded(demand.result_id)}?viewer_id=${encoded(demand.merchant_id)}" target="_blank" rel="noopener">打开买家结果</a>` : button(ctx, "打开买家结果", "admin-buyer-result", {className: "ghost", disabled: true, disabledReason: "当前商户在此会话尚未生成求购结果"});
+  const quickActions = `<span class="muted">关联业务</span><a class="button ghost" href="#business/demand">查看求购事项</a>${resultLink}<a class="button ghost" href="#records">查看运行记录</a>`;
+  const execution = env.connected ? `原中台模型 ${readiness.text_model || "未提供"} · 请求 ${readiness.model_requests ?? "未提供"} / 预算 ${readiness.model_request_budget ?? "未提供"} · 原 Worker / Autoloop ${orchestratorState(ctx)}` : "有限场景规则 · 本地合成执行";
+  return `${mobileNotice(ctx)}${heading(ctx, env.simulationAllowed ? "把业务跑一遍" : "运行会话", env.simulationAllowed ? "载入场景、提交消息、推进业务时间，再回到业务页核对。" : "查看原中台会话与执行记录，当前运行未开放模拟写入。", `${button(ctx, "保存与导出", "admin-export")}${env.simulationAllowed ? button(ctx, "重置当前演练", "admin-scene-open", {data: {id: currentScene, reset: "true"}, className: "secondary admin-desktop-write"}) : ""}`)}
+    <div class="admin-simulation-notice">${ctx.badge(env.chip, "brand")}<span>${escape(ctx, env.description)}</span><small>${escape(ctx, ctx.state.run_id || env.runLabel)}</small></div>
+    ${notice(ctx, env.simulationAllowed ? execution : "当前原中台运行未确认是沙盒，场景切换、模拟消息、货盘修改和时间推进已关闭。", env.simulationAllowed ? "brand" : "warning")}
+    <div class="admin-simulation-layout">
+      <aside class="card admin-scenes">
+        <h2>场景库</h2>
+        ${env.simulationAllowed && scenarios.length ? scenarios.map((item, index) => `<button type="button" class="admin-scene${selected?.id === item.id ? " selected" : ""}" data-action="admin-scene-select" data-id="${escape(ctx, item.id)}"><strong>${String(index + 1).padStart(2, "0")}  ${escape(ctx, item.title)}</strong><span>${escape(ctx, item.description || "")}</span></button>`).join("") : empty(ctx, env.simulationAllowed ? "未读取到场景目录" : "当前运行未开放演练场景", env.simulationAllowed ? "刷新后重试。" : "会话和执行记录可继续查看。")}
+        ${env.simulationAllowed && selected ? button(ctx, "载入选中场景", "admin-scene-open", {className: "primary admin-desktop-write", data: {id: selected.id}}) : ""}
+        <p class="admin-scene-caption">${env.simulationAllowed ? `当前选中：${escape(ctx, selected?.title || "未选择")}<br>刷新保留服务端当前运行状态` : "模拟操作仅对服务端明确标记的沙盒运行开放。"}</p>
+      </aside>
+      <section class="card admin-conversation">
+        <header class="admin-conversation-heading"><h2>业务时间 ${time(ctx, ctx.state.now)}</h2><div>${env.simulationAllowed ? button(ctx, "+ 30 分钟", "admin-advance", {data: {minutes: 30}, className: "secondary admin-desktop-write"}) : ""}${button(ctx, env.simulationAllowed ? "货盘变更" : "查看货盘", "admin-catalog-open", {className: "secondary"})}</div></header>
+        <form data-admin-form="message" class="admin-composer">
+          <div class="admin-message-context">${select(ctx, env.simulationAllowed ? "演练商户" : "商户身份", "sender_id", senderOptions, draft.sender_id, `data-action="admin-input" data-draft="simulation" required${env.simulationAllowed ? "" : " disabled"}`)}${select(ctx, "会话范围", "group_id", groups, draft.group_id, 'data-action="admin-input" data-draft="simulation" required')}<span class="admin-account-caption">接入账号 ${escape(ctx, accountIds(group).join("、") || draft.account_id || "—")}</span></div>
+          ${messageFeed(ctx, draft)}
+          ${env.simulationAllowed ? `<label class="field admin-field admin-compose-field"><span>编辑并提交模拟消息</span><textarea name="text" rows="3" maxlength="4000" required data-action="admin-input" data-draft="simulation" placeholder="例如：求购 iPhone 15 Pro 256G 黑色 靓机 3000以内 5台">${escape(ctx, draft.text)}</textarea></label><div class="admin-composer-footer"><small class="muted">${env.connected ? "使用原中台模型、预算和 Worker；提交后查看处理进展" : "超出演练规则的输入会转人工确认"}</small>${button(ctx, "提交模拟消息", "admin-message-send", {className: "primary admin-desktop-write", disabled: !groups.length || !senderOptions.length, disabledReason: "请先载入带有身份和群的场景"})}</div>` : ""}
+        </form>
+        <footer class="admin-simulation-links">${quickActions}</footer>
+        ${env.simulationAllowed ? `<details class="admin-extended-tools"><summary>更多演练操作</summary>
+          ${steps.length ? `<div class="admin-example-list"><p>填入此场景的示例消息</p>${steps.map((step, index) => `<button type="button" data-action="admin-example" data-scene="${escape(ctx, selected.id)}" data-index="${index}"><span>${escape(ctx, step.sender_id)} · ${escape(ctx, step.group_id)}</span>${escape(ctx, step.text)}</button>`).join("")}</div>` : ""}
+          <div class="admin-clock-tools"><form data-admin-form="clock"><label class="field admin-field"><span>推进业务时间</span><span class="admin-unit-input"><input type="number" name="minutes" min="1" max="44640" step="1" value="${escape(ctx, draft.minutes)}" data-action="admin-input" data-draft="simulation" required><span>分钟</span></span></label>${button(ctx, env.connected ? "推进并提交任务" : "推进并运行", "admin-advance", {className: "secondary admin-desktop-write"})}${button(ctx, env.connected ? "提交到期任务" : "运行到期任务", "admin-run", {className: "secondary admin-desktop-write"})}</form><p class="muted">合成回执不表示真实送达。${env.connected ? "切换场景将改变共享原中台沙盒运行，处理使用原模型预算与 Worker。" : "新演练保留历史文件、策略与范围控制。"}</p></div>
+        </details>` : ""}
+      </section>
+    </div>`;
+}
+
+function orchestratorState(ctx) {
+  const orchestrator = ctx.state.orchestrator || {};
+  const configured = orchestrator.configured ?? ctx.state.readiness?.orchestrator_configured;
+  if (orchestrator.connected === true) return "已连接";
+  if (configured === false) return "未配置";
+  if (configured === true) return orchestrator.connected === false ? "已配置 · 当前不可达" : "已配置 · 连接未核实";
+  return "状态未提供";
+}
+
+function channelState(mode, configured) {
+  if (mode === "synthetic") return "合成通道";
+  if (mode === "unconfigured") return "未配置";
+  return configuration(configured);
+}
+
+function renderSettings(ctx) {
+  const env = environment(ctx);
+  const readiness = ctx.state.readiness || {};
+  const session = ctx.session || {};
+  const currentRole = session.role || ctx.state.operator?.role;
+  const operator = typeof session.operator === "string" ? session.operator : session.operator?.id || ctx.state.operator?.id || "—";
+  const currentName = roleName(currentRole);
+  const rows = [
+    [`<strong>运营人员</strong><span class="admin-cell-meta">operator · 本地工作台身份</span>`, "查看 / 处理人工待办", "事项暂停与恢复", ctx.badge("策略只读", "neutral"), currentRole === "operator" ? "当前角色" : "可切换"],
+    [`<strong>管理员</strong><span class="admin-cell-meta">admin · 本地工作台身份</span>`, "包含运营全部能力", "策略 / 档案 / 范围", ctx.badge("完整管理", "brand"), currentRole === "admin" ? "当前角色" : "需管理员凭据"],
+  ];
+  const recognition = env.connected ? `原中台识别 · ${configuration(readiness.recognizer_configured)}` : readiness.recognizer === "finite_local_rules" ? "有限规则模拟识别" : "未提供";
+  const worker = readiness.worker_path === "local_trade_runner" ? "本机业务处理" : orchestratorState(ctx);
+  const modelFields = env.connected ? `${field(ctx, "文本模型", "text_model", readiness.text_model || "未提供", {readonly: true, hint: `视觉模型：${readiness.vision_model || "未提供"}`})}${field(ctx, "模型请求 / 预算", "model_budget", `${readiness.model_requests ?? "未提供"} / ${readiness.model_request_budget ?? "未提供"}`, {readonly: true})}${field(ctx, "业务 Worker", "orchestrator", worker, {readonly: true, hint: `Autoloop：${orchestratorState(ctx)}`})}` : "";
+  const channels = `平台：${channelState(readiness.platform_mode, readiness.platform_configured)} / 消息：${channelState(readiness.messenger_mode, readiness.messenger_configured)}`;
+  const stock = readiness.inventory_data_source === "sample" ? field(ctx, "当前库存来源", "inventory_source", "样本库存", {readonly: true, hint: readiness.inventory_dataset_id}) : "";
+  const sending = `发送开关${enabledState(readiness.sending_enabled)} · 飞书${enabledState(readiness.feishu_enabled)} / ${configuration(readiness.feishu_configured)}`;
+  return `${mobileNotice(ctx)}${heading(ctx, "基础设置", "查看当前工作台身份、权限边界与服务端运行状态。")}<div class="admin-settings-layout"><section class="card admin-identity-card"><h2>当前工作台身份</h2><p class="muted">本地工作台登录与原中台接入账号、买卖商户身份分别校验。</p><div class="admin-field-grid">${field(ctx, "账号", "operator", operator, {readonly: true})}${field(ctx, "角色", "role", currentName, {readonly: true})}${field(ctx, "工作空间", "workspace", env.title, {readonly: true})}${field(ctx, "目录范围", "scope", scopeText(ctx), {readonly: true})}</div><div class="admin-rule"></div><footer class="admin-card-footer"><span class="muted">切换后按对应角色限制操作。</span>${button(ctx, currentRole === "admin" ? "切换为运营身份" : "切换为管理员", "admin-role-switch", {className: "secondary admin-desktop-write", data: {role: currentRole === "admin" ? "operator" : "admin"}})}</footer></section><section class="card admin-context-card admin-environment-card"><h2>运行环境</h2><p class="muted">${escape(ctx, env.description)}</p>${field(ctx, "业务判定", "recognition", recognition, {readonly: true})}${modelFields}${field(ctx, "平台 / 消息通道", "connection", channels, {readonly: true})}${stock}${field(ctx, "消息发送 / 飞书通知", "sending", sending, {readonly: true})}<p class="admin-help">配置状态只表示服务端已提供配置。执行结果与收件端送达以运行记录和独立回执为准；合成回执不表示真实送达。</p></section></div><section class="card admin-directory-card"><div class="admin-table-heading"><h2>角色与操作范围</h2><p class="muted">服务端与界面共同校验角色权限。</p></div>${table(ctx, ["角色", "业务操作", "控制范围", "管理权限", "当前身份"], rows)}</section>${notice(ctx, "运营提示：可处理业务和待办，策略、接入档案与大范围启停为只读。")}`;
+}
+
+export function renderAdminPage(page, ctx) {
+  const renderers = {policies: renderPolicies, accounts: renderAccounts, simulation: renderSimulation, settings: renderSettings};
+  return renderers[page] ? `<div class="admin-page">${renderers[page](ctx)}</div>` : "";
+}
+
+function requireDesktop(ctx) {
+  if (mobile()) throw new Error("请在电脑端完成此操作，手机端可继续查看当前状态。");
+}
+
+function requireAdmin(ctx) {
+  if (!admin(ctx)) throw new Error("当前运营身份只能查看此配置。请使用管理员身份完成修改。");
+}
+
+function requireSimulation(ctx) {
+  if (!environment(ctx).simulationAllowed) throw new Error("当前原中台运行未确认是沙盒，模拟写入已关闭。请查看当前运行记录。");
+}
+
+function formData(form) {
+  return Object.fromEntries(new FormData(form));
+}
+
+function integer(value, title, minimum = 0) {
+  if (value === "" || value === undefined || value === null || !Number.isSafeInteger(Number(value)) || Number(value) < minimum) throw new Error(`${title}须填写不小于 ${minimum} 的整数。`);
+  return Number(value);
+}
+
+function nonnegative(value, title) {
+  if (value === "" || value === undefined || value === null || !Number.isFinite(Number(value)) || Number(value) < 0) throw new Error(`${title}须填写有效的非负数字。`);
+  return Number(value);
+}
+
+function policyBody(ctx, form) {
+  const draft = policyDraft(ctx);
+  if (form) {
+    draft.draft = {...formData(form), automation_enabled: form.elements.automation_enabled.checked};
+    draft.dirty = true;
+  }
+  const values = draft.draft;
+  const hours = (value, label, maximum = 23) => {
+    if (!/^\d{2}:00$/.test(value || "")) throw new Error(`${label}请使用整点时间。`);
+    const hour = Number(value.slice(0, 2));
+    if (hour > maximum) throw new Error(`${label}不在有效范围内。`);
+    return hour;
+  };
+  const start = hours(values.followup_start_hour, "开始时间");
+  const end = hours(values.followup_end_hour, "结束时间", 24);
+  if (start >= end) throw new Error("结束时间须晚于开始时间，首版使用同一天的发送时段。");
+  const minutes = nonnegative(values.aggregate_minutes, "跟进间隔");
+  const seconds = Math.round(minutes * 60);
+  if (Math.abs(minutes * 60 - seconds) > 0.000001 || seconds > 86400) throw new Error("跟进间隔须精确到整秒，且不超过 1440 分钟。");
+  return {expected_version: draft.version, values: {
+    automation_enabled: values.automation_enabled === true,
+    batch_seconds: integer(values.batch_seconds, "合批间隔"),
+    aggregate_seconds: seconds,
+    followup_daily_limit: integer(values.followup_daily_limit, "单事项每日跟进上限", 1),
+    followup_start_hour: start,
+    followup_end_hour: end,
+    unanswered_limit: integer(values.unanswered_limit, "无回应上限", 1),
+  }};
+}
+
+function footer(ctx, confirm, options = {}) {
+  return `<button type="button" class="button secondary" data-modal-close>取消</button><button type="submit" class="button ${options.danger ? "danger" : "primary"}" data-modal-submit>${escape(ctx, confirm)}</button>`;
+}
+
+async function previewPolicy(ctx, element) {
+  requireAdmin(ctx);
+  const form = element.closest("form");
+  if (form && !form.reportValidity()) return;
+  const body = policyBody(ctx, form);
+  const preview = await ctx.api("/api/workbench/policies/preview", {method: "POST", body});
+  const changes = list(preview.changes);
+  if (!changes.length) { ctx.toast("策略与当前生效值一致，无需保存。"); return; }
+  const policy = policyDraft(ctx);
+  const rows = changes.map((item) => [escape(ctx, POLICY_FIELDS[item.key] || item.key), escape(ctx, policyValue(ctx, item.key, item.before)), `<strong>${escape(ctx, policyValue(ctx, item.key, item.after))}</strong>`]);
+  ctx.openModal({
+    title: "策略变更预览",
+    subtitle: `基于 v${body.expected_version} · 确认后影响后续自动化判断`,
+    body: `${table(ctx, ["策略项", "当前值", "变更后"], rows)}${notice(ctx, `将重新评估 ${preview.affected_tasks ?? "尚未返回数量的"} 个未提交任务。已用额度、已提交和结果未知的动作保留。`, "warning")}${field(ctx, "修改原因", "reason", policy.reason, {required: true, maxlength: 500})}`,
+    footer: footer(ctx, "确认生效"),
+    onSubmit: async (data) => {
+      requireDesktop(ctx);
+      requireAdmin(ctx);
+      policy.reason = String(data.reason || "").trim();
+      if (!policy.reason) throw new Error("请填写本次修改原因。");
+      try {
+        await ctx.api("/api/workbench/policies", {method: "POST", body: {...body, reason: policy.reason}});
+      } catch (error) {
+        if (error.status === 409) { policy.conflicted = true; await ctx.refresh(); }
+        throw error;
+      }
+      delete ui(ctx).policy;
+      ctx.closeModal();
+      await ctx.refresh();
+      ctx.toast("策略已确认生效，后续任务按新规则重新评估。");
+    },
+  });
+}
+
+function openDirectoryEdit(ctx, element) {
+  requireAdmin(ctx);
+  const kind = element.dataset.kind;
+  const collection = {account: "accounts", group: "groups", merchant: "merchants"}[kind];
+  const item = entity(ctx, collection, element.dataset.id);
+  if (!item) throw new Error("档案已发生变化，请刷新后重试。");
+  const associations = kind === "account" ? rowsFor(ctx, "groups").filter((group) => accountIds(group).includes(item.id)).map((group) => `${group.id} · ${group.name}`).join("、") : kind === "group" ? accountIds(item).join("、") : list(item.groups).join("、");
+  const title = {account: "编辑接入账号", group: "编辑群档案", merchant: "编辑商户档案"}[kind];
+  ctx.openModal({
+    title,
+    subtitle: `本地档案 · ${item.id}`,
+    body: `${notice(ctx, kind === "account" ? `接入账号 ${item.id} 负责消息接入，与买卖商户是不同对象。` : "修改工作台显示名称，不修改真实微信资料或平台档案。")}${field(ctx, "档案编号", "id", item.id, {readonly: true})}${field(ctx, "显示名称", "name", item.name || item.id, {required: true, maxlength: 80})}${field(ctx, kind === "account" ? "关联群 · 当前只读" : "关联范围 · 当前只读", "groups", associations || "暂无关联", {readonly: true, hint: "关联关系尚未开放修改；本次仅保存显示名称。"})}<p class="admin-help">档案名称用于工作台展示；接入状态与群关系以服务端快照为准。</p>`,
+    footer: footer(ctx, "保存本地档案"),
+    onSubmit: async (data) => {
+      requireDesktop(ctx);
+      requireAdmin(ctx);
+      const name = String(data.name || "").trim();
+      if (!name) throw new Error("请输入显示名称。");
+      await ctx.api(`/api/workbench/directory/${kind}/${encoded(item.id)}`, {method: "POST", body: {name}});
+      ctx.closeModal();
+      await ctx.refresh();
+      ctx.toast("本地档案名称已保存。");
+    },
+  });
+}
+
+function openControl(ctx, element) {
+  requireAdmin(ctx);
+  const kind = element.dataset.kind;
+  const id = element.dataset.id;
+  const pause = element.dataset.paused === "true";
+  const item = entity(ctx, kind === "account" ? "accounts" : "groups", id);
+  if (!item) throw new Error("未找到此运行范围，请刷新后重试。");
+  const parent = paused(ctx, "global", "all") || kind === "group" && accountIds(item).some((accountId) => paused(ctx, "account", accountId));
+  ctx.openModal({
+    title: `${pause ? "暂停" : "恢复"}${kind === "account" ? "账号" : "群"}自动化`,
+    subtitle: `${item.name || id} · ${id}`,
+    body: `${notice(ctx, pause ? "只暂停所选范围的新自动动作，继续接收并记录入站消息。其他获准范围可以继续。" : "恢复后按最新业务状态重新判断，不补发过期动作；已提交和结果未知的动作继续核对。", "warning")}${!pause && parent ? notice(ctx, "仍有上级范围暂停。解除当前暂停不会绕过账号或全局约束。", "warning") : ""}${field(ctx, "操作原因", "reason", "", {required: true, maxlength: 500})}`,
+    footer: footer(ctx, pause ? "确认暂停" : "确认恢复", {danger: pause}),
+    onSubmit: async (data) => {
+      requireDesktop(ctx);
+      requireAdmin(ctx);
+      const reason = String(data.reason || "").trim();
+      if (!reason) throw new Error("请填写操作原因。");
+      await ctx.api("/api/workbench/controls", {method: "POST", body: {scope_type: kind, scope_id: id, paused: pause, reason}});
+      ctx.closeModal();
+      await ctx.refresh();
+      ctx.toast(`${id} 的${pause ? "暂停" : "恢复"}决定已保存${!pause && parent ? "，仍受上级暂停约束" : ""}。`);
+    },
+  });
+}
+
+function openPermissions(ctx, groupId) {
+  const group = entity(ctx, "groups", groupId);
+  if (!group) throw new Error("群档案已发生变化，请刷新后重试。");
+  const permissions = permissionMap(ctx);
+  const merchants = rowsFor(ctx, "merchants");
+  const rows = merchants.map((item) => {
+    const visible = permissionsFor(permissions, item.id);
+    return [
+      `<strong>${escape(ctx, item.id)}</strong><span class="admin-cell-meta">${escape(ctx, merchantRole(item))} · ${escape(ctx, item.name || item.id)}</span>`,
+      visible ? `<label class="admin-checkbox"><input type="checkbox"${visible.includes(groupId) ? " checked" : ""} disabled><span>允许查看</span></label>` : "未提供权限快照",
+      visible ? escape(ctx, visible.filter((id) => id !== groupId).join("、") || "无其他群") : "—",
+    ];
+  });
+  ctx.openModal({
+    title: "群商户权限",
+    subtitle: `${groupId} · ${group.name || "群档案"}`,
+    body: `${notice(ctx, "当前可查看商户货源可见范围；权限调整暂不可用。")}${table(ctx, ["商户 / 业务身份", "本群货源", "其他可见群"], rows)}${notice(ctx, "暂停群或账号只阻止对应自动动作；入站照收，其他获准范围继续。", "warning")}`,
+    footer: `<button type="button" class="button secondary" data-modal-close>关闭</button><button type="button" class="button primary" disabled>权限调整暂不可用</button>`,
+  });
+}
+
+function openScene(ctx, scenarioId, reset = false) {
+  requireSimulation(ctx);
+  const env = environment(ctx);
+  const scenario = list(ctx.state.scenarios).find((item) => item.id === scenarioId);
+  if (!scenario) throw new Error("场景目录已变化，请刷新后重新选择。");
+  ctx.openModal({
+    title: env.connected ? "切换原中台沙盒场景" : reset ? "重置当前演练" : scenarioId === "empty" ? "创建新的空白演练" : "载入演练场景",
+    subtitle: scenario.title,
+    body: `${notice(ctx, env.connected ? "本次将切换共享原中台的沙盒运行，其他使用此原中台的页面也会看到变化。场景输入将提交给原中台，使用原模型、模型预算和 Worker / Autoloop 处理。" : reset ? "将按当前场景创建新的独立演练。原演练历史文件、自动化策略和运行范围控制都会保留。" : "将创建新的独立演练。当前历史文件、自动化策略和运行范围控制都会保留。", "warning")}<p class="admin-modal-description">${escape(ctx, scenario.description || "")}</p><p class="admin-help">${env.connected ? "这会改变原中台当前运行。可以先导出当前记录；任务提交不代表模型处理完成。" : "可以先保存当前记录，再开始新场景。"}</p>${button(ctx, "先保存与导出", "admin-export", {className: "secondary"})}`,
+    footer: footer(ctx, reset ? "确认重置演练" : scenarioId === "empty" ? "确认新建演练" : "确认载入场景"),
+    onSubmit: async () => {
+      requireDesktop(ctx);
+      requireSimulation(ctx);
+      await ctx.api("/api/simulation/scenes", {method: "POST", body: {scenario_id: scenarioId}});
+      delete ui(ctx).simulation;
+      ctx.closeModal();
+      await ctx.refresh();
+      const draft = simulationDraft(ctx);
+      draft.scenario_id = scenarioId;
+      ctx.render();
+      ctx.toast(env.connected ? "原中台沙盒场景已切换，场景输入已提交。处理进展以原 Worker 运行记录为准。" : "新演练已创建，历史、策略与范围控制保留。");
+    },
+  });
+}
+
+function safeProductTitle(product) {
+  return product.title || [product.model, product.capacity, product.condition].filter(Boolean).join(" · ") || product.id;
+}
+
+function openCatalog(ctx) {
+  const env = environment(ctx);
+  const products = list(ctx.state.products);
+  const rows = products.map((item) => [`<strong>${escape(ctx, safeProductTitle(item))}</strong><span class="admin-cell-meta">${escape(ctx, item.id)} · ${escape(ctx, item.seller_id)} · ${escape(ctx, item.group_id)}</span>`, item.price === undefined ? "未提供" : `¥${escape(ctx, item.price)}`, item.quantity === undefined ? "未提供" : `${escape(ctx, item.quantity)} 台`, ctx.badge(PRODUCT_STATES[item.status] || "状态待确认", item.status === "available" ? "brand" : "neutral"), env.simulationAllowed ? button(ctx, "修改", "admin-product-edit", {className: "ghost admin-desktop-write", data: {id: item.id}}) : "只读"]);
+  ctx.openModal({title: env.simulationAllowed ? "模拟货盘" : "货盘快照", subtitle: env.connected ? env.simulationAllowed ? "修改共享原中台沙盒货盘；后续业务处理使用原 Worker。" : "当前原中台运行未开放模拟货盘修改。" : "修改当前本地演练的合成商品。", body: `${notice(ctx, env.simulationAllowed ? "商品状态、价格和库存来自当前沙盒，不代表真实商品或成交。" : "仅展示当前快照提供的商品。未返回商品不代表真实货盘为空。")}${table(ctx, ["商品 / 来源", "价格", "库存", "状态", "操作"], rows, "当前快照未提供商品")}`, footer: `<button type="button" class="button secondary" data-modal-close>关闭</button>${env.simulationAllowed ? button(ctx, "新增模拟商品", "admin-product-edit", {className: "primary admin-desktop-write"}) : ""}`});
+}
+
+function openProduct(ctx, productId) {
+  requireSimulation(ctx);
+  const env = environment(ctx);
+  const item = list(ctx.state.products).find((product) => product.id === productId);
+  if (productId && !item) throw new Error("商品已发生变化，请重新打开货盘。");
+  const product = item || {};
+  const sellers = rowsFor(ctx, "merchants").filter((merchant) => ["seller", "both"].includes(merchant.role));
+  const sellerOptions = (sellers.length ? sellers : rowsFor(ctx, "merchants")).map((merchant) => ({value: merchant.id, label: `${merchant.id} · ${merchant.name || merchant.id}`}));
+  const groups = rowsFor(ctx, "groups").map((group) => ({value: group.id, label: `${group.id} · ${group.name || group.id}`}));
+  ctx.openModal({
+    title: item ? "修改模拟商品" : "新增模拟商品",
+    subtitle: env.connected ? "共享原中台沙盒货盘 · 不修改正式库存" : "受控货盘字段 · 不修改正式库存",
+    body: `${notice(ctx, env.connected ? "变更将提交到共享原中台沙盒货盘。相关事项的后续判断与原模型、预算及 Worker 共用运行环境。" : "保存后记录货盘变化，并按最新库存和权限重新评估相关事项。")}${field(ctx, "商品编号", "id", product.id || "", {readonly: Boolean(item), required: true, maxlength: 80})}<div class="admin-field-grid">${select(ctx, "卖家身份", "seller_id", sellerOptions, product.seller_id || sellerOptions[0]?.value, item ? "disabled" : "required")}${select(ctx, "来源群", "group_id", groups, product.group_id || groups[0]?.value, item ? "disabled" : "required")}${field(ctx, "型号", "model", product.model || "", {required: true, maxlength: 100})}${field(ctx, "容量", "capacity", product.capacity || "", {maxlength: 40})}${field(ctx, "成色", "condition", product.condition || "", {maxlength: 80})}${field(ctx, "颜色", "color", product.color || "", {maxlength: 40})}${field(ctx, "价格", "price", product.price ?? "", {type: "number", required: true, min: 0, step: 0.01})}${field(ctx, "可售数量", "quantity", product.quantity ?? "", {type: "number", required: true, min: 0, step: 1})}</div>${select(ctx, "商品状态", "status", Object.entries(PRODUCT_STATES).map(([value, label]) => ({value, label})), product.status || "available")}`,
+    footer: footer(ctx, "保存模拟货盘"),
+    onSubmit: async (data) => {
+      requireDesktop(ctx);
+      requireSimulation(ctx);
+      const id = String(item?.id || data.id || "").trim();
+      if (!id) throw new Error("请填写商品编号。");
+      if (!item && list(ctx.state.products).some((candidate) => candidate.id === id)) throw new Error("此商品编号已存在，请使用新编号。");
+      const patch = {id, seller_id: item?.seller_id || data.seller_id, group_id: item?.group_id || data.group_id, model: String(data.model || "").trim(), capacity: String(data.capacity || "").trim(), condition: String(data.condition || "").trim(), color: String(data.color || "").trim(), price: nonnegative(data.price, "商品价格"), quantity: integer(data.quantity, "可售数量"), status: data.status};
+      if (!patch.model) throw new Error("请填写商品型号。");
+      if (patch.status === "sold" && patch.quantity !== 0) throw new Error("已售完商品的可售数量须为 0。");
+      if (!item) patch.stock_id = id;
+      await ctx.api("/api/simulation/catalog", {method: "POST", body: {products: {upsert: [patch]}}});
+      ctx.closeModal();
+      await ctx.refresh();
+      ctx.toast(env.connected ? "原中台沙盒货盘变更已提交。后续业务判断以事项和运行记录为准。" : "模拟货盘已保存。处理进展以事项和运行记录为准。");
+    },
+  });
+}
+
+function openRoleSwitch(ctx, targetRole) {
+  const role = targetRole === "admin" ? "admin" : "operator";
+  ctx.openModal({
+    title: role === "operator" ? "切换到运营身份" : "切换到管理员身份",
+    subtitle: "本地工作台登录 · 按服务端会话校验权限",
+    body: `${notice(ctx, "切换会重新登录本地工作台，并读取对应角色的实际权限。工作台登录与原中台接入账号、买卖商户身份分别校验，当前业务记录保留。")}<div class="admin-role-summary"><strong>运营可以处理</strong><p>查看业务和执行记录 · 处理团队人工待办<br>纠正事项信息 · 暂停与恢复单个事项</p><strong>管理员额外负责</strong><p>自动化策略 · 账号与群档案 · 群 / 账号 / 全局控制</p></div>${notice(ctx, "运营写入管理配置会由服务端拒绝；切换到管理员需要管理员凭据。", "warning")}${field(ctx, "工作台账号", "username", role, {required: true, autocomplete: "username"})}${field(ctx, "密码", "password", "", {type: "password", required: true, autocomplete: "current-password"})}${environment(ctx).connected ? "" : button(ctx, "填入默认本地工作台凭据", "admin-role-demo", {className: "ghost", data: {role}})}<p class="admin-help">请使用本地工作台启动配置中的凭据。</p>`,
+    footer: footer(ctx, "登录并切换身份"),
+    onSubmit: async (data) => {
+      requireDesktop(ctx);
+      await ctx.api("/api/session", {method: "POST", body: {username: data.username, password: data.password}});
+      ctx.closeModal();
+      window.location.reload();
+    },
+  });
+}
+
+async function exportRun(ctx) {
+  const data = await ctx.api("/api/simulation/export");
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type: "application/json;charset=utf-8"}));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `gewei-workbench-${String(ctx.state.run_id || "local").replace(/[^a-zA-Z0-9_-]/g, "_")}.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  ctx.toast(environment(ctx).connected ? "已导出当前原中台运行记录，原始合成标识与回执状态保留。" : "已导出当前本地演练记录，合成标识保留。");
+}
+
+function updateDraft(ctx, element) {
+  const value = element.type === "checkbox" ? element.checked : element.value;
+  if (element.dataset.draft === "policy") {
+    if (!admin(ctx) || mobile()) return;
+    const policy = policyDraft(ctx);
+    policy.draft[element.name] = value;
+    policy.dirty = true;
+    if (element.type === "checkbox" && element.nextElementSibling) element.nextElementSibling.textContent = value ? "启用" : "停用";
+  }
+  if (element.dataset.draft === "simulation") {
+    const draft = simulationDraft(ctx);
+    draft[element.name] = value;
+    if (element.name === "group_id") {
+      draft.account_id = entity(ctx, "groups", value)?.account_id || "";
+      if (!membersFor(ctx, value).some((item) => item.id === draft.sender_id)) draft.sender_id = membersFor(ctx, value)[0]?.id || "";
+      ctx.render();
+    }
+  }
+}
+
+export async function handleAdminAction(action, element, ctx) {
+  if (!action.startsWith("admin-")) return false;
+  if (action === "admin-input") {
+    if (!ctx.event || ["input", "change"].includes(ctx.event.type)) updateDraft(ctx, element);
+    return true;
+  }
+  if (ctx.event && ctx.event.type !== "click") return true;
+  ctx.event?.preventDefault();
+  if (action === "admin-directory-tab") { ui(ctx).directoryTab = element.dataset.tab; ctx.render(); return true; }
+  if (action === "admin-scene-select") { simulationDraft(ctx).scenario_id = element.dataset.id; ctx.render(); return true; }
+  if (action === "admin-matter") { await ctx.showMatter(element.dataset.kind, element.dataset.id); return true; }
+  if (action === "admin-policy-history") {
+    ctx.openModal({title: "策略版本记录", subtitle: "服务端保存的完整修改历史", body: historyContent(ctx, [...list(ctx.state.policies?.history)].reverse()), footer: '<button type="button" class="button secondary" data-modal-close>关闭</button>'});
+    return true;
+  }
+  if (action === "admin-policy-reload") {
+    ctx.openModal({title: "载入最新策略", subtitle: "当前编辑草稿将被最新生效值替换", body: notice(ctx, "此前草稿未提交。继续后请重新编辑并预览。", "warning"), footer: footer(ctx, "载入最新值"), onSubmit: async () => { delete ui(ctx).policy; ctx.closeModal(); await ctx.refresh(); }});
+    return true;
+  }
+  const readActions = new Set(["admin-export", "admin-catalog-open", "admin-permissions"]);
+  const requestKey = `${action}:${element.dataset.id || ""}`;
+  if (ACTIVE_REQUESTS.has(requestKey)) return true;
+  ACTIVE_REQUESTS.add(requestKey);
+  const previousDisabled = element.disabled;
+  if (element.tagName === "BUTTON") element.disabled = true;
+  try {
+    if (SIMULATION_WRITES.has(action)) requireSimulation(ctx);
+    if (!readActions.has(action)) requireDesktop(ctx);
+    if (action === "admin-policy-preview") await previewPolicy(ctx, element);
+    else if (action === "admin-directory-edit") openDirectoryEdit(ctx, element);
+    else if (action === "admin-control") openControl(ctx, element);
+    else if (action === "admin-permissions") openPermissions(ctx, element.dataset.id);
+    else if (action === "admin-scene-open") openScene(ctx, element.dataset.id, element.dataset.reset === "true");
+    else if (action === "admin-catalog-open") openCatalog(ctx);
+    else if (action === "admin-product-edit") openProduct(ctx, element.dataset.id);
+    else if (action === "admin-role-switch") openRoleSwitch(ctx, element.dataset.role);
+    else if (action === "admin-role-demo") {
+      const form = element.closest("form");
+      const role = element.dataset.role === "admin" ? "admin" : "operator";
+      form.elements.username.value = role;
+      form.elements.password.value = `demo-${role}`;
+    } else if (action === "admin-export") await exportRun(ctx);
+    else if (action === "admin-example") {
+      const step = list(list(ctx.state.scenarios).find((item) => item.id === element.dataset.scene)?.steps)[Number(element.dataset.index)];
+      if (!step) throw new Error("场景示例已变化，请重新选择。");
+      Object.assign(simulationDraft(ctx), {sender_id: step.sender_id, group_id: step.group_id, account_id: step.account_id || entity(ctx, "groups", step.group_id)?.account_id || "", text: step.text});
+      ctx.render();
+    } else if (action === "admin-message-send") {
+      const form = element.closest("form");
+      if (!form.reportValidity()) return true;
+      const data = formData(form);
+      const draft = simulationDraft(ctx);
+      Object.assign(draft, data);
+      const text = String(data.text || "").trim();
+      if (!text) throw new Error("请先输入模拟消息。");
+      const group = entity(ctx, "groups", data.group_id);
+      if (!group) throw new Error("请选择有效的群会话。");
+      await ctx.api("/api/simulation/messages", {method: "POST", body: {text, sender_id: data.sender_id, group_id: data.group_id, account_id: group.account_id}});
+      draft.text = "";
+      await ctx.refresh();
+      ctx.toast(environment(ctx).connected ? "模拟消息已提交给原中台。处理进展以原 Worker、事项和运行记录为准。" : "模拟消息已记录。处理进展以事项和运行记录为准。");
+    } else if (action === "admin-advance") {
+      const form = element.closest("form");
+      if (form && !form.reportValidity()) return true;
+      const minutes = integer(element.dataset.minutes || form?.elements.minutes?.value || simulationDraft(ctx).minutes, "推进时间", 1);
+      if (minutes > 44640) throw new Error("单次推进时间最多为 31 天。");
+      await ctx.api("/api/simulation/advance", {method: "POST", body: {seconds: minutes * 60}});
+      await ctx.refresh();
+      ctx.toast(environment(ctx).connected ? `业务时间已推进 ${minutes} 分钟，到期任务已提交给原 Worker。处理结果以运行记录为准。` : `业务时间已推进 ${minutes} 分钟，并运行本地到期任务。`);
+    } else if (action === "admin-run") {
+      await ctx.api("/api/simulation/run", {method: "POST", body: {}});
+      await ctx.refresh();
+      ctx.toast(environment(ctx).connected ? "到期任务已提交给原 Worker。任务提交不代表处理完成，请查看运行记录。" : "本地到期任务已运行，请查看实际状态与回执。");
+    } else return false;
+  } catch (error) {
+    if (action === "admin-policy-preview" && error.status === 409) {
+      policyDraft(ctx).conflicted = true;
+      await ctx.refresh();
+    }
+    ctx.toast(error.status === 409 ? "状态已被更新，本次操作未提交。草稿保留，请载入最新状态后核对。" : error.message || "操作未完成，请稍后重试。", "error");
+  } finally {
+    ACTIVE_REQUESTS.delete(requestKey);
+    if (element.isConnected && element.tagName === "BUTTON") element.disabled = previousDisabled;
+  }
+  return true;
+}

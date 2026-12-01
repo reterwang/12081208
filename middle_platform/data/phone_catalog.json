@@ -1,0 +1,28 @@
+{
+  "source": {
+    "kind": "synthetic",
+    "purpose": "Local development and offline tests only"
+  },
+  "records": [
+    {"brand_id": "demo-apple", "brand": "苹果", "series_id": "demo-iphone-13", "series": "iPhone 13", "model_id": "demo-iphone-13-pro", "model": "iPhone 13 Pro", "attributes": {"容量": ["256G", "512G"]}},
+    {"brand_id": "demo-apple", "brand": "苹果", "series_id": "demo-iphone-15", "series": "iPhone 15", "model_id": "demo-iphone-15-pro", "model": "iPhone 15 Pro", "attributes": {"容量": ["256G"]}},
+    {"brand_id": "demo-apple", "brand": "苹果", "series_id": "demo-iphone-17", "series": "iPhone 17", "model_id": "demo-iphone-17-base", "model": "iPhone 17", "attributes": {}},
+    {"brand_id": "demo-apple", "brand": "苹果", "series_id": "demo-iphone-17", "series": "iPhone 17", "model_id": "demo-iphone-17-pro", "model": "iPhone 17 Pro", "attributes": {"容量": ["256G", "512G"]}},
+    {"brand_id": "demo-apple", "brand": "苹果", "series_id": "demo-iphone-17", "series": "iPhone 17", "model_id": "demo-iphone-17-pro-max", "model": "iPhone 17 Pro Max", "attributes": {"容量": ["256G", "512G"]}},
+    {"brand_id": "demo-huawei", "brand": "华为", "series_id": "demo-mate-x6", "series": "Mate X6", "model_id": "demo-mate-x6-base", "model": "华为 Mate X6", "attributes": {"容量": ["16G+512G"]}},
+    {"brand_id": "demo-huawei", "brand": "华为", "series_id": "demo-mate-x6", "series": "Mate X6", "model_id": "demo-mate-x6-collector", "model": "华为 Mate X6 典藏版", "attributes": {"容量": ["12G+512G", "16G+512G"]}},
+    {"brand_id": "demo-huawei", "brand": "华为", "series_id": "demo-mate-60", "series": "Mate 60", "model_id": "demo-mate-60-pro", "model": "华为 Mate 60 Pro", "attributes": {}},
+    {"brand_id": "demo-huawei", "brand": "华为", "series_id": "demo-mate-70", "series": "Mate 70", "model_id": "demo-mate-70-base", "model": "华为 Mate 70", "attributes": {}},
+    {"brand_id": "demo-xiaomi", "brand": "小米", "series_id": "demo-xiaomi-13", "series": "小米 13", "model_id": "demo-xiaomi-13-pro", "model": "小米 13 Pro", "attributes": {}},
+    {"brand_id": "demo-redmi", "brand": "红米", "series_id": "demo-redmi-note-15", "series": "Note 15", "model_id": "demo-redmi-note-15-pro", "model": "红米 Note 15 Pro", "attributes": {}},
+    {"brand_id": "demo-redmi", "brand": "红米", "series_id": "demo-redmi-note-15", "series": "Note 15", "model_id": "demo-redmi-note-15-pro-4g", "model": "红米 Note 15 Pro（4G）", "attributes": {}},
+    {"brand_id": "demo-honor", "brand": "荣耀", "series_id": "demo-honor-magic-6", "series": "Magic 6", "model_id": "demo-honor-magic-6-base", "model": "荣耀 Magic 6", "attributes": {}},
+    {"brand_id": "demo-vivo", "brand": "vivo", "series_id": "demo-vivo-x100", "series": "X100", "model_id": "demo-vivo-x100-base", "model": "vivo X100", "attributes": {}},
+    {"brand_id": "demo-vivo", "brand": "vivo", "series_id": "demo-vivo-x100", "series": "X100", "model_id": "demo-vivo-x100-pro", "model": "vivo X100 Pro", "attributes": {"容量": ["16G+512G"]}},
+    {"brand_id": "demo-vivo", "brand": "vivo", "series_id": "demo-vivo-iqoo-11", "series": "iQOO 11", "model_id": "demo-vivo-iqoo-11-base", "model": "vivo iQOO 11", "attributes": {"颜色": ["赛道版"]}},
+    {"brand_id": "demo-realme", "brand": "realme", "series_id": "demo-realme-13", "series": "realme 13", "model_id": "demo-realme-13-pro", "model": "realme 13 Pro", "attributes": {}},
+    {"brand_id": "demo-realme", "brand": "realme", "series_id": "demo-realme-13", "series": "realme 13", "model_id": "demo-realme-13-pro-plus", "model": "realme 13 Pro+", "attributes": {}},
+    {"brand_id": "demo-samsung", "brand": "三星", "series_id": "demo-samsung-a32", "series": "Galaxy A32", "model_id": "demo-samsung-a32-4g", "model": "三星 Galaxy A32 (4G)", "attributes": {}},
+    {"brand_id": "demo-samsung", "brand": "三星", "series_id": "demo-samsung-a32", "series": "Galaxy A32", "model_id": "demo-samsung-a32-5g", "model": "三星 Galaxy A32 (5G)", "attributes": {}}
+  ]
+}

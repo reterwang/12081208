@@ -1,0 +1,576 @@
+"""Offline acceptance of the workbench bridge against the original middle platform."""
+import copy
+import socket
+import urllib.request
+
+import pytest
+
+from middle_platform.business import TradeService
+from middle_platform.config import Settings
+from middle_platform.contracts import IntegrationUnavailable
+from middle_platform.server import create_app
+from middle_platform.store import TradeStore
+from tests.test_trade_business import Backend, Clock, Messenger, Recognizer, product
+from tests.test_trade_sandbox_runtime import attach_model, input_message, run_ready, runtime_app
+from tests.test_trade_sandbox_state import product as sandbox_product
+
+
+PREFIX = "/api/workbench/bridge"
+
+
+@pytest.fixture(autouse=True)
+def forbid_network(monkeypatch):
+    def forbidden(*arguments, **keywords):
+        pytest.fail("workbench bridge acceptance must remain offline")
+
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", forbidden)
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+
+
+class FakeHub:
+    def __init__(self):
+        self.emitted = []
+        self.wakeups = []
+
+    def emit(self, event):
+        self.emitted.append(copy.deepcopy(event))
+        return {"id": event["id"], "status": "accepted"}
+
+    def state(self):
+        return {"runs": []}
+
+    def why(self, identifier):
+        return [{"run_id": identifier, "kind": "offline_fake_hub"}]
+
+    def run(self, rule, *, reason="", subject=""):
+        result = {"run_id": len(self.wakeups) + 1, "rule": rule, "reason": reason, "subject": subject}
+        self.wakeups.append(result)
+        return result
+
+
+class FakeNotifications:
+    def __init__(self):
+        self.limits = []
+
+    def flush(self, limit=50):
+        self.limits.append(limit)
+        return {"checked": 0, "sent": 0}
+
+
+class BridgeHarness:
+    def __init__(self, directory):
+        self.credentials = {}
+        for name in ("api", "internal", "operator"):
+            path = directory / (name + ".key")
+            path.write_text("bridge-" + name * 40, encoding="utf-8")
+            self.credentials[name] = path
+        self.settings = Settings(scope="bridge-real-scope", data_dir=str(directory / "original"),
+            send_enabled=True, background_enabled=False, api_key_file=str(self.credentials["api"]),
+            internal_key_file=str(self.credentials["internal"]), operator_key_file=str(self.credentials["operator"]))
+        self.clock = Clock()
+        self.store = TradeStore(directory / "original-trade.sqlite3", self.settings.scope, clock=self.clock)
+        self.backend = Backend()
+        self.backend.products = [product()]
+        self.messenger = Messenger()
+        self.recognizer = Recognizer()
+        self.recognizer.plans["bridge-buy"] = [{"intent": "buy", "filters": {"model": "iPhone 14"}, "quantity": 5}]
+        self.service = TradeService(self.store, self.backend, self.messenger, self.recognizer, self.settings, clock=self.clock)
+        self.hub = FakeHub()
+        self.notifications = FakeNotifications()
+        self.application = create_app(self.settings, service=self.service, autoloop=self.hub, notifications=self.notifications)
+        self.application.config.update(TESTING=True)
+        self.client = self.application.test_client()
+        self.csrf = {}
+        self.serial = 0
+
+    def token(self, name):
+        return {"Authorization": "Bearer " + self.credentials[name].read_text(encoding="utf-8")}
+
+    def login(self):
+        response = self.client.post("/api/session", json={"username": self.settings.operator_id,
+            "password": self.credentials["operator"].read_text(encoding="utf-8")})
+        assert response.status_code == 200
+        self.csrf = {"X-CSRF-Token": response.json["csrf"]}
+        return self.csrf
+
+    def post(self, path, payload):
+        return self.client.post(PREFIX + path, json=payload, headers=self.csrf)
+
+    def state(self):
+        response = self.client.get(PREFIX + "/state")
+        assert response.status_code == 200, response.text
+        return response.json
+
+    def ingest(self, *, group="g1", sender="buyer", text="bridge-buy"):
+        self.serial += 1
+        event = {"event_id": "bridge-event-" + str(self.serial), "scope": self.settings.scope,
+            "type": "wechat.message", "conversation_id": group, "group_id": group, "sender_id": sender,
+            "account_id": "original-account", "occurred_at": self.clock(), "direction": "in",
+            "content": {"text": text, "media": []}}
+        response = self.client.post("/api/events", json=event, headers=self.token("api"))
+        assert response.status_code == 202, response.text
+        return response.json
+
+    def worker(self):
+        response = self.client.post("/internal/run", json={"_rule": "trade-events", "_run_id": "101", "events": []},
+                                    headers=self.token("internal"))
+        assert response.status_code == 200, response.text
+        return response.json
+
+    def buy(self):
+        self.ingest()
+        self.clock.advance(self.service.settings.batch_seconds + 1)
+        self.worker()
+        demands = self.store.list("demand")
+        assert len(demands) == 1
+        return demands[0]
+
+
+@pytest.fixture
+def bridge(tmp_path):
+    return BridgeHarness(tmp_path)
+
+
+def test_bridge_reuses_source_data_and_worker_without_creating_a_simulation(bridge):
+    bridge.login()
+    receipt = bridge.ingest()
+    initial = bridge.state()
+    assert bridge.application.extensions["trade_service"] is bridge.service
+    assert bridge.application.extensions["workbench_bridge"].store is bridge.store
+    assert initial["scope"] == bridge.settings.scope
+    assert initial["synthetic"] is False
+    assert [item["id"] for item in initial["batches"]] == [receipt["batch_id"]]
+    assert initial["demands"] == []
+    assert {item["id"] for item in initial["directory"]["groups"]} == {"g1"}
+    assert {item["id"] for item in initial["directory"]["accounts"]} == {"original-account"}
+
+    bridge.clock.advance(31)
+    bridge.worker()
+    final = bridge.state()
+    original = bridge.client.get("/api/state")
+    assert original.status_code == 200
+    assert [item["id"] for item in final["demands"]] == [item["id"] for item in original.json["demands"]]
+    assert len(bridge.recognizer.calls) == 1
+    assert len(bridge.messenger.sends) == 1
+    identifier = final["demands"][0]["id"]
+    detail = bridge.client.get(PREFIX + "/matters/demand/" + identifier)
+    assert detail.status_code == 200
+    assert detail.json["source_batches"][0]["events"][0]["event_id"] == "bridge-event-1"
+
+
+def test_bridge_keeps_operator_source_and_internal_authority_separate(bridge):
+    assert bridge.client.get(PREFIX + "/state").status_code == 401
+    assert bridge.client.get(PREFIX + "/state", headers=bridge.token("api")).status_code == 401
+    assert bridge.client.post(PREFIX + "/controls", json={"_operator": {"id": "admin", "role": "admin"}},
+                              headers=bridge.token("internal")).status_code == 401
+    bridge.login()
+    payload = {"scope_type": "global", "scope_id": "all", "paused": True, "reason": "核对执行范围"}
+    assert bridge.client.post(PREFIX + "/controls", json=payload).status_code == 403
+    assert bridge.client.post(PREFIX + "/controls", json=payload, headers={"X-CSRF-Token": "wrong"}).status_code == 403
+    assert bridge.post("/controls", payload).status_code == 200
+    state = bridge.state()
+    serialized = str(state)
+    assert all(path.read_text(encoding="utf-8") not in serialized for path in bridge.credentials.values())
+
+
+def test_bridge_global_control_blocks_and_resumes_the_original_worker(bridge):
+    bridge.login()
+    receipt = bridge.ingest()
+    bridge.clock.advance(31)
+    response = bridge.post("/controls", {"scope_type": "global", "scope_id": "all", "paused": True,
+                                        "reason": "先暂停后由原始 worker 处理"})
+    assert response.status_code == 200, response.text
+    bridge.worker()
+    assert bridge.store.get("batch", receipt["batch_id"])["state"] == "waiting"
+    assert bridge.recognizer.calls == []
+    assert bridge.messenger.sends == []
+
+    response = bridge.post("/controls", {"scope_type": "global", "scope_id": "all", "paused": False,
+                                        "reason": "恢复后重新评估"})
+    assert response.status_code == 200, response.text
+    assert bridge.recognizer.calls == []
+    bridge.worker()
+    assert bridge.store.get("batch", receipt["batch_id"])["state"] == "processed"
+    assert len(bridge.store.list("demand")) == 1
+
+
+def test_bridge_group_control_does_not_block_another_original_group(bridge):
+    bridge.login()
+    blocked = bridge.ingest()
+    allowed = bridge.ingest(group="g2", sender="other")
+    response = bridge.post("/controls", {"scope_type": "group", "scope_id": "g1", "paused": True,
+                                        "reason": "暂停真实观测到的一个群"})
+    assert response.status_code == 200, response.text
+    bridge.clock.advance(31)
+    bridge.worker()
+    assert bridge.store.get("batch", blocked["batch_id"])["state"] == "waiting"
+    assert bridge.store.get("batch", allowed["batch_id"])["state"] == "processed"
+    assert [item["merchant_id"] for item in bridge.store.list("demand")] == ["other"]
+
+
+def test_bridge_policy_preview_and_save_change_the_original_batch_window(bridge):
+    bridge.login()
+    receipt = bridge.ingest()
+    current = bridge.state()["policies"]
+    assert current["values"]["batch_seconds"] == bridge.service.settings.batch_seconds
+    payload = {"expected_version": current["version"], "values": {"batch_seconds": 0}, "reason": "缩短原中台等待时间"}
+    preview = bridge.post("/policies/preview", payload)
+    assert preview.status_code == 200, preview.text
+    assert bridge.service.settings.batch_seconds == 30
+    assert bridge.recognizer.calls == []
+    saved = bridge.post("/policies", payload)
+    assert saved.status_code == 200, saved.text
+    assert bridge.service.settings.batch_seconds == 0
+    assert bridge.recognizer.calls == []
+    bridge.worker()
+    assert bridge.store.get("batch", receipt["batch_id"])["state"] == "processed"
+    assert len(bridge.recognizer.calls) == 1
+    assert bridge.post("/policies", payload).status_code == 409
+
+
+def test_bridge_decision_updates_original_object_and_only_enqueues_followup(bridge):
+    bridge.login()
+    receipt = bridge.ingest()
+    batch = bridge.store.get("batch", receipt["batch_id"])
+    path = "/matters/batch/" + batch["id"] + "/decisions"
+    payload = {"decision": "pause", "expected_version": batch["_version"], "reason": "核实原始消息再执行",
+               "_operator": {"id": "local-operator", "role": "operator"}}
+    response = bridge.post(path, payload)
+    assert response.status_code == 200, response.text
+    assert bridge.store.get("batch", batch["id"])["human_paused"] is True
+    assert bridge.recognizer.calls == []
+    assert bridge.messenger.sends == []
+    assert any(item["kind"] == "orchestrator" and item["state"] == "queued" for item in bridge.store.actions())
+    assert bridge.notifications.limits and all(limit == 0 for limit in bridge.notifications.limits)
+    assert bridge.post(path, payload).status_code == 409
+
+
+def test_bridge_inspects_unknown_actions_without_resending_and_requires_proof_before_retry(bridge):
+    bridge.login()
+    key = "bridge-unknown-message"
+    bridge.store.queue(key, "message", "notice", {"conversation_id": "g1", "group_id": "g1", "merchant_id": "buyer",
+                        "text": "待核对消息", "entries": [], "followup": False}, group_id="g1", merchant_id="buyer")
+    bridge.store.settle(key, "unknown", {"state": "unknown"})
+    action = bridge.store.action(key)
+    path = "/matters/action/" + key
+    retry = {"decision": "retry", "expected_version": action["_version"], "reason": "不能绕过未知状态"}
+    assert bridge.post(path + "/decisions", retry).status_code == 409
+    inspected = bridge.post(path + "/inspect", {"expected_version": action["_version"], "reason": "向原消息适配器核对"})
+    assert inspected.status_code == 200, inspected.text
+    assert bridge.store.action(key)["state"] == "unknown"
+    assert bridge.messenger.sends == []
+
+    bridge.messenger.inspection = {"state": "blocked", "definitely_not_sent": True, "reason": "原适配器证明未发送"}
+    action = bridge.store.action(key)
+    inspected = bridge.post(path + "/inspect", {"expected_version": action["_version"], "reason": "重新取得明确证据"})
+    assert inspected.status_code == 200, inspected.text
+    blocked = bridge.store.action(key)
+    assert blocked["state"] == "blocked"
+    retried = bridge.post(path + "/decisions", {"decision": "retry", "expected_version": blocked["_version"],
+                                               "reason": "依据未发送证明排队重试"})
+    assert retried.status_code == 200, retried.text
+    assert bridge.store.action(key)["state"] == "queued"
+    assert bridge.messenger.sends == []
+
+
+@pytest.mark.parametrize("path,payload", [
+    ("messages", {"text": "求购", "sender_id": "M01", "group_id": "G01", "account_id": "A01"}),
+    ("catalog", {"products": []}),
+    ("advance", {"seconds": 31}),
+    ("run", {}),
+    ("scenes", {"scenario_id": "empty"}),
+])
+def test_non_sandbox_bridge_rejects_all_simulation_writes(bridge, path, payload):
+    bridge.login()
+    before = bridge.service.state()
+    products = copy.deepcopy(bridge.backend.products)
+    response = bridge.post("/simulation/" + path, payload)
+    assert response.status_code == 400, response.text
+    assert bridge.service.state() == before
+    assert bridge.backend.products == products
+    assert bridge.hub.wakeups == []
+
+
+def test_real_buyer_authentication_cannot_be_replaced_with_a_synthetic_viewer(bridge):
+    bridge.login()
+    demand = bridge.buy()
+    path = PREFIX + "/buyer/results/" + demand["result_id"]
+    for suffix in ("?viewer_id=buyer", "?viewer=buyer", "?viewer_id=M01"):
+        assert bridge.client.get(path + suffix).status_code in {401, 403}
+    assert bridge.client.get(path, headers={"Authorization": "Bearer forged-viewer"}).status_code in {401, 403}
+    response = bridge.client.get(path, headers={"Authorization": "Bearer buyer"})
+    assert response.status_code == 200, response.text
+    assert [item["id"] for item in response.json["products"]] == ["p1"]
+    assert bridge.client.get(PREFIX + "/buyer/goods/p1?viewer_id=buyer").status_code in {401, 403}
+
+
+def test_bridge_state_does_not_fake_confirm_the_real_autoloop_outbox(bridge):
+    bridge.login()
+    bridge.ingest()
+    bridge.state()
+    pending = [item for item in bridge.store.actions() if item["kind"] == "orchestrator"]
+    assert pending and all(item["state"] == "queued" for item in pending)
+    assert bridge.hub.emitted == []
+    bridge.clock.advance(31)
+    result = bridge.application.extensions["dispatcher"].flush()
+    assert result["submitted"] == len(pending)
+    assert len(bridge.hub.emitted) == len(pending)
+    assert all(bridge.store.action(item["action_key"])["state"] == "submitted" for item in pending)
+    assert bridge.recognizer.calls == []
+
+
+def test_bridge_tracks_the_existing_sandbox_and_old_route_resets(runtime_app):
+    context = runtime_app
+    client, runtime = context["client"], context["runtime"]
+    attach_model(runtime)
+    assert input_message(context).status_code == 202
+    assert run_ready(context).status_code == 200
+    original = client.get(PREFIX + "/state")
+    assert original.status_code == 200, original.text
+    assert original.json["scope"] == runtime.store.scope
+    assert len(original.json["demands"]) == 1
+    assert original.json["synthetic"] is True
+    previous_scope = runtime.store.scope
+
+    response = client.post("/api/sandbox/reset", headers=context["csrf"], json={"run_id": "bridge-existing-reset", "fixture": {}})
+    assert response.status_code == 200
+    latest = client.get(PREFIX + "/state")
+    assert latest.status_code == 200, latest.text
+    assert latest.json["scope"] == runtime.store.scope != previous_scope
+    assert latest.json["demands"] == []
+    assert latest.json["batches"] == []
+    assert context["application"].extensions["workbench_bridge"].store.scope == runtime.store.scope
+
+
+def test_sandbox_bridge_run_uses_original_hub_instead_of_direct_business_execution(runtime_app, monkeypatch):
+    context = runtime_app
+    emitted = []
+
+    def emit(event):
+        emitted.append(copy.deepcopy(event))
+        return {"id": event["id"], "status": "accepted"}
+
+    monkeypatch.setattr(context["hub"], "emit", emit, raising=False)
+    transport = attach_model(context["runtime"])
+    assert input_message(context).status_code == 202
+    context["runtime"].clock.advance(31)
+    response = context["client"].post(PREFIX + "/simulation/run", headers=context["csrf"], json={})
+    assert response.status_code == 200, response.text
+    assert context["hub"].wakeups
+    assert emitted
+    assert all(action["state"] == "submitted" for action in context["runtime"].store.actions() if action["kind"] == "orchestrator")
+    assert transport.calls == []
+    assert context["runtime"].store.list("demand") == []
+
+
+def test_original_sandbox_reset_preserves_worker_controls_without_a_workbench_refresh(runtime_app):
+    context = runtime_app
+    client, runtime = context["client"], context["runtime"]
+    current = client.get(PREFIX + "/state")
+    assert current.status_code == 200, current.text
+    saved = client.post(PREFIX + "/policies", headers=context["csrf"], json={
+        "expected_version": current.json["policies"]["version"], "values": {"batch_seconds": 0},
+        "reason": "原sandbox切换运行后保留同一管理策略"})
+    assert saved.status_code == 200, saved.text
+    control = {"scope_type": "global", "scope_id": "all", "paused": True, "reason": "跨运行保留暂停"}
+    assert client.post(PREFIX + "/controls", headers=context["csrf"], json=control).status_code == 200
+
+    reset = client.post("/api/sandbox/reset", headers=context["csrf"], json={"run_id": "bridge-paused-reset", "fixture": {}})
+    assert reset.status_code == 200
+    transport = attach_model(runtime)
+    assert input_message(context).status_code == 202
+    runtime.clock.advance(31)
+    assert run_ready(context).status_code == 200
+    assert runtime.active["service"].settings.batch_seconds == 0
+    assert runtime.store.list("demand") == []
+    assert transport.calls == []
+    assert all(batch["state"] == "waiting" for batch in runtime.store.list("batch"))
+
+    resumed = client.post(PREFIX + "/controls", headers=context["csrf"], json={**control, "paused": False})
+    assert resumed.status_code == 200, resumed.text
+    assert run_ready(context, run_id="102").status_code == 200
+    assert len(runtime.store.list("demand")) == 1
+    assert transport.calls
+
+
+def reserve_sale(bridge):
+    publication = bridge.store.put("publication", "bridge-linked-publication", {
+        "merchant_id": "seller", "group_id": "g1", "state": "linked", "filters": {"model": "iPhone 14"},
+        "product_ids": ["p1"], "sold_quantity": 0})
+    bridge.service._sold({"publication_id": publication["id"], "all_sold": True},
+        {"merchant_id": "seller", "events": [{"event_id": "bridge-sale-source"}]}, "bridge-sale-reservation")
+    action = next(item for item in bridge.store.actions() if item["kind"] == "backend")
+    assert bridge.store.get("inventory_reservation", action["action_key"])
+    assert bridge.backend.executions == []
+    return action
+
+
+@pytest.mark.parametrize("failure", [IntegrationUnavailable, PermissionError, ValueError, TimeoutError, ConnectionError])
+def test_sale_preflight_unavailable_never_executes_the_old_reserved_sale(bridge, monkeypatch, failure):
+    action = reserve_sale(bridge)
+    inventory = copy.deepcopy(bridge.backend.products)
+
+    def unavailable(*arguments, **keywords):
+        raise failure("authoritative inventory cannot currently be verified")
+
+    monkeypatch.setattr(bridge.backend, "query_goods", unavailable)
+    bridge.service._dispatch()
+    assert bridge.backend.executions == []
+    assert bridge.backend.products == inventory
+    assert bridge.store.action(action["action_key"])["state"] in {"queued", "blocked"}
+
+
+def test_changed_inventory_blocks_queued_all_sold_without_clearing_new_stock(bridge):
+    action = reserve_sale(bridge)
+    bridge.backend.products[0].update(quantity=9, version=2)
+    inventory = copy.deepcopy(bridge.backend.products)
+    bridge.service._dispatch()
+    assert bridge.backend.executions == []
+    assert bridge.backend.products == inventory
+    blocked = bridge.store.action(action["action_key"])
+    assert blocked["state"] == "blocked"
+    assert blocked["outcome"]["definitely_not_executed"] is True
+    assert any(item["subject_id"] == action["action_key"] for item in bridge.store.list("issue"))
+
+
+@pytest.mark.parametrize("state", ["unknown", "submitted"])
+def test_changed_inventory_never_replays_a_sale_that_is_already_submitted_or_unknown(bridge, state):
+    action = reserve_sale(bridge)
+    bridge.store.settle(action["action_key"], state, {"state": state})
+    bridge.backend.products[0].update(quantity=9, version=2)
+    inventory = copy.deepcopy(bridge.backend.products)
+    bridge.service._dispatch()
+    assert bridge.backend.executions == []
+    assert bridge.backend.products == inventory
+    assert bridge.store.action(action["action_key"])["state"] == state
+
+
+def test_real_wechat_identity_mapping_remains_usable_by_the_original_worker(bridge, monkeypatch):
+    resolutions = []
+
+    def resolve_member(wechat_id, group_id):
+        resolutions.append((wechat_id, group_id))
+        if wechat_id != "wx-buyer" or group_id != "g1":
+            return {"approved": False}
+        return {"approved": True, "merchant_id": "buyer"}
+
+    monkeypatch.setattr(bridge.backend, "resolve_member", resolve_member)
+    bridge.login()
+    bridge.ingest(sender="wx-buyer")
+    bridge.clock.advance(31)
+    bridge.worker()
+    demand = bridge.store.list("demand")[0]
+    assert demand["merchant_id"] == "buyer"
+    assert demand["result_id"]
+    assert demand["match_quantity"] == 3
+    assert len(bridge.messenger.sends) == 1
+    assert ("wx-buyer", "g1") in resolutions
+    assert ("buyer", "g1") not in resolutions
+    observed = bridge.state()
+    assert observed["demands"][0]["id"] == demand["id"]
+    assert observed["demands"][0]["effective_paused"] is False
+
+
+def test_sandbox_sale_reservation_includes_stock_aliases_outside_the_publication_group(runtime_app):
+    context = runtime_app
+    runtime = context["runtime"]
+    state, service = runtime.active["state"], runtime.active["service"]
+    primary = sandbox_product("P-SALE", stock="SHARED-STOCK")
+    mirror = sandbox_product("P-MIRROR", group="G02", stock="SHARED-STOCK")
+    state.mutate({"products": [primary, mirror]})
+    publication = runtime.store.put("publication", "sandbox-linked-sale", {
+        "merchant_id": "M03", "group_id": "G01", "state": "linked", "filters": {"model": "iPhone 15 Pro"},
+        "product_ids": ["P-SALE"], "sold_quantity": 0})
+    service._sold({"publication_id": publication["id"], "all_sold": True},
+        {"merchant_id": "M03", "events": [{"event_id": "sandbox-sale-source"}]}, "sandbox-alias-sale")
+    action = next(item for item in runtime.store.actions() if item["kind"] == "backend")
+    state.mutate({"products": {"upsert": [{"id": "P-MIRROR", "quantity": 9, "version": 2}]}})
+    inventory = copy.deepcopy(state.snapshot()["products"])
+
+    service._dispatch()
+    assert state.snapshot()["products"] == inventory
+    assert state.snapshot()["operations"] == []
+    blocked = runtime.store.action(action["action_key"])
+    assert blocked["state"] == "blocked"
+    assert blocked["attempts"] == 0
+    assert blocked["outcome"]["definitely_not_executed"] is True
+
+
+def test_bridge_state_compacts_existing_large_model_trace_without_erasing_original_evidence(runtime_app):
+    context = runtime_app
+    runtime = context["runtime"]
+    raw_prompt = "ORIGINAL_MODEL_PROMPT_" + "x" * (2 * 1024 * 1024)
+    runtime.record("model_request", {"batch_id": "historic-batch", "model": "offline-model", "prompt": raw_prompt})
+    original = runtime.evidence.rows(runtime.run_id)
+    assert any(row.get("prompt") == raw_prompt for row in original)
+
+    response = context["client"].get(PREFIX + "/state")
+    assert response.status_code == 200, response.text[:1000]
+    assert len(response.data) < 2 * 1024 * 1024
+    assert "ORIGINAL_MODEL_PROMPT_" not in response.text
+    compact = next(row for row in response.json["trace"] if row.get("batch_id") == "historic-batch")
+    assert compact["kind"] == "model_request"
+    assert compact["model"] == "offline-model"
+    assert runtime.evidence.rows(runtime.run_id) == original
+
+
+def test_sale_preflight_checks_every_queued_action_when_the_first_hundred_become_blocked(bridge, monkeypatch):
+    first = reserve_sale(bridge)
+    for number in range(1, 101):
+        bridge.service._sold({"publication_id": first["payload"]["publication_id"], "all_sold": True},
+            {"merchant_id": "seller", "events": [{"event_id": "sale-overflow-source-" + str(number)}]},
+            "sale-overflow-reservation-" + str(number))
+    actions = [action for action in bridge.store.actions() if action["kind"] == "backend"]
+    assert len(actions) == 101
+    assert all(action["state"] == "queued" for action in actions)
+    inventory = copy.deepcopy(bridge.backend.products)
+    checked = []
+
+    def unavailable(*arguments, **keywords):
+        checked.append((arguments, keywords))
+        raise IntegrationUnavailable("all authoritative sale snapshots are temporarily unavailable")
+
+    monkeypatch.setattr(bridge.backend, "query_goods", unavailable)
+    bridge.service._dispatch()
+    assert len(checked) == 101
+    assert bridge.backend.executions == []
+    assert bridge.backend.products == inventory
+    for reserved in actions:
+        current = bridge.store.action(reserved["action_key"])
+        assert current["state"] == "blocked"
+        assert current["attempts"] == 0
+        assert current["outcome"]["definitely_not_executed"] is True
+
+
+@pytest.mark.parametrize("state,decision,held", [
+    (state, "cancel", False) for state in ("unknown", "submitted", "executing", "confirmed")
+] + [
+    (state, "resume" if state in {"unknown", "confirmed"} else "continue", True)
+    for state in ("unknown", "submitted", "executing", "confirmed")
+] + [
+    (state, "retry", False) for state in ("unknown", "submitted", "executing", "confirmed")
+])
+def test_original_decision_api_cannot_bypass_managed_uncertain_action_guards(bridge, state, decision, held):
+    bridge.login()
+    key = "managed-original-action"
+    bridge.store.queue(key, "message", "notice", {"conversation_id": "g1", "group_id": "g1", "merchant_id": "buyer",
+                        "text": "必须沿用同一动作状态保护", "entries": [], "followup": False}, group_id="g1", merchant_id="buyer")
+    proof = {"definitely_not_sent": True, "reason": "即使残留旧证明也不能改写当前已提交状态"} if decision == "retry" else {}
+    if state == "executing":
+        bridge.store.settle(key, "queued", proof)
+        assert bridge.store.claim(key)
+    else:
+        bridge.store.settle(key, state, proof)
+    if held:
+        bridge.store.put("action_hold", key, {"state": "active", "reason": "既有事项人工暂停"})
+    original = bridge.store.action(key)
+    original_hold = bridge.store.get("action_hold", key)
+    assert original["state"] == state
+
+    response = bridge.client.post("/api/matters/action/" + key + "/decisions", headers=bridge.csrf,
+        json={"decision": decision, "expected_version": original["_version"], "reason": "原API必须遵守共享的动作门禁"})
+    assert response.status_code == 409, response.text
+    assert bridge.store.action(key) == original
+    assert bridge.store.get("action_hold", key) == original_hold
+    assert bridge.messenger.sends == []

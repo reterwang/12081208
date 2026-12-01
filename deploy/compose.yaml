@@ -1,0 +1,112 @@
+name: trade-automation
+
+services:
+  hub:
+    image: trade-automation-hub:c9ec4a187cab
+    build:
+      context: ./build-context
+      dockerfile: deploy/Dockerfile.hub
+    environment:
+      AGENT_AUTOLOOP_HOME: /data
+      AGENT_AUTOLOOP_COMMIT: c9ec4a187cab49627947e7e33db265ec143db3b8
+      TRADE_SECRETS_DIR: /run/trade-secrets
+      TRADE_INTERNAL_URL: http://trade:8000
+      TRADE_INTERNAL_KEY_FILE: /run/trade-secrets/internal.key
+      TRADE_OPERATOR_ID: ${TRADE_OPERATOR_ID:-pilot-operator}
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:${AUTOLOOP_HOST_PORT:-19350}:3350"
+    volumes:
+      - hub_data:/data
+      - service_secrets:/run/trade-secrets
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3350/healthz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    init: true
+    restart: unless-stopped
+
+  trade:
+    image: trade-automation-app:components-20261116
+    build:
+      context: ./build-context
+      dockerfile: deploy/Dockerfile.trade
+    environment:
+      TRADE_SCOPE: ${TRADE_SCOPE:-pilot}
+      TRADE_DATA_DIR: /data
+      TRADE_API_KEY_FILE: /run/trade-secrets/api.key
+      TRADE_INTERNAL_KEY_FILE: /run/trade-secrets/internal.key
+      TRADE_OPERATOR_KEY_FILE: /run/trade-secrets/operator.key
+      TRADE_OPERATOR_ID: ${TRADE_OPERATOR_ID:-pilot-operator}
+      AUTOLOOP_SOURCE_KEY_FILE: /run/trade-secrets/source.key
+      AUTOLOOP_OWNER_KEY_FILE: /run/trade-secrets/owner.key
+      AUTOLOOP_URL: http://hub:3350
+      TRADE_PLATFORM_URL: ${TRADE_PLATFORM_URL:-}
+      TRADE_PLATFORM_KEY_FILE: ${TRADE_PLATFORM_KEY_FILE:-}
+      TRADE_MODEL_URL: ${TRADE_MODEL_URL:-}
+      TRADE_MODEL_KEY_FILE: ${TRADE_MODEL_KEY_FILE:-}
+      TRADE_MODEL_NAME: ${TRADE_MODEL_NAME:-}
+      TRADE_PHONE_CATALOG_FILE: ${TRADE_PHONE_CATALOG_FILE:-}
+      TRADE_SANDBOX_MODEL_ALLOWED_URL: ${TRADE_SANDBOX_MODEL_ALLOWED_URL:-}
+      TRADE_VISION_MODEL_NAME: ${TRADE_VISION_MODEL_NAME:-}
+      TRADE_MEDIA_DIR: ${TRADE_MEDIA_DIR:-}
+      TRADE_MEDIA_MAX_IMAGES: ${TRADE_MEDIA_MAX_IMAGES:-4}
+      TRADE_MEDIA_MAX_BYTES: ${TRADE_MEDIA_MAX_BYTES:-3145728}
+      TRADE_MEDIA_MAX_PIXELS: ${TRADE_MEDIA_MAX_PIXELS:-16000000}
+      TRADE_FEISHU_ENABLED: ${TRADE_FEISHU_ENABLED:-false}
+      TRADE_FEISHU_APP_ID: ${TRADE_FEISHU_APP_ID:-}
+      TRADE_FEISHU_SECRET_FILE: ${TRADE_FEISHU_SECRET_FILE:-}
+      TRADE_FEISHU_CHAT_ID: ${TRADE_FEISHU_CHAT_ID:-}
+      TRADE_WORKBENCH_URL: ${TRADE_WORKBENCH_URL:-}
+      TRADE_CUSTOMER_SERVICE_URL: ${TRADE_CUSTOMER_SERVICE_URL:-}
+      TRADE_CUSTOMER_SERVICE_KEY_FILE: ${TRADE_CUSTOMER_SERVICE_KEY_FILE:-}
+      TRADE_MESSENGER_URL: ${TRADE_MESSENGER_URL:-}
+      TRADE_MESSENGER_KEY_FILE: ${TRADE_MESSENGER_KEY_FILE:-}
+      TRADE_SEND_ENABLED: ${TRADE_SEND_ENABLED:-false}
+      TRADE_BATCH_SECONDS: ${TRADE_BATCH_SECONDS:-30}
+      TRADE_AGGREGATE_SECONDS: ${TRADE_AGGREGATE_SECONDS:-1800}
+      TRADE_FOLLOWUP_DAILY_LIMIT: ${TRADE_FOLLOWUP_DAILY_LIMIT:-2}
+      TRADE_FOLLOWUP_START_HOUR: ${TRADE_FOLLOWUP_START_HOUR:-9}
+      TRADE_FOLLOWUP_END_HOUR: ${TRADE_FOLLOWUP_END_HOUR:-21}
+      TRADE_UNANSWERED_LIMIT: ${TRADE_UNANSWERED_LIMIT:-2}
+      TRADE_MODEL_MAX_CALLS: ${TRADE_MODEL_MAX_CALLS:-6}
+      TRADE_MODEL_MAX_TOKENS: ${TRADE_MODEL_MAX_TOKENS:-8192}
+      TRADE_REQUEST_TIMEOUT_SECONDS: ${TRADE_REQUEST_TIMEOUT_SECONDS:-20}
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:${TRADE_HOST_PORT:-19360}:8000"
+    volumes:
+      - trade_data:/data
+      - service_secrets:/run/trade-secrets:ro
+      - type: bind
+        source: ${TRADE_EXTERNAL_SECRETS_DIR:-./external-secrets}
+        target: /run/external-secrets
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TRADE_EXTERNAL_CATALOG_DIR:-../runtime/catalog}
+        target: /run/external-catalog
+        read_only: true
+        bind:
+          create_host_path: false
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      hub:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    init: true
+    restart: unless-stopped
+
+volumes:
+  hub_data:
+  trade_data:
+  service_secrets:

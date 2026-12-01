@@ -232,6 +232,12 @@ class WorkbenchRemoteRuntime:
     def save_policy(self, payload, operator):
         return self._request("POST", "/policies", _payload(payload, operator))
 
+    def wecom_reply_templates(self):
+        return self._request("GET", "/settings/wecom-reply-templates")
+
+    def save_wecom_reply_templates(self, payload, operator):
+        return self._request("PUT", "/settings/wecom-reply-templates", _payload(payload, operator))
+
     def directory_update(self, kind, identifier, payload, operator):
         return self._request("POST", "/directory/" + _segment(kind) + "/" + _segment(identifier),
                              _payload(payload, operator), object_path=True)

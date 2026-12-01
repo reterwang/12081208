@@ -58,6 +58,9 @@ def platform():
         def do_POST(self):
             self.handle_request()
 
+        def do_PUT(self):
+            self.handle_request()
+
         def handle_request(self):
             size = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(size) if size else b""
@@ -138,6 +141,39 @@ def test_session_cookie_and_csrf_stay_inside_runtime(runtime, platform):
     assert "Authorization" not in record["headers"]
     assert PASSWORD not in json.dumps(bridge_requests(platform))
     assert platform.logins == 1
+
+
+def test_wecom_reply_template_version_and_local_actor_cross_the_authenticated_bridge(runtime, platform):
+    path = "/settings/wecom-reply-templates"
+    route = BRIDGE_PREFIX + path
+    templates = {"matched": "查到：{group_result}{other_result}。", "empty": "查数：{group_result}{other_result}。"}
+    current = {**templates, "_version": 8}
+    platform.respond("GET", route, 200, current)
+    platform.respond("PUT", route, 409, {"error": PASSWORD})
+    assert runtime.wecom_reply_templates() == current
+    read = bridge_requests(platform, path)[0]
+    assert read["method"] == "GET" and read["payload"] is None
+    assert read["headers"]["Cookie"] == "bridge_session=session-1"
+    assert "X-Csrf-Token" not in read["headers"]
+
+    changed = {**templates, "matched": "已核对：{group_result}{other_result}。"}
+    payload = {**changed, "expected_version": 7, "_operator": {"id": "forged", "role": "operator"}}
+    before = copy.deepcopy(payload)
+    with pytest.raises(TradeConflict) as caught:
+        runtime.save_wecom_reply_templates(payload, ADMIN)
+    assert PASSWORD not in str(caught.value)
+    assert len(bridge_requests(platform, path)) == 2
+
+    saved = {**changed, "_version": 9}
+    platform.respond("PUT", route, 200, saved)
+    assert runtime.save_wecom_reply_templates({**payload, "expected_version": current["_version"]}, ADMIN) == saved
+    writes = bridge_requests(platform, path)[1:]
+    assert [write["method"] for write in writes] == ["PUT", "PUT"]
+    assert [write["payload"] for write in writes] == [
+        {**changed, "expected_version": version, "_operator": {"id": ADMIN["id"], "role": "admin"}} for version in (7, 8)]
+    assert all(write["headers"]["X-Csrf-Token"] == "csrf-1" for write in writes)
+    assert all(write["headers"]["Cookie"] == "bridge_session=session-1" for write in writes)
+    assert payload == before and platform.logins == 1
 
 
 @pytest.mark.parametrize("method,arguments,path,payload", [

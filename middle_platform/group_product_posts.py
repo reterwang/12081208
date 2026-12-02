@@ -7,6 +7,7 @@ from .posting_compliance import valid_id, wecom_event_id
 
 class GroupProductPosts:
     kind = "group_product_post"
+    pending_repeat_kind = "group_product_pending_repeats"
 
     def __init__(self, trade, reader=None):
         self.trade = trade
@@ -49,14 +50,36 @@ class GroupProductPosts:
             return None
         return posting
 
-    def _confirmed_repeat(self, original, merchant, posting):
+    def _withhold_repeat(self, original, posting):
         target = posting.get("confirmed_duplicate_of_message_id")
         if not valid_id(target) or target == original["message_id"]:
             return False
         target_id = wecom_event_id(original["binding_id"], original["account_id"], original["group_id"], target)
-        prior = self.store.get(self.kind, target_id)
-        return (prior is not None and prior["merchant_id"] == merchant
-                and prior["occurred_at"] <= original["occurred_at"])
+        prior = self.get(target_id)
+        if prior is not None:
+            return self._same_earlier_seller(prior, original)
+        pending = (self.store.get(self.pending_repeat_kind, target_id) or {}).get("candidates", {})
+        if original["event_id"] not in pending:
+            self.store.put(self.pending_repeat_kind, target_id, {"candidates": {**pending, original["event_id"]: original}})
+        return True
+
+    @staticmethod
+    def _same_earlier_seller(prior, candidate):
+        return prior["merchant_id"] == candidate["merchant_id"] and prior["occurred_at"] <= candidate["occurred_at"]
+
+    def _admit(self, original):
+        ready = [original]
+        while ready:
+            candidate = ready.pop()
+            event_id = candidate["event_id"]
+            if self.get(event_id) is not None:
+                continue
+            admitted = self.store.put(self.kind, event_id, candidate)
+            self.evidence.update(admitted)
+            pending = self.store.get(self.pending_repeat_kind, event_id)
+            if pending and pending["candidates"]:
+                ready.extend(item for item in pending["candidates"].values() if not self._same_earlier_seller(admitted, item))
+                self.store.put(self.pending_repeat_kind, event_id, {"candidates": {}})
 
     def collect(self, batch, member):
         coordinates = self._coordinates()
@@ -96,12 +119,12 @@ class GroupProductPosts:
 
             for event, posting, text, link in sorted(verified, key=lambda item: item[0]["occurred_at"]):
                 event_id = event["event_id"]
-                if self.store.get(self.kind, event_id) or self._confirmed_repeat(event, merchant, posting):
+                if self.get(event_id) is not None:
                     continue
                 original = {key: event[key] for key in ("event_id", "message_id", "sender_id", "occurred_at", *coordinates)}
-                original = self.store.put(self.kind, event_id, {**original, "merchant_id": merchant, "text": text, "short_link": link,
-                                                               "state": "candidate"})
-                self.evidence.update(original)
+                original.update(merchant_id=merchant, text=text, short_link=link, state="candidate")
+                if not self._withhold_repeat(original, posting):
+                    self._admit(original)
 
     def get(self, event_id):
         coordinates = self._coordinates()

@@ -196,3 +196,53 @@ def test_two_originals_with_same_link_have_independent_evidence(case):
     assert rows[first["event_id"]]["first_sale"]["state"] == "confirmed"
     assert rows[second["event_id"]]["first_sale"]["state"] == "unknown"
     assert not case.backend.queries and not case.messenger.sends
+
+
+def test_verified_claim_before_original_is_applied_only_when_that_post_is_collected(case):
+    earlier = int(case.clock())
+    original = offer(case, "较晚收到的原帖：" + case.original["content"]["text"], occurred_at=earlier + 2)
+    inverted = claim(case, quoted=original, occurred_at=earlier + 1)
+    case.ingest(inverted)
+    case.clock.advance(1)
+    wrong_author = claim(case, quoted=original)
+    wrong_author["content"]["wecom_posting"]["quoted_sender_id"] = "other-seller"
+    case.ingest(wrong_author)
+    evidence = claim(case, quoted=original)
+    case.ingest(evidence)
+    assert case.ingest(evidence)["status"] == "duplicate"
+    case.run()
+    assert view(case)[1]["state"] == "unknown"
+    with pytest.raises(KeyError):
+        case.service.group_product_posts.recheck(original["event_id"])
+
+    start(case)
+    case.ingest(original)
+    case.run()
+    case.service.group_product_posts.recheck(original["event_id"])
+    rows = {item["event_id"]: item for item in posts(case)}
+    post = rows[original["event_id"]]
+    assert post["recommendation"]["state"] == "excluded"
+    assert post["first_sale"]["state"] == "confirmed"
+    assert post["first_sale"]["first"]["event_id"] == evidence["event_id"]
+    assert post["first_sale"]["first"]["occurred_at"] == evidence["occurred_at"]
+    assert post["first_sale"]["coverage"]["claims_complete"] is True
+    assert rows[case.original["event_id"]]["first_sale"]["state"] == "unknown"
+    start(case)
+    assert case.ingest(evidence)["status"] == "duplicate"
+    assert case.ingest(original)["status"] == "duplicate"
+    assert next(item for item in posts(case) if item["event_id"] == original["event_id"]) == post
+    assert not case.backend.executions and not case.messenger.sends
+
+
+def test_early_claims_never_attach_to_non_post_or_replace_its_target(case):
+    non_post = case.event("普通消息", sender="seller")
+    case.ingest(claim(case, quoted=non_post))
+    case.run()
+    replacement = offer(case, "独立原帖：" + case.original["content"]["text"])
+    case.ingest(non_post)
+    case.ingest(replacement)
+    case.run()
+    case.service.group_product_posts.recheck(replacement["event_id"])
+    rows = {item["event_id"]: item for item in posts(case)}
+    assert set(rows) == {case.original["event_id"], replacement["event_id"]}
+    assert rows[replacement["event_id"]]["first_sale"]["state"] == "no_evidence"

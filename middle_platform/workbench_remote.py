@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .contracts import IntegrationUnavailable
 from .store import TradeConflict
+from .workbench_group_send import UNAVAILABLE
 
 
 BRIDGE_PREFIX = "/api/workbench/bridge"
@@ -237,6 +238,17 @@ class WorkbenchRemoteRuntime:
 
     def save_wecom_reply_templates(self, payload, operator):
         return self._request("PUT", "/settings/wecom-reply-templates", _payload(payload, operator))
+
+    def group_sends(self, operator):
+        actor = _operator(operator)
+        query = urllib.parse.urlencode({"operator_id": actor["id"], "operator_role": actor["role"]})
+        try:
+            return self._request("GET", "/group-sends?" + query, object_path=True)
+        except KeyError:
+            return UNAVAILABLE
+
+    def submit_group_send(self, payload, operator):
+        return self._request("POST", "/group-sends", _payload(payload, operator))
 
     def directory_update(self, kind, identifier, payload, operator):
         return self._request("POST", "/directory/" + _segment(kind) + "/" + _segment(identifier),

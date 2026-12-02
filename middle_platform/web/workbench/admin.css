@@ -61,6 +61,9 @@ input.admin-toggle { appearance: none; box-sizing: border-box; width: 34px; min-
 .admin-directory-tabs button { padding: 8px 12px; border: 0; border-radius: 6px; color: var(--muted, #657d87); background: var(--surface, #fff); font-size: 14px; line-height: 22px; white-space: nowrap; }
 .admin-directory-tabs button.active { color: #fff; background: var(--brand, #087e8b); font-weight: 500; }
 .admin-directory-card { padding: 0; margin-bottom: 20px; overflow: hidden; }
+.admin-group-send { margin-top: 20px; }
+.admin-group-send-form { display: grid; gap: 12px; }
+.admin-group-send .admin-table td { overflow-wrap: anywhere; white-space: pre-wrap; }
 .admin-table-heading { display: flex; align-items: baseline; gap: 16px; padding: 16px 24px 12px; }
 .admin-table-heading p { margin: 0; font-size: 12px; line-height: 18px; }
 .admin-table-scroll { max-width: 100%; overflow-x: auto; }

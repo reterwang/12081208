@@ -14,6 +14,10 @@ const WECOM_REPLY_PATH = "/api/settings/wecom-reply-templates";
 const WECOM_REPLY_FIELDS = {matched: "有匹配", empty: "无匹配"};
 const WECOM_REPLY_LIMIT = 500;
 const WECOM_REPLY_RESULTS = ["{group_result}", "{other_result}"];
+const GROUP_SEND_PATH = "/api/workbench/group-sends";
+const GROUP_SEND_ADDRESS = ["scope", "account_id", "binding_id", "group_id"];
+const GROUP_SEND_KINDS = {group_notice: "群通知（不 @）", targeted_group_message: "定向群消息（原生 @ 一名商户）"};
+const GROUP_SEND_STATES = {submitted: "已提交 · 未核实送达", failed: "失败 · 替身拒收", pending_review: "待核实"};
 const PRODUCT_STATES = {available: "在售", sold: "已售完", unlisted: "未上架"};
 const ROLE_LABELS = {admin: "管理员", operator: "运营人员", reply_admin: "文案配置员", buyer: "买家", seller: "卖家", both: "买卖双方"};
 const SCENE_ORDER = ["overview", "matching", "changes", "review", "control", "empty"];
@@ -297,6 +301,115 @@ function renderAccounts(ctx) {
   return `${mobileNotice(ctx)}${heading(ctx, "账号与群", "管理接入账号、群范围和商户关系，明确每个自动动作的归属。", firstAccount ? button(ctx, "编辑本地档案", "admin-directory-edit", {disabled: !admin(ctx), className: "secondary admin-desktop-write", data: {kind: "account", id: firstAccount.id}}) : "")}${!admin(ctx) ? notice(ctx, "运营人员可查看档案和当前权限；编辑档案、权限及大范围控制需要管理员身份。") : ""}<nav class="tabs admin-directory-tabs" aria-label="档案分类">${tabs.map(([value, label]) => `<button type="button" class="${value === selected ? "active" : ""}" data-action="admin-directory-tab" data-tab="${value}" aria-current="${value === selected ? "page" : "false"}">${label}</button>`).join("")}</nav>${notice(ctx, active.length ? `${active.map((item) => `${item.scope_type === "global" ? "全局" : item.scope_id} 已暂停`).join("；")}。入站照常记录，其他获准且未暂停的范围可以继续。` : "暂停群或账号仅限制对应范围的自动动作；入站继续记录，其他获准范围可以继续。", active.length ? "warning" : "brand")}${selected === "merchants" ? merchantTable(ctx) : selected === "groups" ? groupTable(ctx) : `${accountTable(ctx)}${groupTable(ctx)}`}<footer class="admin-directory-footer"><div><strong>商户是独立业务身份</strong><p class="muted">${escape(ctx, summary || "尚无商户与群关联。")}</p></div>${button(ctx, "查看商户与权限", "admin-directory-tab", {data: {tab: "merchants"}})}</footer>`;
 }
 
+const canGroupSend = (ctx) => ["admin", "operator"].includes(ctx.session?.role);
+const groupSendKey = (target) => JSON.stringify(GROUP_SEND_ADDRESS.map((field) => target[field]));
+const emptyGroupSend = () => ({kind: "group_notice", target: "", merchant_id: "", text: ""});
+
+function groupSendState(ctx) {
+  const identity = JSON.stringify([ctx.session?.operator, ctx.session?.role]);
+  const state = ui(ctx);
+  if (state.groupSend?.identity !== identity) state.groupSend = {identity, draft: emptyGroupSend()};
+  return state.groupSend;
+}
+
+function renderGroupSends(ctx) {
+  if (!canGroupSend(ctx)) return "";
+  const store = groupSendState(ctx);
+  const {draft, snapshot, active, reading, sending, readError, submitError} = store;
+  const options = list(snapshot?.targets);
+  const target = options.find((item) => groupSendKey(item) === draft.target);
+  const merchantOptions = list(target?.members).map((item) => ({value: item.merchant_id, label: `${item.merchant_id} · ${item.nickname}`}));
+  const locked = Boolean(active || reading || sending || readError);
+  const attributes = `data-action="admin-input" data-draft="group-send" required${locked ? " disabled" : ""}`;
+  const placeholder = {value: "", label: "请选择"};
+  const status = sending ? "提交中…" : active ? (GROUP_SEND_STATES[active.status] || "待核实") : "未提交";
+  const rows = list(snapshot?.records).map((record) => [
+    `${escape(ctx, record.group_name || record.group_id)}<span class="admin-cell-meta">${escape(ctx, record.group_id)} · ${escape(ctx, record.account_id)} / ${escape(ctx, record.binding_id)}</span>`,
+    `${escape(ctx, GROUP_SEND_KINDS[record.kind])}<span class="admin-cell-meta">${escape(ctx, record.merchant_id || "无 @ 对象")}</span>`,
+    `${escape(ctx, record.operator)}<span class="admin-cell-meta">${time(ctx, record.created_at)}</span>`,
+    escape(ctx, record.text), escape(ctx, GROUP_SEND_STATES[record.status] || "待核实"),
+    `${escape(ctx, record.receipt?.submission_id || "无可核对回执编号")}<span class="admin-cell-meta">动作 ${escape(ctx, record.request_id)}</span>`,
+  ]);
+  return `<section class="card admin-policy-card admin-group-send" aria-labelledby="admin-group-send-title">
+    <div class="admin-card-heading"><div><h2 id="admin-group-send-title">人工群消息</h2><p class="muted">仅离线 SCRM 替身。无需求购或原帖，不发送私聊，不代表实际送达。</p></div>
+    ${button(ctx, snapshot ? "刷新回执与名录" : "读取授权群与回执", "admin-group-send-read", {disabled: reading || sending, disabledReason: "正在处理请求"})}</div>
+    ${reading ? '<p role="status">正在读取授权群与回执…</p>' : ""}
+    ${readError ? notice(ctx, readError, "warning") : ""}
+    ${snapshot?.available === false ? notice(ctx, "未配置离线通道；真实企微发送不可用。") : ""}
+    ${snapshot?.available && !options.length ? notice(ctx, "当前身份没有获准的离线发送群。") : ""}
+    ${options.length || active ? `<form class="admin-group-send-form">
+      <div class="admin-field-grid">
+        ${select(ctx, "授权群", "target", [placeholder, ...options.map((item) => ({value: groupSendKey(item), label: `${item.name} · ${item.group_id} · ${item.account_id} / ${item.binding_id}`}))], draft.target, attributes)}
+        ${select(ctx, "动作", "kind", Object.entries(GROUP_SEND_KINDS).map(([value, label]) => ({value, label})), draft.kind, attributes)}
+        ${draft.kind === "targeted_group_message" ? select(ctx, "已核实商户登记 ID", "merchant_id", [placeholder, ...merchantOptions], draft.merchant_id, attributes) : ""}
+      </div>
+      <label class="field admin-field"><span>消息文案</span><textarea name="text" rows="3" maxlength="2000" ${attributes}>\n${escape(ctx, draft.text)}</textarea></label>
+      <p role="status">${status}${active ? ` · 动作 ${escape(ctx, active.request_id)}` : ""}</p>
+      ${submitError ? notice(ctx, submitError, "warning") : ""}
+      <div class="actions">${button(ctx, "提交到离线替身", "admin-group-send-submit", {className: "primary", disabled: locked || !target, disabledReason: "请核对回执或选择授权群"})}
+      ${active?.recorded ? button(ctx, "另建动作", "admin-group-send-new", {disabled: reading || sending, disabledReason: "正在处理请求"}) : ""}</div>
+    </form>` : ""}
+    ${snapshot ? table(ctx, ["目标群 / 接收账号 / 绑定", "动作 / 商户", "操作人", "文案", "状态", "替身回执"], rows, "暂无本账号的提交记录") : ""}
+  </section>`;
+}
+
+async function readGroupSends(ctx, store) {
+  if (store.reading || store.sending) return;
+  store.reading = true;
+  store.readError = "";
+  ctx.render();
+  try {
+    store.snapshot = await ctx.api(GROUP_SEND_PATH);
+    const found = list(store.snapshot?.records).find((item) => item.request_id === store.active?.request_id);
+    if (found) {
+      store.active = {request_id: found.request_id, status: found.status, recorded: true};
+      store.submitError = "";
+    }
+  } catch {
+    store.readError = "暂时无法读取授权群或回执；请刷新核对。";
+  } finally {
+    store.reading = false;
+    ctx.render();
+  }
+}
+
+async function submitGroupSend(ctx, element, store) {
+  if (store.active || store.reading || store.sending || store.readError || !element.closest("form")?.reportValidity()) return;
+  const {draft} = store;
+  const target = list(store.snapshot?.targets).find((item) => groupSendKey(item) === draft.target);
+  const text = draft.text.trim();
+  if (!target || !text || !Object.hasOwn(GROUP_SEND_KINDS, draft.kind)
+      || draft.kind === "targeted_group_message" && !list(target.members).some((item) => item.merchant_id === draft.merchant_id)) {
+    store.submitError = "请选择有效的授权群和定向对象，并填写非空文案。";
+    ctx.render();
+    return;
+  }
+  const requestId = crypto.randomUUID();
+  const body = {...Object.fromEntries(GROUP_SEND_ADDRESS.map((field) => [field, target[field]])),
+    request_id: requestId, kind: draft.kind, text,
+    ...(draft.kind === "targeted_group_message" ? {merchant_id: draft.merchant_id} : {})};
+  store.active = {request_id: requestId};
+  store.sending = true;
+  store.submitError = "";
+  ctx.render();
+  try {
+    const record = await ctx.api(GROUP_SEND_PATH, {method: "POST", body});
+    if (record?.request_id !== requestId || !Object.hasOwn(GROUP_SEND_STATES, record.status)) throw new Error("invalid receipt");
+    store.active = {request_id: requestId, status: record.status, recorded: true};
+    store.snapshot.records = [record, ...list(store.snapshot.records).filter((item) => item.request_id !== requestId)];
+  } catch (error) {
+    if ([400, 403].includes(error.status)) {
+      store.active = null;
+      store.submitError = "未提交：请核对授权范围、商户名录和文案，并刷新后再操作。";
+    } else {
+      store.submitError = "没有收到可核对的回执。请刷新回执核实，不要重复提交同一动作。";
+    }
+  } finally {
+    store.sending = false;
+    ctx.render();
+  }
+}
+
 function simulationDraft(ctx) {
   const store = ui(ctx);
   const groups = rowsFor(ctx, "groups");
@@ -421,7 +534,7 @@ function renderSettings(ctx) {
 }
 
 export function renderAdminPage(page, ctx) {
-  const renderers = {policies: renderPolicies, accounts: renderAccounts, simulation: renderSimulation, settings: renderSettings};
+  const renderers = {policies: renderPolicies, accounts: (ctx) => renderAccounts(ctx) + renderGroupSends(ctx), simulation: renderSimulation, settings: renderSettings};
   return renderers[page] ? `<div class="admin-page">${renderers[page](ctx)}</div>` : "";
 }
 
@@ -739,6 +852,15 @@ async function exportRun(ctx) {
 
 function updateDraft(ctx, element) {
   const value = element.type === "checkbox" ? element.checked : element.value;
+  if (element.dataset.draft === "group-send" && canGroupSend(ctx)) {
+    const store = groupSendState(ctx);
+    if (store.active || store.reading || store.sending || !Object.hasOwn(store.draft, element.name)) return;
+    store.draft[element.name] = value;
+    if (["kind", "target"].includes(element.name)) {
+      store.draft.merchant_id = "";
+      ctx.render();
+    }
+  }
   if (element.dataset.draft === "wecom-reply-templates" && canEditReplyTemplates(ctx) && !mobile()) {
     const store = replyTemplatesState(ctx);
     if (store.draft && !store.loading && !store.saving && Object.hasOwn(WECOM_REPLY_FIELDS, element.name)) {
@@ -771,6 +893,19 @@ export async function handleAdminAction(action, element, ctx) {
   }
   if (ctx.event && ctx.event.type !== "click") return true;
   ctx.event?.preventDefault();
+  if (action.startsWith("admin-group-send-")) {
+    if (!canGroupSend(ctx)) return true;
+    const store = groupSendState(ctx);
+    if (action === "admin-group-send-read") await readGroupSends(ctx, store);
+    if (action === "admin-group-send-submit") await submitGroupSend(ctx, element, store);
+    if (action === "admin-group-send-new" && store.active?.recorded && !store.reading && !store.sending) {
+      store.active = null;
+      store.submitError = "";
+      store.draft = emptyGroupSend();
+      ctx.render();
+    }
+    return true;
+  }
   if (action === "admin-reply-templates-reload") { await reloadReplyTemplates(ctx); return true; }
   if (action === "admin-directory-tab") { ui(ctx).directoryTab = element.dataset.tab; ctx.render(); return true; }
   if (action === "admin-scene-select") { simulationDraft(ctx).scenario_id = element.dataset.id; ctx.render(); return true; }

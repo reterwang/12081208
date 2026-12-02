@@ -19,7 +19,7 @@ const GROUP_SEND_ADDRESS = ["scope", "account_id", "binding_id", "group_id"];
 const GROUP_SEND_KINDS = {group_notice: "群通知（不 @）", targeted_group_message: "定向群消息（原生 @ 一名商户）"};
 const GROUP_SEND_STATES = {submitted: "已提交 · 未核实送达", failed: "失败 · 替身拒收", pending_review: "待核实"};
 const WECOM_RULE_PATH = "/api/workbench/wecom-group-rules";
-const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_followup: "求购跟进（仅设置）", new_seller: "新卖家首台未成交提醒（离线）"};
+const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_followup: "同日到货推送与跨日跟进建议（离线）", new_seller: "新卖家首台未成交提醒（离线）"};
 const WECOM_RULE_FIELDS = {purchase_wait_minutes: "求购等待（分钟）", followup_hours: "跟进建议时限（小时）",
   new_seller_gap_days: "新卖家间隔（自然日）", new_seller_last_day: "新卖家最晚日（含）",
   work_start: "北京时间开始（HH:MM）", work_end: "北京时间结束（HH:MM）"};
@@ -89,8 +89,12 @@ function field(ctx, label, name, value, options = {}) {
   return `<label class="field admin-field${options.className ? ` ${options.className}` : ""}"><span>${escape(ctx, label)}</span>${options.unit ? `<span class="admin-unit-input">${input}<span>${escape(ctx, options.unit)}</span></span>` : input}${options.hint ? `<small class="admin-field-hint">${escape(ctx, options.hint)}</small>` : ""}</label>`;
 }
 
+function renderOptions(ctx, options, value) {
+  return options.map((option) => `<option value="${escape(ctx, option.value)}"${String(option.value) === String(value) ? " selected" : ""}>${escape(ctx, option.label)}</option>`).join("");
+}
+
 function select(ctx, label, name, options, value, attributes = "") {
-  return `<label class="field admin-field"><span>${escape(ctx, label)}</span><select name="${name}" ${attributes}>${options.map((option) => `<option value="${escape(ctx, option.value)}"${String(option.value) === String(value) ? " selected" : ""}>${escape(ctx, option.label)}</option>`).join("")}</select></label>`;
+  return `<label class="field admin-field"><span>${escape(ctx, label)}</span><select name="${name}" ${attributes}>${renderOptions(ctx, options, value)}</select></label>`;
 }
 
 function scopeText(ctx) {
@@ -437,7 +441,20 @@ function renderAccounts(ctx) {
 
 const canGroupSend = (ctx) => ["admin", "operator"].includes(ctx.session?.role);
 const groupSendKey = (target) => JSON.stringify(GROUP_SEND_ADDRESS.map((field) => target[field]));
-const emptyGroupSend = () => ({kind: "group_notice", target: "", merchant_id: "", text: ""});
+const emptyGroupSend = () => ({kind: "group_notice", target: "", merchant_id: "", merchant_query: "", text: ""});
+const GROUP_SEND_PLACEHOLDER = {value: "", label: "请选择"};
+const groupSendTarget = (store) => list(store.snapshot?.targets).find((item) => groupSendKey(item) === store.draft.target);
+
+function groupSendMerchantOptions(ctx, target, query) {
+  const search = query.trim().toLowerCase();
+  return list(target?.members).flatMap((member) => {
+    const name = entity(ctx, "merchants", member.merchant_id)?.name;
+    if (search && ![name, member.nickname].some((value) => value?.toLowerCase().includes(search))) return [];
+    return [{value: member.merchant_id, label: `${member.merchant_id} · ${name || member.nickname || "未提供名称"}`}];
+  });
+}
+
+const groupSendSearchFeedback = (options) => options.length ? "" : "没有匹配的已核实商户。";
 
 function groupSendState(ctx) {
   const identity = JSON.stringify([ctx.session?.operator, ctx.session?.role]);
@@ -451,11 +468,11 @@ function renderGroupSends(ctx) {
   const store = groupSendState(ctx);
   const {draft, snapshot, active, reading, sending, readError, submitError} = store;
   const options = list(snapshot?.targets);
-  const target = options.find((item) => groupSendKey(item) === draft.target);
-  const merchantOptions = list(target?.members).map((item) => ({value: item.merchant_id, label: `${item.merchant_id} · ${item.nickname}`}));
+  const target = groupSendTarget(store);
+  const targeted = draft.kind === "targeted_group_message" && target;
+  const merchantOptions = targeted ? groupSendMerchantOptions(ctx, target, draft.merchant_query) : [];
   const locked = Boolean(active || reading || sending || readError);
   const attributes = `data-action="admin-input" data-draft="group-send" required${locked ? " disabled" : ""}`;
-  const placeholder = {value: "", label: "请选择"};
   const status = sending ? "提交中…" : active ? (GROUP_SEND_STATES[active.status] || "待核实") : "未提交";
   const rows = list(snapshot?.records).map((record) => [
     `${escape(ctx, record.group_name || record.group_id)}<span class="admin-cell-meta">${escape(ctx, record.group_id)} · ${escape(ctx, record.account_id)} / ${escape(ctx, record.binding_id)}</span>`,
@@ -471,11 +488,13 @@ function renderGroupSends(ctx) {
     ${readError ? notice(ctx, readError, "warning") : ""}
     ${snapshot?.available === false ? notice(ctx, "未配置离线通道；真实企微发送不可用。") : ""}
     ${snapshot?.available && !options.length ? notice(ctx, "当前身份没有获准的离线发送群。") : ""}
+    ${targeted ? `${field(ctx, "按商户名称查找", "merchant_query", draft.merchant_query, {type: "search", autocomplete: "off", disabled: locked, draft: "group-send"})}
+      <span class="admin-field-hint" role="status" data-group-send-search-feedback>${groupSendSearchFeedback(merchantOptions)}</span>` : ""}
     ${options.length || active ? `<form class="admin-group-send-form">
       <div class="admin-field-grid">
-        ${select(ctx, "授权群", "target", [placeholder, ...options.map((item) => ({value: groupSendKey(item), label: `${item.name} · ${item.group_id} · ${item.account_id} / ${item.binding_id}`}))], draft.target, attributes)}
+        ${select(ctx, "授权群", "target", [GROUP_SEND_PLACEHOLDER, ...options.map((item) => ({value: groupSendKey(item), label: `${item.name} · ${item.group_id} · ${item.account_id} / ${item.binding_id}`}))], draft.target, attributes)}
         ${select(ctx, "动作", "kind", Object.entries(GROUP_SEND_KINDS).map(([value, label]) => ({value, label})), draft.kind, attributes)}
-        ${draft.kind === "targeted_group_message" ? select(ctx, "已核实商户登记 ID", "merchant_id", [placeholder, ...merchantOptions], draft.merchant_id, attributes) : ""}
+        ${targeted ? select(ctx, "已核实商户登记 ID", "merchant_id", [GROUP_SEND_PLACEHOLDER, ...merchantOptions], draft.merchant_id, attributes) : ""}
       </div>
       <label class="field admin-field"><span>消息文案</span><textarea name="text" rows="3" maxlength="2000" ${attributes}>\n${escape(ctx, draft.text)}</textarea></label>
       <p role="status">${status}${active ? ` · 动作 ${escape(ctx, active.request_id)}` : ""}</p>
@@ -510,10 +529,10 @@ async function readGroupSends(ctx, store) {
 async function submitGroupSend(ctx, element, store) {
   if (store.active || store.reading || store.sending || store.readError || !element.closest("form")?.reportValidity()) return;
   const {draft} = store;
-  const target = list(store.snapshot?.targets).find((item) => groupSendKey(item) === draft.target);
+  const target = groupSendTarget(store);
   const text = draft.text.trim();
   if (!target || !text || !Object.hasOwn(GROUP_SEND_KINDS, draft.kind)
-      || draft.kind === "targeted_group_message" && !list(target.members).some((item) => item.merchant_id === draft.merchant_id)) {
+      || draft.kind === "targeted_group_message" && !groupSendMerchantOptions(ctx, target, draft.merchant_query).some((item) => item.value === draft.merchant_id)) {
     store.submitError = "请选择有效的授权群和定向对象，并填写非空文案。";
     ctx.render();
     return;
@@ -998,11 +1017,20 @@ function updateDraft(ctx, element) {
   }
   if (element.dataset.draft === "group-send" && canGroupSend(ctx)) {
     const store = groupSendState(ctx);
-    if (store.active || store.reading || store.sending || !Object.hasOwn(store.draft, element.name)) return;
+    if (store.active || store.reading || store.sending || store.readError || !Object.hasOwn(store.draft, element.name)) return;
     store.draft[element.name] = value;
     if (["kind", "target"].includes(element.name)) {
       store.draft.merchant_id = "";
+      store.draft.merchant_query = "";
       ctx.render();
+    } else if (element.name === "merchant_query") {
+      const options = groupSendMerchantOptions(ctx, groupSendTarget(store), value);
+      if (!options.some((item) => item.value === store.draft.merchant_id)) store.draft.merchant_id = "";
+      const panel = element.closest?.(".admin-group-send");
+      const merchant = panel?.querySelector('select[name="merchant_id"]');
+      const feedback = panel?.querySelector("[data-group-send-search-feedback]");
+      if (merchant) merchant.innerHTML = renderOptions(ctx, [GROUP_SEND_PLACEHOLDER, ...options], store.draft.merchant_id);
+      if (feedback) feedback.textContent = groupSendSearchFeedback(options);
     }
   }
   if (element.dataset.draft === "wecom-reply-templates" && canEditReplyTemplates(ctx) && !mobile()) {

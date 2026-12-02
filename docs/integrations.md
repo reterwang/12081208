@@ -32,7 +32,9 @@
 
 ## 企微授权群规则与求购判定（离线）
 
-`TradeService` 只接受部署侧注入的 `group_rule_routes`（精确 `scope/account_id/binding_id/group_id`）；默认无路由、全规则关闭，不从工作台请求或已观察群推断授权。`GET /api/workbench/wecom-group-rules` 读取这些路由的配置、启用起点和判定；管理员分别 `PUT …/settings` 保存完整参数及 `PUT …/activation` 启停一项规则，沿用会话、桥接身份及 CSRF。参数作用于当前路由；等待按原消息时间计算，启用前或起点相同的消息不回放。北京时间工作窗口为起点含、终点不含；`automatic_window(route, rule)` 仅供后续自动外发门禁，不暂停查货、回看或人工发送。求购跟进与新卖家开关只保存配置，并无后续动作实现。
+`TradeService` 只接受部署侧注入的 `group_rule_routes`（精确 `scope/account_id/binding_id/group_id`）；默认无路由、全规则关闭，不从工作台请求或已观察群推断授权。`GET /api/workbench/wecom-group-rules` 读取这些路由的配置、启用起点和判定；管理员分别 `PUT …/settings` 保存完整参数及 `PUT …/activation` 启停一项规则，沿用会话、桥接身份及 CSRF。参数作用于当前路由；等待按原消息时间计算，启用前或起点相同的消息不回放。保存、启停、读页本身不发送、不回放。北京时间工作窗口为起点含、终点不含；`automatic_window(route, rule)` 仅用于自动提交门禁，不暂停查货、回看或人工发送。
+
+仅在获准路由启用对应规则且适用证据、门禁均满足时，才可生成[跨日到货人工建议（06）](wecom-group-arrivals.md)；[同日到货推送（07）](wecom-group-arrivals.md#同日到货推送07离线)和[新卖家首台未成交提醒（08）](wecom-new-seller.md)还须显式注入支持相应原生动作的离线替身，不开通真实通道。仅 07 可因静默等待当日下一工作窗口；跨日转人工建议，不自动补发。首查回复和新卖家提醒分别沿用各自的静默规则。
 
 判定以已持久接受的原生 `event_id/message_id`、发送人及发布时间为键。引用证据取自同一路由的已接受入站 `wecom_posting` 原生引用，入站时索引，毋须等待识别批次。可选只读 `group_rule_reply(event, purchase)` 须核对该回复明确提供可售且符合条件的货，回显 `event_id/target_event_id`，给出 `source` 与 `product`（明确规格、数量及 `status=available`）；无可信证据时返回空。引用携带的商品短链也只和该回复商户的已收录、重新核实的本群原帖匹配。
 

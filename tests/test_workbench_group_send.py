@@ -215,3 +215,96 @@ assert.doesNotMatch(render(), /人工群消息/);
     result = run(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
                  cwd=Path(__file__).resolve().parents[1], timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not which("node"), reason="admin UI test requires Node.js")
+def test_admin_page_filters_only_the_selected_verified_roster_by_name():
+    script = """
+import assert from 'node:assert/strict';
+import {renderAdminPage, handleAdminAction} from './middle_platform/web/workbench/admin.js';
+
+const scope = {scope: 'test', account_id: 'receiver', binding_id: 'binding'};
+const first = {...scope, group_id: 'R:first', name: '本群', members: [
+  {merchant_id: 'id-1', nickname: '名录甲'}, {merchant_id: 'id-2', nickname: '名录乙'},
+  {merchant_id: 'id-3', nickname: '回退名称'}]};
+const second = {...scope, binding_id: 'other-binding', group_id: 'R:first', name: '另一授权路由',
+  members: [{merchant_id: 'other-id', nickname: '另一名录'}]};
+const requests = [];
+let renders = 0;
+const ctx = {ui: {}, state: {directory: {merchants: [
+  {id: 'id-1', name: '同名商户'}, {id: 'id-2', name: '同名商户'}, {id: 'other-id', name: '同名商户'},
+  {id: 'directory-only', name: '同名商户', groups: ['R:first']}, {id: 'unauthorized', name: '同名商户', groups: ['R:unauthorized']}
+]}}, session: {operator: 'staff', role: 'operator'}, escape: String, icon: () => '', badge: String, formatTime: String,
+  render() { renders++; }, toast() {}, api: async (path, options) => {
+    assert.equal(path, '/api/workbench/group-sends');
+    requests.push(options);
+    return options ? {...options.body, status: 'submitted'} : {available: true, targets: [first, second], records: []};
+  }};
+const render = () => renderAdminPage('accounts', ctx);
+const action = (name, element = {}, event) => handleAdminAction(name, {dataset: {}, ...element}, {...ctx, event});
+const input = (name, value, extra, event) => action('admin-input', {name, value, dataset: {draft: 'group-send'}, ...extra}, event);
+const submit = () => action('admin-group-send-submit', {closest: () => ({reportValidity: () => true})});
+const key = item => JSON.stringify([item.scope, item.account_id, item.binding_id, item.group_id]);
+const section = () => render().split('aria-labelledby="admin-group-send-title"')[1];
+const options = () => section().match(/<select name="merchant_id"[^>]*>(.*?)<\\/select>/s)?.[1] ?? '';
+const query = () => section().match(/<input name="merchant_query"[^>]*>/)?.[0];
+await action('admin-group-send-read');
+await input('target', key(first));
+assert.equal(query(), undefined);
+await input('kind', 'targeted_group_message');
+assert.match(query(), /value=""/);
+assert.match(options(), /回退名称/);
+assert.ok(section().indexOf('name="merchant_query"') < section().indexOf('<form'));
+const merchantSelect = {innerHTML: '', value: ''};
+const feedback = {textContent: ''};
+const search = (value, isComposing = false) => input('merchant_query', value, {closest: () => ({querySelector: selector =>
+  selector === 'select[name="merchant_id"]' ? merchantSelect : feedback})}, {type: 'input', isComposing});
+const priorRenders = renders;
+await search('同', true);
+assert.equal(renders, priorRenders);
+await search(' 同名商户 ');
+assert.equal(renders, priorRenders);
+assert.match(merchantSelect.innerHTML, /id-1 · 同名商户/);
+assert.match(options(), /id-2 · 同名商户/);
+assert.doesNotMatch(options(), /id-3|other-id|directory-only|unauthorized|value="id-[12]" selected/);
+await input('text', '合成通知');
+await submit();
+assert.equal(requests.length, 1);
+await input('merchant_id', 'id-2');
+await search('名录甲');
+assert.match(options(), /id-1 · 同名商户/);
+assert.doesNotMatch(options(), /id-2|value="id-1" selected/);
+await submit();
+assert.equal(requests.length, 1);
+await search('不存在');
+assert.match(feedback.textContent, /没有匹配/);
+assert.match(section(), /没有匹配/);
+await input('target', key(second));
+assert.match(query(), /value=""/);
+assert.match(options(), /other-id · 同名商户/);
+assert.doesNotMatch(options(), /id-1|id-2|value="other-id" selected/);
+await search('另一名录');
+await input('kind', 'group_notice');
+assert.equal(query(), undefined);
+assert.equal(options(), '');
+await input('kind', 'targeted_group_message');
+assert.match(query(), /value=""/);
+await input('target', key(first));
+await search('同名商户');
+await input('merchant_id', 'id-2');
+await submit();
+const targeted = requests[1].body;
+assert.deepEqual({...targeted, request_id: 'checked'}, {...scope, group_id: first.group_id,
+  request_id: 'checked', kind: 'targeted_group_message', merchant_id: 'id-2', text: '合成通知'});
+await action('admin-group-send-new');
+await input('target', key(first));
+await input('text', '群通知');
+assert.equal(query(), undefined);
+await submit();
+const notice = requests[2].body;
+assert.deepEqual({...notice, request_id: 'checked'}, {...scope, group_id: first.group_id,
+  request_id: 'checked', kind: 'group_notice', text: '群通知'});
+"""
+    result = run(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
+                 cwd=Path(__file__).resolve().parents[1], timeout=15)
+    assert result.returncode == 0, result.stderr

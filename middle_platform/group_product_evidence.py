@@ -57,30 +57,45 @@ class GroupProductEvidence:
                 if any(posting.get("quoted_" + key, value) != value for key, value in coordinates.items()):
                     continue
                 target_id = wecom_event_id(event["binding_id"], event["account_id"], event["group_id"], target_message)
-                source = self.store.event_record(target_id)
-                if not source:
-                    continue
-                target = source["payload"]
-                if (target_id == event["event_id"] or self.posts._original(target, source["result"].get("batch_id"), coordinates) is None
-                        or target["sender_id"] == event["sender_id"]
-                        or posting.get("quoted_sender_id", target["sender_id"]) != target["sender_id"]
-                        or target["occurred_at"] > event["occurred_at"]):
+                if target_id == event["event_id"] or posting.get("quoted_event_id", target_id) != target_id:
                     continue
                 claim = {"kind": "claim", "source": "wecom_native_quote", "event_id": event["event_id"],
                          "message_id": event["message_id"], "occurred_at": event["occurred_at"],
                          "buyer_id": member["merchant_id"], "sender_id": event["sender_id"], "reply": reply.strip()}
+                if "quoted_sender_id" in posting:
+                    if not valid_id(posting["quoted_sender_id"]):
+                        continue
+                    claim["quoted_sender_id"] = posting["quoted_sender_id"]
                 original = self.posts.get(target_id)
-                if original and original["merchant_id"] == claim["buyer_id"]:
-                    continue
                 row = self.store.get(self.claim_kind, target_id) or {}
+                pending = row.get("pending", {})
                 by_buyer = row.get("by_buyer", {})
-                previous = by_buyer.get(claim["buyer_id"])
-                if previous and (previous["occurred_at"], previous["event_id"]) <= (claim["occurred_at"], claim["event_id"]):
-                    continue
-                self.store.put(self.claim_kind, target_id, {"by_buyer": {**by_buyer, claim["buyer_id"]: claim}})
+                if original is None:
+                    if claim["event_id"] in pending:
+                        continue
+                    pending[claim["event_id"]] = claim
+                else:
+                    if not self._claim_matches(original, claim):
+                        continue
+                    buyer_id = claim["buyer_id"]
+                    previous = by_buyer.get(buyer_id)
+                    if previous and self._claim_order(previous) <= self._claim_order(claim):
+                        continue
+                    by_buyer[buyer_id] = claim
+                self.store.put(self.claim_kind, target_id, {"by_buyer": by_buyer, "pending": pending})
                 if original:
                     self.update(original)
         return handled
+
+    @staticmethod
+    def _claim_matches(original, claim):
+        return (claim["buyer_id"] != original["merchant_id"] and claim["sender_id"] != original["sender_id"]
+                and claim.get("quoted_sender_id", original["sender_id"]) == original["sender_id"]
+                and original["occurred_at"] <= claim["occurred_at"])
+
+    @staticmethod
+    def _claim_order(claim):
+        return claim["occurred_at"], claim["event_id"]
 
     def key(self, original):
         return {"scope": self.store.scope, **{field: original[field] for field in (
@@ -180,9 +195,9 @@ class GroupProductEvidence:
             gaps.append("shipment_history_uncovered" if has_refund_gap else "orders_uncovered")
         if not claims_complete:
             gaps.append("claims_uncovered")
-        candidates = (self.store.get(self.claim_kind, event_id) or {}).get("by_buyer", {})
-        claim = min((fact for buyer, fact in candidates.items() if buyer != original["merchant_id"]),
-                    key=lambda fact: (fact["occurred_at"], fact["event_id"]), default=None)
+        claims = self.store.get(self.claim_kind, event_id) or {}
+        candidates = (*claims.get("by_buyer", {}).values(), *claims.get("pending", {}).values())
+        claim = min((fact for fact in candidates if self._claim_matches(original, fact)), key=self._claim_order, default=None)
         sales = sorted((fact for fact in (shipment, claim) if fact), key=lambda fact: (fact["occurred_at"], fact["kind"]))
         blocks = list(row.get("blocks", {}).values())
         availability = snapshot.get("availability")

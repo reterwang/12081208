@@ -11,6 +11,7 @@ from typing import Any
 
 from .contracts import FILTER_KEYS, IntegrationUnavailable, exact_match, normalize_filters, validate_snapshot
 from .inbound import select_source_references, source_message_evidence
+from .group_product_posts import GroupProductPosts
 from .posting_compliance import GroupPostingCompliance, ISSUE_REASON, REMINDER_KIND
 from .store import TradeConflict, TradeStore, encode
 
@@ -44,6 +45,7 @@ class TradeService:
         self.clock = clock
         self.workbench_control = None
         self.posting = GroupPostingCompliance(self, posting_classifier)
+        self.group_product_posts = GroupProductPosts(self)
 
     def ingest(self, event: dict) -> dict:
         """Persist a scoped event and one stable orchestrator work item."""
@@ -237,7 +239,7 @@ class TradeService:
         batch = self.store.put("batch", batch["id"], {**batch, "state": "processing", "merchant_id": merchant})
         if "recognition" not in batch:
             context = {"merchant_id": merchant, "group_id": batch["group_id"], "conversation_id": batch["conversation_id"], "sender_id": batch["sender_id"],
-                       "publication_links_required": self.settings.publication_links_required,
+                       "publication_links_required": self.settings.publication_links_required or self.group_product_posts.handles(batch),
                        "demands": [item for item in self.store.list("demand") if item["merchant_id"] == merchant],
                        "publications": [item for item in self.store.list("publication") if item["merchant_id"] == merchant],
                        "clarifications": [item for item in self.store.list("clarification") if item["merchant_id"] == merchant and item["state"] == "waiting"]}
@@ -252,6 +254,7 @@ class TradeService:
                 self._issue("batch", batch["id"], "purchase_conditions_need_review", "求购条件未能完整用于查货，请核对原文和识别依据", batch)
                 self.store.put("batch", batch["id"], {**batch, "state": "blocked"})
             return
+        self.group_product_posts.collect(batch, member)
         for index, intent in enumerate(batch["recognition"]["intents"]):
             key = f"intent:{batch['id']}:{batch.get('recognition_revision', 0)}:{index}"
             with self.store.transaction():
@@ -303,6 +306,8 @@ class TradeService:
                 self.store.audit("clarification:" + clarification["id"], "clarification_asked", batch["group_id"], batch["id"], "recognized_question")
                 return
             self._issue("batch", batch["id"], name, intent.get("reason", "需要核实具体事项"), batch)
+            return
+        if name == "sell" and self.group_product_posts.handles(batch):
             return
         filters = self._filters(intent.get("filters", {}))
         if name == "buy":
@@ -1520,6 +1525,7 @@ class TradeService:
             item["counts"][entry["name"]] = item["counts"].get(entry["name"], 0) + 1
             item["sources"].setdefault(entry["source"], []).append(entry["event_key"])
         return {"scope": self.store.scope, "demands": self.store.list("demand"), "publications": self.store.list("publication"),
+                "group_product_posts": self.group_product_posts.list(),
                 "batches": self.store.list("batch"), "issues": self.store.list("issue"), "actions": self.store.actions(),
                 "posting_compliance": self.posting.state(),
                 "daily_metrics": list(daily.values()), "external_metrics": {"platform_orders": None, "registrations": None,

@@ -1,5 +1,6 @@
 """Source-bound WeCom product candidates, independent of inventory and delivery."""
 
+from .group_product_evidence import GroupProductEvidence
 from .inbound import extract_source_links, select_source_references, source_message_evidence
 from .posting_compliance import valid_id, wecom_event_id
 
@@ -7,9 +8,10 @@ from .posting_compliance import valid_id, wecom_event_id
 class GroupProductPosts:
     kind = "group_product_post"
 
-    def __init__(self, trade):
+    def __init__(self, trade, reader=None):
         self.trade = trade
         self.store = trade.store
+        self.evidence = GroupProductEvidence(self, reader)
 
     def _coordinates(self):
         settings = self.trade.settings
@@ -23,7 +25,7 @@ class GroupProductPosts:
         coordinates = self._coordinates()
         return coordinates is not None and batch["group_id"] == coordinates["group_id"]
 
-    def _original(self, event, batch_id, coordinates):
+    def _accepted(self, event, batch_id, coordinates):
         if (event.get("scope") != self.store.scope or any(event.get(key) != value for key, value in coordinates.items())
                 or event.get("type") != "wechat.message" or event.get("direction") != "in"
                 or event.get("conversation_id") != coordinates["group_id"]
@@ -32,12 +34,15 @@ class GroupProductPosts:
                 or not valid_id(event.get("message_id"))
                 or event["event_id"] != wecom_event_id(event["binding_id"], event["account_id"],
                                                        event["group_id"], event["message_id"])):
-            return None
+            return False
         source = self.store.event_record(event["event_id"])
-        if (not source or source["result"].get("accepted") is not True
-                or source["result"].get("batch_id") != batch_id or source["payload"] != event):
+        return bool(source and source["result"].get("accepted") is True
+                    and source["result"].get("batch_id") == batch_id and source["payload"] == event)
+
+    def _original(self, event, batch_id, coordinates):
+        if not self._accepted(event, batch_id, coordinates):
             return None
-        content = source["payload"]["content"]
+        content = event["content"]
         posting = content.get("wecom_posting", {"quote_status": "none"})
         if (content.get("media") or not isinstance(posting, dict) or posting.get("quote_status") != "none"
                 or "quoted_message_id" in posting or "reply_text" in posting):
@@ -94,13 +99,25 @@ class GroupProductPosts:
                 if self.store.get(self.kind, event_id) or self._confirmed_repeat(event, merchant, posting):
                     continue
                 original = {key: event[key] for key in ("event_id", "message_id", "sender_id", "occurred_at", *coordinates)}
-                self.store.put(self.kind, event_id, {**original, "merchant_id": merchant, "text": text, "short_link": link,
-                                                    "state": "candidate"})
+                original = self.store.put(self.kind, event_id, {**original, "merchant_id": merchant, "text": text, "short_link": link,
+                                                               "state": "candidate"})
+                self.evidence.update(original)
+
+    def get(self, event_id):
+        coordinates = self._coordinates()
+        original = self.store.get(self.kind, event_id) if coordinates else None
+        if original and all(original.get(key) == value for key, value in coordinates.items()):
+            return original
+        return None
+
+    def recheck(self, event_id):
+        return self.evidence.recheck(event_id)
 
     def list(self):
         coordinates = self._coordinates()
         if coordinates is None:
             return []
-        return sorted((post for post in self.store.list(self.kind)
-                       if all(post.get(key) == value for key, value in coordinates.items())),
-                      key=lambda post: (post["occurred_at"], post["event_id"]), reverse=True)
+        with self.store.transaction():
+            return sorted(({**post, **self.evidence.view(post)} for post in self.store.list(self.kind)
+                           if all(post.get(key) == value for key, value in coordinates.items())),
+                          key=lambda post: (post["occurred_at"], post["event_id"]), reverse=True)

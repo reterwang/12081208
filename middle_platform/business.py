@@ -34,7 +34,8 @@ def stable_id(*parts: Any) -> str:
 class TradeService:
     """Recognize batches once, preserve decisions and verify side effects."""
 
-    def __init__(self, store: TradeStore, backend, messenger, recognizer, settings, clock=time.time, *, posting_classifier=None):
+    def __init__(self, store: TradeStore, backend, messenger, recognizer, settings, clock=time.time, *,
+                 posting_classifier=None, group_product_reader=None):
         if store.scope != settings.scope:
             raise ValueError("store and deployment scopes must match")
         self.store = store
@@ -45,7 +46,7 @@ class TradeService:
         self.clock = clock
         self.workbench_control = None
         self.posting = GroupPostingCompliance(self, posting_classifier)
-        self.group_product_posts = GroupProductPosts(self)
+        self.group_product_posts = GroupProductPosts(self, group_product_reader)
 
     def ingest(self, event: dict) -> dict:
         """Persist a scoped event and one stable orchestrator work item."""
@@ -236,14 +237,18 @@ class TradeService:
             return
         member = self._resolve(batch["sender_id"], batch["group_id"])
         merchant = member["merchant_id"]
+        claims = self.group_product_posts.evidence.observe_claims(batch, member)
         batch = self.store.put("batch", batch["id"], {**batch, "state": "processing", "merchant_id": merchant})
+        if len(claims) == len(batch["events"]) and claims:
+            self.store.put("batch", batch["id"], {**batch, "state": "processed"})
+            return
         if "recognition" not in batch:
             context = {"merchant_id": merchant, "group_id": batch["group_id"], "conversation_id": batch["conversation_id"], "sender_id": batch["sender_id"],
                        "publication_links_required": self.settings.publication_links_required or self.group_product_posts.handles(batch),
                        "demands": [item for item in self.store.list("demand") if item["merchant_id"] == merchant],
                        "publications": [item for item in self.store.list("publication") if item["merchant_id"] == merchant],
                        "clarifications": [item for item in self.store.list("clarification") if item["merchant_id"] == merchant and item["state"] == "waiting"]}
-            messages = [{"message_id": item["event_id"], **item["content"]} for item in batch["events"]]
+            messages = [{"message_id": item["event_id"], **item["content"]} for item in batch["events"] if item["event_id"] not in claims]
             recognition = self.recognizer.recognize(messages, context)
             if not isinstance(recognition, dict) or not isinstance(recognition.get("intents"), list):
                 raise ValueError("recognition must contain intents")

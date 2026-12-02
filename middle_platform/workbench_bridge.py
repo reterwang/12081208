@@ -16,6 +16,7 @@ from .autoloop_client import AutoloopError
 from .business import stable_id
 from .contracts import IntegrationUnavailable, validate_snapshot
 from .inbound import sandbox_product_reference
+from .posting_compliance import ISSUE_REASON
 from .sandbox_state import MERCHANTS
 from .scoped_inventory import ScopedInventoryBackend
 from .store import TradeConflict, TradeStore, encode
@@ -515,7 +516,13 @@ def register_workbench_bridge(application, service, settings, require, body, run
     @application.post(PREFIX + "/matters/<kind>/<identifier>/decisions")
     @require("operator")
     def bridge_decide(kind, identifier):
-        return mutate(manager.decide, kind, identifier)
+        payload = body()
+        operator = actor(payload)
+        with run_lock:
+            result = manager.decide(kind, identifier, payload, operator)
+            if kind != "issue" or result.get("reason") != ISSUE_REASON:
+                queue_notifications()
+        return jsonify(result)
 
     @application.post(PREFIX + "/matters/action/<identifier>/inspect")
     @require("operator")

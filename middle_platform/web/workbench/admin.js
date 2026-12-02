@@ -15,7 +15,7 @@ const WECOM_REPLY_FIELDS = {matched: "有匹配", empty: "无匹配"};
 const WECOM_REPLY_LIMIT = 500;
 const WECOM_REPLY_RESULTS = ["{group_result}", "{other_result}"];
 const PRODUCT_STATES = {available: "在售", sold: "已售完", unlisted: "未上架"};
-const ROLE_LABELS = {admin: "管理员", operator: "运营人员", buyer: "买家", seller: "卖家", both: "买卖双方"};
+const ROLE_LABELS = {admin: "管理员", operator: "运营人员", reply_admin: "文案配置员", buyer: "买家", seller: "卖家", both: "买卖双方"};
 const SCENE_ORDER = ["overview", "matching", "changes", "review", "control", "empty"];
 const ACTIVE_REQUESTS = new Set();
 const SIMULATION_WRITES = new Set(["admin-scene-open", "admin-product-edit", "admin-message-send", "admin-advance", "admin-run"]);
@@ -24,6 +24,7 @@ const list = (value) => Array.isArray(value) ? value : [];
 const escape = (ctx, value) => ctx.escape(String(value ?? ""));
 const encoded = (value) => encodeURIComponent(String(value));
 const admin = (ctx) => (ctx.session?.role || ctx.state.operator?.role) === "admin";
+const canEditReplyTemplates = (ctx) => admin(ctx) || ctx.session?.can_edit_wecom_reply_templates === true;
 const mobile = () => typeof window !== "undefined" && Boolean(window.matchMedia?.("(max-width: 760px)").matches);
 const roleName = (role) => ROLE_LABELS[role] || "未指定";
 const merchantRole = (item) => item.role ? roleName(item.role) : "按消息表达识别";
@@ -178,9 +179,11 @@ export async function loadWecomReplyTemplates(ctx, reload = false) {
 
 function renderReplyTemplates(ctx) {
   const store = replyTemplatesState(ctx);
-  const readonly = !admin(ctx) || mobile();
+  const readonly = !canEditReplyTemplates(ctx) || mobile();
   const busy = store.loading || store.saving;
   const version = store.values?._version;
+  const switchAccount = ctx.session?.can_edit_wecom_reply_templates === false && !mobile()
+    ? button(ctx, "使用文案配置账号", "admin-role-switch", {data: {role: "reply_admin"}}) : "";
   return `<form class="card admin-policy-card admin-reply-card" data-admin-form="wecom-reply-templates" aria-labelledby="wecom-reply-title">
     <div class="admin-card-heading"><div><h2 id="wecom-reply-title">企微求购回复文案</h2><p class="muted">用同一条求购原消息做引用目标；工作台根据已核实的查询结果选择文案。</p></div>${version === undefined ? "" : ctx.badge(`v${version}`, "brand")}</div>
     <p class="admin-help" id="wecom-reply-help"><code>{group_result}</code> 是本群结果，<code>{other_result}</code> 是可在本群披露的其他货源，两者各保留一次且本群在前。没有获准的其他结果时，系统会把后一个占位替换为空；有结果时自带分隔符。每份最多 ${WECOM_REPLY_LIMIT} 字，不加链接、写死的数量或可售承诺。</p>
@@ -190,7 +193,7 @@ ${escape(ctx, store.draft[name])}</textarea></label>`).join("")}</div>` : ""}
     ${busy || !store.values && !store.error ? `<p class="admin-help" role="status">${store.saving ? "正在保存企微回复文案…" : "正在读取企微回复文案…"}</p>` : ""}
     ${store.conflicted ? `<p class="form-error" role="alert">文案已有更新，本次未保存。草稿已保留；可先复制，再载入最新文案核对后重新编辑。</p>` : ""}
     ${store.error ? `<p class="form-error" role="alert">${escape(ctx, store.error)}</p>` : ""}
-    <footer class="admin-card-footer"><span class="muted">仅电脑端管理员可修改，运营人员可查看。保存文案不会启用外发。</span><div class="actions">${button(ctx, store.error && !store.values ? "重试读取" : "载入最新文案", "admin-reply-templates-reload", {disabled: busy, disabledReason: "正在处理请求"})}${!readonly && store.values ? `<button type="submit" class="button primary admin-desktop-write"${busy || store.conflicted ? " disabled" : ""}>保存文案</button>` : ""}</div></footer>
+    <footer class="admin-card-footer"><span class="muted">仅电脑端获授权的账号可修改，运营人员可查看。保存文案不会启用外发。</span><div class="actions">${button(ctx, store.error && !store.values ? "重试读取" : "载入最新文案", "admin-reply-templates-reload", {disabled: busy, disabledReason: "正在处理请求"})}${switchAccount}${!readonly && store.values ? `<button type="submit" class="button primary admin-desktop-write"${busy || store.conflicted ? " disabled" : ""}>保存文案</button>` : ""}</div></footer>
   </form>`;
 }
 
@@ -412,7 +415,9 @@ function renderSettings(ctx) {
   const channels = `平台：${channelState(readiness.platform_mode, readiness.platform_configured)} / 消息：${channelState(readiness.messenger_mode, readiness.messenger_configured)}`;
   const stock = readiness.inventory_data_source === "sample" ? field(ctx, "当前库存来源", "inventory_source", "样本库存", {readonly: true, hint: readiness.inventory_dataset_id}) : "";
   const sending = `发送开关${enabledState(readiness.sending_enabled)} · 飞书${enabledState(readiness.feishu_enabled)} / ${configuration(readiness.feishu_configured)}`;
-  return `${mobileNotice(ctx)}${heading(ctx, "基础设置", "查看当前工作台身份、权限边界与服务端运行状态。")}<div class="admin-settings-layout"><section class="card admin-identity-card"><h2>当前工作台身份</h2><p class="muted">本地工作台登录与原中台接入账号、买卖商户身份分别校验。</p><div class="admin-field-grid">${field(ctx, "账号", "operator", operator, {readonly: true})}${field(ctx, "角色", "role", currentName, {readonly: true})}${field(ctx, "工作空间", "workspace", env.title, {readonly: true})}${field(ctx, "目录范围", "scope", scopeText(ctx), {readonly: true})}</div><div class="admin-rule"></div><footer class="admin-card-footer"><span class="muted">切换后按对应角色限制操作。</span>${button(ctx, currentRole === "admin" ? "切换为运营身份" : "切换为管理员", "admin-role-switch", {className: "secondary admin-desktop-write", data: {role: currentRole === "admin" ? "operator" : "admin"}})}</footer></section><section class="card admin-context-card admin-environment-card"><h2>运行环境</h2><p class="muted">${escape(ctx, env.description)}</p>${field(ctx, "业务判定", "recognition", recognition, {readonly: true})}${modelFields}${field(ctx, "平台 / 消息通道", "connection", channels, {readonly: true})}${stock}${field(ctx, "消息发送 / 飞书通知", "sending", sending, {readonly: true})}<p class="admin-help">配置状态只表示服务端已提供配置。执行结果与收件端送达以运行记录和独立回执为准；合成回执不表示真实送达。</p></section></div><section class="card admin-directory-card"><div class="admin-table-heading"><h2>角色与操作范围</h2><p class="muted">服务端与界面共同校验角色权限。</p></div>${table(ctx, ["角色", "业务操作", "控制范围", "管理权限", "当前身份"], rows)}</section>${notice(ctx, "运营提示：可处理业务和待办，策略、接入档案与大范围启停为只读。")}`;
+  const sessionHelp = session.remember_login_enabled ? "退出也会清除本浏览器的一键登录。" : "切换后按对应角色限制操作。";
+  const switchRole = button(ctx, currentRole === "admin" ? "切换为运营身份" : "切换为管理员", "admin-role-switch", {className: "secondary admin-desktop-write", data: {role: currentRole === "admin" ? "operator" : "admin"}});
+  return `${mobileNotice(ctx)}${heading(ctx, "基础设置", "查看当前工作台身份、权限边界与服务端运行状态。")}<div class="admin-settings-layout"><section class="card admin-identity-card"><h2>当前工作台身份</h2><p class="muted">本地工作台登录与原中台接入账号、买卖商户身份分别校验。</p><div class="admin-field-grid">${field(ctx, "账号", "operator", operator, {readonly: true})}${field(ctx, "角色", "role", currentName, {readonly: true})}${field(ctx, "工作空间", "workspace", env.title, {readonly: true})}${field(ctx, "目录范围", "scope", scopeText(ctx), {readonly: true})}</div><div class="admin-rule"></div><footer class="admin-card-footer"><span class="muted">${sessionHelp}</span><div class="actions admin-session-actions">${switchRole}${button(ctx, "退出登录", "logout")}</div></footer></section><section class="card admin-context-card admin-environment-card"><h2>运行环境</h2><p class="muted">${escape(ctx, env.description)}</p>${field(ctx, "业务判定", "recognition", recognition, {readonly: true})}${modelFields}${field(ctx, "平台 / 消息通道", "connection", channels, {readonly: true})}${stock}${field(ctx, "消息发送 / 飞书通知", "sending", sending, {readonly: true})}<p class="admin-help">配置状态只表示服务端已提供配置。执行结果与收件端送达以运行记录和独立回执为准；合成回执不表示真实送达。</p></section></div><section class="card admin-directory-card"><div class="admin-table-heading"><h2>角色与操作范围</h2><p class="muted">服务端与界面共同校验角色权限。</p></div>${table(ctx, ["角色", "业务操作", "控制范围", "管理权限", "当前身份"], rows)}</section>${notice(ctx, "运营提示：可处理业务和待办，策略、接入档案与大范围启停为只读。")}`;
 }
 
 export function renderAdminPage(page, ctx) {
@@ -449,7 +454,7 @@ function reloadReplyTemplates(ctx) {
 
 export async function saveWecomReplyTemplates(ctx, form) {
   requireDesktop(ctx);
-  requireAdmin(ctx);
+  if (!canEditReplyTemplates(ctx)) throw new Error("此操作需要文案配置权限");
   const store = replyTemplatesState(ctx);
   if (!store.values || store.loading || store.saving || store.conflicted) return;
   const {matched, empty} = formData(form);
@@ -703,11 +708,14 @@ function openProduct(ctx, productId) {
 }
 
 function openRoleSwitch(ctx, targetRole) {
-  const role = targetRole === "admin" ? "admin" : "operator";
+  const role = ["admin", "reply_admin"].includes(targetRole) ? targetRole : "operator";
+  const replyOnly = role === "reply_admin";
+  const details = replyOnly ? notice(ctx, "文案配置账号仅能修改企微求购回复文案，不能处理事项、修改其他策略或发送消息。")
+    : `<div class="admin-role-summary"><strong>运营可以处理</strong><p>查看业务和执行记录 · 处理团队人工待办<br>纠正事项信息 · 暂停与恢复单个事项</p><strong>管理员额外负责</strong><p>自动化策略 · 账号与群档案 · 群 / 账号 / 全局控制</p></div>${notice(ctx, "运营写入管理配置会由服务端拒绝；切换到管理员需要管理员凭据。", "warning")}`;
   ctx.openModal({
-    title: role === "operator" ? "切换到运营身份" : "切换到管理员身份",
+    title: `切换到${roleName(role)}身份`,
     subtitle: "本地工作台登录 · 按服务端会话校验权限",
-    body: `${notice(ctx, "切换会重新登录本地工作台，并读取对应角色的实际权限。工作台登录与原中台接入账号、买卖商户身份分别校验，当前业务记录保留。")}<div class="admin-role-summary"><strong>运营可以处理</strong><p>查看业务和执行记录 · 处理团队人工待办<br>纠正事项信息 · 暂停与恢复单个事项</p><strong>管理员额外负责</strong><p>自动化策略 · 账号与群档案 · 群 / 账号 / 全局控制</p></div>${notice(ctx, "运营写入管理配置会由服务端拒绝；切换到管理员需要管理员凭据。", "warning")}${field(ctx, "工作台账号", "username", role, {required: true, autocomplete: "username"})}${field(ctx, "密码", "password", "", {type: "password", required: true, autocomplete: "current-password"})}${environment(ctx).connected ? "" : button(ctx, "填入默认本地工作台凭据", "admin-role-demo", {className: "ghost", data: {role}})}<p class="admin-help">请使用本地工作台启动配置中的凭据。</p>`,
+    body: `${notice(ctx, "切换会重新登录本地工作台，并读取对应角色的实际权限。工作台登录与原中台接入账号、买卖商户身份分别校验，当前业务记录保留。")}${details}${field(ctx, "工作台账号", "username", replyOnly ? "" : role, {required: true, autocomplete: "username"})}${field(ctx, "密码", "password", "", {type: "password", required: true, autocomplete: "current-password"})}${environment(ctx).connected || replyOnly ? "" : button(ctx, "填入默认本地工作台凭据", "admin-role-demo", {className: "ghost", data: {role}})}<p class="admin-help">请使用本地工作台启动配置中的凭据。</p>`,
     footer: footer(ctx, "登录并切换身份"),
     onSubmit: async (data) => {
       requireDesktop(ctx);
@@ -731,7 +739,7 @@ async function exportRun(ctx) {
 
 function updateDraft(ctx, element) {
   const value = element.type === "checkbox" ? element.checked : element.value;
-  if (element.dataset.draft === "wecom-reply-templates" && admin(ctx) && !mobile()) {
+  if (element.dataset.draft === "wecom-reply-templates" && canEditReplyTemplates(ctx) && !mobile()) {
     const store = replyTemplatesState(ctx);
     if (store.draft && !store.loading && !store.saving && Object.hasOwn(WECOM_REPLY_FIELDS, element.name)) {
       store.draft[element.name] = value;

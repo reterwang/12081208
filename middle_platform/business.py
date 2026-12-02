@@ -11,6 +11,7 @@ from typing import Any
 
 from .contracts import FILTER_KEYS, IntegrationUnavailable, exact_match, normalize_filters, validate_snapshot
 from .inbound import select_source_references, source_message_evidence
+from .posting_compliance import GroupPostingCompliance, ISSUE_REASON, REMINDER_KIND
 from .store import TradeConflict, TradeStore, encode
 
 
@@ -32,7 +33,7 @@ def stable_id(*parts: Any) -> str:
 class TradeService:
     """Recognize batches once, preserve decisions and verify side effects."""
 
-    def __init__(self, store: TradeStore, backend, messenger, recognizer, settings, clock=time.time):
+    def __init__(self, store: TradeStore, backend, messenger, recognizer, settings, clock=time.time, *, posting_classifier=None):
         if store.scope != settings.scope:
             raise ValueError("store and deployment scopes must match")
         self.store = store
@@ -42,6 +43,7 @@ class TradeService:
         self.settings = settings
         self.clock = clock
         self.workbench_control = None
+        self.posting = GroupPostingCompliance(self, posting_classifier)
 
     def ingest(self, event: dict) -> dict:
         """Persist a scoped event and one stable orchestrator work item."""
@@ -88,6 +90,7 @@ class TradeService:
             self.store.finish_event(event["event_id"], event, result)
             self.store.audit("event:" + event["event_id"], "message_received" if event["type"] == "wechat.message" else event["type"],
                              batch["group_id"], batch["id"], "channel", {"event_id": event["event_id"]})
+            self.posting.stage(event, batch["id"])
             return result
 
     def run(self, context: dict) -> dict:
@@ -145,6 +148,8 @@ class TradeService:
         self._followups()
         self._coalesce_seller_links()
         self._dispatch()
+        if self.posting.run(maintenance=maintenance):
+            later.append(self._later("posting-compliance", self.clock() + 1, "继续核查授权贸易群发言"))
         for demand in self.store.list("demand"):
             if demand.get("pending_since") is not None and demand["state"] == "active" and not demand.get("pending_notification"):
                 at = max(demand["pending_since"] + self.settings.aggregate_seconds, self._next_window())
@@ -1211,6 +1216,10 @@ class TradeService:
             if body.get("expected_version") != version:
                 raise TradeConflict("decision target changed after review")
             decision = body.get("decision", body.get("action"))
+            if kind == "issue" and entity.get("reason") == ISSUE_REASON:
+                return self.posting.decide(entity, body, operator)
+            if kind == "action" and entity["kind"] in {"posting_check", REMINDER_KIND}:
+                raise ValueError("posting actions do not support manual execution")
             if decision in {"split", "merge", "associate"} and (not isinstance(body.get("reason"), str) or not body["reason"].strip()):
                 raise ValueError("structural corrections require an audit reason")
             if kind == "action":
@@ -1512,6 +1521,7 @@ class TradeService:
             item["sources"].setdefault(entry["source"], []).append(entry["event_key"])
         return {"scope": self.store.scope, "demands": self.store.list("demand"), "publications": self.store.list("publication"),
                 "batches": self.store.list("batch"), "issues": self.store.list("issue"), "actions": self.store.actions(),
+                "posting_compliance": self.posting.state(),
                 "daily_metrics": list(daily.values()), "external_metrics": {"platform_orders": None, "registrations": None,
                 "daily_active_users": None, "shares": None}, "deferred_modules": ["admission_rules", "approved_daily_content",
                 "quality_and_fulfillment_rules", "incentive_and_finance_rules"]}

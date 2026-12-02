@@ -21,6 +21,7 @@ from .contracts import IntegrationUnavailable, JsonEndpoint, Messenger, MissingT
 from .media import ScopedImageResolver
 from .notifications import FeishuIssueNotifier, IssueNotificationDispatcher
 from .phone_catalog import PhoneCatalog
+from .posting_compliance import ISSUE_REASON, PostingTextClassifier
 from .recognition import CloudCustomerService, ControlledRecognizer, TradeRecognizer
 from .store import TradeConflict, TradeStore
 
@@ -55,7 +56,8 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
         store = TradeStore(directory / "trade.sqlite3", settings.scope)
         endpoint = lambda url, key: JsonEndpoint(url, key, timeout=settings.request_timeout_seconds)
         backend = SemanticTradeBackend(endpoint(settings.platform_url, settings.platform_key_file), settings.scope) if settings.platform_url else MissingTradeBackend()
-        messenger = Messenger(endpoint(settings.messenger_url, settings.messenger_key_file), settings.scope, settings.send_enabled)
+        messenger = Messenger(endpoint(settings.messenger_url, settings.messenger_key_file), settings.scope, settings.send_enabled,
+                              posting_reminders_enabled=settings.posting_reminders_enabled)
         customer = CloudCustomerService(endpoint(settings.customer_service_url, settings.customer_service_key_file))
         media = ScopedImageResolver(settings.media_dir, settings.scope, max_images=settings.media_max_images,
                                     max_bytes=settings.media_max_bytes, max_pixels=settings.media_max_pixels) if settings.media_dir else None
@@ -63,7 +65,8 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
                                           max_calls=settings.model_max_calls, media_resolver=media,
                                           vision_model=settings.vision_model_name, max_tokens=settings.model_max_tokens)
         recognizer = TradeRecognizer(controlled, backend, store, customer)
-        service = TradeService(store, backend, messenger, recognizer, settings)
+        posting_classifier = PostingTextClassifier(endpoint(settings.model_url, settings.model_key_file), settings.model_name)
+        service = TradeService(store, backend, messenger, recognizer, settings, posting_classifier=posting_classifier)
     if autoloop is None and settings.autoloop_url:
         autoloop = AutoloopClient(settings.autoloop_url, settings.autoloop_source_key_file,
                                   settings.autoloop_owner_key_file, timeout_seconds=settings.request_timeout_seconds)
@@ -258,6 +261,8 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
         known_kind(kind)
         with run_lock:
             result = service.decide(kind, identifier, body(), session["operator"])
+            if kind == "issue" and result.get("reason") == ISSUE_REASON:
+                return jsonify(result)
             service.store.queue("decision:" + secrets.token_hex(16), "orchestrator", "trade:decisions", {
                 "id": "decision:" + secrets.token_hex(16), "type": "trade.decision", "subject": "trade:decisions",
                 "summary": "人工决定后重新核对待办", "detail": "{}",

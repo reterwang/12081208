@@ -14,6 +14,7 @@ from .inbound import select_source_references, source_message_evidence
 from .group_product_posts import GroupProductPosts
 from .posting_compliance import GroupPostingCompliance, ISSUE_REASON, REMINDER_KIND
 from .store import TradeConflict, TradeStore, encode
+from .wecom_group_rules import WeComGroupRules
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -35,7 +36,8 @@ class TradeService:
     """Recognize batches once, preserve decisions and verify side effects."""
 
     def __init__(self, store: TradeStore, backend, messenger, recognizer, settings, clock=time.time, *,
-                 posting_classifier=None, group_product_reader=None):
+                 posting_classifier=None, group_product_reader=None, group_rule_routes=(), group_rule_catalog=None,
+                 group_rule_reply=None):
         if store.scope != settings.scope:
             raise ValueError("store and deployment scopes must match")
         self.store = store
@@ -47,6 +49,7 @@ class TradeService:
         self.workbench_control = None
         self.posting = GroupPostingCompliance(self, posting_classifier)
         self.group_product_posts = GroupProductPosts(self, group_product_reader)
+        self.group_rules = WeComGroupRules(self, group_rule_routes, group_rule_catalog, group_rule_reply)
 
     def ingest(self, event: dict) -> dict:
         """Persist a scoped event and one stable orchestrator work item."""
@@ -68,16 +71,19 @@ class TradeService:
                 self.store.finish_event(event["event_id"], event, result)
                 return result
             subject = "trade:" + stable_id(self.store.scope, event.get("conversation_id", ""), event.get("sender_id", ""))
+            isolated = self.group_rules.isolate_purchase_source(event)
             pending = [item for item in self.store.list("batch") if item["subject"] == subject
                        and item["state"] == "waiting" and item["type"] == event["type"]
-                       and not item.get("closed_by_outbound")
+                       and not item.get("closed_by_outbound") and not item.get("group_rule_isolated")
                        and item["quiet_at"] >= self.clock()]
-            batch = pending[-1] if pending and event["type"] == "wechat.message" else None
+            batch = pending[-1] if pending and not isolated and event["type"] == "wechat.message" else None
             if batch is None:
                 identifier = stable_id(self.store.scope, event["event_id"])
                 batch = {"id": identifier, "subject": subject, "type": event["type"], "state": "waiting",
                          "events": [], "conversation_id": event.get("conversation_id", ""),
                          "group_id": event.get("group_id", ""), "sender_id": event.get("sender_id", "")}
+                if isolated:
+                    batch["group_rule_isolated"] = True
             batch["events"].append(event)
             batch["quiet_at"] = float(self.clock()) + (self.settings.batch_seconds if event["type"] == "wechat.message" else 0)
             batch = self.store.put("batch", batch["id"], batch)
@@ -94,6 +100,7 @@ class TradeService:
             self.store.audit("event:" + event["event_id"], "message_received" if event["type"] == "wechat.message" else event["type"],
                              batch["group_id"], batch["id"], "channel", {"event_id": event["event_id"]})
             self.posting.stage(event, batch["id"])
+            self.group_rules.observe(event)
             return result
 
     def run(self, context: dict) -> dict:
@@ -153,6 +160,9 @@ class TradeService:
         self._dispatch()
         if self.posting.run(maintenance=maintenance):
             later.append(self._later("posting-compliance", self.clock() + 1, "继续核查授权贸易群发言"))
+        group_rule_due = self.group_rules.run()
+        if group_rule_due:
+            later.insert(0, self._later("wecom-group-purchase-rules", min(group_rule_due), "等待企微求购查货判定"))
         for demand in self.store.list("demand"):
             if demand.get("pending_since") is not None and demand["state"] == "active" and not demand.get("pending_notification"):
                 at = max(demand["pending_since"] + self.settings.aggregate_seconds, self._next_window())
@@ -382,9 +392,13 @@ class TradeService:
         return list(dict.fromkeys(value))
 
     def _buy(self, intent: dict, filters: dict, batch: dict, key: str) -> None:
+        source = self.group_rules.purchase_source(intent, batch)
         demand = None
         if intent.get("demand_id"):
             demand = self._target_demand(intent, batch)
+            if source and not self.group_rules.is_newer_purchase_source(source, demand):
+                self._issue("batch", batch["id"], "stale_wecom_purchase_source", "旧求购来源不替换当前有效求购", batch)
+                return
             if batch["id"] in demand.get("manual_protected_batches", []):
                 self._issue("batch", batch["id"], "stale_before_manual_correction", "人工纠正前的旧批次仅保留证据，须复核后续办", batch)
                 return
@@ -394,14 +408,15 @@ class TradeService:
             known_filters = normalize_filters(demand["filters"])
             if (any(known_filters.get(field) != value for field, value in filters.items())
                     or quantity is not None and quantity != demand.get("quantity")):
-                self._change_demand({**intent, "intent": "revise"}, filters, batch, key)
+                self._change_demand({**intent, "intent": "revise"}, filters, batch, key, rule_source=source)
                 return
         else:
             if not filters:
                 self._issue("batch", batch["id"], "buy_conditions_missing", "需要明确求购条件", batch)
                 return
             quantity = self._quantity(intent.get("quantity"))
-            matches = [item for item in self.store.list("demand") if item["merchant_id"] == batch["merchant_id"]
+            matches = [item for item in self.store.list("demand") if not source and not item.get("group_rule_source")
+                       and item["merchant_id"] == batch["merchant_id"]
                        and item["state"] not in TERMINAL and normalize_filters(item["filters"]) == filters and item.get("quantity") == quantity]
             if len(matches) == 1:
                 demand = matches[0]
@@ -419,7 +434,10 @@ class TradeService:
             self.store.audit(key, "demand_created", batch["group_id"], demand["id"], "buyer_request")
         demand = self.store.put("demand", demand["id"], {**demand, "state": "active" if not demand.get("human_paused") else demand["state"],
                                  "unanswered": 0, "last_buyer_at": self.clock(), "last_batch_id": batch["id"],
+                                 **({"group_rule_source": source["event_id"]} if source else {}),
                                  "source_batch_ids": list(dict.fromkeys([*demand.get("source_batch_ids", []), batch["id"]]))})
+        if source:
+            self.group_rules.register(source, demand)
         if not demand.get("human_paused"):
             self._refresh(demand, initial=True, request_key=key, conversation=batch["conversation_id"], reply_group_id=batch["group_id"])
 
@@ -446,11 +464,12 @@ class TradeService:
             if target:
                 target = self._filters(target)
                 candidates = [item for item in candidates if all(normalize_filters(item["filters"]).get(key) == value for key, value in target.items())]
+        candidates = [item for item in candidates if self.group_rules.permits_demand_update(item, batch)]
         if len(candidates) != 1:
             raise ValueError("demand reference is missing, ambiguous or belongs to another merchant")
         return candidates[0]
 
-    def _change_demand(self, intent: dict, filters: dict, batch: dict, key: str) -> None:
+    def _change_demand(self, intent: dict, filters: dict, batch: dict, key: str, *, rule_source=None) -> None:
         demand = self._target_demand(intent, batch)
         if batch["id"] in demand.get("manual_protected_batches", []):
             self._issue("batch", batch["id"], "stale_before_manual_correction", "人工纠正前的旧批次仅保留证据，须复核后续办", batch)
@@ -490,7 +509,11 @@ class TradeService:
             changes["collected_update"] = {"intent": intent, "batch_id": batch["id"]}
             self.store.put("demand", demand["id"], {**demand, "collected_update": changes["collected_update"]})
             return
+        if rule_source is not None:
+            changes["group_rule_source"] = rule_source["event_id"]
         demand = self.store.put("demand", demand["id"], {**demand, **changes})
+        if rule_source is not None:
+            self.group_rules.register(rule_source, demand)
         self.store.audit(key, "demand_" + demand["state"], demand["group_id"], demand["id"], "buyer_request")
         if demand["state"] not in TERMINAL:
             self._refresh(demand, initial=True, request_key=key, conversation=batch["conversation_id"], reply_group_id=batch["group_id"])
@@ -522,6 +545,8 @@ class TradeService:
         with self.store.transaction():
             current = self.store.get("demand", demand["id"])
             if current is None or current["state"] in TERMINAL or current.get("human_paused"):
+                return
+            if current.get("group_rule_source"):
                 return
             try:
                 if self.workbench_control is not None:

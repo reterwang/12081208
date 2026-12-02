@@ -18,6 +18,13 @@ const GROUP_SEND_PATH = "/api/workbench/group-sends";
 const GROUP_SEND_ADDRESS = ["scope", "account_id", "binding_id", "group_id"];
 const GROUP_SEND_KINDS = {group_notice: "群通知（不 @）", targeted_group_message: "定向群消息（原生 @ 一名商户）"};
 const GROUP_SEND_STATES = {submitted: "已提交 · 未核实送达", failed: "失败 · 替身拒收", pending_review: "待核实"};
+const WECOM_RULE_PATH = "/api/workbench/wecom-group-rules";
+const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_followup: "求购跟进（仅设置）", new_seller: "新卖家跟进（仅设置）"};
+const WECOM_RULE_FIELDS = {purchase_wait_minutes: "求购等待（分钟）", followup_hours: "跟进建议时限（小时）",
+  new_seller_gap_days: "新卖家间隔（自然日）", new_seller_last_day: "新卖家最晚日（含）",
+  work_start: "北京时间开始（HH:MM）", work_end: "北京时间结束（HH:MM）"};
+const WECOM_RULE_TEXTS = {matched_text: "有匹配文案", empty_text: "已核实无匹配文案", new_seller_text: "新卖家文案"};
+const WECOM_RULE_STATES = {waiting: "等待中", skipped: "有效引用回复，跳过", matched: "有匹配", empty: "已核实无匹配", unknown: "未知 / 待核实"};
 const PRODUCT_STATES = {available: "在售", sold: "已售完", unlisted: "未上架"};
 const ROLE_LABELS = {admin: "管理员", operator: "运营人员", reply_admin: "文案配置员", buyer: "买家", seller: "卖家", both: "买卖双方"};
 const SCENE_ORDER = ["overview", "matching", "changes", "review", "control", "empty"];
@@ -199,6 +206,99 @@ ${escape(ctx, store.draft[name])}</textarea></label>`).join("")}</div>` : ""}
     ${store.error ? `<p class="form-error" role="alert">${escape(ctx, store.error)}</p>` : ""}
     <footer class="admin-card-footer"><span class="muted">仅电脑端获授权的账号可修改，运营人员可查看。保存文案不会启用外发。</span><div class="actions">${button(ctx, store.error && !store.values ? "重试读取" : "载入最新文案", "admin-reply-templates-reload", {disabled: busy, disabledReason: "正在处理请求"})}${switchAccount}${!readonly && store.values ? `<button type="submit" class="button primary admin-desktop-write"${busy || store.conflicted ? " disabled" : ""}>保存文案</button>` : ""}</div></footer>
   </form>`;
+}
+
+function ruleState(ctx) {
+  const key = JSON.stringify([ctx.session?.operator, ctx.session?.role]);
+  const store = ui(ctx);
+  if (store.wecomRules?.key !== key) store.wecomRules = {key};
+  return store.wecomRules;
+}
+
+function selectRuleRoute(store, key) {
+  const entry = list(store.snapshot?.routes).find((item) => groupSendKey(item.route) === key);
+  store.route = entry ? key : "";
+  store.draft = entry ? {...entry.settings} : null;
+}
+
+function renderWecomRules(ctx) {
+  if (!["admin", "operator"].includes(ctx.session?.role)) return "";
+  const store = ruleState(ctx);
+  const entries = list(store.snapshot?.routes);
+  const entry = entries.find((item) => groupSendKey(item.route) === store.route);
+  const editable = admin(ctx) && !mobile();
+  const busy = Boolean(store.busy);
+  const options = entries.map(({route}) => ({value: groupSendKey(route), label: `${route.group_id} · ${route.account_id} / ${route.binding_id}`}));
+  const disabled = busy || !editable;
+  const rows = list(entry?.records).map((record) => [
+    `${escape(ctx, record.message_id)}<span class="admin-cell-meta">${escape(ctx, record.event_id)}</span>`,
+    escape(ctx, record.merchant_id), time(ctx, record.occurred_at), escape(ctx, WECOM_RULE_STATES[record.state]),
+    `${escape(ctx, record.reason)}<span class="admin-cell-meta">${time(ctx, record.decided_at)}</span>`,
+    record.reply ? `${escape(ctx, record.reply.message_id)} · ${time(ctx, record.reply.occurred_at)}<span class="admin-cell-meta">${escape(ctx, record.reply.text)}</span>` : "—",
+    list(record.matches).map((post) => `<div>${escape(ctx, post.product_id)} · ${escape(ctx, post.message_id)}<span class="admin-cell-meta">${escape(ctx, post.short_link)}</span></div>`).join("") || "—",
+  ]);
+  return `<section class="card admin-policy-card admin-wecom-rule-card" aria-labelledby="wecom-group-rules-title">
+    <div class="admin-card-heading"><div><h2 id="wecom-group-rules-title">企微授权群规则</h2><p class="muted">默认停用；保存参数不启用规则。查货与判定不发送消息，工作时间只约束后续自动外发。</p></div>
+    ${button(ctx, store.snapshot ? "刷新设置与判定" : "读取授权群规则", "admin-wecom-rules-read", {disabled: busy, disabledReason: "正在处理请求"})}</div>
+    ${store.error ? notice(ctx, store.error, "warning") : ""}
+    ${store.snapshot && !entries.length ? notice(ctx, "没有已核实的企微规则授权路由。") : ""}
+    ${entry ? `${select(ctx, "授权路由", "rule_route", options, store.route, `data-action="admin-input" data-draft="wecom-rules"${busy ? " disabled" : ""}`)}
+      <form class="admin-wecom-rule-form">
+        <div class="admin-field-grid">${Object.entries(WECOM_RULE_FIELDS).map(([name, label]) => field(ctx, label, name, store.draft[name], {type: name.startsWith("work_") ? "text" : "number", required: true, min: name.startsWith("work_") ? undefined : 1, disabled, draft: "wecom-rules"})).join("")}</div>
+        <div class="admin-field-grid">${Object.entries(WECOM_RULE_TEXTS).map(([name, label]) => `<label class="field admin-field"><span>${label}</span><textarea name="${name}" rows="3" maxlength="2000" required data-action="admin-input" data-draft="wecom-rules"${disabled ? " disabled" : ""}>\n${escape(ctx, store.draft[name])}</textarea></label>`).join("")}</div>
+        ${editable ? button(ctx, "保存参数（不启用）", "admin-wecom-rules-save", {className: "primary", disabled: busy, disabledReason: "正在处理请求"}) : ""}
+      </form>
+      <div class="admin-wecom-rule-toggles">${list(store.snapshot.rules).filter((rule) => Object.hasOwn(WECOM_RULE_LABELS, rule)).map((rule) => {
+        const active = entry.activation?.[rule];
+        return `<div><strong>${WECOM_RULE_LABELS[rule]}</strong> · ${active?.enabled ? `已启用 · 起点 ${time(ctx, active.activated_at)}` : "已停用"}
+          ${editable ? button(ctx, active?.enabled ? "停用" : "从现在启用", "admin-wecom-rules-activate", {data: {rule, enabled: String(!active?.enabled)}, disabled: busy, disabledReason: "正在处理请求"}) : ""}</div>`;
+      }).join("")}</div>
+      ${table(ctx, ["原生消息 / 事件", "求购商户", "来源时间", "状态", "判定依据 / 时间", "引用回复证据", "本群匹配原帖"], rows, "该路由暂无求购规则判定")}` : ""}
+  </section>`;
+}
+
+async function useWecomRules(ctx, action, element) {
+  const store = ruleState(ctx);
+  if (!["admin", "operator"].includes(ctx.session?.role) || store.busy) return;
+  const entry = list(store.snapshot?.routes).find((item) => groupSendKey(item.route) === store.route);
+  if (action !== "admin-wecom-rules-read" && (!entry || !admin(ctx) || mobile())) return;
+  let request = null;
+  if (action === "admin-wecom-rules-save") {
+    if (!element.closest("form")?.reportValidity()) return;
+    const settings = {...store.draft};
+    for (const key of Object.keys(WECOM_RULE_FIELDS).filter((key) => !key.startsWith("work_"))) settings[key] = Number(settings[key]);
+    request = ["/settings", {route: entry.route, settings}];
+  } else if (action === "admin-wecom-rules-activate" && Object.hasOwn(WECOM_RULE_LABELS, element.dataset.rule)) {
+    request = ["/activation", {route: entry.route, rule: element.dataset.rule, enabled: element.dataset.enabled === "true"}];
+  }
+  if (!request && action !== "admin-wecom-rules-read") return;
+  store.busy = true;
+  store.error = "";
+  ctx.render();
+  try {
+    if (request) {
+      const [suffix, body] = request;
+      const saved = await ctx.api(WECOM_RULE_PATH + suffix, {method: "PUT", body});
+      if (suffix === "/settings") {
+        entry.settings = saved.settings;
+        store.draft = {...saved.settings};
+        ctx.toast("规则参数已保存；启用状态未改变。");
+      } else {
+        entry.activation = saved.activation;
+        ctx.toast("已更新当前规则启用状态；不会回放旧消息。");
+      }
+    } else {
+      store.snapshot = await ctx.api(WECOM_RULE_PATH);
+      const routes = list(store.snapshot?.routes);
+      const selected = routes.find((item) => groupSendKey(item.route) === store.route) || routes[0];
+      selectRuleRoute(store, selected ? groupSendKey(selected.route) : "");
+    }
+  } catch (error) {
+    store.error = error.message || "未能确认规则操作，请刷新核对。";
+  } finally {
+    store.busy = false;
+    ctx.render();
+  }
 }
 
 function renderPolicies(ctx) {
@@ -534,7 +634,7 @@ function renderSettings(ctx) {
 }
 
 export function renderAdminPage(page, ctx) {
-  const renderers = {policies: renderPolicies, accounts: (ctx) => renderAccounts(ctx) + renderGroupSends(ctx), simulation: renderSimulation, settings: renderSettings};
+  const renderers = {policies: (ctx) => renderPolicies(ctx) + renderWecomRules(ctx), accounts: (ctx) => renderAccounts(ctx) + renderGroupSends(ctx), simulation: renderSimulation, settings: renderSettings};
   return renderers[page] ? `<div class="admin-page">${renderers[page](ctx)}</div>` : "";
 }
 
@@ -852,6 +952,16 @@ async function exportRun(ctx) {
 
 function updateDraft(ctx, element) {
   const value = element.type === "checkbox" ? element.checked : element.value;
+  if (element.dataset.draft === "wecom-rules") {
+    const store = ruleState(ctx);
+    if (store.busy) return;
+    if (element.name === "rule_route") {
+      selectRuleRoute(store, value);
+      ctx.render();
+    } else if (admin(ctx) && !mobile() && store.draft && Object.hasOwn(store.draft, element.name)) {
+      store.draft[element.name] = value;
+    }
+  }
   if (element.dataset.draft === "group-send" && canGroupSend(ctx)) {
     const store = groupSendState(ctx);
     if (store.active || store.reading || store.sending || !Object.hasOwn(store.draft, element.name)) return;
@@ -893,6 +1003,10 @@ export async function handleAdminAction(action, element, ctx) {
   }
   if (ctx.event && ctx.event.type !== "click") return true;
   ctx.event?.preventDefault();
+  if (action.startsWith("admin-wecom-rules-")) {
+    await useWecomRules(ctx, action, element);
+    return true;
+  }
   if (action.startsWith("admin-group-send-")) {
     if (!canGroupSend(ctx)) return true;
     const store = groupSendState(ctx);

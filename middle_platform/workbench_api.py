@@ -433,6 +433,29 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
     def save_wecom_reply_templates():
         return call_runtime("save_wecom_reply_templates", body(), current_operator())
 
+    @application.get("/api/workbench/wecom-group-rules")
+    @require()
+    def wecom_group_rules():
+        operator = current_operator()
+        authorize_operator(operator)
+        return call_runtime("wecom_group_rules", operator)
+
+    @application.put("/api/workbench/wecom-group-rules/settings")
+    @require("admin")
+    def save_wecom_group_rules():
+        payload = body()
+        if "_operator" in payload:
+            raise ValueError("operator identity must come from the local session")
+        return call_runtime("save_wecom_group_rules", payload, current_operator())
+
+    @application.put("/api/workbench/wecom-group-rules/activation")
+    @require("admin")
+    def activate_wecom_group_rule():
+        payload = body()
+        if "_operator" in payload:
+            raise ValueError("operator identity must come from the local session")
+        return call_runtime("activate_wecom_group_rule", payload, current_operator())
+
     @application.get("/api/workbench/group-sends")
     @require()
     def group_sends():

@@ -239,6 +239,16 @@ class WorkbenchRemoteRuntime:
     def save_wecom_reply_templates(self, payload, operator):
         return self._request("PUT", "/settings/wecom-reply-templates", _payload(payload, operator))
 
+    def wecom_group_rules(self, operator):
+        _operator(operator)
+        return self._request("GET", "/wecom-group-rules")
+
+    def save_wecom_group_rules(self, payload, operator):
+        return self._request("PUT", "/wecom-group-rules/settings", _payload(payload, operator))
+
+    def activate_wecom_group_rule(self, payload, operator):
+        return self._request("PUT", "/wecom-group-rules/activation", _payload(payload, operator))
+
     def group_sends(self, operator):
         actor = _operator(operator)
         query = urllib.parse.urlencode({"operator_id": actor["id"], "operator_role": actor["role"]})

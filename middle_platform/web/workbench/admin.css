@@ -64,6 +64,9 @@ input.admin-toggle { appearance: none; box-sizing: border-box; width: 34px; min-
 .admin-group-send { margin-top: 20px; }
 .admin-group-send-form { display: grid; gap: 12px; }
 .admin-group-send .admin-table td { overflow-wrap: anywhere; white-space: pre-wrap; }
+.admin-wecom-rule-card { margin-top: 20px; }
+.admin-wecom-rule-form, .admin-wecom-rule-toggles { display: grid; gap: 12px; }
+.admin-wecom-rule-card td { overflow-wrap: anywhere; }
 .admin-table-heading { display: flex; align-items: baseline; gap: 16px; padding: 16px 24px 12px; }
 .admin-table-heading p { margin: 0; font-size: 12px; line-height: 18px; }
 .admin-table-scroll { max-width: 100%; overflow-x: auto; }

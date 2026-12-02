@@ -30,6 +30,16 @@
 
 `TRADE_POSTING_COMPLIANCE_ENABLED`（巡检）与 `TRADE_POSTING_REMINDERS_ENABLED`（提醒）都默认关闭。仅获准开启巡检时不外发。提醒独立于 `TRADE_SEND_ENABLED`，须单独授权且通道侧也明确允许，才可最多向同一源消息所在群提交一次固定提醒；提交不等于接收端可见。默认离线测试使用合成事件和替身；跨仓验证需另有支持相关证据及回执契约的获准 SCRM 源码，不代表真实链路验收。
 
+## 企微授权群规则与求购判定（离线）
+
+`TradeService` 只接受部署侧注入的 `group_rule_routes`（精确 `scope/account_id/binding_id/group_id`）；默认无路由、全规则关闭，不从工作台请求或已观察群推断授权。`GET /api/workbench/wecom-group-rules` 读取这些路由的配置、启用起点和判定；管理员分别 `PUT …/settings` 保存完整参数及 `PUT …/activation` 启停一项规则，沿用会话、桥接身份及 CSRF。参数作用于当前路由；等待按原消息时间计算，启用前或起点相同的消息不回放。北京时间工作窗口为起点含、终点不含；`automatic_window(route, rule)` 仅供后续自动外发门禁，不暂停查货、回看或人工发送。求购跟进与新卖家开关只保存配置，并无后续动作实现。
+
+判定以已持久接受的原生 `event_id/message_id`、发送人及发布时间为键。引用证据取自同一路由的已接受入站 `wecom_posting` 原生引用，入站时索引，毋须等待识别批次。可选只读 `group_rule_reply(event, purchase)` 须核对该回复明确提供可售且符合条件的货，回显 `event_id/target_event_id`，给出 `source` 与 `product`（明确规格、数量及 `status=available`）；无可信证据时返回空。引用携带的商品短链也只和该回复商户的已收录、重新核实的本群原帖匹配。
+
+`group_rule_catalog(route, posts)` 只读提供同一授权路由的覆盖与规格，回显 `route`、`source`、当前整秒 `observed_at`、`complete` 及按原帖事件 ID 键控的 `products`（稳定 `product_id`、所需规格及可售数量）；不从自由文本猜规格。`complete=true` 表示本次检查覆盖授权本群已收录原帖；若 03 未覆盖该路由，不可据此确认空。逐帖通过 `GroupProductPosts.recheck(event_id)` 核对当前 `recommendable` 与商品关联；`matched` 输出按原帖时间由新到旧的原帖记录（包含稳定事件/消息/商品 ID、原文、短链、理由与覆盖），同一商品不同原帖不合并；`empty` 才表示覆盖充分且确无匹配，`unknown` 不能套用无匹配文案。
+
+05/06 在准备自动提交前调用 `service.group_rules.before_send(event_id)`，重新核对授权和同一次启用、当前身份与需求条件/最近生效求购源，并重读最新已接受的原生引用，晚到有效回复会持久保存为 `skipped`；`allowed` 还要求北京时间窗口开放。该结果仅为当时的复核，不是发送、送达或未来授权；08 可复用路由读取、启用记录与工作窗口。未安装真实证据读取器、自动发送器或新的生产调度；证据、回看和工作窗口仅以合成替身验证，不增加 SCRM 接入权限。
+
 ## 货盘、模型与调度
 
 `.scratch/trade-group-automation/fixtures/on-shelf-inventory.json` 是包含缺货和下架对照的合成库存，可用于样本查数。前端与平台数据沿用同一列表及详情，按数据来源标记和筛选。权限不足、查询异常和有权但无匹配分别处理。正式身份、库存和访问权限以经授权的平台适配器为准。

@@ -337,6 +337,16 @@ class WorkbenchRuntime:
     def policy(self):
         return self.management.get("policy", "current")
 
+    def wecom_group_rules(self, operator):
+        require_operator(operator)
+        return self.service.group_rules.snapshot()
+
+    def save_wecom_group_rules(self, payload, operator):
+        return self.service.group_rules.save(payload, require_operator(operator, admin=True))
+
+    def activate_wecom_group_rule(self, payload, operator):
+        return self.service.group_rules.activate(payload, require_operator(operator, admin=True))
+
     def wecom_reply_templates(self):
         stored = self.management.get("wecom_reply_templates", "current")
         if stored is None:

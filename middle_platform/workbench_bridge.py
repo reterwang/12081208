@@ -565,6 +565,28 @@ def register_workbench_bridge(application, service, settings, require, body, run
     def bridge_directory(kind, identifier):
         return mutate(manager.directory_update, kind, identifier)
 
+    @application.get(PREFIX + "/wecom-group-rules")
+    @require("operator")
+    def bridge_wecom_group_rules():
+        with run_lock:
+            return jsonify(manager.wecom_group_rules(actor()))
+
+    @application.put(PREFIX + "/wecom-group-rules/settings")
+    @require("operator")
+    def bridge_save_wecom_group_rules():
+        payload = body()
+        operator = actor(payload)
+        with run_lock:
+            return jsonify(manager.save_wecom_group_rules(payload, operator))
+
+    @application.put(PREFIX + "/wecom-group-rules/activation")
+    @require("operator")
+    def bridge_activate_wecom_group_rule():
+        payload = body()
+        operator = actor(payload)
+        with run_lock:
+            return jsonify(manager.activate_wecom_group_rule(payload, operator))
+
     @application.get(PREFIX + "/group-sends")
     @require("operator")
     def bridge_group_sends():

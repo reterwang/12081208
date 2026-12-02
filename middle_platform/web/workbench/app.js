@@ -312,6 +312,35 @@ function renderPurchaseDrafts() {
     ${other.length ? `<details class="technical-details"><summary>其他测试批次（${other.length}）</summary><div class="pending-list">${rows(other)}</div></details>` : ''}</section>`;
 }
 
+const postEvidenceReasons = {
+  claim: '核实的引用认领', shipment: '对应订单已发货', pending_shipment: '有效待发货订单',
+  withdrawn: '原帖已撤回', off_shelf: '商品已下架', unavailable: '商品已核实不可售',
+  not_checked: '尚未核验', reader_unavailable: '证据来源不可用', association_unverified: '原短链与商品关联未核实',
+  observation_time_unverified: '观察时间未核实', orders_unverified: '订单或商品归属未核实',
+  conflicting_observation: '同一观察时间的证据冲突', orders_uncovered: '订单覆盖不足', claims_uncovered: '本群认领覆盖不足',
+  shipment_history_uncovered: '缺少退款前的发货历史', original_status_unverified: '原帖是否撤回未核实',
+  availability_unverified: '可售状态未核实', cancellation_not_rechecked: '取消订单不自动恢复推荐',
+};
+
+function postEvidenceBadges(post) {
+  const recommendation = ({ recommendable: ['核实可推荐', 'success'], excluded: ['排除推荐', 'warning'] })[post.recommendation?.state];
+  const sale = ({ confirmed: ['首台成交已核实', 'brand'], no_evidence: ['覆盖内无成交证据', 'neutral'] })[post.first_sale?.state];
+  return badge(...(recommendation || ['推荐状态未知', 'neutral'])) + badge(...(sale || ['成交证据未知', 'neutral']));
+}
+
+function renderPostEvidence(post) {
+  const recommendation = post.recommendation || {};
+  const sale = post.first_sale || {};
+  const coverage = sale.coverage || {};
+  const reasons = (item, fallback) => (item.reasons || []).map(reason => postEvidenceReasons[reason]).filter(Boolean).join('、') || fallback;
+  return `<div class="detail-block">
+    <p><strong>推荐依据：</strong>${escape(reasons(recommendation, recommendation.state === 'recommendable' ? '原帖有效、商品可售、订单和认领覆盖齐全' : '尚未核验'))}</p>
+    <p><strong>成交证据覆盖：</strong>${escape(reasons(sale, coverage.orders_complete && coverage.claims_complete ? '订单与认领覆盖齐全' : '尚未核验'))}</p>
+    ${coverage.source ? `<p class="caption muted source-quote">核验来源：${escape(coverage.source)} · ${formatTime(coverage.observed_at, true)}${recommendation.product_id ? ` · 对应商品 ${escape(recommendation.product_id)}` : ''}</p>` : ''}
+    ${(recommendation.evidence || []).map(fact => `<p class="caption source-quote">${sale.first?.kind === fact.kind ? '首台成交 · ' : ''}${escape(postEvidenceReasons[fact.kind] || fact.kind)} · ${formatTime(fact.occurred_at ?? fact.observed_at, true)} · ${escape(fact.source)}${fact.order_id || fact.message_id ? ` · ${escape(fact.order_id || fact.message_id)}` : ''}</p>`).join('')}
+  </div>`;
+}
+
 function renderGroupProductPosts(posts) {
   const groups = [...new Set(posts.map(post => post.group_id))];
   const expanded = new Set([...document.querySelectorAll('details[data-group-product-post][open]')].map(item => item.dataset.groupProductPost));
@@ -319,13 +348,14 @@ function renderGroupProductPosts(posts) {
   const rows = posts.filter(post => !group || post.group_id === group);
   const page = Math.min(ui.businessPage || 0, Math.max(0, Math.ceil(rows.length / 20) - 1));
   return `<section class="card stack" aria-labelledby="group-product-posts-heading">
-    <div class="card-header"><h2 id="group-product-posts-heading">本群商品原帖</h2>${badge('候选 · 未核验')}</div>
-    <p class="muted">仅回看授权群内已收录的商户原帖，包括往日记录。不代表在售、可推荐或成交。</p>
+    <div class="card-header"><h2 id="group-product-posts-heading">本群商品原帖</h2>${badge('本群候选')}</div>
+    <p class="muted">仅回看授权群内已收录的商户原帖，包括往日记录。推荐状态和首台成交证据分别核验。</p>
     <div class="filters">${selectFilter('postGroup', '来源群', [['', '全部授权群'], ...groups.map(id => [id, `${groupName(id)} · ${id}`])])}</div>
     ${rows.length ? rows.slice(page * 20, page * 20 + 20).map(post => `<details data-group-product-post="${escape(post.event_id)}" ${expanded.has(post.event_id) ? 'open' : ''}>
-      <summary>${formatTime(post.occurred_at, true)} · ${escape(groupName(post.group_id))} · ${escape(merchantName(post.merchant_id))} · ${escape(post.message_id)}</summary>
+      <summary>${formatTime(post.occurred_at, true)} · ${escape(groupName(post.group_id))} · ${escape(merchantName(post.merchant_id))} · ${escape(post.message_id)} ${postEvidenceBadges(post)}</summary>
       <dl class="key-values"><div class="key-value"><dt>群 ID</dt><dd>${escape(post.group_id)}</dd></div><div class="key-value"><dt>卖家 ID</dt><dd>${escape(post.merchant_id)}</dd></div><div class="key-value"><dt>原消息 ID</dt><dd>${escape(post.message_id)}</dd></div><div class="key-value"><dt>原短链</dt><dd>${escape(post.short_link)}</dd></div></dl>
       <pre class="source-quote">${escape(post.text)}</pre>
+      ${renderPostEvidence(post)}
     </details>`).join('') : empty('暂无已收录的商品原帖', '平台库存和其他群的消息不会出现在这里。')}
     ${rows.length > 20 ? `<div class="pagination"><span>每页 20 条 · 共 ${rows.length} 条</span><button data-action="business-page" data-page="${page - 1}" ${page === 0 ? 'disabled' : ''}>上一页</button><span class="current">${page + 1}</span><button data-action="business-page" data-page="${page + 1}" ${(page + 1) * 20 >= rows.length ? 'disabled' : ''}>下一页</button></div>` : ''}
   </section>`;

@@ -337,6 +337,19 @@ class WorkbenchRuntime:
     def policy(self):
         return self.management.get("policy", "current")
 
+    def wecom_group_arrivals(self, operator):
+        from .wecom_group_arrivals import WeComGroupArrivals
+        require_operator(operator)
+        with self.lock:
+            return {"suggestions": WeComGroupArrivals(self.service).list()}
+
+    def follow_wecom_group_arrival(self, identifier, payload, operator):
+        from .wecom_group_arrivals import WeComGroupArrivals
+        actor = require_operator(operator)
+        require_object(payload, set())
+        with self.lock:
+            return WeComGroupArrivals(self.service).follow(identifier, actor)
+
     def wecom_group_rules(self, operator):
         require_operator(operator)
         return self.service.group_rules.snapshot()

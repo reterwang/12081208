@@ -565,6 +565,18 @@ def register_workbench_bridge(application, service, settings, require, body, run
     def bridge_directory(kind, identifier):
         return mutate(manager.directory_update, kind, identifier)
 
+    @application.get(PREFIX + "/wecom-group-arrivals")
+    @require("operator")
+    def bridge_wecom_group_arrivals():
+        return jsonify(manager.wecom_group_arrivals(actor()))
+
+    @application.post(PREFIX + "/wecom-group-arrivals/<identifier>/followed")
+    @require("operator")
+    def bridge_follow_wecom_group_arrival(identifier):
+        payload = body()
+        operator = actor(payload)
+        return jsonify(manager.follow_wecom_group_arrival(identifier, payload, operator))
+
     @application.get(PREFIX + "/wecom-group-rules")
     @require("operator")
     def bridge_wecom_group_rules():

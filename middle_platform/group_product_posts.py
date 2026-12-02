@@ -3,6 +3,7 @@
 from .group_product_evidence import GroupProductEvidence
 from .inbound import extract_source_links, select_source_references, source_message_evidence
 from .posting_compliance import valid_id, wecom_event_id
+from .wecom_group_arrivals import WeComGroupArrivals
 
 
 class GroupProductPosts:
@@ -69,6 +70,7 @@ class GroupProductPosts:
 
     def _admit(self, original):
         ready = [original]
+        admitted_posts = []
         while ready:
             candidate = ready.pop()
             event_id = candidate["event_id"]
@@ -76,10 +78,12 @@ class GroupProductPosts:
                 continue
             admitted = self.store.put(self.kind, event_id, candidate)
             self.evidence.update(admitted)
+            admitted_posts.append(admitted)
             pending = self.store.get(self.pending_repeat_kind, event_id)
             if pending and pending["candidates"]:
                 ready.extend(item for item in pending["candidates"].values() if not self._same_earlier_seller(admitted, item))
                 self.store.put(self.pending_repeat_kind, event_id, {"candidates": {}})
+        return admitted_posts
 
     def collect(self, batch, member):
         coordinates = self._coordinates()
@@ -103,6 +107,7 @@ class GroupProductPosts:
                 mapped.setdefault(event_id, []).append((links, message_ids, intent.get("product_ids", [])))
 
         verified = []
+        admitted = []
         with self.store.transaction():
             for event_id, event in events.items():
                 mappings = mapped.get(event_id, [])
@@ -124,7 +129,11 @@ class GroupProductPosts:
                 original = {key: event[key] for key in ("event_id", "message_id", "sender_id", "occurred_at", *coordinates)}
                 original.update(merchant_id=merchant, text=text, short_link=link, state="candidate")
                 if not self._withhold_repeat(original, posting):
-                    self._admit(original)
+                    admitted.extend(self._admit(original))
+            if admitted and (rules := getattr(self.trade, "group_rules", None)) and rules.routes:
+                arrivals = WeComGroupArrivals(self.trade)
+                for post in admitted:
+                    arrivals.observe(post)
 
     def get(self, event_id):
         coordinates = self._coordinates()

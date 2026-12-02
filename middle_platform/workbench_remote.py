@@ -239,6 +239,14 @@ class WorkbenchRemoteRuntime:
     def save_wecom_reply_templates(self, payload, operator):
         return self._request("PUT", "/settings/wecom-reply-templates", _payload(payload, operator))
 
+    def wecom_group_arrivals(self, operator):
+        _operator(operator)
+        return self._request("GET", "/wecom-group-arrivals")
+
+    def follow_wecom_group_arrival(self, identifier, payload, operator):
+        return self._request("POST", "/wecom-group-arrivals/" + _segment(identifier) + "/followed",
+                             _payload(payload, operator), object_path=True)
+
     def wecom_group_rules(self, operator):
         _operator(operator)
         return self._request("GET", "/wecom-group-rules")

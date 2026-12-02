@@ -1,5 +1,6 @@
 import { renderAdminPage, handleAdminAction, loadWecomReplyTemplates, saveWecomReplyTemplates } from './admin.js';
 import { environmentFor } from './environment.js';
+import { renderGroupArrivals, loadGroupArrivals, followGroupArrival } from './group-arrivals.js';
 
 const WORKBENCH_NAME = '商户运营AI工作台';
 const PURCHASE_PREVIEW_BOUNDARY = '仅供测试，不创建正式求购、不查询库存、不发送消息。';
@@ -163,12 +164,21 @@ function route() {
     currentPage = 'settings';
     history.replaceState(null, '', '#settings');
   }
-  if (currentPage === 'business' && ['demand', 'publication', 'group-product-posts', 'matching'].includes(tab)) ui.businessTab = tab;
+  if (currentPage === 'business' && ['demand', 'publication', 'group-product-posts', 'group-arrivals', 'matching'].includes(tab)) ui.businessTab = tab;
   selected = null;
   drawerRoot.replaceChildren();
   document.body.style.overflow = '';
   if (state) renderShell();
   if (currentPage === 'policies' && session?.authenticated) void loadWecomReplyTemplates(policyContext());
+  if (isGroupArrivalsPage() && session?.authenticated) void loadGroupArrivals(groupArrivalsContext());
+}
+
+function isGroupArrivalsPage() { return currentPage === 'business' && ui.businessTab === 'group-arrivals'; }
+
+function groupArrivalsContext() {
+  const ctx = context();
+  ctx.render = () => { if (isGroupArrivalsPage() && session?.authenticated) render(); };
+  return ctx;
 }
 
 function shellNavigation(items) {
@@ -366,10 +376,11 @@ function renderBusiness() {
   const kind = ui.businessTab;
   const preview = isPurchasePreview();
   const posts = state.group_product_posts || [];
-  const tabs = [['demand', '求购', state.demands.length], ['publication', '货源', state.publications.length], ['group-product-posts', '本群商品原帖', posts.length], ['matching', '匹配与跟进', state.actions.filter(item => item.payload?.followup).length]];
-  const tabList = `<div class="tabs" role="tablist" aria-label="业务类型">${tabs.map(([value, label, count]) => `<button role="tab" aria-selected="${kind === value}" class="tab ${kind === value ? 'active' : ''}" data-action="business-tab" data-tab="${value}">${label}${preview ? '' : ` ${count}`}</button>`).join('')}</div>`;
+  const tabs = [['demand', '求购', state.demands.length], ['publication', '货源', state.publications.length], ['group-product-posts', '本群商品原帖', posts.length], ['matching', '匹配与跟进', state.actions.filter(item => item.payload?.followup).length], ['group-arrivals', '跨日到货建议']];
+  const tabList = `<div class="tabs" role="tablist" aria-label="业务类型">${tabs.map(([value, label, count]) => `<button role="tab" aria-selected="${kind === value}" class="tab ${kind === value ? 'active' : ''}" data-action="business-tab" data-tab="${value}">${label}${preview || count === undefined ? '' : ` ${count}`}</button>`).join('')}</div>`;
   if (preview && kind === 'demand') return `${heading('业务中心', '查看企微测试群的求购识别结果。')}${tabList}${renderPurchaseDrafts()}`;
   if (kind === 'group-product-posts') return `${heading('业务中心', '按来源群回看商品原文。')}${tabList}${renderGroupProductPosts(posts)}`;
+  if (kind === 'group-arrivals') return `${heading('业务中心', '回看本群新货首次匹配的跨日建议。')}${tabList}${renderGroupArrivals(groupArrivalsContext())}`;
   const filters = ui.filters.business || {};
   const source = kind === 'demand' ? state.demands : kind === 'publication' ? state.publications : [...state.demands, ...state.actions.filter(item => item.payload?.followup || ['message', 'backend'].includes(item.kind))];
   const rows = filterRows(source).filter(item => kind !== 'demand' || !filters.dataSource || item.data_source === filters.dataSource);
@@ -1015,6 +1026,8 @@ async function handleAction(action, element, event) {
   if (action === 'navigate') { ui.operation = null; location.hash = element.dataset.page; if (currentPage === element.dataset.page) route(); }
   else if (action === 'refresh') { await refresh(); toast('已更新当前运行状态'); }
   else if (action === 'business-tab') { ui.businessTab = element.dataset.tab; ui.businessPage = 0; location.hash = `business/${ui.businessTab}`; }
+  else if (action === 'group-arrivals-reload') await loadGroupArrivals(groupArrivalsContext());
+  else if (action === 'group-arrivals-follow') await followGroupArrival(groupArrivalsContext(), element.dataset.id);
   else if (action === 'pending-tab') { ui.pendingTab = element.dataset.tab; render(); }
   else if (action === 'record-tab') { ui.recordTab = element.dataset.tab; ui.recordLimit = 20; render(); }
   else if (action === 'filter') { (ui.filters[currentPage] ||= {})[element.dataset.field] = element.value; ui.businessPage = 0; render(); }
@@ -1086,6 +1099,8 @@ async function handleCorrection(form) {
 function showLogin(message = '', checkRemembered = true) {
   if (session) session = { ...session, authenticated: false, csrf: null };
   refreshTask = null;
+  ui.groupArrivals = [];
+  ui.groupArrivalsError = '';
   state = null;
   selected = null;
   ui.operation = null;

@@ -74,6 +74,54 @@ def test_cross_midnight_suggests_immediately_even_outside_work_hours(case):
     assert not case.messenger.sends and not case.backend.executions
 
 
+@pytest.mark.parametrize("seconds_apart", [1, 0], ids=["ordered", "same-second"])
+def test_same_batch_arrivals_require_a_provable_first_post(case, seconds_apart):
+    buy, empty = setup_purchase(case)
+    case.clock.advance(900)
+    originals = []
+    product_ids = {}
+    for label, elapsed in (("earlier", 0), ("later", seconds_apart)):
+        link = f"https://short.example/{label}"
+        text = f"合规到货 {link}"
+        original = offer(case, text, quote_status=None, occurred_at=int(case.clock()) + elapsed)
+        case.recognizer.plans[text][0]["source_links"] = [link]
+        originals.append(original)
+        product_ids[original["event_id"]] = f"product-{label}"
+    rules, evidence = case.service.group_rules, case.service.group_product_posts.evidence
+    prior_catalog, prior_reader = rules.catalog, evidence.reader
+
+    def catalog(route, posts):
+        snapshot = prior_catalog(route, posts)
+        for event_id, specs in snapshot["products"].items():
+            specs["product_id"] = product_ids[event_id]
+        return snapshot
+
+    rules.catalog = catalog
+    evidence.reader = lambda key: {**prior_reader(key), "product_id": product_ids[key["event_id"]]}
+    receipts = [case.ingest(original) for original in reversed(originals)]
+    assert receipts[0]["batch_id"] == receipts[1]["batch_id"]
+    run(case, 31)
+    assert {post["event_id"] for post in case.service.group_product_posts.list()} == set(product_ids)
+    transitions = case.service.store.list(WeComGroupArrivals.transition_kind)
+    if seconds_apart:
+        transition, = transitions
+        item, = suggestions(case)
+        assert item["id"] == transition["id"]
+        assert item["purchase"]["event_id"] == buy["event_id"]
+        assert item["empty"]["decided_at"] == empty["decided_at"]
+        assert item["match"]["event_id"] == originals[0]["event_id"]
+        assert item["match"]["occurred_at"] == originals[0]["occurred_at"]
+        assert item["match"]["product_id"] == "product-earlier"
+    else:
+        assert transitions == suggestions(case) == []
+    before = suggestions(case)
+    case.start(reminders=False)
+    assert all(case.ingest(original)["status"] == "duplicate" for original in originals)
+    run(case, 31)
+    assert suggestions(case) == before
+    assert not case.messenger.sends and not case.backend.executions
+
+
 def test_same_day_transition_reusable_after_midnight_only_with_explicit_07_entry(case):
     buy, _ = setup_purchase(case)
     original = admit(case, advance=60)

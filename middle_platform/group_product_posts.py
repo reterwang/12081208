@@ -131,9 +131,7 @@ class GroupProductPosts:
                 if not self._withhold_repeat(original, posting):
                     admitted.extend(self._admit(original))
             if admitted and (rules := getattr(self.trade, "group_rules", None)) and rules.routes:
-                arrivals = WeComGroupArrivals(self.trade)
-                for post in admitted:
-                    arrivals.observe(post)
+                WeComGroupArrivals(self.trade).observe_batch(admitted)
 
     def get(self, event_id):
         coordinates = self._coordinates()

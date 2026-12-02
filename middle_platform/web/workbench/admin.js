@@ -19,7 +19,7 @@ const GROUP_SEND_ADDRESS = ["scope", "account_id", "binding_id", "group_id"];
 const GROUP_SEND_KINDS = {group_notice: "群通知（不 @）", targeted_group_message: "定向群消息（原生 @ 一名商户）"};
 const GROUP_SEND_STATES = {submitted: "已提交 · 未核实送达", failed: "失败 · 替身拒收", pending_review: "待核实"};
 const WECOM_RULE_PATH = "/api/workbench/wecom-group-rules";
-const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_followup: "求购跟进（仅设置）", new_seller: "新卖家跟进（仅设置）"};
+const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_followup: "求购跟进（仅设置）", new_seller: "新卖家首台未成交提醒（离线）"};
 const WECOM_RULE_FIELDS = {purchase_wait_minutes: "求购等待（分钟）", followup_hours: "跟进建议时限（小时）",
   new_seller_gap_days: "新卖家间隔（自然日）", new_seller_last_day: "新卖家最晚日（含）",
   work_start: "北京时间开始（HH:MM）", work_end: "北京时间结束（HH:MM）"};
@@ -259,6 +259,16 @@ function renderWecomRules(ctx) {
     renderFirstReply(ctx, record.first_reply),
     renderArrivalPush(ctx, record.arrival_push),
   ]);
+  const sellerRows = list(entry?.new_seller_records).map((record) => [
+    escape(ctx, record.merchant_id),
+    record.first_post ? `${escape(ctx, record.first_post.message_id)} · ${time(ctx, record.first_post.occurred_at)}` : "—",
+    `${escape(ctx, record.trigger.message_id)} · ${time(ctx, record.trigger.occurred_at)}`,
+    `${record.window ? `${escape(ctx, record.day ?? "—")} / ${escape(ctx, record.window.first_day)}–${escape(ctx, record.window.last_day)} 日` : "—"}
+     ${record.work_window ? `<span class="admin-cell-meta">原帖工作窗 ${escape(ctx, record.work_window.work_start)}–${escape(ctx, record.work_window.work_end)}</span>` : ""}`,
+    `${escape(ctx, FIRST_REPLY_STATES[record.status] ?? "待复核")}<span class="admin-cell-meta">${escape(ctx, record.reason ?? "")}</span>`,
+    `${escape(ctx, list(record.gaps).join(" · ") || record.first_sale?.evidence?.kind || "—")}
+      <span class="admin-cell-meta">${escape(ctx, record.receipt?.receipt_id ?? "")}</span>`,
+  ]);
   return `<section class="card admin-policy-card admin-wecom-rule-card" aria-labelledby="wecom-group-rules-title">
     <div class="admin-card-heading"><div><h2 id="wecom-group-rules-title">企微授权群规则</h2><p class="muted">默认停用；保存参数不启用规则。工作时间只约束自动外发；首次结果仅支持离线替身，已提交不是已送达。</p></div>
     ${button(ctx, store.snapshot ? "刷新设置与判定" : "读取授权群规则", "admin-wecom-rules-read", {disabled: busy, disabledReason: "正在处理请求"})}</div>
@@ -275,7 +285,9 @@ function renderWecomRules(ctx) {
         return `<div><strong>${WECOM_RULE_LABELS[rule]}</strong> · ${active?.enabled ? `已启用 · 起点 ${time(ctx, active.activated_at)}` : "已停用"}
           ${editable ? button(ctx, active?.enabled ? "停用" : "从现在启用", "admin-wecom-rules-activate", {data: {rule, enabled: String(!active?.enabled)}, disabled: busy, disabledReason: "正在处理请求"}) : ""}</div>`;
       }).join("")}</div>
-      ${table(ctx, ["原生消息 / 事件", "求购商户", "来源时间", "状态", "判定依据 / 时间", "引用回复证据", "本群匹配原帖", "首次结果回复 / 回执", "同日到货 / 回执"], rows, "该路由暂无求购规则判定")}` : ""}
+      ${table(ctx, ["原生消息 / 事件", "求购商户", "来源时间", "状态", "判定依据 / 时间", "引用回复证据", "本群匹配原帖", "首次结果回复 / 回执", "同日到货 / 回执"], rows, "该路由暂无求购规则判定")}
+      <h3>新卖家首台未成交提醒</h3>
+      ${table(ctx, ["卖家", "首帖", "触发原帖", "北京时间自然日 / 窗口", "状态 / 未发原因", "证据缺项 / 离线回执"], sellerRows, "该路由暂无新卖家提醒记录")}` : ""}
   </section>`;
 }
 

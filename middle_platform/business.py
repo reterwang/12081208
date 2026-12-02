@@ -17,6 +17,7 @@ from .store import TradeConflict, TradeStore, encode
 from .wecom_group_arrival_push import WeComGroupArrivalPush
 from .wecom_group_replies import WeComGroupReplies
 from .wecom_group_rules import WeComGroupRules
+from .wecom_new_seller import WeComNewSeller
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -39,7 +40,7 @@ class TradeService:
 
     def __init__(self, store: TradeStore, backend, messenger, recognizer, settings, clock=time.time, *,
                  posting_classifier=None, group_product_reader=None, group_rule_routes=(), group_rule_catalog=None,
-                 group_rule_reply=None, group_rule_outbound=None):
+                 group_rule_reply=None, group_rule_outbound=None, new_seller_reader=None):
         if store.scope != settings.scope:
             raise ValueError("store and deployment scopes must match")
         self.store = store
@@ -54,6 +55,7 @@ class TradeService:
         self.group_rules = WeComGroupRules(self, group_rule_routes, group_rule_catalog, group_rule_reply)
         self.group_replies = WeComGroupReplies(self, group_rule_outbound)
         self.group_arrival_push = WeComGroupArrivalPush(self)
+        self.new_seller = WeComNewSeller(self, new_seller_reader)
 
     def ingest(self, event: dict) -> dict:
         """Persist a scoped event and one stable orchestrator work item."""
@@ -89,6 +91,8 @@ class TradeService:
                 if isolated:
                     batch["group_rule_isolated"] = True
             batch["events"].append(event)
+            if gate := self.new_seller.intake_gate(event):
+                batch.setdefault("new_seller_intake", {})[event["event_id"]] = gate
             batch["quiet_at"] = float(self.clock()) + (self.settings.batch_seconds if event["type"] == "wechat.message" else 0)
             batch = self.store.put("batch", batch["id"], batch)
             key = "batch:" + batch["id"]
@@ -167,6 +171,7 @@ class TradeService:
         group_rule_due = self.group_rules.run()
         self.group_replies.run()
         arrival_due = self.group_arrival_push.run()
+        self.new_seller.run()
         if arrival_due:
             later.insert(0, self._later("wecom-group-arrival-push", min(arrival_due), "复核企微同日到货"))
         if group_rule_due:

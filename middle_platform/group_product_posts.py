@@ -78,6 +78,7 @@ class GroupProductPosts:
                 continue
             admitted = self.store.put(self.kind, event_id, candidate)
             self.evidence.update(admitted)
+            self.trade.new_seller.capture(admitted)
             admitted_posts.append(admitted)
             pending = self.store.get(self.pending_repeat_kind, event_id)
             if pending and pending["candidates"]:

@@ -19,7 +19,7 @@ SETTINGS = {"purchase_wait_minutes": 5, "followup_hours": 12, "new_seller_gap_da
             "new_seller_last_day": 14, "work_start": "09:00", "work_end": "21:00",
             "matched_text": "本群有符合条件的商品，请核对原帖。",
             "empty_text": "暂未查到符合条件的本群商品。",
-            "new_seller_text": "欢迎了解本群发布规则。"}
+            "new_seller_text": "欢迎本群关注这位尚未成交首台的新卖家，请核对原帖。"}
 BEIJING = timezone(timedelta(hours=8))
 SOURCE_FIELDS = (*ROUTE_FIELDS, "event_id", "message_id", "sender_id", "occurred_at")
 EVIDENCE_ERRORS = (IntegrationUnavailable, PermissionError, OSError, ValueError, TypeError, KeyError)
@@ -105,7 +105,8 @@ class WeComGroupRules:
             arrival = self.trade.group_arrival_push.snapshot(row)
             return {**row, **({"first_reply": reply} if reply else {}), **({"arrival_push": arrival} if arrival else {})}
         return {"rules": list(RULES), "routes": [{"route": dict(route), "settings": self._settings(key),
-                 "activation": self._activation(key), "records": [review(row) for row in reversed(records)
+                 "activation": self._activation(key), "new_seller_records": self.trade.new_seller.snapshot(route),
+                 "records": [review(row) for row in reversed(records)
                      if _coordinates(row) == route][:50]} for key, route in self.routes.items()]}
 
     def save(self, payload, operator):

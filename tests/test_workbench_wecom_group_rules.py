@@ -89,9 +89,9 @@ def enable(case, route=None, rule="purchase_lookup", enabled=True):
     return result.json
 
 
-def purchase(case, text="求购测试手机", **overrides):
+def purchase(case, text="求购测试手机", *, quantity=1, **overrides):
     event = case.event(text, **overrides)
-    case.recognizer.plans[text] = [{"intent": "buy", "filters": {"model": "15 Pro", "capacity": "256G"}, "quantity": 1}]
+    case.recognizer.plans[text] = [{"intent": "buy", "filters": {"model": "15 Pro", "capacity": "256G"}, "quantity": quantity}]
     case.ingest(event)
     return event
 
@@ -105,6 +105,96 @@ def run(case, seconds=0):
 
 def records(case):
     return {row["event_id"]: row for item in settings(case) for row in item["records"]}
+
+
+@pytest.mark.parametrize("invalid_source", ["missing_posting", "missing_native_id", "unresolved_quote"])
+def test_enabled_route_does_not_fall_back_without_native_source(case, invalid_source):
+    case.start(reminders=False, reply_planning_enabled=True, send_enabled=False)
+    enable(case)
+    event = case.event("证据不足的求购", quote_status=None if invalid_source == "missing_posting" else
+                       "unknown" if invalid_source == "unresolved_quote" else "none")
+    if invalid_source == "missing_native_id":
+        event.pop("message_id")
+    case.recognizer.plans["证据不足的求购"] = [{"intent": "buy", "filters": {"model": "15 Pro"}, "quantity": 1}]
+    case.ingest(event)
+    run(case, 31)
+    assert not case.backend.queries
+    assert not any(action["kind"] == "message" for action in case.store.actions())
+    row = records(case)[event["event_id"]]
+    assert row["state"] == "unknown" and row["reason"] == "purchase_source_unverified"
+    assert case.store.get("demand", row["demand_id"])["state"] == "active"
+    assert not case.service.group_rules.before_send(event["event_id"])["allowed"]
+
+    valid = purchase(case, "原生来源完整", sender="another")
+    run(case, 31)
+    assert records(case)[valid["event_id"]]["state"] == "waiting"
+    run(case, 269)
+    assert records(case)[valid["event_id"]]["state"] == "empty"
+    assert not case.backend.queries and not any(action["kind"] == "message" for action in case.store.actions())
+
+    outside = purchase(case, "非授权路由的旧求购", binding="other-binding", sender="outsider")
+    run(case, 31)
+    assert outside["event_id"] not in records(case)
+    assert case.backend.queries and any(action["kind"] == "message" for action in case.store.actions())
+    assert not case.messenger.sends
+
+
+def test_pre_activation_unverified_source_is_not_replayed_or_sent(case):
+    case.start(reminders=False, reply_planning_enabled=True, send_enabled=False)
+    event = purchase(case, quote_status=None)
+    case.clock.advance(1)
+    enable(case)
+    run(case, 31)
+    assert event["event_id"] not in records(case)
+    assert case.ingest(event)["duplicate"]
+    run(case, 300)
+    assert event["event_id"] not in records(case)
+    assert not case.backend.queries and not any(action["kind"] == "message" for action in case.store.actions())
+
+
+def partial(case, demand_id, completed):
+    text = f"已办理 {completed} 件合成商品"
+    case.recognizer.plans[text] = [{"intent": "partial", "demand_id": demand_id, "quantity": completed}]
+    case.ingest(case.event(text))
+    run(case, 31)
+
+
+def test_lookup_uses_remaining_quantity_after_partial_during_wait(case):
+    case.spec["quantity"] = 1
+    case.ingest(offer(case))
+    run(case, 31)
+    enable(case)
+    buy = purchase(case, quantity=3)
+    run(case, 31)
+    identifier = records(case)[buy["event_id"]]["demand_id"]
+    partial(case, identifier, 2)
+    assert case.store.get("demand", identifier)["completed_quantity"] == 2
+    run(case, 238)
+    row = records(case)[buy["event_id"]]
+    assert row["state"] == "matched" and row["quantity"] == 1
+    assert case.service.group_rules.before_send(buy["event_id"])["allowed"]
+    partial(case, identifier, 1)
+    assert case.store.get("demand", identifier)["state"] == "completed"
+    assert not case.service.group_rules.before_send(buy["event_id"])["allowed"]
+
+
+def test_before_send_rejects_stale_remaining_but_uses_current_amount_for_native_reply(case):
+    case.ingest(offer(case))
+    run(case, 31)
+    enable(case)
+    buy = purchase(case, quantity=3)
+    run(case, 300)
+    row = records(case)[buy["event_id"]]
+    assert row["state"] == "matched" and row["quantity"] == 3
+    partial(case, row["demand_id"], 2)
+    verdict = case.service.group_rules.before_send(buy["event_id"])
+    assert not verdict["allowed"] and verdict["reason"] == "purchase_conditions_changed"
+    case.spec["quantity"] = 1
+    reply = case.event("有一台符合条件", sender="seller", quote_status="linked", quoted=buy)
+    case.reply_matches.add(reply["event_id"])
+    case.ingest(reply)
+    verdict = case.service.group_rules.before_send(buy["event_id"])
+    assert not verdict["allowed"] and verdict["state"] == "skipped" and verdict["record"]["reply_quantity"] == 1
 
 
 def test_defaults_permissions_save_and_activation_are_separate(case):

@@ -393,6 +393,8 @@ class TradeService:
 
     def _buy(self, intent: dict, filters: dict, batch: dict, key: str) -> None:
         source = self.group_rules.purchase_source(intent, batch)
+        owned = self.group_rules.purchase_takeover(intent, batch)
+        rule_fields = self.group_rules.purchase_fields(source, owned)
         demand = None
         if intent.get("demand_id"):
             demand = self._target_demand(intent, batch)
@@ -408,14 +410,16 @@ class TradeService:
             known_filters = normalize_filters(demand["filters"])
             if (any(known_filters.get(field) != value for field, value in filters.items())
                     or quantity is not None and quantity != demand.get("quantity")):
-                self._change_demand({**intent, "intent": "revise"}, filters, batch, key, rule_source=source)
+                self._change_demand({**intent, "intent": "revise"}, filters, batch, key,
+                                    rule_source=source, rule_owned=owned)
                 return
         else:
             if not filters:
                 self._issue("batch", batch["id"], "buy_conditions_missing", "需要明确求购条件", batch)
                 return
             quantity = self._quantity(intent.get("quantity"))
-            matches = [item for item in self.store.list("demand") if not source and not item.get("group_rule_source")
+            matches = [item for item in self.store.list("demand") if not rule_fields
+                       and not (item.get("group_rule_source") or item.get("group_rule_routes"))
                        and item["merchant_id"] == batch["merchant_id"]
                        and item["state"] not in TERMINAL and normalize_filters(item["filters"]) == filters and item.get("quantity") == quantity]
             if len(matches) == 1:
@@ -434,10 +438,12 @@ class TradeService:
             self.store.audit(key, "demand_created", batch["group_id"], demand["id"], "buyer_request")
         demand = self.store.put("demand", demand["id"], {**demand, "state": "active" if not demand.get("human_paused") else demand["state"],
                                  "unanswered": 0, "last_buyer_at": self.clock(), "last_batch_id": batch["id"],
-                                 **({"group_rule_source": source["event_id"]} if source else {}),
+                                 **rule_fields,
                                  "source_batch_ids": list(dict.fromkeys([*demand.get("source_batch_ids", []), batch["id"]]))})
         if source:
             self.group_rules.register(source, demand)
+        elif owned:
+            self.group_rules.record_unverified_purchase(owned, demand)
         if not demand.get("human_paused"):
             self._refresh(demand, initial=True, request_key=key, conversation=batch["conversation_id"], reply_group_id=batch["group_id"])
 
@@ -469,7 +475,7 @@ class TradeService:
             raise ValueError("demand reference is missing, ambiguous or belongs to another merchant")
         return candidates[0]
 
-    def _change_demand(self, intent: dict, filters: dict, batch: dict, key: str, *, rule_source=None) -> None:
+    def _change_demand(self, intent: dict, filters: dict, batch: dict, key: str, *, rule_source=None, rule_owned=()) -> None:
         demand = self._target_demand(intent, batch)
         if batch["id"] in demand.get("manual_protected_batches", []):
             self._issue("batch", batch["id"], "stale_before_manual_correction", "人工纠正前的旧批次仅保留证据，须复核后续办", batch)
@@ -509,11 +515,12 @@ class TradeService:
             changes["collected_update"] = {"intent": intent, "batch_id": batch["id"]}
             self.store.put("demand", demand["id"], {**demand, "collected_update": changes["collected_update"]})
             return
-        if rule_source is not None:
-            changes["group_rule_source"] = rule_source["event_id"]
+        changes.update(self.group_rules.purchase_fields(rule_source, rule_owned))
         demand = self.store.put("demand", demand["id"], {**demand, **changes})
         if rule_source is not None:
             self.group_rules.register(rule_source, demand)
+        elif rule_owned:
+            self.group_rules.record_unverified_purchase(rule_owned, demand)
         self.store.audit(key, "demand_" + demand["state"], demand["group_id"], demand["id"], "buyer_request")
         if demand["state"] not in TERMINAL:
             self._refresh(demand, initial=True, request_key=key, conversation=batch["conversation_id"], reply_group_id=batch["group_id"])
@@ -546,7 +553,7 @@ class TradeService:
             current = self.store.get("demand", demand["id"])
             if current is None or current["state"] in TERMINAL or current.get("human_paused"):
                 return
-            if current.get("group_rule_source"):
+            if current.get("group_rule_source") or current.get("group_rule_routes"):
                 return
             try:
                 if self.workbench_control is not None:
@@ -1057,6 +1064,7 @@ class TradeService:
             stale = any((self.store.get("demand", item["demand_id"]) or {}).get("condition_version") != item["condition_version"]
                         or (self.store.get("demand", item["demand_id"]) or {}).get("state") in TERMINAL
                         or (self.store.get("demand", item["demand_id"]) or {}).get("human_paused")
+                        or (self.store.get("demand", item["demand_id"]) or {}).get("group_rule_routes")
                         for item in payload.get("entries", []))
             if stale:
                 self.store.settle(key, "cancelled", {"reason": "demand changed before dispatch"})

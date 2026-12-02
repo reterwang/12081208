@@ -133,14 +133,20 @@ class WeComGroupRules:
         return {"allowed": active.get("enabled") is True and in_window, "in_window": in_window, **active}
 
     def _native_route(self, event):
-        route = _coordinates(event)
-        if (not self.routes or not all(valid_id(value) for value in route.values())
-                or self.routes.get(route_key(route)) != route
-                or event.get("type") != "wechat.message" or event.get("direction") != "in"
-                or event.get("conversation_id") != route["group_id"] or not valid_id(event.get("sender_id"))
+        route = self._inbound_route(event)
+        if (not route or event.get("direction") != "in" or not valid_id(event.get("sender_id"))
                 or event["sender_id"] == route["account_id"] or type(event.get("occurred_at")) is not int
                 or not 0 < event["occurred_at"] <= self.trade.clock() + 5 or not valid_id(event.get("message_id"))
                 or event["event_id"] != wecom_event_id(route["binding_id"], route["account_id"], route["group_id"], event["message_id"])):
+            return None
+        return route
+
+    def _inbound_route(self, event):
+        route = _coordinates(event)
+        if (not self.routes or not all(valid_id(value) for value in route.values())
+                or self.routes.get(route_key(route)) != route
+                or event.get("type") != "wechat.message" or event.get("direction", "in") != "in"
+                or event.get("conversation_id") != route["group_id"]):
             return None
         return route
 
@@ -156,8 +162,52 @@ class WeComGroupRules:
     def _accepted(self, event):
         if not self._native_route(event):
             return None
+        return self._accepted_inbound(event)
+
+    def _accepted_inbound(self, event):
         stored = self.store.event_record(event["event_id"])
         return stored if stored and stored["result"].get("accepted") is True and stored["payload"] == event else None
+
+    def purchase_takeover(self, intent, batch):
+        if not self.routes:
+            return []
+        events = batch["events"]
+        ids = intent.get("source_message_ids")
+        if isinstance(ids, list) and ids and all(valid_id(identifier) for identifier in ids):
+            attributed = [event for event in events if event["event_id"] in ids]
+            if len(attributed) == len(set(ids)):
+                events = attributed
+        owned = []
+        for event in events:
+            route = self._inbound_route(event)
+            if not route or event["sender_id"] != batch["sender_id"]:
+                continue
+            active = self._activation(route_key(route)).get("purchase_lookup", {})
+            accepted = self._accepted_inbound(event) if active.get("enabled") is True else None
+            if accepted and accepted["result"].get("batch_id") == batch["id"]:
+                owned.append((event, route, active["activated_at"], accepted["created_at"]))
+        return owned
+
+    @staticmethod
+    def purchase_fields(source, owned):
+        fields = {"group_rule_source": source["event_id"]} if source else {}
+        if owned:
+            routes = {route_key(route): route for _, route, _, _ in owned}
+            fields.update(group_rule_routes=list(routes.values()), group_rule_source=fields.get("group_rule_source"))
+        return fields
+
+    def record_unverified_purchase(self, owned, demand):
+        for event, _, start, accepted_at in owned:
+            occurred = event.get("occurred_at")
+            if (accepted_at < start or type(occurred) is int and 0 < occurred <= start
+                    or self.store.get(self.decision_kind, event["event_id"]) is not None):
+                continue
+            evidence = {field: event.get(field) for field in SOURCE_FIELDS}
+            evidence["occurred_at"] = occurred if type(occurred) is int and 0 < occurred <= self.trade.clock() + 5 else None
+            self.store.put(self.decision_kind, event["event_id"], {**evidence, "demand_id": demand["id"],
+                "merchant_id": demand["merchant_id"], "activated_at": start, "recognized_at": self.trade.clock(),
+                "decided_at": self.trade.clock(), "state": "unknown", "reason": "purchase_source_unverified",
+                "matches": []}, expected_version=0)
 
     def purchase_source(self, intent, batch):
         if not self.routes or batch.get("corrected_by"):
@@ -212,7 +262,9 @@ class WeComGroupRules:
     def permits_demand_update(self, demand, batch):
         source_id = demand.get("group_rule_source")
         if not source_id:
-            return True
+            routes = demand.get("group_rule_routes")
+            return not routes or bool(batch["events"] and all(self._inbound_route(event) in routes
+                         and self._accepted_inbound(event) for event in batch["events"]))
         original = self.store.event_record(source_id)
         return bool(original and batch["events"] and all(self._accepted(event)
                     and _coordinates(event) == _coordinates(original["payload"]) for event in batch["events"]))
@@ -231,6 +283,10 @@ class WeComGroupRules:
         except (KeyError, ValueError, TypeError):
             return None
         return filters if filters.get("model") else None
+
+    @staticmethod
+    def _remaining(demand):
+        return None if demand.get("quantity") is None else demand["quantity"] - demand.get("completed_quantity", 0)
 
     def observe(self, event):
         if not self._accepted(event):
@@ -371,6 +427,9 @@ class WeComGroupRules:
         filters = self._conditions(demand)
         if not filters:
             return None, None, "purchase_conditions_unverified"
+        remaining = self._remaining(demand)
+        if remaining is not None and remaining <= 0:
+            return None, None, "purchase_no_remaining_quantity"
         return demand, filters, None
 
     def _finish(self, row, state, reason, **facts):
@@ -396,7 +455,7 @@ class WeComGroupRules:
                 if due > self.trade.clock():
                     pending.append(due)
                     continue
-                facts = {"filters": filters, "quantity": demand.get("quantity"),
+                facts = {"filters": filters, "quantity": self._remaining(demand),
                          "condition_version": demand["condition_version"], "due_at": due}
                 reply = self._reply(row, filters, facts["quantity"])
                 if reply:
@@ -412,15 +471,18 @@ class WeComGroupRules:
             row = self.store.get(self.decision_kind, event_id)
             if not row:
                 return {"allowed": False, "state": "unknown", "reason": "purchase_not_recorded"}
+            if row["reason"] == "purchase_source_unverified":
+                return {"allowed": False, "state": "unknown", "reason": row["reason"]}
             demand, filters, reason = self._current(row)
             if reason:
                 return {"allowed": False, "state": "unknown", "reason": reason}
-            if row["state"] != "skipped" and (reply := self._reply(row, filters, demand.get("quantity"))):
+            remaining = self._remaining(demand)
+            if row["state"] != "skipped" and (reply := self._reply(row, filters, remaining)):
                 row = self._finish(row, "skipped", "verified_native_reply", reply=reply, lookup_state=row["state"],
                                    lookup_decided_at=row.get("decided_at"), reply_filters=filters,
-                                   reply_quantity=demand.get("quantity"))
+                                   reply_quantity=remaining)
             if row["state"] in ("matched", "empty") and (row.get("condition_version") != demand["condition_version"]
-                    or row.get("filters") != filters or row.get("quantity") != demand.get("quantity")):
+                    or row.get("filters") != filters or row.get("quantity") != remaining):
                 return {"allowed": False, "state": "unknown", "reason": "purchase_conditions_changed"}
             window = self.automatic_window(_coordinates(row), "purchase_lookup")
             return {"allowed": row["state"] in ("matched", "empty") and window["allowed"],

@@ -1,6 +1,7 @@
 """Loopback-only HTTP interface for connected and simulation workbench runtimes."""
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -14,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from flask import Flask, jsonify, request, send_from_directory, session
+from itsdangerous import BadData, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
 
 from .contracts import IntegrationUnavailable
@@ -24,6 +26,10 @@ WEB_DIRECTORY = Path(__file__).parent / "web" / "workbench"
 MATTER_KINDS = frozenset({"demand", "publication", "issue", "action", "batch"})
 DIRECTORY_KINDS = frozenset({"account", "group", "merchant"})
 VIEWERS = frozenset(f"M{number:02d}" for number in range(1, 6))
+REPLY_TEMPLATE_EDITORS = frozenset({"admin", "reply_admin"})
+REMEMBER_COOKIE = "trade_workbench_remember"
+REMEMBER_PATH = "/api/session/remembered"
+REMEMBER_LIFETIME = 30 * 24 * 60 * 60
 
 
 def _loopback(value):
@@ -50,7 +56,7 @@ def _users(values):
         password = account.get("password")
         role = account.get("role")
         if (not isinstance(password, str) or not password or len(password) > 1024
-                or not isinstance(role, str) or role not in {"admin", "operator"}):
+                or not isinstance(role, str) or role not in {"admin", "operator", "reply_admin"}):
             raise ValueError("local workbench user requires a password and supported role")
         result[username] = {"password": password, "role": role}
     return result
@@ -58,10 +64,30 @@ def _users(values):
 
 def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation", remote_url="http://127.0.0.1:19460",
                remote_username="e2e-operator", remote_password_file="",
-               remote_timeout=20, runtime=None) -> Flask:
+               remote_timeout=20, runtime=None, remember_login_key_file=None) -> Flask:
     if mode not in {"simulation", "connected"}:
         raise ValueError("unsupported workbench mode")
     accounts = _users(users)
+    has_reply_admin = any(account["role"] == "reply_admin" for account in accounts.values())
+    remember_signer = None
+    remember_versions = {}
+    remembered_accounts = {}
+    if remember_login_key_file:
+        if mode != "connected" or (runtime is not None and getattr(runtime, "mode", None) != "connected"):
+            raise ValueError("remembered login requires connected mode")
+        try:
+            remember_key = Path(remember_login_key_file).read_bytes()
+        except OSError:
+            raise ValueError("remembered login key file is unavailable") from None
+        if len(remember_key) < 32:
+            raise ValueError("remembered login key must contain at least 32 random bytes")
+        remember_signer = URLSafeTimedSerializer(remember_key, salt="trade-workbench-remember-v1",
+                                                  signer_kwargs={"digest_method": hashlib.sha256})
+        for username, account in accounts.items():
+            credential = json.dumps([username, account["password"], account["role"]], separators=(",", ":"))
+            version = hmac.digest(remember_key, credential.encode(), "sha256").hex()
+            remember_versions[username] = version
+            remembered_accounts[version] = username
     if runtime is None:
         if mode == "connected":
             from .workbench_remote import WorkbenchRemoteRuntime
@@ -76,8 +102,10 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
     application = Flask(__name__, static_folder=None)
     application.secret_key = secrets.token_bytes(32)
     application.json.ensure_ascii = False
-    application.config.update(MAX_CONTENT_LENGTH=1024 * 1024, SESSION_COOKIE_HTTPONLY=True,
-                              SESSION_COOKIE_SAMESITE="Strict", PERMANENT_SESSION_LIFETIME=timedelta(hours=8))
+    application.config.update(MAX_CONTENT_LENGTH=1024 * 1024, SESSION_COOKIE_NAME="trade_workbench_session",
+                              SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict",
+                              SESSION_REFRESH_EACH_REQUEST=remember_signer is None,
+                              PERMANENT_SESSION_LIFETIME=timedelta(hours=8))
     application.extensions["workbench_runtime"] = runtime
     login_lock = threading.Lock()
     failures = {}
@@ -89,11 +117,39 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
             return None
         return {"id": username, "name": username, "role": account["role"]}
 
+    def remembered_operator():
+        token = request.cookies.get(REMEMBER_COOKIE)
+        if remember_signer is None or not token:
+            return None
+        try:
+            claims = remember_signer.loads(token, max_age=REMEMBER_LIFETIME)
+        except BadData:
+            return None
+        if not isinstance(claims, dict) or claims.get("origin") != request.host_url.rstrip("/"):
+            return None
+        version = claims.get("version")
+        return remembered_accounts.get(version) if isinstance(version, str) else None
+
     def identity():
         operator = current_operator()
-        return {"authenticated": operator is not None, "operator": operator["id"] if operator else None,
-                "role": operator["role"] if operator else None, "csrf": session.get("csrf") if operator else None,
-                "mode": runtime_mode}
+        result = {"authenticated": operator is not None, "operator": operator["id"] if operator else None,
+                  "role": operator["role"] if operator else None, "csrf": session.get("csrf") if operator else None,
+                  "mode": runtime_mode}
+        if has_reply_admin and operator:
+            result["can_edit_wecom_reply_templates"] = operator["role"] in REPLY_TEMPLATE_EDITORS
+        if remember_signer is not None:
+            result["remember_login_enabled"] = True
+        return result
+
+    def start_session(username):
+        session.clear()
+        session.update(operator=username, csrf=secrets.token_urlsafe(32))
+        session.permanent = True
+
+    def clear_remembered_cookie(response):
+        if remember_signer is not None:
+            response.delete_cookie(REMEMBER_COOKIE, path=REMEMBER_PATH, httponly=True, secure=True, samesite="Strict")
+        return response
 
     def require(role="operator"):
         def decorator(function):
@@ -104,7 +160,11 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
                     return jsonify(error="请先登录本地演练工作台"), 401
                 if role == "admin" and operator["role"] != "admin":
                     return jsonify(error="此操作需要管理员权限"), 403
+                if role == "reply_templates" and operator["role"] not in REPLY_TEMPLATE_EDITORS:
+                    return jsonify(error="此操作需要文案配置权限"), 403
                 if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                    if operator["role"] == "reply_admin" and role != "reply_templates" and request.endpoint != "logout":
+                        return jsonify(error="文案配置账号不能提交其他业务变更"), 403
                     supplied = request.headers.get("X-CSRF-Token", "")
                     expected = session.get("csrf")
                     if not isinstance(expected, str) or not expected or not hmac.compare_digest(supplied.encode(), expected.encode()):
@@ -253,8 +313,10 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
         payload = body()
         username = payload.get("username")
         password = payload.get("password")
-        if (set(payload) - {"username", "password"} or not isinstance(username, str) or not isinstance(password, str)
-                or len(username) > 100 or len(password) > 1024):
+        remember = payload.get("remember_browser", False)
+        if (set(payload) - {"username", "password", "remember_browser"} or not isinstance(username, str)
+                or not isinstance(password, str) or len(username) > 100 or len(password) > 1024
+                or not isinstance(remember, bool) or (remember and remember_signer is None)):
             raise ValueError("invalid local login payload")
         address = request.remote_addr
         with login_lock:
@@ -270,16 +332,42 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
                 failures[address] = (attempts + 1, time.monotonic())
                 return jsonify(error="账号或演练口令错误"), 401
             failures.pop(address, None)
-        session.clear()
-        session.update(operator=username, csrf=secrets.token_urlsafe(32))
-        session.permanent = True
+        start_session(username)
+        response = jsonify(identity())
+        if not remember:
+            return clear_remembered_cookie(response)
+        token = remember_signer.dumps({"version": remember_versions[username], "origin": request.host_url.rstrip("/")})
+        response.set_cookie(REMEMBER_COOKIE, token, max_age=REMEMBER_LIFETIME, path=REMEMBER_PATH,
+                            httponly=True, secure=True, samesite="Strict")
+        return response
+
+    @application.get(REMEMBER_PATH)
+    def remembered_session_state():
+        if remember_signer is None:
+            return jsonify(error="此工作台未启用一键登录"), 404
+        return jsonify(remembered_browser=remembered_operator() is not None)
+
+    @application.post(REMEMBER_PATH)
+    def resume_remembered_session():
+        if remember_signer is None:
+            return jsonify(error="此工作台未启用一键登录"), 404
+        if request.headers.get("Origin") != request.host_url.rstrip("/"):
+            return jsonify(error="一键登录必须来自当前工作台页面"), 403
+        if body():
+            raise ValueError("remembered login does not accept credentials")
+        username = remembered_operator()
+        if username is None:
+            response = jsonify(error="记住的登录已失效，请使用账号和密码登录")
+            response.status_code = 401
+            return clear_remembered_cookie(response)
+        start_session(username)
         return jsonify(identity())
 
     @application.delete("/api/session")
     @require()
     def logout():
         session.clear()
-        return jsonify(identity())
+        return clear_remembered_cookie(jsonify(identity()))
 
     @application.get("/api/workbench/state")
     @application.get("/api/state")
@@ -337,7 +425,7 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
         return call_runtime("wecom_reply_templates")
 
     @application.put("/api/settings/wecom-reply-templates")
-    @require("admin")
+    @require("reply_templates")
     def save_wecom_reply_templates():
         return call_runtime("save_wecom_reply_templates", body(), current_operator())
 

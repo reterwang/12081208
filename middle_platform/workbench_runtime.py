@@ -15,6 +15,7 @@ from urllib.parse import quote, urlsplit
 from .business import BEIJING, TERMINAL, TradeService, stable_id
 from .config import Settings
 from .contracts import IntegrationUnavailable
+from .posting_compliance import ISSUE_REASON
 from .sandbox_runtime import SandboxClock
 from .sandbox_state import GROUPS, MERCHANTS, SandboxBackend, SandboxState
 from .store import TradeConflict, TradeStore
@@ -668,6 +669,8 @@ class WorkbenchRuntime:
             entity = self._entity(kind, identifier)
             if type(payload.get("expected_version")) is not int or payload["expected_version"] != entity["_version"]:
                 raise TradeConflict("事项已变化，请刷新后重新决定")
+            if kind == "issue" and entity.get("reason") == ISSUE_REASON:
+                return self.service.decide(kind, identifier, payload, actor)
             if kind == "issue":
                 target = self._entity(entity["kind"], entity["subject_id"])
                 target_kind = entity["kind"]

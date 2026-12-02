@@ -51,6 +51,11 @@ class Settings:
     send_enabled: bool = USER_CONFIG["send_enabled"]
     reply_planning_enabled: bool = USER_CONFIG["reply_planning_enabled"]
     publication_links_required: bool = USER_CONFIG["publication_links_required"]
+    posting_compliance_enabled: bool = False
+    posting_reminders_enabled: bool = False
+    posting_group_id: str = ""
+    posting_account_id: str = ""
+    posting_binding_id: str = ""
     api_key_file: str = ""
     internal_key_file: str = ""
     operator_key_file: str = ""
@@ -93,6 +98,16 @@ class Settings:
             raise ValueError("publication_links_required must be a boolean")
         if type(self.reply_planning_enabled) is not bool:
             raise ValueError("reply_planning_enabled must be a boolean")
+        if type(self.posting_compliance_enabled) is not bool or type(self.posting_reminders_enabled) is not bool:
+            raise ValueError("posting switches must be booleans")
+        if self.posting_reminders_enabled and not self.posting_compliance_enabled:
+            raise ValueError("posting reminders require posting compliance")
+        if self.posting_compliance_enabled and (self.sandbox_enabled
+                or any(not isinstance(value, str) or not 0 < len(value) <= 512 or any(
+                    not character.isprintable() or character.isspace() for character in value)
+                    for value in (self.posting_group_id, self.posting_account_id, self.posting_binding_id))
+                or not self.posting_group_id.startswith("R:") or len(self.posting_group_id) <= 2):
+            raise ValueError("posting compliance requires exact WeCom group, account and binding")
         if not self.scope or len(self.scope) > 100 or any(ord(char) < 32 for char in self.scope):
             raise ValueError("invalid deployment scope")
         if not 0 <= self.batch_seconds <= 3600 or not 0 <= self.aggregate_seconds <= 86400:
@@ -128,7 +143,8 @@ class Settings:
             if variable not in environment:
                 continue
             value = environment[variable]
-            if field in {"send_enabled", "reply_planning_enabled", "background_enabled", "feishu_enabled", "sandbox_enabled", "publication_links_required"}:
+            if field in {"send_enabled", "reply_planning_enabled", "background_enabled", "feishu_enabled", "sandbox_enabled",
+                         "publication_links_required", "posting_compliance_enabled", "posting_reminders_enabled"}:
                 if value.lower() not in {"true", "false", "1", "0"}:
                     raise ValueError("invalid boolean configuration: " + variable)
                 value = value.lower() in {"true", "1"}

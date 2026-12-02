@@ -3,7 +3,11 @@
 --params-file 接收私有 JSON 对象，用下列 Q13_* 环境同名键；环境覆盖 JSON。
 口令只从受保护的私有文件读取，不放入 JSON 或命令行。
 --continuous 默认只收件；加 --recognize-purchases 可预览求购识别。
-再加 --inventory-file 时使用普通求购流程查样本货盘，不生成回复或外发。
+再加 --inventory-file 时使用普通求购流程查样本货盘，不安排外发。
+--reply-templates 只在持续接收的样本货盘工作台启用引用回复文案配置；运营可查看，
+--reply-admin-id 指定的独立账号使用 Q13_UI_REPLY_ADMIN_KEY_FILE，只能保存文案。
+--ui-only 只监听所选工作台端口、使用同一验收账本，默认不接收企微新消息。
+再加 --wecom-ingress 才开放同一端口的受鉴权 SCRM 收件入口，仍不外发。
 启用识别须显式配置已获准的 HTTPS 模型和机型目录；--resume 仅恢复同一模式、范围和数据集。
 先停止原预览进程；--resume --upgrade-preview 允许原范围一次性采用指定样本货盘，不补跑旧预览。
 """
@@ -19,6 +23,7 @@ import socket
 import sqlite3
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -36,6 +41,10 @@ USER_CONFIG = {
     "upgrade_preview": False,
     "recognize_purchases": False,
     "inventory_file": "",
+    "reply_templates": False,
+    "reply_admin_id": "",
+    "ui_only": False,
+    "wecom_ingress": False,
     "phone_catalog_file": "",
     "purchase_model_url": "",
     "purchase_model_name": "",
@@ -47,10 +56,12 @@ IDENTITY_KEYS = ("Q13_WECOM_BINDING_ID", "Q13_WECOM_ACCOUNT_ID", "Q13_WECOM_GROU
                  "Q13_WECOM_SENDER_ID", "Q13_WECOM_SAMPLE_TEXT")
 START_KEY = "Q13_WECOM_START_AT"
 PURCHASE_MODEL_KEY = "Q13_PURCHASE_MODEL_KEY_FILE"
+REPLY_ADMIN_KEY = "Q13_UI_REPLY_ADMIN_KEY_FILE"
 MARKER = ".q13-acceptance"
 ADOPTION_MARKER = ".q13-inventory-adoption"
 CREDENTIAL_KEYS = {"api": "Q13_SOURCE_KEY_FILE", "internal": "Q13_INTERNAL_KEY_FILE",
                    "operator": "Q13_UPSTREAM_OPERATOR_KEY_FILE", "ui": "Q13_UI_OPERATOR_KEY_FILE"}
+ALL_CREDENTIAL_KEYS = {**CREDENTIAL_KEYS, "model": PURCHASE_MODEL_KEY, "reply_admin": REPLY_ADMIN_KEY}
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -61,6 +72,7 @@ from middle_platform.phone_catalog import PhoneCatalog
 from middle_platform.recognition import CatalogPurchaseTradeRecognizer, ControlledRecognizer
 from middle_platform.scoped_inventory import MANIFEST_LIMIT, ScopedInventoryBackend
 from middle_platform.store import TradeConflict, TradeStore
+from middle_platform.workbench_remote import WorkbenchRemoteRuntime
 from middle_platform.workbench_simulation import LimitedRecognizer
 
 
@@ -236,18 +248,34 @@ class AcceptanceTrade(TradeService):
         return completed
 
 
+def validate_reply_template_options(arguments):
+    if arguments.wecom_ingress and not (arguments.ui_only and arguments.reply_templates):
+        raise ValueError("--wecom-ingress 须与 --ui-only 及 --reply-templates 同用")
+    if arguments.ui_only and not arguments.reply_templates:
+        raise ValueError("--ui-only 须与 --reply-templates 同用")
+    if not arguments.reply_templates:
+        if arguments.reply_admin_id:
+            raise ValueError("--reply-admin-id 仅可与 --reply-templates 同用")
+        return
+    if not (arguments.continuous and arguments.recognize_purchases and arguments.inventory_file):
+        raise ValueError("--reply-templates 仅用于持续接收的求购样本货盘工作台")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", arguments.reply_admin_id) or arguments.reply_admin_id == arguments.operator_id:
+        raise ValueError("--reply-admin-id 必须是 1–60 位 ASCII 字母、数字、短横线或下划线，且不得与运营账号相同")
+
+
 def validate_options(arguments):
     if not re.fullmatch(r"q13-[A-Za-z0-9][A-Za-z0-9_.-]{0,84}", arguments.scope):
         raise ValueError("请使用新的 q13- 开头的验收作用域（ASCII 字母、数字、点、下划线或短横线）")
-    ports = {arguments.backend_port, arguments.ui_port}
-    if len(ports) != 2 or ports & RESERVED_PORTS or any(not 1024 <= port <= 65535 for port in ports):
-        raise ValueError("前后端必须使用两个独立的非保留端口")
+    ports = (arguments.ui_port,) if arguments.ui_only else (arguments.ui_port, arguments.backend_port)
+    if len(set(ports)) != len(ports) or any(port in RESERVED_PORTS or not 1024 <= port <= 65535 for port in ports):
+        raise ValueError("监听端口必须有效、互不相同且不占用保留端口")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", arguments.operator_id):
         raise ValueError("本地操作员名必须是 1–60 位 ASCII 字母、数字、短横线或下划线")
     if not arguments.data_dir:
         raise ValueError("请指定专用、空的 --data-dir，不复用既有工作台目录")
     if arguments.resume and not arguments.continuous:
         raise ValueError("--resume 仅可用于 --continuous 的专用接收库")
+    validate_reply_template_options(arguments)
     if arguments.inventory_file and not (arguments.continuous and arguments.recognize_purchases):
         raise ValueError("--inventory-file 须与 --continuous 及 --recognize-purchases 同用")
     if arguments.upgrade_preview and not (arguments.resume and arguments.inventory_file):
@@ -268,10 +296,25 @@ def validate_options(arguments):
     return directory
 
 
-def load_private(params_file, *, continuous=False, recognize_purchases=False):
+def read_credentials(paths):
+    credentials = {}
+    for role, path in paths.items():
+        key = ALL_CREDENTIAL_KEYS[role]
+        try:
+            credentials[role] = read_secret(path)
+        except (OSError, UnicodeError, ValueError):
+            raise ValueError(f"无法读取凭据文件：{key}") from None
+        if not re.fullmatch(r"[!-~]{32,1024}", credentials[role]):
+            raise ValueError(f"凭据须使用 32–1024 位可见 ASCII 字符：{key}")
+    if len(set(credentials.values())) != len(paths):
+        raise ValueError("各用途的凭据必须互不相同")
+    return credentials
+
+
+def load_private(params_file, *, continuous=False, recognize_purchases=False, reply_templates=False):
     if recognize_purchases and not continuous:
         raise ValueError("求购试识别只用于持续接收")
-    allowed = {*IDENTITY_KEYS, *CREDENTIAL_KEYS.values(), START_KEY, PURCHASE_MODEL_KEY}
+    allowed = {*IDENTITY_KEYS, *ALL_CREDENTIAL_KEYS.values(), START_KEY}
     configuration = {}
     base = Path.cwd()
     if params_file:
@@ -309,20 +352,18 @@ def load_private(params_file, *, continuous=False, recognize_purchases=False):
             raise ValueError("样本不符合有限识别器的新求购格式") from None
         if [intent.get("intent") for intent in recognized["intents"]] != ["buy"]:
             raise ValueError("样本必须只产生一条新求购")
-    credentials, paths = {}, {}
+    paths = {}
     credential_keys = {**CREDENTIAL_KEYS, **({"model": PURCHASE_MODEL_KEY} if recognize_purchases else {})}
+    if reply_templates:
+        credential_keys["reply_admin"] = REPLY_ADMIN_KEY
     for role, key in credential_keys.items():
         if not isinstance(values[key], str) or not values[key]:
             raise ValueError(f"缺少受保护的凭据文件：{key}")
         try:
             paths[role] = str(((Path.cwd() if key in os.environ else base) / values[key]).resolve(strict=True))
-            credentials[role] = read_secret(paths[role])
         except (OSError, UnicodeError, ValueError):
             raise ValueError(f"无法读取凭据文件：{key}") from None
-        if not re.fullmatch(r"[!-~]{32,1024}", credentials[role]):
-            raise ValueError(f"凭据须使用 32–1024 位可见 ASCII 字符：{key}")
-    if len(set(credentials.values())) != len(credential_keys):
-        raise ValueError("各用途的凭据必须互不相同")
+    credentials = read_credentials(paths)
     return coordinates, paths, credentials["ui"], start_at
 
 
@@ -362,7 +403,9 @@ def verify_preview_drained(database, scope):
 
 def prepare_directory(arguments, directory, private, *, create=False):
     coordinates, paths, _, start_at = private
-    if arguments.continuous != (start_at is not None) or arguments.recognize_purchases != ("model" in paths):
+    validate_reply_template_options(arguments)
+    if (arguments.continuous != (start_at is not None) or arguments.recognize_purchases != ("model" in paths)
+            or arguments.reply_templates != ("reply_admin" in paths)):
         raise ValueError("验收参数与启动模式不一致")
     marker = directory / MARKER
     adoption = directory / ADOPTION_MARKER
@@ -406,6 +449,66 @@ def prepare_directory(arguments, directory, private, *, create=False):
     return inventory, fingerprint
 
 
+class AcceptanceReplySettings:
+    def wecom_reply_templates(self):
+        with self.bridge.lock:
+            return self.bridge.wecom_reply_templates()
+
+    def save_wecom_reply_templates(self, payload, operator):
+        if operator.get("id") != self.reply_admin_id or operator.get("role") != "reply_admin":
+            raise PermissionError("仅文案配置账号可以保存企微回复文案")
+        with self.bridge.lock:
+            return self.bridge.save_wecom_reply_templates(payload, {"id": operator["id"], "role": "admin"})
+
+
+class AcceptanceReplyRuntime(AcceptanceReplySettings, WorkbenchRemoteRuntime):
+    def __init__(self, *, bridge, reply_admin_id, **options):
+        super().__init__(**options)
+        self.bridge = bridge
+        self.reply_admin_id = reply_admin_id
+
+    def snapshot(self, operator):
+        if operator["role"] == "reply_admin":
+            result = super().snapshot({**operator, "role": "operator"})
+            return {**result, "operator": dict(operator)}
+        return super().snapshot(operator)
+
+
+class AcceptanceLocalRuntime(AcceptanceReplySettings):
+    mode = "connected"
+
+    def __init__(self, backend, *, ingress_enabled, reply_admin_id):
+        self.bridge = backend.extensions["workbench_bridge"]
+        self.lock = self.bridge.lock
+        self.notifications = backend.extensions["notifications"]
+        self.ingress_enabled = ingress_enabled
+        self.reply_admin_id = reply_admin_id
+
+    def snapshot(self, operator):
+        result = self.bridge.snapshot({**operator, "role": "operator"})
+        return {**result, "operator": dict(operator), "connection": {**result["connection"],
+                "transport": "in_process", "ingress_enabled": self.ingress_enabled}}
+
+    def detail(self, kind, identifier):
+        return self.bridge.detail(kind, identifier)
+
+    def decide(self, kind, identifier, payload, operator):
+        if operator.get("role") != "operator":
+            raise PermissionError("只有运营账号可以处理业务事项")
+        actor = {"id": self.bridge.settings.operator_id + "/" + operator["id"], "role": "operator"}
+        with self.lock:
+            payload.pop("_operator", None)
+            result = self.bridge.decide(kind, identifier, payload, actor)
+            try:
+                self.notifications.flush(limit=0)
+            except Exception:
+                logging.getLogger(__name__).error("待办通知未能入队，已保留原事项")
+            return result
+
+    def export(self):
+        return self.bridge.export()
+
+
 def build_apps(arguments, directory, private):
     from flask import abort, request
 
@@ -413,6 +516,12 @@ def build_apps(arguments, directory, private):
     from middle_platform.workbench import create_app as create_workbench
 
     coordinates, paths, ui_password, start_at = private
+    users = {arguments.operator_id: {"password": ui_password, "role": "operator"}}
+    if arguments.reply_templates:
+        credentials = read_credentials(paths)
+        if "reply_admin" not in credentials or credentials["ui"] != ui_password:
+            raise ValueError("文案配置凭据与启动预检不一致")
+        users[arguments.reply_admin_id] = {"password": credentials["reply_admin"], "role": "reply_admin"}
     purchase_catalog = PhoneCatalog.from_file(arguments.phone_catalog_file) if arguments.recognize_purchases else None
     inventory, inventory_fingerprint = prepare_directory(arguments, directory, private, create=True)
     settings = Settings(scope=arguments.scope, data_dir=str(directory), batch_seconds=30,
@@ -427,9 +536,18 @@ def build_apps(arguments, directory, private):
     if arguments.resume:
         service.restore_inventory_members()
     backend = create_backend(settings, service=service)
-    ui = create_workbench(directory / "ui", mode="connected", remote_url=f"http://{HOST}:{arguments.backend_port}",
+    remote_url = "" if arguments.ui_only else f"http://{HOST}:{arguments.backend_port}"
+    runtime = None
+    if arguments.ui_only:
+        runtime = AcceptanceLocalRuntime(backend, ingress_enabled=arguments.wecom_ingress,
+                                         reply_admin_id=arguments.reply_admin_id)
+    elif arguments.reply_templates:
+        runtime = AcceptanceReplyRuntime(bridge=backend.extensions["workbench_bridge"], base_url=remote_url,
+                                         username=settings.operator_id, password_file=paths["operator"],
+                                         reply_admin_id=arguments.reply_admin_id)
+    ui = create_workbench(directory / "ui", mode="connected", remote_url=remote_url,
                           remote_username=settings.operator_id, remote_password_file=paths["operator"],
-                          users={arguments.operator_id: {"password": ui_password, "role": "operator"}})
+                          users=users, runtime=runtime)
     backend.config["SESSION_COOKIE_NAME"] = f"q13_backend_{arguments.backend_port}"
     ui.config["SESSION_COOKIE_NAME"] = f"q13_ui_{arguments.ui_port}"
 
@@ -445,9 +563,22 @@ def build_apps(arguments, directory, private):
 
     @ui.before_request
     def ui_routes():
-        allowed = {"login", "logout"} | ({"decide"} if inventory is not None else set())
+        if arguments.ui_only and request.endpoint in {"buyer_result", "buyer_goods"}:
+            abort(404)
+        if request.endpoint == "wecom_reply_templates" and not arguments.reply_templates:
+            abort(404)
+        allowed = {"login", "logout", "resume_remembered_session"} | ({"decide"} if inventory is not None else set())
+        if arguments.reply_templates:
+            allowed.add("save_wecom_reply_templates")
+        if arguments.wecom_ingress:
+            allowed.add("wecom_ingest")
         if request.method not in {"GET", "HEAD", "OPTIONS"} and request.endpoint not in allowed:
             abort(403)
+
+    if arguments.wecom_ingress:
+        @ui.post("/api/events", provide_automatic_options=False, merge_slashes=False)
+        def wecom_ingest():
+            return ui.response_class.from_app(backend.wsgi_app, request.environ)
 
     if arguments.upgrade_preview:
         with (directory / ADOPTION_MARKER).open("x", encoding="utf-8") as adoption:
@@ -470,15 +601,19 @@ def serve(arguments, directory, private):
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             super().server_bind()
 
-    with (ExclusiveServer(HOST, arguments.backend_port, None, QuietHandler) as upstream,
-          ExclusiveServer(HOST, arguments.ui_port, None, QuietHandler) as frontend):
-        upstream.app, frontend.app = build_apps(arguments, directory, private)
-        thread = Thread(target=upstream.serve_forever, name="q13-backend", daemon=True)
-        thread.start()
+    with ExitStack() as servers:
+        upstream = None if arguments.ui_only else servers.enter_context(
+            ExclusiveServer(HOST, arguments.backend_port, None, QuietHandler))
+        frontend = servers.enter_context(ExclusiveServer(HOST, arguments.ui_port, None, QuietHandler))
+        backend, frontend.app = build_apps(arguments, directory, private)
+        if upstream is not None:
+            upstream.app = backend
+            thread = Thread(target=upstream.serve_forever, name="q13-backend", daemon=True)
+            thread.start()
         worker_stop = Event()
         if arguments.recognize_purchases:
-            service = upstream.app.extensions["trade_service"]
-            bridge = upstream.app.extensions["workbench_bridge"]
+            service = backend.extensions["trade_service"]
+            bridge = backend.extensions["workbench_bridge"]
 
             def purchase_worker():
                 while not worker_stop.wait(arguments.purchase_poll_seconds):
@@ -493,22 +628,29 @@ def serve(arguments, directory, private):
 
             Thread(target=purchase_worker, name="q13-purchases", daemon=True).start()
         try:
-            print(f"验收工作台：http://{HOST}:{arguments.ui_port}/；后端：http://{HOST}:{arguments.backend_port}", flush=True)
-            if arguments.inventory_file:
-                print("测试群新文本持续进入普通求购流程，用样本货盘查数，不生成回复或外发。", flush=True)
-            elif arguments.recognize_purchases:
-                print("测试群新文本持续接收并试识别；仅生成测试草稿，不查库存、建正式事项或外发。", flush=True)
-            elif arguments.continuous:
-                print("测试群新文本持续接收；不启动识别 Worker、自动回复或外发。", flush=True)
+            print(f"验收工作台：http://{HOST}:{arguments.ui_port}/", flush=True)
+            if arguments.wecom_ingress:
+                print("仅监听工作台端口；开放指定企微群收件入口，用样本货盘查数，不外发。", flush=True)
+            elif arguments.ui_only:
+                print("仅监听工作台端口；使用同一验收账本，不接收企微新消息或外发。", flush=True)
             else:
-                print("仅本地有限识别和只读验收；30 秒静默后由持有专用 Worker 凭据的工程人员触发 /internal/run。", flush=True)
+                print(f"来源接入端口：http://{HOST}:{arguments.backend_port}", flush=True)
+                if arguments.inventory_file:
+                    print("测试群新文本持续进入普通求购流程，用样本货盘查数，只预览引用回复，不外发。", flush=True)
+                elif arguments.recognize_purchases:
+                    print("测试群新文本持续接收并试识别；仅生成测试草稿，不查库存、建正式事项或外发。", flush=True)
+                elif arguments.continuous:
+                    print("测试群新文本持续接收；不启动识别 Worker、自动回复或外发。", flush=True)
+                else:
+                    print("仅本地有限识别和只读验收；30 秒静默后由持有专用 Worker 凭据的工程人员触发 /internal/run。", flush=True)
             frontend.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
             worker_stop.set()
-            upstream.shutdown()
-            thread.join()
+            if upstream is not None:
+                upstream.shutdown()
+                thread.join()
 
 
 def main(argv=None):
@@ -529,6 +671,13 @@ def main(argv=None):
                         help="停止原预览后一次性采用样本货盘，不补跑历史预览")
     parser.add_argument("--recognize-purchases", action=argparse.BooleanOptionalAction, default=USER_CONFIG["recognize_purchases"],
                         help="复用获准模型和现有机型目录；不指定样本货盘时仅预览识别")
+    parser.add_argument("--reply-templates", action=argparse.BooleanOptionalAction, default=USER_CONFIG["reply_templates"],
+                        help="仅在持续接收的样本货盘工作台启用引用回复文案配置，不启用外发")
+    parser.add_argument("--reply-admin-id", default=USER_CONFIG["reply_admin_id"], help="独立的文案配置账号名")
+    parser.add_argument("--ui-only", action=argparse.BooleanOptionalAction, default=USER_CONFIG["ui_only"],
+                        help="仅监听 --ui-port 并使用同一验收账本；默认不开放来源接入")
+    parser.add_argument("--wecom-ingress", action=argparse.BooleanOptionalAction, default=USER_CONFIG["wecom_ingress"],
+                        help="只在单端口工作台开放指定企微群的 SCRM 收件入口；不开放其他后端路由，不外发")
     parser.add_argument("--purchase-model-url", default=USER_CONFIG["purchase_model_url"], help="已获准使用的 HTTPS 模型地址")
     parser.add_argument("--purchase-model-name", default=USER_CONFIG["purchase_model_name"], help="已获准使用的模型名")
     parser.add_argument("--phone-catalog-file", default=USER_CONFIG["phone_catalog_file"], help="已获准使用的机型目录 JSON")
@@ -540,7 +689,8 @@ def main(argv=None):
         return 0
     try:
         directory = validate_options(arguments)
-        private = load_private(arguments.params_file, continuous=arguments.continuous, recognize_purchases=arguments.recognize_purchases)
+        private = load_private(arguments.params_file, continuous=arguments.continuous,
+                               recognize_purchases=arguments.recognize_purchases, reply_templates=arguments.reply_templates)
         if arguments.serve:
             serve(arguments, directory, private)
         else:

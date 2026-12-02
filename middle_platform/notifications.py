@@ -12,6 +12,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from .posting_compliance import ISSUE_REASON
+
 
 FEISHU_API = "https://open.feishu.cn/open-apis"
 MAX_RESPONSE_BYTES = 1024 * 1024
@@ -209,7 +211,7 @@ class IssueNotificationDispatcher:
         queued = 0
         with self.store.transaction():
             for issue in self.store.list("issue"):
-                if issue.get("state") != "open":
+                if issue.get("state") != "open" or issue.get("reason") == ISSUE_REASON:
                     continue
                 identity = json.dumps([self.store.scope, issue["id"], issue["_version"]], ensure_ascii=False)
                 key = "notification:" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:40]
@@ -231,7 +233,7 @@ class IssueNotificationDispatcher:
     def _current_issue(self, action: dict) -> dict | None:
         payload = action["payload"]
         issue = self.store.get("issue", payload.get("issue_id", "")) if payload.get("scope") == self.store.scope else None
-        return issue if issue and issue.get("state") == "open" and issue["_version"] == payload.get("issue_version") else None
+        return issue if issue and issue.get("state") == "open" and issue.get("reason") != ISSUE_REASON and issue["_version"] == payload.get("issue_version") else None
 
     def flush(self, limit: int = 50) -> dict:
         if type(limit) is not int or limit < 0:

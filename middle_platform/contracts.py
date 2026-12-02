@@ -132,14 +132,19 @@ class SemanticTradeBackend:
         return str(result["merchant_id"])
 
 
+GROUP_POSTING_REMINDER_CLASS = "group_posting_reminder"
+
+
 class Messenger:
     """Channel executor; submission and recipient-visible delivery remain distinct."""
 
-    def __init__(self, endpoint: JsonEndpoint, scope: str, enabled: bool = False):
+    def __init__(self, endpoint: JsonEndpoint, scope: str, enabled: bool = False, *, posting_reminders_enabled: bool = False):
         self.endpoint, self.scope, self.enabled = endpoint, scope, enabled
+        self.posting_reminders_enabled = posting_reminders_enabled
 
     def send(self, payload, idempotency_key):
-        if not self.enabled:
+        enabled = self.posting_reminders_enabled if payload.get("message_class") == GROUP_POSTING_REMINDER_CLASS else self.enabled
+        if not enabled:
             return {"state": "blocked", "reason": "outbound execution is not enabled"}
         channel_payload = {field: value for field, value in payload.items() if field not in {"batch_id", "category", "supersedes"}}
         return self.endpoint.request("POST", "/v1/channel/send", {

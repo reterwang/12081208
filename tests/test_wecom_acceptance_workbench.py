@@ -26,8 +26,13 @@ BINDING = "fixture-binding"
 GROUP = "R:fixture-group"
 INVENTORY_FILE = LAUNCHER.parent / "fixtures/on-shelf-inventory.json"
 MODEL_URL = "https://model.example.invalid/v1"
+REPLY_SETTINGS = "/api/settings/wecom-reply-templates"
+BRIDGE_REPLY_SETTINGS = "/api/workbench/bridge/settings/wecom-reply-templates"
+REPLY_ADMIN_ID = "fixture-reply-admin"
+REPLY_ADMIN_PASSWORD = "reply-admin-fixture-key-" * 3
 MATE_QUERY = "华为 Mate X6 典藏版"
 BUY = f"朋友们，手里有 {MATE_QUERY} 16+512 吗？收 1 台。"
+BUY_EMPTY = f"求购 {MATE_QUERY} 16+512 白色 1 台。"
 REVIEW = f"想收 1 台 {MATE_QUERY} 16+512，电池得 95% 以上。"
 CHAT = "大家今天盘点，不收货。"
 MATE_FILTERS = {"brand": "华为", "model": MATE_QUERY, "memory": "16G", "capacity": "512G"}
@@ -40,7 +45,9 @@ def local_acceptance(tmp_path, monkeypatch):
 
     monkeypatch.setattr(socket, "getaddrinfo", deny_network)
     monkeypatch.setattr(socket.socket, "connect", deny_network)
-    for key in (*launcher.IDENTITY_KEYS, launcher.START_KEY, launcher.PURCHASE_MODEL_KEY, *launcher.CREDENTIAL_KEYS.values()):
+    monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
+    monkeypatch.delenv("WORKBENCH_REMEMBER_LOGIN_KEY_FILE", raising=False)
+    for key in (*launcher.IDENTITY_KEYS, launcher.START_KEY, *launcher.ALL_CREDENTIAL_KEYS.values()):
         monkeypatch.delenv(key, raising=False)
     params = dict(zip(launcher.IDENTITY_KEYS[:3], (BINDING, ACCOUNT, GROUP)))
     params[launcher.START_KEY] = START
@@ -53,6 +60,7 @@ def local_acceptance(tmp_path, monkeypatch):
     params_path.write_text(json.dumps(params), encoding="utf-8")
     options = SimpleNamespace(**{
         **launcher.USER_CONFIG, "scope": "q13-persistent-fixture", "continuous": True,
+        "ui_port": 19681, "backend_port": 19682,
         "data_dir": str(tmp_path / "continuous"), "params_file": str(params_path),
     })
     return options, credentials
@@ -198,6 +206,114 @@ def purchase_options(options, *, inventory=False):
     return directory, private
 
 
+def configure_reply_admin(options, password=REPLY_ADMIN_PASSWORD):
+    params_path = Path(options.params_file)
+    params = json.loads(params_path.read_text(encoding="utf-8"))
+    secret = params_path.with_name("reply-admin.key")
+    secret.write_text(password, encoding="utf-8")
+    params[launcher.REPLY_ADMIN_KEY] = secret.name
+    params_path.write_text(json.dumps(params), encoding="utf-8")
+    options.reply_admin_id = REPLY_ADMIN_ID
+
+
+def sample_workbench_args(options):
+    return ["--scope", options.scope, "--data-dir", options.data_dir, "--params-file", options.params_file,
+            "--continuous", "--recognize-purchases", "--inventory-file", options.inventory_file,
+            "--purchase-model-url", options.purchase_model_url, "--purchase-model-name", options.purchase_model_name,
+            "--phone-catalog-file", options.phone_catalog_file, "--reply-templates", "--reply-admin-id", options.reply_admin_id,
+            "--ui-port", str(options.ui_port), "--backend-port", str(options.backend_port)]
+
+
+def test_reply_templates_are_opt_in_for_the_scoped_sample_workbench(local_acceptance):
+    options, _ = local_acceptance
+    assert not options.reply_templates and not options.ui_only and not options.wecom_ingress
+    options.reply_admin_id = REPLY_ADMIN_ID
+    with pytest.raises(ValueError, match="--reply-admin-id"):
+        launcher.validate_options(options)
+    options.reply_admin_id = ""
+    options.ui_only = True
+    with pytest.raises(ValueError, match="--ui-only"):
+        launcher.validate_options(options)
+    options.ui_only = False
+    purchase_options(options)
+    options.reply_templates = True
+    with pytest.raises(ValueError, match="样本货盘"):
+        launcher.validate_options(options)
+    options.inventory_file = str(INVENTORY_FILE)
+    with pytest.raises(ValueError, match="--reply-admin-id"):
+        launcher.validate_options(options)
+    options.reply_admin_id = options.operator_id
+    with pytest.raises(ValueError, match="不得与运营账号相同"):
+        launcher.validate_options(options)
+    options.reply_admin_id = REPLY_ADMIN_ID
+    assert launcher.validate_options(options) == Path(options.data_dir).resolve()
+
+
+def test_opt_in_reply_admin_requires_distinct_secret_file_without_changing_private_tuple(local_acceptance):
+    options, credentials = local_acceptance
+    _, original = purchase_options(options, inventory=True)
+    flags = {"continuous": True, "recognize_purchases": True, "reply_templates": True}
+    with pytest.raises(ValueError, match=launcher.REPLY_ADMIN_KEY):
+        launcher.load_private(options.params_file, **flags)
+    configure_reply_admin(options, credentials["operator"])
+    with pytest.raises(ValueError, match="互不相同"):
+        launcher.load_private(options.params_file, **flags)
+    configure_reply_admin(options)
+    coordinates, paths, ui_password, start = launcher.load_private(options.params_file, **flags)
+    assert (coordinates, ui_password, start) == (original[0], credentials["ui"], START)
+    assert {role: paths[role] for role in original[1]} == original[1]
+    assert launcher.main(sample_workbench_args(options)) == 0
+    assert not Path(options.data_dir).exists()
+
+
+def test_wecom_ingress_requires_explicit_opt_in_to_single_port_sample_workbench(local_acceptance):
+    options, _ = local_acceptance
+    purchase_options(options, inventory=True)
+    options.wecom_ingress = True
+    with pytest.raises(ValueError, match="--wecom-ingress"):
+        launcher.validate_options(options)
+    options.reply_templates = True
+    configure_reply_admin(options)
+    with pytest.raises(ValueError, match="--wecom-ingress"):
+        launcher.validate_options(options)
+    options.ui_only = True
+    options.ui_port = 19480
+    with pytest.raises(ValueError, match="保留端口"):
+        launcher.validate_options(options)
+    options.ui_port = 19691
+    assert launcher.validate_options(options) == Path(options.data_dir).resolve()
+
+
+@pytest.mark.parametrize("ingress_flags", [(), ("--wecom-ingress",)], ids=["default-off", "ingress-on"])
+def test_ui_only_binds_configured_loopback_port(local_acceptance, monkeypatch, ingress_flags):
+    options, _ = local_acceptance
+    purchase_options(options, inventory=True)
+    configure_reply_admin(options)
+    listeners = []
+
+    class ServerFixture:
+        def __init__(self, host, port, app, handler):
+            listeners.append((host, port))
+            self.app = app
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *arguments):
+            pass
+
+        def serve_forever(self):
+            assert self.app.test_client().get("/healthz").status_code == 200
+
+    monkeypatch.setattr("werkzeug.serving.ThreadedWSGIServer", ServerFixture)
+    threads = Mock()
+    monkeypatch.setattr(launcher, "Thread", threads)
+    assert launcher.main([*sample_workbench_args(options), "--ui-only", *ingress_flags, "--serve"]) == 0
+    assert listeners == [("127.0.0.1", options.ui_port)]
+    threads.assert_called_once()
+    assert threads.call_args.kwargs["name"] == "q13-purchases"
+
+
 def fixture_clock(service, monkeypatch, now=None):
     if now is None:
         now = {"timestamp": START + 1}
@@ -221,7 +337,7 @@ def mock_catalog_model(monkeypatch):
         calls.append(text)
         if text == CHAT:
             return purchase_tool_reply("finish", {"intents": []})
-        assert text in {BUY, REVIEW}
+        assert text in {BUY, BUY_EMPTY, REVIEW}
         if transcript[-1]["role"] == "user":
             return purchase_tool_reply("lookup_phone_models", {"query": MATE_QUERY})
         result = json.loads(transcript[-1]["content"])["result"]
@@ -232,6 +348,8 @@ def mock_catalog_model(monkeypatch):
                   "filters": {"brand": model["brand"], "model": model["model"], "capacity": "512G"}}
         if text == REVIEW:
             intent["requirements"] = {"battery_min": 95}
+        elif text == BUY_EMPTY:
+            intent["filters"]["color"] = "白色"
         return purchase_tool_reply("finish", {"intents": [intent]})
 
     monkeypatch.setattr(launcher.JsonEndpoint, "request", request)
@@ -386,8 +504,10 @@ def test_continuous_sample_inventory_uses_normal_workbench_and_reviews_condition
     workbench = frontend.test_client()
     assert workbench.get("/api/workbench/state").status_code == 401
     login = workbench.post("/api/session", json={"username": options.operator_id, "password": credentials["ui"]})
-    assert login.status_code == 200
+    assert login.status_code == 200 and not login.json.get("can_edit_wecom_reply_templates")
     csrf = {"X-CSRF-Token": login.json["csrf"]}
+    assert workbench.get(REPLY_SETTINGS).status_code == 404
+    assert workbench.put(REPLY_SETTINGS, json={}, headers=csrf).status_code == 403
 
     initial = workbench.get("/api/workbench/state").json
     assert "wecom_acceptance" not in initial and not initial["synthetic"]
@@ -428,6 +548,219 @@ def test_continuous_sample_inventory_uses_normal_workbench_and_reviews_condition
     assert not {action["kind"] for action in final["actions"]} & {"message", "notification", "backend"}
     assert frontend.test_client().get("/api/buyer/results/invalid").status_code in {403, 404}
     send.assert_not_called()
+
+
+def test_single_port_accepts_only_scoped_wecom_events_into_the_existing_purchase_workbench(local_acceptance, monkeypatch):
+    options, credentials = local_acceptance
+    purchase_options(options, inventory=True)
+    configure_reply_admin(options)
+    options.reply_templates = options.ui_only = options.wecom_ingress = True
+    directory = launcher.validate_options(options)
+    private = launcher.load_private(options.params_file, continuous=True, recognize_purchases=True, reply_templates=True)
+    model_calls = mock_catalog_model(monkeypatch)
+    backend, frontend = launcher.build_apps(options, directory, private)
+    service = backend.extensions["trade_service"]
+    now = fixture_clock(service, monkeypatch)
+    send = Mock(side_effect=AssertionError("must not send"))
+    monkeypatch.setattr(service.messenger, "send", send)
+    sample = envelope(options.scope, "fixture-ingress-message", "fixture-ingress-buyer", now["timestamp"], BUY)
+    source = {"Authorization": "Bearer " + credentials["api"]}
+    worker = {"Authorization": "Bearer " + credentials["internal"]}
+    ingress = frontend.test_client()
+    assert ingress.post("/api/events", json=sample).status_code == 401
+    assert ingress.post("/api/events", json=sample, headers=worker).status_code == 401
+    assert ingress.post("/api/events", json=sample, headers={**source, "Origin": "https://other.example.invalid"}).status_code == 403
+    assert ingress.post("/api/events", json=sample, headers={**source, "Host": "other.example.invalid"}).status_code == 403
+    assert ingress.post("/api/events", json=sample, headers=source,
+                        environ_overrides={"REMOTE_ADDR": "192.0.2.10"}).status_code == 403
+    preflight = ingress.options("/api/events", headers={"Origin": "https://other.example.invalid",
+                                                          "Access-Control-Request-Method": "POST"})
+    assert preflight.status_code in {403, 404, 405} and "Access-Control-Allow-Origin" not in preflight.headers
+    for changes in ({"scope": "q13-elsewhere"}, {"binding_id": "another"}, {"group_id": "R:another"},
+                    {"conversation_id": "S:direct"}, {"account_id": "another"}, {"sender_id": ACCOUNT},
+                    {"occurred_at": START}, {"direction": "out"}):
+        assert ingress.post("/api/events", json={**sample, **changes}, headers=source).status_code == 403
+    assert ingress.post("/api/events", json={**sample, "event_id": "not-derived"}, headers=source).status_code == 400
+    assert not service.store.list("batch")
+    accepted = ingress.post("/api/events", json=sample, headers=source)
+    assert accepted.status_code == 202 and accepted.json["status"] == "accepted"
+    assert (accepted.json["event_id"], accepted.json["scope"]) == (sample["event_id"], options.scope)
+    record = service.store.event_record(sample["event_id"])
+    assert record["payload"] == sample and record["result"]["batch_id"] == accepted.json["batch_id"]
+    duplicate = ingress.post("/api/events", json=sample, headers=source)
+    assert duplicate.status_code == 202 and duplicate.json == {**accepted.json, "status": "duplicate", "duplicate": True}
+    assert ingress.post("/api/events", json={**sample, "content": {"text": CHAT, "media": []}}, headers=source).status_code == 409
+    assert len(service.store.list("batch")) == 1
+    assert ingress.post("/internal/run", json={}, headers=worker).status_code in {403, 404}
+    assert ingress.post("/internal/recognize/purchase", json={}, headers=worker).status_code in {403, 404}
+    assert ingress.post("/api/events/", json=sample, headers=source).status_code in {403, 404}
+    assert ingress.post("/api//events", json=sample, headers=source).status_code in {403, 404}
+    for method in ("GET", "HEAD", "OPTIONS", "PUT", "DELETE"):
+        assert ingress.open("/api/events", method=method, headers=source).status_code in {403, 404, 405}
+    operator = frontend.test_client()
+    assert operator.post("/api/session", json={"username": options.operator_id, "password": credentials["ui"]}).status_code == 200
+    for path in ("/api/workbench/bridge/state", BRIDGE_REPLY_SETTINGS, "/api/buyer/results/fixture-result",
+                 "/api/buyer/goods/fixture-product"):
+        assert operator.get(path).status_code == 404
+    now["timestamp"] += 30
+    assert service.run({})["outcome"] == "done" and model_calls == [BUY, BUY]
+    state = operator.get("/api/workbench/state").json
+    assert state["connection"]["transport"] == "in_process" and state["connection"]["ingress_enabled"] is True
+    demand, = state["demands"]
+    detail = operator.get(f"/api/matters/demand/{demand['id']}").json
+    assert detail["source_batches"][0]["events"] == [sample]
+    preview = detail["wecom_reply_preview"]
+    assert preview["template"] == "matched" and preview["sendable"] is False
+    assert preview["quote"] == {field: sample[field] for field in ("message_id", "event_id", "sender_id", "conversation_id")}
+    assert not state["readiness"]["sending_enabled"] and "message" not in {action["kind"] for action in state["actions"]}
+    send.assert_not_called()
+
+    options.resume = True
+    _, resumed_frontend = launcher.build_apps(options, directory, private)
+    resumed = resumed_frontend.test_client().post("/api/events", json=sample, headers=source)
+    assert resumed.status_code == 202 and resumed.json == duplicate.json
+
+
+@pytest.mark.parametrize("ui_only", [False, True], ids=["dual-port", "ui-only"])
+def test_reply_admin_can_only_save_templates_and_preview_keeps_the_original_quote(local_acceptance, monkeypatch, ui_only):
+    options, credentials = local_acceptance
+    purchase_options(options, inventory=True)
+    configure_reply_admin(options)
+    options.reply_templates = True
+    options.ui_only = ui_only
+    directory = launcher.validate_options(options)
+    private = launcher.load_private(options.params_file, continuous=True, recognize_purchases=True, reply_templates=True)
+    model_calls = mock_catalog_model(monkeypatch)
+    backend, frontend = launcher.build_apps(options, directory, private)
+    service = backend.extensions["trade_service"]
+    now = fixture_clock(service, monkeypatch)
+    send = Mock(side_effect=AssertionError("must not send"))
+    monkeypatch.setattr(service.messenger, "send", send)
+    source = {"Authorization": "Bearer " + credentials["api"]}
+    samples = {branch: envelope(options.scope, f"reply-{branch}-id", f"reply-{branch}-sender", now["timestamp"], text)
+               for branch, text in (("matched", BUY), ("empty", BUY_EMPTY))}
+    if ui_only:
+        for sample in samples.values():
+            assert service.ingest(sample)["accepted"] is True
+    else:
+        upstream = backend.test_client()
+        for sample in samples.values():
+            assert upstream.post("/api/events", json=sample, headers=source).status_code == 202
+    now["timestamp"] += 30
+    assert service.run({})["outcome"] == "done"
+    inventory_query = Mock(side_effect=AssertionError("preview must not re-query stock"))
+    monkeypatch.setattr(service.inventory, "query_goods", inventory_query)
+    if not ui_only:
+        connect_fixture(backend, monkeypatch)
+    operator, admin = frontend.test_client(), frontend.test_client()
+    assert operator.get(REPLY_SETTINGS).status_code == 401
+    operator_login = operator.post("/api/session", json={"username": options.operator_id, "password": credentials["ui"]})
+    assert operator_login.status_code == 200 and not operator_login.json.get("can_edit_wecom_reply_templates")
+    initial = operator.get(REPLY_SETTINGS)
+    assert initial.status_code == 200 and initial.json["_version"] == 0
+    state = operator.get("/api/workbench/state").json
+    if ui_only:
+        assert state["connection"]["transport"] == "in_process"
+        assert state["connection"]["shared_store"] is True and state["connection"]["ingress_enabled"] is False
+        assert "base_url" not in state["connection"]
+        assert operator.get("/api/simulation/export").json["state"]["scope"] == state["scope"]
+        assert operator.get("/api/workbench/bridge/state").status_code == 404
+        assert operator.get(BRIDGE_REPLY_SETTINGS).status_code == 404
+        assert operator.get("/api/buyer/results/fixture-result").status_code == 404
+        assert operator.get("/api/buyer/goods/fixture-product").status_code == 404
+        assert operator.post("/api/events", json=samples["matched"], headers=source).status_code in {403, 404}
+    demands = {"empty" if demand["filters"].get("color") == "白色" else "matched": demand
+               for demand in state["demands"]}
+    assert demands.keys() == samples.keys()
+    details = {branch: f"/api/matters/demand/{demand['id']}" for branch, demand in demands.items()}
+    prior = {branch: operator.get(path).json["wecom_reply_preview"] for branch, path in details.items()}
+    templates = {"matched": "已查到：{group_result}{other_result}。", "empty": "本次查询：{group_result}{other_result}。"}
+    payload = {**templates, "expected_version": 0}
+    operator_csrf = {"X-CSRF-Token": operator_login.json["csrf"]}
+    assert operator.put(REPLY_SETTINGS, json=payload, headers=operator_csrf).status_code == 403
+    admin_login = admin.post("/api/session", json={"username": options.reply_admin_id, "password": REPLY_ADMIN_PASSWORD})
+    assert admin_login.status_code == 200 and admin_login.json["can_edit_wecom_reply_templates"] is True
+    assert admin_login.json["role"] == "reply_admin"
+    assert admin.get("/api/session").json["can_edit_wecom_reply_templates"] is True
+    assert admin.get("/api/workbench/state").json["operator"]["role"] == "reply_admin"
+    admin_csrf = {"X-CSRF-Token": admin_login.json["csrf"]}
+    assert admin.put(REPLY_SETTINGS, json=payload).status_code == 403
+    saved = admin.put(REPLY_SETTINGS, json=payload, headers=admin_csrf)
+    assert saved.status_code == 200 and saved.json == {**templates, "_version": 1}
+    assert admin.put(REPLY_SETTINGS, json=payload, headers=admin_csrf).status_code == 409
+    decision = {"decision": "pause", "expected_version": demands["matched"]["_version"], "reason": "文案管理员不能暂停事项"}
+    assert admin.post(details["matched"] + "/decisions", json=decision, headers=admin_csrf).status_code == 403
+    assert admin.post("/api/workbench/controls", json={}, headers=admin_csrf).status_code == 403
+
+    if not ui_only:
+        upstream_login = upstream.post("/api/session", json={"username": options.operator_id, "password": credentials["operator"]})
+        assert upstream_login.status_code == 200
+        upstream_csrf = {"X-CSRF-Token": upstream_login.json["csrf"]}
+        assert upstream.get(BRIDGE_REPLY_SETTINGS).status_code == 404
+        assert upstream.put(BRIDGE_REPLY_SETTINGS, json=payload, headers=upstream_csrf).status_code == 404
+    assert operator.get(REPLY_SETTINGS).json == saved.json
+    expected_text = {"matched": ("已查到：", "已核实 2 台"), "empty": ("本次查询：", "未找到符合条件的库存样本")}
+    for branch, sample in samples.items():
+        preview = operator.get(details[branch]).json["wecom_reply_preview"]
+        assert preview["quote"] == prior[branch]["quote"] == {field: sample[field] for field in (
+            "message_id", "event_id", "sender_id", "conversation_id")}
+        assert preview["template"] == branch and preview["template_version"] == 1
+        assert all(text in preview["text"] for text in expected_text[branch])
+        assert preview["sendable"] is False
+    final_state = operator.get("/api/workbench/state").json
+    assert (final_state["actions"], final_state["demands"]) == (state["actions"], state["demands"])
+    assert sorted(model_calls) == sorted([BUY, BUY, BUY_EMPTY, BUY_EMPTY])
+    inventory_query.assert_not_called()
+    send.assert_not_called()
+
+    options.resume = True
+    resumed_backend, resumed_ui = launcher.build_apps(options, directory, private)
+    if not ui_only:
+        connect_fixture(resumed_backend, monkeypatch)
+    reopened = resumed_ui.test_client()
+    assert reopened.post("/api/session", json={"username": options.operator_id, "password": credentials["ui"]}).status_code == 200
+    assert reopened.get(REPLY_SETTINGS).json == saved.json
+
+
+@pytest.mark.parametrize("ui_only", [False, True], ids=["environment-key", "data-dir-key"])
+def test_reply_template_workbench_can_resume_a_same_origin_remembered_session(local_acceptance, tmp_path, monkeypatch, ui_only):
+    options, _ = local_acceptance
+    purchase_options(options, inventory=True)
+    configure_reply_admin(options)
+    options.reply_templates = True
+    options.ui_only = ui_only
+    directory = launcher.validate_options(options)
+    private = launcher.load_private(options.params_file, continuous=True, recognize_purchases=True, reply_templates=True)
+    _, frontend = launcher.build_apps(options, directory, private)
+    route = "/api/session/remembered"
+    origin = f"http://{launcher.HOST}:{options.ui_port}"
+    assert frontend.test_client().post(route, base_url=origin, json={}, headers={"Origin": origin}).status_code == 404
+
+    key_file = directory / "ui" / "remember-login.key" if ui_only else tmp_path / "fixture-remember.key"
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    key_file.write_bytes(b"synthetic-remember-login-fixture-key")
+    if not ui_only:
+        monkeypatch.setenv("WORKBENCH_REMEMBER_LOGIN_KEY_FILE", str(key_file))
+    options.resume = True
+    _, frontend = launcher.build_apps(options, directory, private)
+    browser = frontend.test_client()
+    assert browser.post(route, base_url=origin, json={}, headers={"Origin": origin}).status_code == 401
+    login = browser.post("/api/session", base_url=origin, headers={"Origin": origin}, json={
+        "username": options.reply_admin_id, "password": REPLY_ADMIN_PASSWORD, "remember_browser": True,
+    })
+    assert login.status_code == 200 and login.json["remember_login_enabled"] is True
+    browser.delete_cookie(frontend.config["SESSION_COOKIE_NAME"], domain=launcher.HOST)
+    assert not browser.get("/api/session", base_url=origin).json["authenticated"]
+    assert browser.get(route, base_url=origin).json == {"remembered_browser": True}
+    for headers in ({}, {"Origin": "https://other.example.invalid"}):
+        assert browser.post(route, base_url=origin, json={}, headers=headers).status_code == 403
+    resumed = browser.post(route, base_url=origin, json={}, headers={"Origin": origin})
+    assert resumed.status_code == 200 and resumed.json["authenticated"] is True
+    assert resumed.json["operator"] == options.reply_admin_id and resumed.json["role"] == "reply_admin"
+    csrf = resumed.json["csrf"]
+    assert csrf != login.json["csrf"]
+    assert browser.post("/api/workbench/controls", base_url=origin, json={},
+                        headers={"Origin": origin, "X-CSRF-Token": csrf}).status_code == 403
 
 
 def test_preview_adoption_preserves_history_and_resumes_exact_sample_dataset(local_acceptance, monkeypatch):

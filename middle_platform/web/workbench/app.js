@@ -3,6 +3,8 @@ import { environmentFor } from './environment.js';
 
 const WORKBENCH_NAME = '商户运营AI工作台';
 const PURCHASE_PREVIEW_BOUNDARY = '仅供测试，不创建正式求购、不查询库存、不发送消息。';
+const SESSION_PATH = '/api/session';
+const REMEMBERED_SESSION_PATH = `${SESSION_PATH}/remembered`;
 const application = document.querySelector('#application');
 const drawerRoot = document.querySelector('#drawer-root');
 const modal = document.querySelector('#modal');
@@ -21,7 +23,6 @@ let currentPage = 'overview';
 let modalSubmit = null;
 let previousFocus = null;
 let toastTimer;
-let refreshing = false;
 let refreshTask = null;
 
 function environment() { return environmentFor(state, session); }
@@ -91,7 +92,7 @@ function currentMatchStatus(entity) {
 function statusOf(entity, kind) {
   if (kind === 'batch' && isPurchasePreview()) return purchasePreviewStatus(entity);
   if (kind === 'batch' && entity.purchase_intake) return ['历史识别记录', 'neutral'];
-  if (kind === 'action' && entity.kind === 'message') return messageSendStatus(entity).slice(0, 2);
+  if (kind === 'action' && ['message', 'posting_reminder'].includes(entity.kind)) return messageSendStatus(entity).slice(0, 2);
   if (terminal.has(entity.state)) return [{ completed: '已结束', cancelled: '已取消', split: '已拆分', merged: '已合并', sold: '已售完' }[entity.state], 'neutral'];
   if (['unknown', 'submitted', 'executing'].includes(entity.state)) return [entity.state === 'unknown' ? '结果待核实' : entity.state === 'submitted' ? '已提交' : '执行中', 'warning'];
   if (entity.human_paused) return ['待人工确认', 'warning'];
@@ -109,27 +110,31 @@ function statusOf(entity, kind) {
 
 async function api(path, options = {}) {
   const writing = !['GET', 'HEAD'].includes((options.method || 'GET').toUpperCase());
-  if (writing && path !== '/api/session') {
+  const sessionRequest = path === SESSION_PATH || path === REMEMBERED_SESSION_PATH;
+  const requestSession = session;
+  if (writing && !sessionRequest) {
     if (ui.connectionError) throw new Error('连接尚未恢复，请先刷新工作台再提交操作');
     if (path.startsWith('/api/simulation/') && !environment().simulationAllowed) throw new Error('当前运行不允许模拟演练操作');
   }
   const headers = { Accept: 'application/json', ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}) };
-  if (session?.csrf) headers['X-CSRF-Token'] = session.csrf;
+  if (requestSession?.csrf) headers['X-CSRF-Token'] = requestSession.csrf;
   const response = await fetch(path, {
     ...options, credentials: 'same-origin', headers: { ...headers, ...(options.headers || {}) },
     ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
   });
   const payload = await response.json().catch(() => ({ error: '服务返回了无法读取的响应' }));
   if (!response.ok) {
-    const invalidLogin = response.status === 401 && path === '/api/session' && options.method === 'POST';
-    const error = new Error(invalidLogin && session?.mode !== 'simulation' ? '工作台账号或密码不正确' : payload.error || `请求失败（${response.status}）`);
+    const invalidLogin = response.status === 401 && path === SESSION_PATH && options.method === 'POST';
+    const error = new Error(invalidLogin && requestSession?.mode !== 'simulation' ? '工作台账号或密码不正确' : payload.error || `请求失败（${response.status}）`);
     error.status = response.status;
     error.payload = payload;
-    if (response.status === 503 && state && session?.authenticated) {
-      ui.connectionError = error.message;
-      updateConnectionStatus();
+    if (requestSession === session) {
+      if (response.status === 503 && state && session?.authenticated) {
+        ui.connectionError = error.message;
+        updateConnectionStatus();
+      }
+      if (response.status === 401 && !sessionRequest) showLogin('当前工作台会话已失效，请重新登录。');
     }
-    if (response.status === 401 && !path.endsWith('/session')) showLogin();
     throw error;
   }
   return payload;
@@ -174,12 +179,14 @@ function renderShell() {
   const currentEnvironment = environment();
   const title = navigation.find(item => item[0] === currentPage)[1];
   const pending = state.issues.filter(issue => issue.state === 'open').length;
+  const [roleLabel, roleMark] = session.role === 'admin' ? ['管理员', '管']
+    : session.role === 'reply_admin' ? ['文案配置员', '文'] : ['运营', '运'];
   application.innerHTML = `<aside class="sidebar" aria-label="主要导航">
     <div class="brand-lockup"><span class="brand-mark" aria-hidden="true">商</span><div><div class="brand-name">${WORKBENCH_NAME}</div><div class="brand-subtitle">BUSINESS OPERATIONS</div></div></div>
     <nav class="nav-list">${shellNavigation(navigation.slice(0, 7))}</nav>
-    <div class="sidebar-bottom">${shellNavigation(navigation.slice(7))}<div class="environment-card"><strong>${escape(currentEnvironment.title)}</strong><span>${escape(currentEnvironment.description)}</span></div><div class="sidebar-role">${session.role === 'admin' ? '管理员' : '运营'} · 运营团队</div></div>
+    <div class="sidebar-bottom">${shellNavigation(navigation.slice(7))}<div class="environment-card"><strong>${escape(currentEnvironment.title)}</strong><span>${escape(currentEnvironment.description)}</span></div><div class="sidebar-role">${roleLabel} · 运营团队</div></div>
   </aside><div class="workspace">
-    <header class="topbar"><span class="breadcrumb">工作台 / ${title}</span><button class="text-button business-time" data-action="refresh" aria-label="刷新工作台">业务时间 ${formatTime(state.now, true)}</button><span class="environment-chip">${escape(currentEnvironment.chip)}</span><button class="icon-button" data-action="notifications" aria-label="站内通知">${icon('bell')}${pending ? '<span class="notification-dot"></span>' : ''}</button><button class="avatar" data-action="navigate" data-page="settings" aria-label="当前身份与设置">${session.role === 'admin' ? '管' : '运'}</button></header>
+    <header class="topbar"><span class="breadcrumb">工作台 / ${title}</span><button class="text-button business-time" data-action="refresh" aria-label="刷新工作台">业务时间 ${formatTime(state.now, true)}</button><span class="environment-chip">${escape(currentEnvironment.chip)}</span><button class="icon-button" data-action="notifications" aria-label="站内通知">${icon('bell')}${pending ? '<span class="notification-dot"></span>' : ''}</button><button class="avatar" data-action="navigate" data-page="settings" aria-label="当前身份与设置">${roleMark}</button></header>
     <header class="mobile-header"><div class="mobile-brand"><span class="brand-mark" aria-hidden="true">商</span><span>${WORKBENCH_NAME}</span><span class="environment-chip">${escape(currentEnvironment.chip)}</span></div><div class="mobile-page-title"><h1>${title}</h1><button class="text-button" data-action="notifications" aria-label="站内通知">${icon('bell')}</button></div></header>
     <div id="connection-status" class="notice warning connection-status" role="status" hidden></div>
     <main id="page-content" class="page-content" tabindex="-1"></main>
@@ -216,10 +223,12 @@ function empty(title, message, action = '') {
 }
 
 function issueTitle(issue) {
+  if (isPostingComplianceIssue(issue)) return '核对群规违规发言';
   return ({ recognition_invalid: '求购条件存在歧义', purchase_conditions_need_review: '核对求购条件', matching_unavailable: '库存查询未完成', result_link_unavailable: '买家结果入口未生成', reference_missing: '货源缺少商品链接', reference_ambiguous: '确认商品关联', ambiguous_demand: '求购条件存在歧义', model_decision_error: '业务条件需要确认', action_unknown: '发送结果待核实', unknown_outcome: '核实动作执行结果' })[issue.reason] || (issue.kind === 'action' ? '核实动作执行结果' : issue.kind === 'publication' ? '确认商品关联' : '确认业务条件');
 }
 
 function issueSummary(issue) {
+  if (isPostingComplianceIssue(issue)) return '请核对原消息与群规，记录处置决定；工作台不会执行处罚。';
   if (issue.reason === 'matching_unavailable') return '库存查询未取得可核验的权限或结果，不能据此判定无货。';
   if (issue.reason === 'result_link_unavailable') return '库存查询与买家入口分开记录，请先核对当前匹配，再确认买家入口是否可用。';
   if (!issue.summary || !/[\u3400-\u9fff]/.test(issue.summary)) return issue.kind === 'action' ? '请核对当前动作的执行记录与回执，按最新结果判断后续处理。' : issue.kind === 'publication' ? '请核对原始描述、商品链接与当前卖家货盘。' : '原文条件缺少明确参照，确认后继续匹配。';
@@ -342,17 +351,81 @@ function recentDecision() {
   return recent ? `<p class="caption">${formatTime(recent.created_at)} ${escape(recent.data?.operator || '团队成员')} 已处理<br>${escape(shortId(recent.subject))}<br>原因：${escape(recent.data?.decision?.reason || '已记录业务决定')}</p>` : '<p class="caption muted">暂无人工处理记录</p>';
 }
 
+const POSTING_RESULTS = { allowed: ['允许发言', 'success'], review: ['待核实', 'warning'], violation: ['违规发言', 'error'] };
+const POSTING_REASONS = {
+  purchase: '识别为求购', publication: '识别为商品发布', quoted_publication: '引用商品消息并回复 1',
+  non_trade_message: '不属于允许的交易发言', uncited_claim: '回复 1 但未引用商品消息',
+  invalid_quote_target: '引用目标不符合群规', quote_unavailable: '缺少可核验的引用信息',
+  quote_target_unavailable: '暂不能核实被引用的原消息', classification_uncertain: '证据不足，无法可靠分类',
+  unsupported_content: '当前无法判定此消息类型',
+};
+const POSTING_DECISIONS = {
+  record_penalty: ['记录处罚决定', '处罚决定已记录，工作台未执行处罚。'],
+  mark_false_positive: ['标记误报', '已标记误报，保留原始判定。'],
+  resolve_violation: ['不处罚并结案', '已结案，不处罚。'],
+};
+
+function isPostingComplianceIssue(issue) {
+  return issue?.kind === 'batch' && issue.reason === 'group_posting_violation';
+}
+
+function postingComplianceReason(record) {
+  return POSTING_REASONS[record.reason] || record.reason || '未提供判定依据';
+}
+
+function postingReminder(record) {
+  return record?.action_key && state.actions.find(action => action.action_key === record.action_key);
+}
+
+function renderPostingCompliance() {
+  const compliance = state.posting_compliance;
+  const mode = !compliance.enabled ? '未启用' : compliance.reminders_enabled ? '已配置提醒' : '仅观察';
+  const group = compliance.group_id;
+  const entries = [...(compliance.records || [])].sort((first, second) => second.occurred_at - first.occurred_at);
+  const limit = ui.recordLimit || 20;
+  const rows = entries.slice(0, limit).map(record => {
+    const [label, tone] = POSTING_RESULTS[record.state] || ['未提供', 'neutral'];
+    const action = postingReminder(record);
+    const [reminder, reminderTone] = action ? messageSendStatus(action) : [record.action_key ? '未读到回执' : '无关联提醒动作', 'neutral'];
+    const resolution = POSTING_DECISIONS[record.resolution]?.[1];
+    const source = record.event_id && state.messages.some(message => message.id === record.event_id) ?
+      `<button class="text-button" data-action="record-detail" data-kind="message" data-id="${escape(record.event_id)}">查看原消息</button>` :
+      record.batch_id ? `<button class="text-button" data-action="record-detail" data-kind="batch" data-id="${escape(record.batch_id)}">查看批次</button>` : '未提供';
+    const original = record.quoted_event_id && state.messages.some(message => message.id === record.quoted_event_id) ?
+      `<button class="text-button" data-action="record-detail" data-kind="message" data-id="${escape(record.quoted_event_id)}">查看被引消息</button>` : '';
+    const issue = record.issue_id ? `<button class="text-button" data-action="matter" data-kind="issue" data-id="${escape(record.issue_id)}">查看待办</button>` : '';
+    const excerpt = record.excerpt ? `<small class="source-quote">${escape(record.excerpt)}</small>` : '';
+    return `<tr><td class="caption muted number">${formatTime(record.occurred_at, true)}</td><td><div class="primary-cell"><strong>${escape(groupName(record.group_id))}</strong><small>${escape(record.sender_id || '未记录发言人')}</small></div></td><td>${badge(resolution ? `原判定：${label}` : label, tone)}${resolution ? `<p class="caption muted">${escape(resolution)}</p>` : ''}</td><td><div class="primary-cell">${escape(postingComplianceReason(record))}${excerpt}</div></td><td>${badge(reminder, reminderTone)}</td><td>${source}${original}${issue}</td></tr>`;
+  });
+  return `<section class="notice"><div>${badge(mode, compliance.enabled ? 'brand' : 'neutral')} <strong>${escape(group ? groupName(group) : '未配置群')}</strong>${group && groupName(group) !== group ? ` <span class="caption muted">${escape(group)}</span>` : ''}</div><p>仅显示授权群的巡检记录。提醒配置不代表已发送；接收方可见须核实。处罚仅记录人工决定。</p></section>
+    <section class="card table-card" aria-label="最近群规判定">${rows.length ? `<div class="table-scroll"><table class="data-table"><thead><tr>${['时间', '来源群 / 发言人', '判定与处置', '判定依据', '提醒状态', '关联记录'].map(label => `<th scope="col">${label}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>` : empty('暂无群规巡检记录', '暂无可读回的判定，不代表没有违规发言。')}</section>${entries.length > limit ? '<div class="pagination"><button data-action="more-records">加载更多记录</button></div>' : ''}`;
+}
+
 function records() {
   const currentEnvironment = environment();
   const messages = state.messages.map(item => ({ type: 'message', typeName: ['out', 'outbound'].includes(item.direction) ? currentEnvironment.synthetic ? '出站合成消息' : '出站消息' : '入站消息', title: item.text, meta: item.id, at: item.at, group_id: item.group_id, state: '已记录', kind: 'message', id: item.id, raw: item }));
   const batches = state.batches.map(item => ({ type: 'batch', typeName: '识别批次', title: isPurchasePreview() ? '企微求购识别预览' : item.human_paused ? '条件缺少参照，转人工确认' : currentEnvironment.connected ? '原中台业务识别' : '有限场景规则处理', meta: `${item.id} · ${item.events?.length || 0} 条原文`, at: item.updated_at, group_id: item.group_id, state: statusOf(item, 'batch')[0], kind: 'batch', id: item.id, raw: item }));
-  const actions = state.actions.map(item => ({ type: 'action', typeName: '动作与回执', title: item.kind === 'message' ? '求购结果 / 状态通知' : item.kind === 'backend' ? '货源变更动作' : '业务处理', meta: `${item.action_key} · ${item.kind}`, at: item.updated_at, group_id: item.group_id, state: statusOf(item, 'action')[0], kind: 'action', id: item.action_key, raw: item }));
+  const actionTitles = { message: '求购结果 / 状态通知', backend: '货源变更动作', posting_check: '检查群规发言', posting_reminder: '群规违规提醒' };
+  const actions = state.actions.map(item => ({ type: 'action', typeName: '动作与回执', title: actionTitles[item.kind] || '业务处理', meta: `${item.action_key} · ${item.kind}`, at: item.updated_at, group_id: item.group_id, state: statusOf(item, 'action')[0], kind: 'action', id: item.action_key, raw: item }));
   const labels = { human_decision: '人工决定', human_decision_required: '转人工确认', demand_created: '求购已记录', demand_revised: '求购条件更新', match_changed: '匹配结果已更新', supply_published: '货源已关联', seller_report_sale: '卖家报告售出', result_opened: '买家打开了结果入口' };
   const evidence = state.evidence.map(item => ({ type: item.source === 'operator' || /policy|control|directory/.test(item.name) ? 'audit' : 'evidence', typeName: item.source === 'operator' ? '人工审计' : '业务依据', title: labels[item.name] || item.name, meta: `${item.subject || ''} · ${item.source || (currentEnvironment.connected ? '原中台记录' : '本地规则')}`, at: item.created_at, group_id: item.group_id, state: '已记录', kind: 'evidence', id: item.event_key, raw: item }));
   return [...messages, ...batches, ...actions, ...evidence].sort((first, second) => (second.at || 0) - (first.at || 0));
 }
 
 function renderRecords() {
+  if (!environment().connected || !state.posting_compliance) {
+    if (ui.recordTab === 'posting-compliance') ui.recordTab = 'all';
+    return renderOperationalRecords();
+  }
+  if (ui.recordTab === 'posting-compliance') {
+    const back = '<button type="button" class="button secondary" data-action="record-tab" data-tab="all">返回运行记录</button>';
+    return heading('群规巡检', '查看授权群的发言判定、提醒和人工处置。', back) + renderPostingCompliance();
+  }
+  const entry = '<div class="notice"><div><strong>群规巡检</strong><p class="muted">发言判定、提醒回执与人工处置相互独立。</p></div><button type="button" class="button secondary" data-action="record-tab" data-tab="posting-compliance">查看群规巡检</button></div>';
+  return entry + renderOperationalRecords();
+}
+
+function renderOperationalRecords() {
   const currentEnvironment = environment();
   const receiptLabel = currentEnvironment.synthetic ? '合成回执已核对' : '执行回执已核对';
   const filters = ui.filters.records || {};
@@ -362,16 +435,18 @@ function renderRecords() {
 }
 
 async function refresh(options = {}) {
-  if (refreshing) {
+  if (refreshTask) {
     await refreshTask;
     if (!options.background) return refresh(options);
     return;
   }
-  refreshing = true;
-  refreshTask = api('/api/workbench/state');
+  const requestSession = session;
+  const task = api('/api/workbench/state');
+  refreshTask = task;
   try {
     const previousEnvironment = environment();
-    const next = await refreshTask;
+    const next = await task;
+    if (requestSession !== session) return;
     state = { directory: { accounts: [], groups: [], merchants: [] }, demands: [], publications: [], issues: [], actions: [], batches: [], results: [], messages: [], products: [], evidence: [], notifications: [], controls: [], ...next };
     ui.connectionError = '';
     ui.lastUpdated = Date.now() / 1000;
@@ -386,12 +461,12 @@ async function refresh(options = {}) {
     }
     updateConnectionStatus();
   } catch (error) {
-    if (session?.authenticated) {
+    if (requestSession === session && session?.authenticated) {
       ui.connectionError = error.message;
       updateConnectionStatus();
     }
     throw error;
-  } finally { refreshing = false; refreshTask = null; }
+  } finally { if (refreshTask === task) refreshTask = null; }
 }
 
 function openModal({ title, subtitle = '', body, footer = '', onSubmit }) {
@@ -436,8 +511,8 @@ function sourceEvents(entity) {
   return (entity.source_batches || []).flatMap(batch => batch.events || []);
 }
 
-function sourceContent(entity) {
-  const events = sourceEvents(entity);
+function sourceContent(entity, eventId = '') {
+  const events = sourceEvents(entity).filter(event => !eventId || (event.event_id || event.id) === eventId);
   const entries = events.map(event => `<div><p class="source-quote">${escape(event.content?.text || event.text || '消息包含附件，请查看原始记录')}</p><p class="caption muted source-quote">${formatTime(event.occurred_at ?? event.at, true)} · ${escape(groupName(event.group_id || entity.group_id))}${event.sender_id ? ` · 发送人 ID：${escape(event.sender_id)}` : ''} · ${escape(event.event_id || event.id || '')}</p></div>`);
   return entries.join('') || '<p class="muted">当前事项没有附带可显示的原消息，请展开完整链路核对。</p>';
 }
@@ -619,8 +694,28 @@ function renderPurchasePreviewDrawer(batch) {
     ${intake.status === 'draft' && intake.intent ? renderPurchaseIntakeFields(intake.intent) : ''}${renderPurchaseIntakeEvidence(intake)}</div>`, '企微测试识别预览');
 }
 
+function renderPostingIssue() {
+  const { detail, subject } = selected;
+  const record = state.posting_compliance?.records?.find(item => item.issue_id === detail.id);
+  const action = postingReminder(record);
+  const resolution = POSTING_DECISIONS[record?.resolution || detail.resolution || detail.decision]?.[1];
+  const reason = record?.resolution_reason || detail.resolution_reason;
+  const actor = record?.resolved_by || detail.resolved_by;
+  const open = detail.state === 'open';
+  const decisions = open ? Object.entries(POSTING_DECISIONS).map(([key, [label]]) =>
+    `<button class="button secondary" data-action="posting-decision" data-decision="${key}">${label}</button>`).join('') : '';
+  drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">人工待办 · ${escape(shortId(detail.id))}</p><h1>${issueTitle(detail)}</h1><p class="caption muted">${escape(groupName(detail.group_id || subject.group_id))}</p></div><button class="text-button" data-action="close-drawer">关闭</button></header>
+    <div class="drawer-status">${badge(open ? '待处理' : '已处理', open ? 'warning' : 'success')}</div>
+    <div class="drawer-content"><section class="detail-block"><h2>判定与原消息</h2><p>${escape(record ? postingComplianceReason(record) : issueSummary(detail))}</p>${sourceContent(subject, record?.event_id)}</section>
+    ${action ? `<section class="detail-block"><h2>违规提醒回执</h2>${renderMessageReceipt(action)}</section>` : ''}
+    ${resolution ? `<section class="detail-block"><h2>处置结果</h2><p>${escape(resolution)}</p>${actor ? `<p class="caption muted">处理人：${escape(actor)}</p>` : ''}${reason ? `<p class="source-quote">原因：${escape(reason)}</p>` : ''}</section>` : ''}
+    ${open ? '<div class="notice"><p>本次操作只记录人工决定，不执行处罚，也不会撤回已提交的提醒。</p></div>' : ''}</div>
+    ${open ? `<footer class="drawer-footer desktop-only">${decisions}</footer><div class="mobile-only notice"><p>请在电脑端记录处置决定。</p></div>` : ''}`, '群规违规待办');
+}
+
 function renderDrawer() {
   if (!selected) return;
+  if (selected.kind === 'issue' && environment().connected && state.posting_compliance && isPostingComplianceIssue(selected.detail)) { renderPostingIssue(); return; }
   if (selected.subjectKind === 'batch' && isPurchasePreview()) { renderPurchasePreviewDrawer(selected.subject); return; }
   if (selected.mode === 'correct') { renderCorrection(); return; }
   if (selected.mode === 'trace') { renderTrace(); return; }
@@ -629,6 +724,7 @@ function renderDrawer() {
   const kindName = { demand: '求购事项', publication: '货源事项', issue: '人工待办', action: '动作与回执', batch: '识别批次' }[kind] || '业务事项';
   if (kind === 'action') { renderActionDrawer(); return; }
   const historical = kind === 'batch' && Boolean(subject.purchase_intake);
+  const canDecide = session.role !== 'reply_admin';
   const filters = subject.filters || {};
   const fields = [['品牌', filters.brand], ['机型', filters.model], ['运行内存', filters.memory], ['容量', filters.capacity],
     ['需求数量', subject.quantity == null ? null : `${subject.quantity} 台`], ['成色', filters.condition], ['颜色', filters.color],
@@ -636,16 +732,16 @@ function renderDrawer() {
   const productIds = subject.product_ids || [];
   const products = state.products.filter(product => productIds.includes(product.id));
   drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">${kindName}${selected.kind === 'issue' ? ` · ${escape(shortId(detail.id))}` : ''}</p><h1>${escape(kind === 'batch' ? '核对消息中的业务条件' : conditionTitle(subject))}</h1><p class="caption muted">${escape(shortId(identifier(subject)))} · ${escape(merchantName(subject.merchant_id))} ${escape(subject.merchant_id || '')} · ${escape(groupName(subject.group_id))}</p></div><button class="text-button" data-action="close-drawer">关闭</button></header>
-    <div class="drawer-status">${badge(status, tone)}<span class="caption muted">${historical ? '保留原记录，未纳入求购事项 · ' : `条件 v${subject.condition_version || 1} · `}更新于 ${formatTime(subject.updated_at || subject.created_at)}</span>${!historical && !terminal.has(subject.state) ? `<button class="button secondary desktop-only" data-action="matter-pause">${subject.human_paused ? '恢复事项' : '暂停事项'}</button>` : ''}</div>
+    <div class="drawer-status">${badge(status, tone)}<span class="caption muted">${historical ? '保留原记录，未纳入求购事项 · ' : `条件 v${subject.condition_version || 1} · `}更新于 ${formatTime(subject.updated_at || subject.created_at)}</span>${canDecide && !historical && !terminal.has(subject.state) ? `<button class="button secondary desktop-only" data-action="matter-pause">${subject.human_paused ? '恢复事项' : '暂停事项'}</button>` : ''}</div>
     <div class="drawer-content">${selected.kind === 'issue' && detail.state === 'open' ? `<div class="notice warning"><p>${escape(issueSummary(detail))}</p></div>` : ''}
-    ${kind !== 'batch' ? `<section class="detail-block"><div class="card-header"><h2>${kind === 'publication' ? '当前货源条件' : '当前生效条件'}</h2>${!terminal.has(subject.state) ? '<button class="text-button desktop-only" data-action="correct">纠正条件</button>' : ''}</div><dl class="key-values">${fields.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd>${escape(value ?? '未指定')}</dd></div>`).join('')}</dl><p class="caption muted">明确的条件严格匹配；价格保留来源商品原价。</p></section>` : ''}
+    ${kind !== 'batch' ? `<section class="detail-block"><div class="card-header"><h2>${kind === 'publication' ? '当前货源条件' : '当前生效条件'}</h2>${canDecide && !terminal.has(subject.state) ? '<button class="text-button desktop-only" data-action="correct">纠正条件</button>' : ''}</div><dl class="key-values">${fields.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd>${escape(value ?? '未指定')}</dd></div>`).join('')}</dl><p class="caption muted">明确的条件严格匹配；价格保留来源商品原价。</p></section>` : ''}
     ${kind === 'demand' ? renderDemandMatch(subject) : kind === 'publication' ? `<section class="detail-block"><h2>已关联商品</h2>${renderStockRows(products, subject, true) || `<p class="muted">当前未提供商品明细 · 关联编号：${escape(productIds.join(' / ') || '未关联')}</p>`}</section>` : ''}
     ${kind === 'demand' ? wecomReplyPreview(subject) : ''}
     <section class="detail-block"><div class="card-header"><h2>来源与判断依据</h2><button class="text-button" data-action="trace">展开完整链路</button></div>${sourceContent(subject)}<p class="caption muted">${environment().connected ? '原中台识别与人工决定' : '有限场景规则识别'} · 已保留原文</p></section>
     ${renderSourceRecognition(subject)}
     ${kind === 'demand' ? renderDemandReceipts(subject) : ''}</div>
-    ${kind === 'demand' && !terminal.has(subject.state) ? '<footer class="drawer-footer desktop-only"><span class="caption muted">更多事项操作</span><button class="text-button" data-action="split">拆分事项</button><button class="text-button" data-action="merge">合并事项</button><button class="text-button muted" data-action="complete">结束求购</button></footer>' : ''}
-    ${!historical && (kind === 'batch' || selected.kind === 'issue' && detail.state === 'open') ? '<button class="button primary desktop-only" data-action="correct">核对并纠正条件</button>' : ''}<div class="mobile-only notice"><p>请在电脑端完成纠正、拆分与合并。</p></div>`, kindName);
+    ${canDecide && kind === 'demand' && !terminal.has(subject.state) ? '<footer class="drawer-footer desktop-only"><span class="caption muted">更多事项操作</span><button class="text-button" data-action="split">拆分事项</button><button class="text-button" data-action="merge">合并事项</button><button class="text-button muted" data-action="complete">结束求购</button></footer>' : ''}
+    ${canDecide && !historical && (kind === 'batch' || selected.kind === 'issue' && detail.state === 'open') ? '<button class="button primary desktop-only" data-action="correct">核对并纠正条件</button>' : ''}${canDecide ? '<div class="mobile-only notice"><p>请在电脑端完成纠正、拆分与合并。</p></div>' : ''}`, kindName);
 }
 
 function decisionFields(subject, prefix = '') {
@@ -693,12 +789,12 @@ function renderActionDrawer() {
   const ledger = environment().synthetic ? '合成账本' : '执行账本';
   const action = selected.subject;
   const proof = action.outcome || {};
-  const retryAllowed = action.state === 'blocked' && (proof.definitely_not_sent === true || proof.definitely_not_executed === true);
+  const retryAllowed = ['message', 'backend'].includes(action.kind) && action.state === 'blocked' && (proof.definitely_not_sent === true || proof.definitely_not_executed === true);
   const inspectAllowed = ['message', 'backend'].includes(action.kind) && ['submitted', 'unknown', 'blocked'].includes(action.state);
   const storedMessage = proof.message || proof.reason || '';
   const outcomeMessage = /[\u3400-\u9fff]/.test(storedMessage) ? storedMessage : action.state === 'unknown' ? '暂时无法确认是否执行，不能直接重试。' : retryAllowed ? `${ledger}已证明未执行，可核对后重新办理。` : action.state === 'confirmed' ? `${ledger}中的执行记录与回执已核对。` : '按账本保留的结果继续核对。';
-  const actionKind = { message: '发送业务消息', backend: environment().synthetic ? '更新合成货盘' : '更新平台货盘' }[action.kind] || '业务处理';
-  const isMessage = action.kind === 'message';
+  const actionKind = { message: '发送业务消息', backend: environment().synthetic ? '更新合成货盘' : '更新平台货盘', posting_reminder: '群规违规提醒' }[action.kind] || '业务处理';
+  const isMessage = ['message', 'posting_reminder'].includes(action.kind);
   const [label, tone] = statusOf(action, 'action');
   const result = isMessage ? `<section class="detail-block"><h2>通知发送详情</h2>${renderMessageReceipt(action)}</section>` :
     `${badge(label, tone)}<section class="detail-block warning"><h2>当前执行结果</h2><p>${escape(outcomeMessage)}</p><p class="caption muted">已提交、超时或未知结果，都不能当作未执行证明。</p></section>`;
@@ -787,7 +883,9 @@ async function submitOperation(form) {
 
 function scopeControl() {
   openModal({ title: '暂停范围内的自动动作', subtitle: '入站消息继续记录，其他获准范围仍可运行。', body: `<label class="field">暂停范围<select name="scope">${[['global:all', '全部账号与群'], ...state.directory.accounts.map(item => [`account:${item.id}`, `接入账号 · ${item.name}`]), ...state.directory.groups.map(item => [`group:${item.id}`, `群 · ${item.name}`])].map(([value, label]) => `<option value="${escape(value)}">${escape(label)}</option>`).join('')}</select></label><label class="field">暂停原因（必填）<textarea name="reason" required placeholder="说明本次暂停的业务原因"></textarea></label><div class="notice warning"><p>已提交与结果未知动作继续保留核对流程；暂停不会撤回已经提交的动作。</p></div>`, footer: '<button class="button secondary" data-modal-close>暂不暂停</button><button class="button primary" data-modal-submit>确认暂停</button>', onSubmit: async data => {
-    const [scope_type, scope_id] = data.scope.split(':');
+    const separator = data.scope.indexOf(':');
+    const scope_type = data.scope.slice(0, separator);
+    const scope_id = data.scope.slice(separator + 1);
     await api('/api/workbench/controls', { method: 'POST', body: { scope_type, scope_id, paused: true, reason: data.reason } });
     closeModal();
     await refresh();
@@ -812,6 +910,34 @@ function askMatterDecision(decision) {
   } });
 }
 
+function askPostingDecision(decision, draft = '') {
+  const { kind, id, detail, subject } = selected || {};
+  if (!environment().connected || !state.posting_compliance || kind !== 'issue' || !isPostingComplianceIssue(detail) || detail.state !== 'open' || !Object.hasOwn(POSTING_DECISIONS, decision)) return;
+  const [title, message] = POSTING_DECISIONS[decision];
+  openModal({ title, subtitle: draft ? '事项已刷新，请在核对后重新提交。' : shortId(id),
+    body: `<div class="notice"><p>仅记录人工决定，不自动执行处罚。</p></div><label class="field">决定原因（必填）<textarea name="reason" required maxlength="1000">${escape(draft)}</textarea></label>`,
+    onSubmit: async data => {
+      const reason = data.reason.trim();
+      if (!reason) throw new Error('请填写决定原因');
+      try {
+        await api(`${detailUrl(kind, id)}/decisions`, { method: 'POST', body: { decision, expected_version: detail._version, subject_expected_version: subject._version, reason } });
+      } catch (error) {
+        if (error.status !== 409) throw error;
+        closeModal();
+        await refresh();
+        await showMatter(kind, id);
+        if (selected.detail.state === 'open') askPostingDecision(decision, reason);
+        else toast('此待办已处理，本次决定未提交。');
+        return;
+      }
+      closeModal();
+      await refresh();
+      await showMatter(kind, id);
+      toast(message);
+    },
+  });
+}
+
 function newMatter() {
   if (!environment().simulationAllowed) throw new Error('当前运行不允许通过模拟消息创建事项');
   openModal({ title: '通过模拟消息创建事项', subtitle: environment().connected ? '提交到共享中台测试运行，由原识别器处理，可能使用原模型预算并触发编排。' : '保留原始描述，经本地有限规则识别后进入业务列表。', body: `<div class="field-grid"><label class="field">商户<select name="sender_id">${state.directory.merchants.map(item => `<option value="${escape(item.id)}">${escape(item.name)} · ${escape(item.id)}</option>`).join('')}</select></label><label class="field">来源群<select name="group_id">${state.directory.groups.map(item => `<option value="${escape(item.id)}">${escape(item.name)}</option>`).join('')}</select></label></div><label class="field">业务原文<textarea name="text" required placeholder="例如：收 iPhone 15 Pro 256G，10台，原装无修。"></textarea></label><p class="caption muted">卖货请提供描述和商品链接；识别批次与后续动作请在提交后按记录核对。</p>`, footer: '<button class="button secondary" data-modal-close>取消</button><button class="button primary" data-modal-submit>记录并提交识别</button>', onSubmit: async data => {
@@ -828,7 +954,8 @@ function showNotifications() {
 }
 
 async function handleAction(action, element, event) {
-  const writeActions = ['scope-control', 'new-matter', 'correct', 'matter-pause', 'complete', 'retry-action', 'inspect-action', 'split', 'merge'];
+  const writeActions = ['scope-control', 'new-matter', 'correct', 'matter-pause', 'complete', 'retry-action', 'inspect-action', 'split', 'merge', 'posting-decision'];
+  if (session?.role === 'reply_admin' && writeActions.includes(action)) throw new Error('文案配置账号不能提交其他业务变更');
   if (ui.connectionError && writeActions.includes(action)) throw new Error('当前为上次读取的数据，请先恢复连接再处理');
   if (window.matchMedia('(max-width:700px)').matches && writeActions.includes(action)) { toast('请在电脑端完成业务处理'); return true; }
   if (action === 'admin-reply-templates-reload') return handleAdminAction(action, element, policyContext(event));
@@ -851,6 +978,7 @@ async function handleAction(action, element, event) {
   else if (action === 'drawer-back') { selected.mode = 'detail'; renderDrawer(); }
   else if (action === 'trace') { selected.mode = 'trace'; renderDrawer(); }
   else if (action === 'matter-pause') { askMatterDecision(selected.subject.human_paused ? 'resume' : 'pause'); }
+  else if (action === 'posting-decision') { askPostingDecision(element.dataset.decision); }
   else if (action === 'complete') { askMatterDecision('complete'); }
   else if (action === 'retry-action') { askMatterDecision('retry'); }
   else if (action === 'inspect-action') {
@@ -874,6 +1002,8 @@ async function handleAction(action, element, event) {
     form.elements.password.value = element.dataset.role === 'admin' ? 'demo-admin' : 'demo-operator';
     form.querySelector('[type="submit"]').focus();
   }
+  else if (action === 'remembered-login') { await login(element.closest('form'), true); }
+  else if (action === 'logout' && session?.authenticated) { await logout(); }
   return true;
 }
 
@@ -902,8 +1032,9 @@ async function handleCorrection(form) {
   }
 }
 
-function showLogin(message = '') {
-  if (session) session.authenticated = false;
+function showLogin(message = '', checkRemembered = true) {
+  if (session) session = { ...session, authenticated: false, csrf: null };
+  refreshTask = null;
   state = null;
   selected = null;
   ui.operation = null;
@@ -912,10 +1043,72 @@ function showLogin(message = '') {
   const localSimulation = session?.mode === 'simulation';
   const demoAccounts = localSimulation ? '<div class="login-demo"><strong>本机演练账号</strong><span>管理员 admin / demo-admin<br>运营 operator / demo-operator</span><div class="actions"><button class="text-button" data-action="demo-login" data-role="admin">填入管理员</button><button class="text-button" data-action="demo-login" data-role="operator">填入运营</button></div></div>' : '';
   const loginHelp = localSimulation ? '仅使用本机合成数据，未连接真实微信、平台或通知。' : '请使用当前实例配置的工作台账号和密码。工作台登录与上游中台认证分开。';
+  const canRemember = !localSimulation && session?.remember_login_enabled === true;
+  const rememberOption = canRemember ? '<div class="login-remember-option"><label class="login-check"><input name="remember_browser" type="checkbox" aria-describedby="remember-login-help">记住此浏览器</label><p id="remember-login-help" class="caption muted">首次勾选后，30 天内可使用「一键登录」。工作台不会为此保存密码，请仅在私人浏览器上勾选。</p></div>' : '';
+  const rememberedLogin = canRemember ? '<div class="login-remembered" hidden><button class="button primary" type="button" data-action="remembered-login" aria-describedby="remembered-login-help">一键登录</button><p id="remembered-login-help" class="caption muted">使用此浏览器记住的工作台身份。</p></div>' : '';
   drawerRoot.replaceChildren();
+  document.body.style.overflow = '';
   if (modal.open) closeModal();
   application.setAttribute('aria-busy', 'false');
-  application.innerHTML = `<main class="login-wrap"><section class="card login-card"><div class="brand-lockup"><span class="brand-mark" aria-hidden="true">商</span><div><div class="brand-name">${WORKBENCH_NAME}</div><p class="caption muted">${escape(currentEnvironment.title)}</p></div></div><div class="stack"><h1>登录工作台</h1><p class="muted">查看业务、处理例外，让自动化继续。</p></div><form id="login-form" data-form="login"><label class="field">工作台账号<input name="username" autocomplete="username" required></label><label class="field">密码<input name="password" type="password" autocomplete="current-password" required></label><p class="form-error" role="alert" ${message ? '' : 'hidden'}>${escape(message)}</p><button class="button primary" type="submit">进入工作台</button></form>${demoAccounts}<p class="caption muted">${loginHelp}</p></section></main>`;
+  application.innerHTML = `<main class="login-wrap"><section class="card login-card"><div class="brand-lockup"><span class="brand-mark" aria-hidden="true">商</span><div><div class="brand-name">${WORKBENCH_NAME}</div><p class="caption muted">${escape(currentEnvironment.title)}</p></div></div><div class="stack"><h1>登录工作台</h1><p class="muted">查看业务、处理例外，让自动化继续。</p></div><form id="login-form" data-form="login"><p class="form-error notice error" role="alert" ${message ? '' : 'hidden'}>${escape(message)}</p>${rememberedLogin}<label class="field">工作台账号<input name="username" autocomplete="username" required></label><label class="field">密码<input name="password" type="password" autocomplete="current-password" required></label>${rememberOption}<button class="button primary" type="submit">进入工作台</button></form>${demoAccounts}<p class="caption muted">${loginHelp}</p></section></main>`;
+  if (canRemember && checkRemembered) {
+    const form = application.querySelector('#login-form');
+    const panel = form.querySelector('.login-remembered');
+    void api(REMEMBERED_SESSION_PATH).then(result => {
+      if (result.remembered_browser !== true || !panel.isConnected || session?.authenticated) return;
+      panel.hidden = false;
+      form.querySelector('[type="submit"]').classList.replace('primary', 'secondary');
+    }).catch(() => {});
+  }
+}
+
+async function login(form, remembered = false) {
+  if (!form || form.dataset.busy) return;
+  form.dataset.busy = 'true';
+  const buttons = form.querySelectorAll('button');
+  const errorBox = form.querySelector('.form-error');
+  for (const button of buttons) button.disabled = true;
+  errorBox.hidden = true;
+  try {
+    if (remembered) {
+      session = await api(REMEMBERED_SESSION_PATH, { method: 'POST', body: {} });
+    } else {
+      const body = { username: form.elements.username.value, password: form.elements.password.value };
+      if (form.elements.remember_browser?.checked) body.remember_browser = true;
+      session = await api(SESSION_PATH, { method: 'POST', body });
+      form.elements.password.value = '';
+    }
+    await refresh();
+    route();
+  } catch (error) {
+    if (!form.isConnected) return;
+    const expired = remembered && error.status === 401;
+    if (expired) {
+      form.querySelector('.login-remembered').hidden = true;
+      form.querySelector('[type="submit"]').classList.replace('secondary', 'primary');
+    }
+    errorBox.textContent = expired ? '一键登录已失效，请使用工作台账号和密码登录。' : error.message;
+    errorBox.hidden = false;
+    if (expired) form.elements.username.focus();
+  } finally {
+    delete form.dataset.busy;
+    for (const button of buttons) button.disabled = false;
+  }
+}
+
+async function logout() {
+  try {
+    session = await api(SESSION_PATH, { method: 'DELETE' });
+  } catch (error) {
+    if (error.status !== 401) throw error;
+    showLogin(session?.remember_login_enabled ? '会话已失效，尚未清除一键登录。请重新登录后再退出。' : '当前工作台会话已失效，请重新登录。');
+    return;
+  }
+  delete ui.admin;
+  ui.drafts = {};
+  clearTimeout(toastTimer);
+  document.querySelector('#toast-root').replaceChildren();
+  showLogin('', false);
 }
 
 document.addEventListener('click', async event => {
@@ -947,6 +1140,7 @@ for (const type of ['input', 'change']) {
 document.addEventListener('submit', async event => {
   const form = event.target;
   event.preventDefault();
+  if (form.dataset.form === 'login') { await login(form); return; }
   const button = form.querySelector('[type="submit"]');
   const errorBox = form.querySelector('.form-error');
   if (button?.disabled) return;
@@ -954,7 +1148,6 @@ document.addEventListener('submit', async event => {
   if (errorBox) errorBox.hidden = true;
   try {
     if (form.closest('#modal')) await modalSubmit?.(Object.fromEntries(new FormData(form)), form);
-    else if (form.dataset.form === 'login') { session = await api('/api/session', { method: 'POST', body: Object.fromEntries(new FormData(form)) }); await refresh(); route(); }
     else if (form.dataset.form === 'correction') await handleCorrection(form);
     else if (form.dataset.form === 'operation') await submitOperation(form);
     else if (form.dataset.adminForm === 'wecom-reply-templates') await saveWecomReplyTemplates(policyContext(), form);
@@ -979,7 +1172,7 @@ window.addEventListener('hashchange', route);
 async function initialize() {
   route();
   try {
-    session = await api('/api/session');
+    session = await api(SESSION_PATH);
     if (!session.authenticated) showLogin();
     else { await refresh(); route(); }
   } catch (error) {

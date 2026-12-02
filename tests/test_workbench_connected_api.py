@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from unittest.mock import Mock
 
 import pytest
+from itsdangerous import TimestampSigner
 
 from middle_platform import workbench, workbench_api, workbench_runtime
 from middle_platform.contracts import IntegrationUnavailable
@@ -21,6 +22,12 @@ OPERATOR = {"id": "operator", "name": "operator", "role": "operator"}
 OPERATIONS = {"detail", "decide", "inspect_action", "control", "preview_policy", "save_policy", "directory_update",
               "reset", "message", "advance", "run", "catalog", "export", "buyer_result", "buyer_goods",
               "wecom_reply_templates", "save_wecom_reply_templates"}
+REMEMBER_COOKIE = "trade_workbench_remember"
+SESSION_COOKIE = "trade_workbench_session"
+SESSION_PATH = "/api/session"
+REMEMBER_ROUTE = SESSION_PATH + "/remembered"
+SAME_ORIGIN = {"Origin": "http://localhost"}
+REMEMBER_SECONDS = 30 * 24 * 60 * 60
 
 
 class ConnectedRuntimeDouble:
@@ -88,6 +95,158 @@ def login(client, username="admin"):
     assert response.status_code == 200
     assert response.json["mode"] == "connected"
     return {"X-CSRF-Token": response.json["csrf"]}
+
+
+@pytest.fixture
+def remember_workbench(tmp_path):
+    key_file = tmp_path / "remember.key"
+    key_file.write_bytes(b"\x00\xff" * 16)
+
+    def create(users=USERS):
+        runtime = ConnectedRuntimeDouble()
+        application = workbench_api.create_app(tmp_path / "unused", users=users, mode="connected", runtime=runtime,
+                                                remember_login_key_file=key_file)
+        application.config["TESTING"] = True
+        return application.test_client(), runtime
+
+    return create
+
+
+def opt_in(client, username="operator"):
+    response = client.post(SESSION_PATH, json={"username": username, "password": USERS[username]["password"],
+                                              "remember_browser": True}, headers=SAME_ORIGIN)
+    assert response.status_code == 200
+    cookie = client.get_cookie(REMEMBER_COOKIE, path=REMEMBER_ROUTE)
+    assert cookie is not None
+    return response, cookie
+
+
+def test_remembered_login_is_disabled_without_a_configured_key(connected):
+    client, runtime, _application = connected
+    assert not client.get(SESSION_PATH).json.get("remember_login_enabled")
+    assert client.get(REMEMBER_ROUTE).status_code == 404
+    assert client.post(REMEMBER_ROUTE, json={}, headers=SAME_ORIGIN).status_code == 404
+    login(client)
+    assert client.get_cookie(SESSION_COOKIE) is not None
+    assert client.get_cookie(REMEMBER_COOKIE, path=REMEMBER_ROUTE) is None
+    assert runtime.calls == []
+
+
+def test_connected_wrapper_enables_remembered_login_only_with_a_presupplied_key(tmp_path):
+    key_file = tmp_path / "remember-login.key"
+    application = workbench.create_app(tmp_path, users=USERS, mode="connected", runtime=ConnectedRuntimeDouble())
+    assert application.test_client().get(REMEMBER_ROUTE).status_code == 404
+    assert not key_file.exists()
+
+    key_file.write_bytes(b"\x00\xff" * 16)
+    configured = workbench.create_app(tmp_path, users=USERS, mode="connected", runtime=ConnectedRuntimeDouble())
+    client = configured.test_client()
+    assert client.get(SESSION_PATH).json["remember_login_enabled"] is True
+    assert client.get(REMEMBER_ROUTE).json == {"remembered_browser": False}
+
+
+def test_remember_cookie_requires_successful_explicit_opt_in(remember_workbench):
+    client, _runtime = remember_workbench()
+    assert client.get(SESSION_PATH).json["remember_login_enabled"] is True
+    assert client.get(REMEMBER_ROUTE).json == {"remembered_browser": False}
+    payload = {"username": "operator", "password": USERS["operator"]["password"]}
+    assert client.post(SESSION_PATH, json={**payload, "remember_browser": "true"}).status_code == 400
+    assert client.post(SESSION_PATH, json={**payload, "password": "wrong", "remember_browser": True}).status_code == 401
+    assert client.post(SESSION_PATH, json={**payload, "remember_browser": False}).status_code == 200
+    assert client.get_cookie(REMEMBER_COOKIE, path=REMEMBER_ROUTE) is None
+    response, cookie = opt_in(client)
+    assert cookie.http_only and cookie.secure and cookie.origin_only and cookie.same_site == "Strict"
+    assert cookie.max_age == REMEMBER_SECONDS
+    assert cookie.value not in response.text
+    assert payload["password"] not in response.text
+    assert not client.get(SESSION_PATH).headers.getlist("Set-Cookie")
+    assert client.get(REMEMBER_ROUTE).json == {"remembered_browser": True}
+
+
+def test_remembered_login_restores_operator_after_restart_with_a_fresh_csrf(remember_workbench):
+    client, runtime = remember_workbench()
+    original, cookie = opt_in(client)
+    session_cookie = client.get_cookie(SESSION_COOKIE)
+    restarted, restarted_runtime = remember_workbench()
+    restarted.set_cookie(SESSION_COOKIE, session_cookie.value)
+    restarted.set_cookie(REMEMBER_COOKIE, cookie.value, path=REMEMBER_ROUTE)
+
+    identity = restarted.get(SESSION_PATH).json
+    assert identity["authenticated"] is False and "remembered_browser" not in identity
+    assert restarted.get(REMEMBER_ROUTE).json == {"remembered_browser": True}
+    assert restarted.get("/api/state").status_code == 401
+    restored = restarted.post(REMEMBER_ROUTE, json={}, headers=SAME_ORIGIN)
+    assert restored.status_code == 200
+    assert restored.json["operator"] == "operator" and restored.json["role"] == "operator"
+    assert restored.json["csrf"] and restored.json["csrf"] != original.json["csrf"]
+    assert restarted.post("/api/workbench/policies/preview", json={},
+                          headers={"X-CSRF-Token": restored.json["csrf"]}).status_code == 403
+    assert runtime.calls == restarted_runtime.calls == []
+
+
+@pytest.mark.parametrize("headers", [{}, {"Origin": "https://outside.invalid"},
+                                     {**SAME_ORIGIN, "Sec-Fetch-Site": "same-site"}])
+def test_remembered_login_requires_same_origin_post(remember_workbench, headers):
+    client, _runtime = remember_workbench()
+    _identity, cookie = opt_in(client)
+    client.delete_cookie(SESSION_COOKIE)
+    assert client.post(REMEMBER_ROUTE, json={}, headers=headers).status_code == 403
+    assert client.get(SESSION_PATH).json["authenticated"] is False
+    assert client.get_cookie(REMEMBER_COOKIE, path=REMEMBER_ROUTE) == cookie
+
+
+def test_remembered_login_uses_only_cookie_and_cannot_cross_loopback_ports(remember_workbench):
+    client, _runtime = remember_workbench()
+    assert client.post(REMEMBER_ROUTE, json={}, headers=SAME_ORIGIN).status_code == 401
+    _identity, _cookie = opt_in(client)
+    client.delete_cookie(SESSION_COOKIE)
+    assert client.post(REMEMBER_ROUTE, json={"username": "operator"}, headers=SAME_ORIGIN).status_code == 400
+    alternate_origin = "http://localhost:19484"
+    assert client.post(REMEMBER_ROUTE, json={}, base_url=alternate_origin,
+                       headers={"Origin": alternate_origin}).status_code == 401
+    assert client.get(SESSION_PATH).json["authenticated"] is False
+
+
+@pytest.mark.parametrize("invalidated_by", ["expiry", "tampering", "password", "role", "removed account"])
+def test_remembered_login_rejects_invalidated_cookies(remember_workbench, monkeypatch, invalidated_by):
+    started_at = 1_700_000_000
+    monkeypatch.setattr(TimestampSigner, "get_timestamp", lambda _signer: started_at)
+    client, _runtime = remember_workbench()
+    _identity, cookie = opt_in(client)
+    token = cookie.value
+    users = USERS
+    if invalidated_by == "expiry":
+        monkeypatch.setattr(TimestampSigner, "get_timestamp", lambda _signer: started_at + REMEMBER_SECONDS + 1)
+    elif invalidated_by == "tampering":
+        first_character = "B" if token.startswith("A") else "A"
+        token = first_character + token[1:]
+    elif invalidated_by == "removed account":
+        users = {"admin": USERS["admin"]}
+    else:
+        users = {**USERS, "operator": {**USERS["operator"], invalidated_by:
+                                        "replacement-password" if invalidated_by == "password" else "admin"}}
+    restarted, _runtime = remember_workbench(users)
+    restarted.set_cookie(REMEMBER_COOKIE, token, path=REMEMBER_ROUTE)
+    assert restarted.get(REMEMBER_ROUTE).json == {"remembered_browser": False}
+    assert restarted.post(REMEMBER_ROUTE, json={}, headers=SAME_ORIGIN).status_code == 401
+    assert restarted.get(SESSION_PATH).json["authenticated"] is False
+
+
+@pytest.mark.parametrize("forget_via", ["logout", "account switch"])
+def test_remembered_login_is_forgotten_on_logout_or_unremembered_account_switch(remember_workbench, forget_via):
+    client, _runtime = remember_workbench()
+    original, _cookie = opt_in(client)
+    if forget_via == "logout":
+        assert client.delete(SESSION_PATH, headers=SAME_ORIGIN).status_code == 403
+        assert client.get(REMEMBER_ROUTE).json == {"remembered_browser": True}
+        response = client.delete(SESSION_PATH, headers={**SAME_ORIGIN, "X-CSRF-Token": original.json["csrf"]})
+        assert response.status_code == 200 and response.json["authenticated"] is False
+    else:
+        login(client, "admin")
+        assert client.get(SESSION_PATH).json["operator"] == "admin"
+    assert client.get_cookie(REMEMBER_COOKIE, path=REMEMBER_ROUTE) is None
+    assert client.get(REMEMBER_ROUTE).json == {"remembered_browser": False}
+    assert client.post(REMEMBER_ROUTE, json={}, headers=SAME_ORIGIN).status_code == 401
 
 
 def test_injected_runtime_keeps_mode_in_health_session_and_connection_without_local_state(connected):

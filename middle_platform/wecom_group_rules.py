@@ -102,7 +102,8 @@ class WeComGroupRules:
         records = self.store.list(self.decision_kind) if self.routes else []
         def review(row):
             reply = self.trade.group_replies.snapshot(row)
-            return {**row, "first_reply": reply} if reply else row
+            arrival = self.trade.group_arrival_push.snapshot(row)
+            return {**row, **({"first_reply": reply} if reply else {}), **({"arrival_push": arrival} if arrival else {})}
         return {"rules": list(RULES), "routes": [{"route": dict(route), "settings": self._settings(key),
                  "activation": self._activation(key), "records": [review(row) for row in reversed(records)
                      if _coordinates(row) == route][:50]} for key, route in self.routes.items()]}

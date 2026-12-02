@@ -14,6 +14,7 @@ from .inbound import select_source_references, source_message_evidence
 from .group_product_posts import GroupProductPosts
 from .posting_compliance import GroupPostingCompliance, ISSUE_REASON, REMINDER_KIND
 from .store import TradeConflict, TradeStore, encode
+from .wecom_group_arrival_push import WeComGroupArrivalPush
 from .wecom_group_replies import WeComGroupReplies
 from .wecom_group_rules import WeComGroupRules
 
@@ -52,6 +53,7 @@ class TradeService:
         self.group_product_posts = GroupProductPosts(self, group_product_reader)
         self.group_rules = WeComGroupRules(self, group_rule_routes, group_rule_catalog, group_rule_reply)
         self.group_replies = WeComGroupReplies(self, group_rule_outbound)
+        self.group_arrival_push = WeComGroupArrivalPush(self)
 
     def ingest(self, event: dict) -> dict:
         """Persist a scoped event and one stable orchestrator work item."""
@@ -164,6 +166,9 @@ class TradeService:
             later.append(self._later("posting-compliance", self.clock() + 1, "继续核查授权贸易群发言"))
         group_rule_due = self.group_rules.run()
         self.group_replies.run()
+        arrival_due = self.group_arrival_push.run()
+        if arrival_due:
+            later.insert(0, self._later("wecom-group-arrival-push", min(arrival_due), "复核企微同日到货"))
         if group_rule_due:
             later.insert(0, self._later("wecom-group-purchase-rules", min(group_rule_due), "等待企微求购查货判定"))
         for demand in self.store.list("demand"):

@@ -89,9 +89,11 @@ class WeComGroupArrivals:
             state, reason, matches = self.rules._lookup(*args, links=visible_links)
             if state != "matched" or len(matches) != 1 or matches[0]["event_id"] != post["event_id"]:
                 continue
-            transition = self.store.put(self.transition_kind, identifier, {**transition, "match": matches[0],
+            transition = {**transition, "id": identifier, "match": matches[0],
                 "state": state, "reason": reason, "checked_at": now,
-                "without_arrival": {"state": "empty", "reason": "complete_group_post_check", "checked_at": now}}, expected_version=0)
+                "without_arrival": {"state": "empty", "reason": "complete_group_post_check", "checked_at": now}}
+            transition = self.trade.group_arrival_push.capture(transition, activation, expires)
+            transition = self.store.put(self.transition_kind, identifier, transition, expected_version=0)
             if _day(post["occurred_at"]) > _day(row["occurred_at"]):
                 self._create(transition, expires)
 

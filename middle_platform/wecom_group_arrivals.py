@@ -45,7 +45,17 @@ class WeComGroupArrivals:
         return (self.rules.before_send(transition["purchase"]["event_id"])["state"] == "empty"
                 and self._live(transition) is not None)
 
-    def observe(self, post):
+    def observe_batch(self, admitted):
+        originals = self.trade.group_product_posts.list()
+        for post in sorted(admitted, key=lambda item: item["occurred_at"]):
+            later = {item["event_id"]: item["short_link"] for item in admitted if item["occurred_at"] > post["occurred_at"]}
+            visible = [item for item in originals if item["event_id"] not in later]
+            visible_links = {item["short_link"] for item in visible}
+            if not visible_links.isdisjoint(later.values()):
+                continue
+            self._observe(post, visible, visible_links)
+
+    def _observe(self, post, visible, visible_links):
         route = {"scope": self.store.scope, **{field: post[field] for field in ROUTE_FIELDS[1:]}}
         if self.rules.routes.get(route_key(route)) != route:
             return
@@ -54,8 +64,7 @@ class WeComGroupArrivals:
         if activation.get("enabled") is not True or not start < post["occurred_at"] <= self.trade.clock():
             return
         now = self.trade.clock()
-        originals = self.trade.group_product_posts.list()
-        other_links = {item["short_link"] for item in originals if item["event_id"] != post["event_id"]}
+        other_links = {item["short_link"] for item in visible if item["event_id"] != post["event_id"]}
         if post["short_link"] in other_links:
             return
         for row in self.store.list(self.rules.decision_kind):
@@ -77,7 +86,7 @@ class WeComGroupArrivals:
             args = (row, row["filters"], row["quantity"])
             if self.rules._lookup(*args, links=other_links)[:2] != ("empty", "complete_group_post_check"):
                 continue
-            state, reason, matches = self.rules._lookup(*args)
+            state, reason, matches = self.rules._lookup(*args, links=visible_links)
             if state != "matched" or len(matches) != 1 or matches[0]["event_id"] != post["event_id"]:
                 continue
             transition = self.store.put(self.transition_kind, identifier, {**transition, "match": matches[0],

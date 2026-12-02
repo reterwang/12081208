@@ -5,6 +5,7 @@ import hashlib
 import math
 import re
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 from .contracts import IntegrationUnavailable, exact_match, validate_filters
 from .inbound import extract_source_links
@@ -94,9 +95,16 @@ class WeComGroupRules:
         return row["rules"] if row else {}
 
     def snapshot(self):
+        with self.store.transaction():
+            return self._snapshot()
+
+    def _snapshot(self):
         records = self.store.list(self.decision_kind) if self.routes else []
+        def review(row):
+            reply = self.trade.group_replies.snapshot(row)
+            return {**row, "first_reply": reply} if reply else row
         return {"rules": list(RULES), "routes": [{"route": dict(route), "settings": self._settings(key),
-                 "activation": self._activation(key), "records": [row for row in reversed(records)
+                 "activation": self._activation(key), "records": [review(row) for row in reversed(records)
                      if _coordinates(row) == route][:50]} for key, route in self.routes.items()]}
 
     def save(self, payload, operator):
@@ -117,7 +125,8 @@ class WeComGroupRules:
             previous = rules.get(payload["rule"], {})
             if previous.get("enabled", False) != payload["enabled"]:
                 rules[payload["rule"]] = {"enabled": payload["enabled"], "activated_at": self.trade.clock()
-                                          if payload["enabled"] else None, "operator": operator}
+                                          if payload["enabled"] else None, "operator": operator,
+                                          "activation_id": uuid4().hex if payload["enabled"] else None}
                 self.store.put(self.activation_kind, key, {"rules": rules})
         return {"route": payload["route"], "activation": rules}
 
@@ -256,6 +265,7 @@ class WeComGroupRules:
         if self.store.get(self.decision_kind, event["event_id"]) is None:
             self.store.put(self.decision_kind, event["event_id"], {**{field: event[field] for field in SOURCE_FIELDS},
                 "demand_id": demand["id"], "merchant_id": demand["merchant_id"], "activated_at": start,
+                "activation_id": active.get("activation_id"),
                 "recognized_at": self.trade.clock(), "state": "waiting", "reason": "waiting_for_native_reply",
                 "matches": []}, expected_version=0)
 
@@ -416,7 +426,8 @@ class WeComGroupRules:
         except PermissionError:
             return None, None, "route_not_authorized"
         active = self._activation(key).get("purchase_lookup", {})
-        if active.get("enabled") is not True or active.get("activated_at") != row["activated_at"]:
+        if (active.get("enabled") is not True or active.get("activated_at") != row["activated_at"]
+                or "activation_id" in row and row["activation_id"] != active.get("activation_id")):
             return None, None, "activation_changed"
         demand = self.store.get("demand", row["demand_id"])
         original = self.store.event_record(row["event_id"])
@@ -462,6 +473,9 @@ class WeComGroupRules:
                     self._finish(row, "skipped", "verified_native_reply", reply=reply, **facts)
                 else:
                     state, reason, matches = self._lookup(row, filters, facts["quantity"])
+                    if "activation_id" in row and state in ("matched", "empty"):
+                        facts["first_reply_gate"] = {**self.trade.group_replies.decision_gate(row),
+                            "text": self._settings(route_key(row))[state + "_text"]}
                     self._finish(row, state, reason, matches=matches, **facts)
         return pending
 

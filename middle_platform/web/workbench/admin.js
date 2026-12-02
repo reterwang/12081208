@@ -221,6 +221,15 @@ function selectRuleRoute(store, key) {
   store.draft = entry ? {...entry.settings} : null;
 }
 
+const FIRST_REPLY_STATES = {not_sent: "未发", submitted: "已提交（离线回执）", failed: "提交失败", unknown: "待核实", mixed: "见各动作结果"};
+
+function renderFirstReply(ctx, reply) {
+  if (!reply) return "—";
+  const label = ["silent_at_decision", "silent_at_attempt"].includes(reply.reason) ? "静默未发" : FIRST_REPLY_STATES[reply.status];
+  return `${escape(ctx, label)}<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.at)}</span>${list(reply.actions).map((action) =>
+    `<div>${escape(ctx, FIRST_REPLY_STATES[action.status])} · ${escape(ctx, action.product_id ?? action.quoted_message_id ?? action.target_event_id)}<span class="admin-cell-meta">${escape(ctx, action.receipt_id ?? action.reason)}</span></div>`).join("")}`;
+}
+
 function renderWecomRules(ctx) {
   if (!["admin", "operator"].includes(ctx.session?.role)) return "";
   const store = ruleState(ctx);
@@ -236,9 +245,10 @@ function renderWecomRules(ctx) {
     `${escape(ctx, record.reason)}<span class="admin-cell-meta">${time(ctx, record.decided_at)}</span>`,
     record.reply ? `${escape(ctx, record.reply.message_id)} · ${time(ctx, record.reply.occurred_at)}<span class="admin-cell-meta">${escape(ctx, record.reply.text)}</span>` : "—",
     list(record.matches).map((post) => `<div>${escape(ctx, post.product_id)} · ${escape(ctx, post.message_id)}<span class="admin-cell-meta">${escape(ctx, post.short_link)}</span></div>`).join("") || "—",
+    renderFirstReply(ctx, record.first_reply),
   ]);
   return `<section class="card admin-policy-card admin-wecom-rule-card" aria-labelledby="wecom-group-rules-title">
-    <div class="admin-card-heading"><div><h2 id="wecom-group-rules-title">企微授权群规则</h2><p class="muted">默认停用；保存参数不启用规则。查货与判定不发送消息，工作时间只约束后续自动外发。</p></div>
+    <div class="admin-card-heading"><div><h2 id="wecom-group-rules-title">企微授权群规则</h2><p class="muted">默认停用；保存参数不启用规则。工作时间只约束自动外发；首次结果仅支持离线替身，已提交不是已送达。</p></div>
     ${button(ctx, store.snapshot ? "刷新设置与判定" : "读取授权群规则", "admin-wecom-rules-read", {disabled: busy, disabledReason: "正在处理请求"})}</div>
     ${store.error ? notice(ctx, store.error, "warning") : ""}
     ${store.snapshot && !entries.length ? notice(ctx, "没有已核实的企微规则授权路由。") : ""}
@@ -253,7 +263,7 @@ function renderWecomRules(ctx) {
         return `<div><strong>${WECOM_RULE_LABELS[rule]}</strong> · ${active?.enabled ? `已启用 · 起点 ${time(ctx, active.activated_at)}` : "已停用"}
           ${editable ? button(ctx, active?.enabled ? "停用" : "从现在启用", "admin-wecom-rules-activate", {data: {rule, enabled: String(!active?.enabled)}, disabled: busy, disabledReason: "正在处理请求"}) : ""}</div>`;
       }).join("")}</div>
-      ${table(ctx, ["原生消息 / 事件", "求购商户", "来源时间", "状态", "判定依据 / 时间", "引用回复证据", "本群匹配原帖"], rows, "该路由暂无求购规则判定")}` : ""}
+      ${table(ctx, ["原生消息 / 事件", "求购商户", "来源时间", "状态", "判定依据 / 时间", "引用回复证据", "本群匹配原帖", "首次结果回复 / 回执"], rows, "该路由暂无求购规则判定")}` : ""}
   </section>`;
 }
 

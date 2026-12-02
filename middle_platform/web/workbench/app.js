@@ -163,7 +163,7 @@ function route() {
     currentPage = 'settings';
     history.replaceState(null, '', '#settings');
   }
-  if (currentPage === 'business' && ['demand', 'publication', 'matching'].includes(tab)) ui.businessTab = tab;
+  if (currentPage === 'business' && ['demand', 'publication', 'group-product-posts', 'matching'].includes(tab)) ui.businessTab = tab;
   selected = null;
   drawerRoot.replaceChildren();
   document.body.style.overflow = '';
@@ -312,13 +312,34 @@ function renderPurchaseDrafts() {
     ${other.length ? `<details class="technical-details"><summary>其他测试批次（${other.length}）</summary><div class="pending-list">${rows(other)}</div></details>` : ''}</section>`;
 }
 
+function renderGroupProductPosts(posts) {
+  const groups = [...new Set(posts.map(post => post.group_id))];
+  const expanded = new Set([...document.querySelectorAll('details[data-group-product-post][open]')].map(item => item.dataset.groupProductPost));
+  const group = ui.filters.business?.postGroup;
+  const rows = posts.filter(post => !group || post.group_id === group);
+  const page = Math.min(ui.businessPage || 0, Math.max(0, Math.ceil(rows.length / 20) - 1));
+  return `<section class="card stack" aria-labelledby="group-product-posts-heading">
+    <div class="card-header"><h2 id="group-product-posts-heading">本群商品原帖</h2>${badge('候选 · 未核验')}</div>
+    <p class="muted">仅回看授权群内已收录的商户原帖，包括往日记录。不代表在售、可推荐或成交。</p>
+    <div class="filters">${selectFilter('postGroup', '来源群', [['', '全部授权群'], ...groups.map(id => [id, `${groupName(id)} · ${id}`])])}</div>
+    ${rows.length ? rows.slice(page * 20, page * 20 + 20).map(post => `<details data-group-product-post="${escape(post.event_id)}" ${expanded.has(post.event_id) ? 'open' : ''}>
+      <summary>${formatTime(post.occurred_at, true)} · ${escape(groupName(post.group_id))} · ${escape(merchantName(post.merchant_id))} · ${escape(post.message_id)}</summary>
+      <dl class="key-values"><div class="key-value"><dt>群 ID</dt><dd>${escape(post.group_id)}</dd></div><div class="key-value"><dt>卖家 ID</dt><dd>${escape(post.merchant_id)}</dd></div><div class="key-value"><dt>原消息 ID</dt><dd>${escape(post.message_id)}</dd></div><div class="key-value"><dt>原短链</dt><dd>${escape(post.short_link)}</dd></div></dl>
+      <pre class="source-quote">${escape(post.text)}</pre>
+    </details>`).join('') : empty('暂无已收录的商品原帖', '平台库存和其他群的消息不会出现在这里。')}
+    ${rows.length > 20 ? `<div class="pagination"><span>每页 20 条 · 共 ${rows.length} 条</span><button data-action="business-page" data-page="${page - 1}" ${page === 0 ? 'disabled' : ''}>上一页</button><span class="current">${page + 1}</span><button data-action="business-page" data-page="${page + 1}" ${(page + 1) * 20 >= rows.length ? 'disabled' : ''}>下一页</button></div>` : ''}
+  </section>`;
+}
+
 function renderBusiness() {
   const simulationAllowed = environment().simulationAllowed;
   const kind = ui.businessTab;
   const preview = isPurchasePreview();
-  const tabs = [['demand', '求购', state.demands.length], ['publication', '货源', state.publications.length], ['matching', '匹配与跟进', state.actions.filter(item => item.payload?.followup).length]];
+  const posts = state.group_product_posts || [];
+  const tabs = [['demand', '求购', state.demands.length], ['publication', '货源', state.publications.length], ['group-product-posts', '本群商品原帖', posts.length], ['matching', '匹配与跟进', state.actions.filter(item => item.payload?.followup).length]];
   const tabList = `<div class="tabs" role="tablist" aria-label="业务类型">${tabs.map(([value, label, count]) => `<button role="tab" aria-selected="${kind === value}" class="tab ${kind === value ? 'active' : ''}" data-action="business-tab" data-tab="${value}">${label}${preview ? '' : ` ${count}`}</button>`).join('')}</div>`;
   if (preview && kind === 'demand') return `${heading('业务中心', '查看企微测试群的求购识别结果。')}${tabList}${renderPurchaseDrafts()}`;
+  if (kind === 'group-product-posts') return `${heading('业务中心', '按来源群回看商品原文。')}${tabList}${renderGroupProductPosts(posts)}`;
   const filters = ui.filters.business || {};
   const source = kind === 'demand' ? state.demands : kind === 'publication' ? state.publications : [...state.demands, ...state.actions.filter(item => item.payload?.followup || ['message', 'backend'].includes(item.kind))];
   const rows = filterRows(source).filter(item => kind !== 'demand' || !filters.dataSource || item.data_source === filters.dataSource);

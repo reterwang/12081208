@@ -433,6 +433,23 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
     def save_wecom_reply_templates():
         return call_runtime("save_wecom_reply_templates", body(), current_operator())
 
+    @application.get("/api/workbench/wecom-group-arrivals")
+    @require()
+    def wecom_group_arrivals():
+        operator = current_operator()
+        authorize_operator(operator)
+        return call_runtime("wecom_group_arrivals", operator)
+
+    @application.post("/api/workbench/wecom-group-arrivals/<identifier>/followed")
+    @require()
+    def follow_wecom_group_arrival(identifier):
+        operator = current_operator()
+        authorize_operator(operator)
+        payload = body()
+        if payload:
+            raise ValueError("follow-up accepts no client-supplied fields")
+        return call_runtime("follow_wecom_group_arrival", identifier, payload, operator)
+
     @application.get("/api/workbench/wecom-group-rules")
     @require()
     def wecom_group_rules():

@@ -103,7 +103,45 @@ def test_verified_repeat_is_not_a_new_post_but_similar_text_is_not_proof(tray):
     assert posts(tray) == [original]
 
     similar = offer(tray, "补货：" + TEXT)
-    similar["content"]["wecom_posting"]["confirmed_duplicate_of_message_id"] = "unknown-message"
     tray.ingest(similar)
     tray.run()
     assert [post["message_id"] for post in posts(tray)] == [similar["message_id"], first["message_id"]]
+
+
+def test_confirmed_repeat_before_original_never_enters_tray(tray):
+    first = offer(tray)
+    tray.clock.advance(1)
+    repeat = offer(tray, "乱序重发：" + TEXT)
+    repeat["content"]["wecom_posting"]["confirmed_duplicate_of_message_id"] = first["message_id"]
+    assert tray.ingest(repeat)["status"] == "accepted"
+    tray.run()
+    assert posts(tray) == []
+    start(tray)
+    assert tray.ingest(repeat)["status"] == "duplicate"
+    tray.ingest(first)
+    tray.run()
+    original, = posts(tray)
+    assert (original["message_id"], original["occurred_at"], original["text"]) == (first["message_id"], first["occurred_at"], TEXT)
+
+
+def test_delayed_duplicate_target_must_match_seller_and_exact_channel(tray):
+    other_seller = offer(tray, "另一个商家的原帖：" + TEXT, sender="another-seller")
+    foreign = [offer(tray, f"其他接入 {label}：{TEXT}", **scope) for label, scope in (
+        ("group", {"group": "R:other"}), ("binding", {"binding": "other"}), ("account", {"account": "other"}),
+    )]
+    tray.clock.advance(1)
+    independent = offer(tray, "独立原帖：" + TEXT)
+    independent["content"]["wecom_posting"]["confirmed_duplicate_of_message_id"] = other_seller["message_id"]
+    tray.ingest(independent)
+    for target in foreign:
+        pending = offer(tray, f"待核对来源 {target['message_id']}：{TEXT}")
+        pending["content"]["wecom_posting"]["confirmed_duplicate_of_message_id"] = target["message_id"]
+        tray.ingest(pending)
+        tray.ingest(target)
+    tray.run()
+    assert posts(tray) == []
+    tray.ingest(other_seller)
+    tray.run()
+    assert {post["message_id"]: post["occurred_at"] for post in posts(tray)} == {
+        item["message_id"]: item["occurred_at"] for item in (independent, other_seller)
+    }

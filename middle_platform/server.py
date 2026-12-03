@@ -38,6 +38,11 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
     operator_key = read_secret(settings.operator_key_file)
     if min(map(len, (api_key, internal_key, operator_key))) < 32 or len({api_key, internal_key, operator_key}) != 3:
         raise ValueError("three distinct service and operator credentials of at least 32 characters are required")
+    if settings.wecom_test_quote_enabled:
+        quote_key = read_secret(settings.wecom_test_quote_key_file)
+        if (quote_key in {api_key, internal_key, operator_key} or not 32 <= len(quote_key) <= 256
+                or any(not 33 <= ord(character) <= 126 for character in quote_key)):
+            raise ValueError("WeCom test purchase quoting requires its own machine credential")
     application = Flask(__name__)
     application.secret_key = hashlib.sha256(("trade-session:" + internal_key).encode()).digest()
     application.config.update(MAX_CONTENT_LENGTH=1024 * 1024, SESSION_COOKIE_HTTPONLY=True,

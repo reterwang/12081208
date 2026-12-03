@@ -345,6 +345,7 @@ function renderPostEvidence(post) {
   const coverage = sale.coverage || {};
   const reasons = (item, fallback) => (item.reasons || []).map(reason => postEvidenceReasons[reason]).filter(Boolean).join('、') || fallback;
   return `<div class="detail-block">
+    ${coverage.data_domain === 'sample' ? '<p class="caption muted">CSV 演练样本，不代表真实库存或订单覆盖。</p>' : ''}
     <p><strong>推荐依据：</strong>${escape(reasons(recommendation, recommendation.state === 'recommendable' ? '原帖有效、商品可售、订单和认领覆盖齐全' : '尚未核验'))}</p>
     <p><strong>成交证据覆盖：</strong>${escape(reasons(sale, coverage.orders_complete && coverage.claims_complete ? '订单与认领覆盖齐全' : '尚未核验'))}</p>
     ${coverage.source ? `<p class="caption muted source-quote">核验来源：${escape(coverage.source)} · ${formatTime(coverage.observed_at, true)}${recommendation.product_id ? ` · 对应商品 ${escape(recommendation.product_id)}` : ''}</p>` : ''}

@@ -14,6 +14,8 @@
 
 ## 离线验证
 
+`POST /v1/channel/wecom-test-purchase-quote` 是单独启用、仅同机机器凭据可用的测试群入口，不使用通用 `/v1/channel/send`。配置与验收范围见[测试群 CSV 首查引用](../../docs/integrations.md#测试群-csv-首查引用)。在验证当前微灵构建支持原生引用并获准联调前保持关闭；请求回执不证明收件人可见。
+
 在仓库根目录安装工作台的开发依赖后，运行 `python -m pytest -q tests/test_wecom_workbench_ingress.py`。测试使用临时数据、合成回调和进程内工作台，阻断网络连接和真实发送，不需要启动企微 SCRM。
 
 单独跑组件回归时，从本目录运行 `python -m pytest -q`。先清除当前进程的真实接入配置，使用独立的临时 `SCRM_BASE_DIR`、`SCRM_DB_PATH`、`SCRM_ENV_FILE`，并在断网环境运行，不加载在用实例配置。

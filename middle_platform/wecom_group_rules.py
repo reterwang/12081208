@@ -7,7 +7,8 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from .contracts import IntegrationUnavailable, exact_match, validate_filters
-from .inbound import extract_source_links
+from .group_product_csv import PREVIEW_NOTICE, SOURCE as TEST_INVENTORY_SOURCE
+from .inbound import extract_source_links, native_reply_text_matches
 from .posting_compliance import valid_id, wecom_event_id
 from .wecom_group_whitelist import ROUTE_FIELDS, route_key
 
@@ -60,9 +61,16 @@ class WeComGroupRules:
     decision_kind = "wecom_group_purchase_decision"
     replies_kind = "wecom_group_purchase_replies"
 
-    def __init__(self, trade, routes=(), catalog=None, reply=None):
+    def __init__(self, trade, routes=(), catalog=None, reply=None, *, test_inventory=None):
         self.trade, self.store = trade, trade.store
         self.catalog, self.reply = catalog, reply
+        self.test_inventory = test_inventory
+        self.available_rules = RULES
+        if test_inventory is not None:
+            self.activation_kind += "_test"
+            self.decision_kind += "_test"
+            self.settings_kind += "_test"
+            self.available_rules = ("purchase_lookup",)
         self._legacy_routes = {}
         for route in routes:
             if (not isinstance(route, dict) or set(route) != set(ROUTE_FIELDS)
@@ -74,7 +82,10 @@ class WeComGroupRules:
     @property
     def routes(self):
         whitelist = self.trade.group_whitelist
-        return whitelist.routes() if whitelist.managed else self._legacy_routes
+        if not whitelist.managed:
+            return self._legacy_routes
+        routes = whitelist.routes()
+        return {key: route for key, route in routes.items() if not self.test_inventory or route == self.test_inventory.route}
 
     def _authorize(self, route):
         if (not isinstance(route, dict) or set(route) != set(ROUTE_FIELDS)
@@ -102,8 +113,12 @@ class WeComGroupRules:
         def review(row):
             reply = self.trade.group_replies.snapshot(row)
             arrival = self.trade.group_arrival_push.snapshot(row)
-            return {**row, **({"first_reply": reply} if reply else {}), **({"arrival_push": arrival} if arrival else {})}
-        return {"rules": list(RULES), "routes": [{"route": dict(route), "settings": self._settings(key),
+            test_quote = self.trade.test_purchase_quotes.snapshot(row) if self.test_inventory else None
+            return {**row, **({"first_reply": reply} if reply else {}), **({"arrival_push": arrival} if arrival else {}),
+                    **({"test_quote_reply": test_quote} if test_quote else {})}
+        return {"rules": list(self.available_rules), "routes": [{"route": dict(route), "settings": self._settings(key),
+                 **({"inventory_source": TEST_INVENTORY_SOURCE, "test_quote_configured": self.trade.test_purchase_quotes.configured}
+                    if self.test_inventory else {}),
                  "activation": self._activation(key), "new_seller_records": self.trade.new_seller.snapshot(route),
                  "records": [review(row) for row in reversed(records)
                      if _coordinates(row) == route][:50]} for key, route in self.routes.items()]}
@@ -117,7 +132,7 @@ class WeComGroupRules:
         return {"route": payload["route"], "settings": values}
 
     def activate(self, payload, operator):
-        if (set(payload) != {"route", "rule", "enabled"} or payload["rule"] not in RULES
+        if (set(payload) != {"route", "rule", "enabled"} or payload["rule"] not in self.available_rules
                 or type(payload["enabled"]) is not bool):
             raise ValueError("activation requires one rule and one boolean")
         key = self._authorize(payload["route"])
@@ -131,11 +146,11 @@ class WeComGroupRules:
                 self.store.put(self.activation_kind, key, {"rules": rules})
         return {"route": payload["route"], "activation": rules}
 
-    def automatic_window(self, route, rule):
+    def automatic_window(self, route, rule, *, at=None):
         key = self._authorize(route)
         if rule not in RULES:
             raise ValueError("unknown rule")
-        city_time = datetime.fromtimestamp(self.trade.clock(), BEIJING)
+        city_time = datetime.fromtimestamp(self.trade.clock() if at is None else at, BEIJING)
         minute = city_time.hour * 60 + city_time.minute
         values = self._settings(key)
         active = self._activation(key).get(rule, {})
@@ -195,9 +210,10 @@ class WeComGroupRules:
             if not route or event["sender_id"] != batch["sender_id"]:
                 continue
             active = self._activation(route_key(route)).get("purchase_lookup", {})
-            accepted = self._accepted_inbound(event) if active.get("enabled") is True else None
+            enabled = active.get("enabled") is True
+            accepted = self._accepted_inbound(event) if enabled or self.test_inventory else None
             if accepted and accepted["result"].get("batch_id") == batch["id"]:
-                owned.append((event, route, active["activated_at"], accepted["created_at"]))
+                owned.append((event, route, active["activated_at"] if enabled else None, accepted["created_at"]))
         return owned
 
     @staticmethod
@@ -211,7 +227,7 @@ class WeComGroupRules:
     def record_unverified_purchase(self, owned, demand):
         for event, _, start, accepted_at in owned:
             occurred = event.get("occurred_at")
-            if (accepted_at < start or type(occurred) is int and 0 < occurred <= start
+            if (start is None or accepted_at < start or type(occurred) is int and 0 < occurred <= start
                     or self.store.get(self.decision_kind, event["event_id"]) is not None):
                 continue
             evidence = {field: event.get(field) for field in SOURCE_FIELDS}
@@ -312,12 +328,16 @@ class WeComGroupRules:
         if (not isinstance(quote, dict) or quote.get("quote_status") != "linked" or content.get("media")
                 or not valid_id(quote.get("quoted_message_id")) or not isinstance(quote.get("reply_text"), str)
                 or not 0 < len(quote["reply_text"].strip()) <= 4096 or not isinstance(text, str)
-                or quote["reply_text"].strip() != text.strip()
                 or any(quote.get("quoted_" + field, event[field]) != event[field] for field in ROUTE_FIELDS)):
             return
         target = wecom_event_id(event["binding_id"], event["account_id"], event["group_id"], quote["quoted_message_id"])
         if target == event["event_id"] or quote.get("quoted_event_id", target) != target:
             return
+        if quote["reply_text"].strip() != text.strip():
+            source = self.store.event_record(target) if self.test_inventory else None
+            if not source or not self._accepted(source["payload"]) or not native_reply_text_matches(
+                    text, quote["reply_text"], source["payload"]["content"].get("text")):
+                return
         prior = self.store.get(self.replies_kind, target) or {}
         self.store.put(self.replies_kind, target, {"events": [*prior.get("events", []), event["event_id"]]})
 
@@ -381,14 +401,20 @@ class WeComGroupRules:
     def _lookup(self, row, filters, quantity, *, links=None):
         route = _coordinates(row)
         originals = self.trade.group_product_posts
-        if not self.catalog or originals._coordinates(route) != {field: route[field] for field in ROUTE_FIELDS if field != "scope"}:
+        if (not (self.catalog or self.test_inventory)
+                or originals._coordinates(route) != {field: route[field] for field in ROUTE_FIELDS if field != "scope"}):
             return "unknown", "group_post_coverage_unavailable", []
         posts = [post for post in originals.list() if all(post[field] == route[field] for field in ROUTE_FIELDS[1:])
                  and post.get("wecom_group_current", True)
                  and post["occurred_at"] <= self.trade.clock() and (links is None or post["short_link"] in links)]
         observed = int(self.trade.clock())
+        reader = None
         try:
-            evidence = self.catalog(route, posts)
+            if self.test_inventory:
+                claim_gaps = originals.evidence.test_claim_gaps(posts)
+                evidence, reader = self.test_inventory.snapshot(route, posts, claim_gaps)
+            else:
+                evidence = self.catalog(route, posts)
         except EVIDENCE_ERRORS:
             return "unknown", "group_post_read_failed", []
         if (not isinstance(evidence, dict) or evidence.get("route") != route or not valid_id(evidence.get("source"))
@@ -397,15 +423,18 @@ class WeComGroupRules:
             return "unknown", "group_post_read_unverified", []
         uncertain = evidence.get("complete") is not True
         matches = []
+        excluded_products = set()
         for post in posts:
             try:
-                recommendation = originals.recheck(post["event_id"])["recommendation"]
+                recommendation = originals.recheck(post["event_id"], reader=reader)["recommendation"]
             except EVIDENCE_ERRORS:
                 uncertain = True
                 continue
-            if recommendation["state"] == "excluded":
-                continue
             specs = evidence["products"].get(post["event_id"])
+            if recommendation["state"] == "excluded":
+                if self.test_inventory and specs:
+                    excluded_products.add(specs["product_id"])
+                continue
             if (not isinstance(specs, dict) or not valid_id(recommendation.get("product_id"))
                     or specs.get("product_id") != recommendation["product_id"]):
                 uncertain = True
@@ -422,6 +451,14 @@ class WeComGroupRules:
                             "product_id": recommendation["product_id"], "reason": "exact_conditions_and_recommendable",
                             "coverage": coverage, "specification_source": evidence["source"],
                             "specification_observed_at": evidence["observed_at"]})
+        if self.test_inventory:
+            latest = {}
+            for post in matches:
+                if post["product_id"] not in excluded_products:
+                    latest.setdefault(post["product_id"], post)
+            matches = list(latest.values())[:3]
+            if not matches and originals.has_unprocessed_originals():
+                return "unknown", "group_product_intake_pending", []
         if matches:
             return "matched", "confirmed_group_posts", matches
         return ("unknown", "group_post_coverage_incomplete", []) if uncertain else ("empty", "complete_group_post_check", [])
@@ -455,6 +492,19 @@ class WeComGroupRules:
         return self.store.put(self.decision_kind, row["event_id"], {**row, "state": state, "reason": reason,
             "decided_at": self.trade.clock(), **facts}, expected_version=row["_version"])
 
+    def _test_reply_preview(self, row, state):
+        accepted = self.store.event_record(row["event_id"])
+        event = accepted["payload"] if accepted else None
+        if (not event or not self._accepted(event) or any(event[field] != row[field] for field in SOURCE_FIELDS)
+                or accepted["result"].get("event_id") != row["event_id"]):
+            return None
+        text = event["content"].get("text")
+        if not isinstance(text, str) or not text.strip():
+            return None
+        return {"source": TEST_INVENTORY_SOURCE, "sendable": False, "operation": "native_quote", "route": _coordinates(row),
+                "quote": {**{field: event[field] for field in ("event_id", "message_id", "sender_id")}, "text": text},
+                "text": PREVIEW_NOTICE + self._settings(route_key(row))[state + "_text"]}
+
     def run(self):
         if not self.routes:
             return []
@@ -481,7 +531,14 @@ class WeComGroupRules:
                     self._finish(row, "skipped", "verified_native_reply", reply=reply, **facts)
                 else:
                     state, reason, matches = self._lookup(row, filters, facts["quantity"])
-                    if "activation_id" in row and state in ("matched", "empty"):
+                    if self.test_inventory and state in ("matched", "empty"):
+                        if preview := self._test_reply_preview(row, state):
+                            facts["reply_preview"] = preview
+                            if self.trade.test_purchase_quotes.configured:
+                                facts["test_quote_gate"] = self.trade.test_purchase_quotes.decision_gate(row, due)
+                        else:
+                            state, reason, matches = "unknown", "purchase_source_unverified", []
+                    elif "activation_id" in row and state in ("matched", "empty"):
                         facts["first_reply_gate"] = {**self.trade.group_replies.decision_gate(row),
                             "text": self._settings(route_key(row))[state + "_text"]}
                     self._finish(row, state, reason, matches=matches, **facts)
@@ -489,6 +546,13 @@ class WeComGroupRules:
 
     def before_send(self, event_id):
         """Read accepted replies again; this is a gate, not dispatch or delivery proof."""
+        with self.store.transaction():
+            verdict = self._review_before_send(event_id)
+            if verdict["allowed"] and not self.trade.group_whitelist.permit(_coordinates(verdict["record"]), sending=True):
+                verdict["allowed"] = False
+            return verdict
+
+    def _review_before_send(self, event_id):
         with self.store.transaction():
             row = self.store.get(self.decision_kind, event_id)
             if not row:
@@ -507,6 +571,5 @@ class WeComGroupRules:
                     or row.get("filters") != filters or row.get("quantity") != remaining):
                 return {"allowed": False, "state": "unknown", "reason": "purchase_conditions_changed"}
             window = self.automatic_window(_coordinates(row), "purchase_lookup")
-            return {"allowed": row["state"] in ("matched", "empty") and window["allowed"]
-                    and self.trade.group_whitelist.permit(_coordinates(row), sending=True),
+            return {"allowed": row["state"] in ("matched", "empty") and window["allowed"],
                     "state": row["state"], "reason": row["reason"], "record": row, "window": window}

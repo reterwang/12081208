@@ -22,7 +22,7 @@ Linux / macOS 使用 `python3.12 -m venv .venv`，其余命令将解释器换为
 - 从远端 `main` 建立独立分支，例如 `git switch -c codex/your-topic`，通过 PR 合并。每个分支只做一个方向的改动。
 - 并行启动时给每个检出单独的 `--port` 和 `--data-dir`；不要共享 SQLite、凭据或真实群接入配置。
 - 前端资产在 `middle_platform/web/workbench/`，业务流程在 `middle_platform/business.py`，外部契约在 `middle_platform/contracts.py`，开发任务记在 `.scratch/`，统一术语见 [领域词汇](GLOSSARY.md)。
-- 从仓库根目录运行 `python -m pytest -q tests deploy/test_prepare.py`。GitHub Actions 对推送与 PR 自动运行 Linux、Windows 的离线测试。默认跳过需外部源码的集成测试，不代表真实渠道尚未上线或已经验收。
+- 从仓库根目录运行 `python -m pytest -q tests deploy/test_prepare.py`。GitHub Actions 对推送与 PR 自动运行 Linux、Windows 的离线测试。企微入站回归默认使用同仓的 [SCRM 组件](integrations/scrm106/README.md) 和合成回调；其他需外部源码的用例仍按需启用。离线测试不代表真实渠道验收。
 
 ## 接入与部署
 

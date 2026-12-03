@@ -1,0 +1,9 @@
+{
+  "version": "1.0.106",
+  "source_type": "verified-release-with-personal-wechat-adapter",
+  "source_commit": "82008e82e06e30436968b21ed1905e2435397edb",
+  "includes_verified_worktree_changes": true,
+  "original_binary_sha256": "424cf577f5d6d94b45f33355e268578fdef176d33d2d59b2c67f48df9a36760e",
+  "original_main_source_sha256": "5cd4039a04e40a1d0719aa1cce9cec1e37e3c2a33671a4be7a666995bc68367d",
+  "verification_report": ".scratch/personal-wechat-http/source-1.0.106-verification.md"
+}

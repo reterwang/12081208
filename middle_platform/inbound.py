@@ -6,6 +6,12 @@ from urllib.parse import quote, unquote, urlsplit
 
 
 SANDBOX_PRODUCT_ORIGIN = "http://127.0.0.1:19460"
+SCRM_HANDOFF_PROBE = "scrm.handoff.probe"
+WECOM_RECOVERY_MODE = "recovery"
+
+
+def is_wecom_recovery(event):
+    return event.get("delivery_mode") == WECOM_RECOVERY_MODE
 
 
 def _reference_identifier(value):

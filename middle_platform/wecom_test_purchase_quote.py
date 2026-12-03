@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from .contracts import JsonEndpoint
+from .inbound import is_wecom_recovery
 from .wecom_group_rules import BEIJING, _coordinates, _minutes, route_key
 
 
@@ -47,6 +48,8 @@ class WeComTestPurchaseQuotes:
                 or whitelist.mode != "test" or not whitelist.epoch(route)):
             return "test_quote_route_not_enabled"
         receipt = self.store.event_record(row["event_id"])
+        if receipt and is_wecom_recovery(receipt["payload"]):
+            return "wecom_recovery_no_send"
         if (not receipt or not self.trade.wecom_source_current(receipt["payload"])
                 or row["occurred_at"] <= self.started_at
                 or not 0 <= receipt["created_at"] - row["occurred_at"] <= MAX_INTAKE_DELAY):

@@ -16,6 +16,7 @@ import urllib.request
 import uuid
 from contextlib import closing
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
 from urllib.parse import urlsplit
@@ -27,6 +28,7 @@ from scrm_personal_wechat import classify_personal_send_result
 USER_CONFIG = {
     "MIDDLE_PLATFORM_ENABLED": False,
     "MIDDLE_PLATFORM_URL": "",
+    "MIDDLE_PLATFORM_WORKBENCH_URL": "",
     "MIDDLE_PLATFORM_SCOPE": "",
     "MIDDLE_PLATFORM_GROUPS": [],
     "MIDDLE_PLATFORM_PRIVATE_ENABLED": False,
@@ -46,6 +48,8 @@ USER_CONFIG = {
     "lease_seconds": 30.0,
     "poll_seconds": 1.0,
     "max_response_bytes": 65536,
+    "trade_probe_seconds": 10.0,
+    "trade_observation_max_age_seconds": 30.0,
 }
 
 MIDDLE_PLATFORM_DEFAULTS = {key: deepcopy(value) for key, value in USER_CONFIG.items()
@@ -63,6 +67,10 @@ WECOM_MAX_POSTING_REPLY_CHARS = 4096
 WECOM_EVENT_PREFIX = "scrm:wecom:"
 WECOM_EVENT_ID = re.compile(r"scrm:wecom:[0-9a-f]{64}")
 WECOM_SOURCE_ROW = f"event_id GLOB '{WECOM_EVENT_PREFIX}*'"
+TRADE_HANDOFF_PROBE = "scrm.handoff.probe"
+TRADE_RECOVERY_MODE = "recovery"
+TRADE_INBOUND_FILTER = ("AND direction='in' AND json_extract(CASE WHEN json_valid(payload_json) "
+                        "THEN payload_json ELSE '{}' END, '$.occurred_at')>? ")
 WECOM_UNOWNED_MESSAGE_SQL = f"""NOT EXISTS (
     SELECT 1 FROM middle_platform_source_outbox AS source
     WHERE source.conversation_id=messages.conversation_id AND source.message_id=messages.message_id
@@ -109,7 +117,7 @@ def _wecom_source_id(binding: str, account: str, conversation: str, message_id: 
 
 
 def _accepted_wecom_source(connection: sqlite3.Connection, event_id: str, *, scope: str, binding: str,
-                           account: str, group: str, start_at: int) -> dict | None:
+                           account: str, group: str, start_at: int, allow_recovery: bool = False) -> dict | None:
     row = connection.execute(
         "SELECT message_id,payload_json FROM middle_platform_source_outbox WHERE event_id=? AND scope=? "
         "AND binding_id=? AND account_id=? AND conversation_id=? AND direction='in' AND status='accepted' "
@@ -122,6 +130,7 @@ def _accepted_wecom_source(connection: sqlite3.Connection, event_id: str, *, sco
         message_id = _identifier(row[0], "message_id")
         payload = json.loads(row[1])
         if (not isinstance(payload, dict) or event_id != _wecom_source_id(binding, account, group, message_id)
+                or (not allow_recovery and payload.get("delivery_mode") == TRADE_RECOVERY_MODE)
                 or any(payload.get(key) != value for key, value in {
                     "type": "wechat.message", "event_id": event_id, "scope": scope, "binding_id": binding,
                     "account_id": account, "conversation_id": group, "group_id": group,
@@ -223,6 +232,14 @@ def _default_transport(request: urllib.request.Request, timeout: float):
     return urllib.request.build_opener(_NoRedirect()).open(request, timeout=timeout)
 
 
+@dataclass(frozen=True)
+class _TradeLinkObservation:
+    identity: tuple
+    state: str
+    checked_at: float
+    online_since: float | None
+
+
 class MiddlePlatformBridge:
     """Own selected messages atomically and retry only their idempotent event handoff."""
 
@@ -232,7 +249,8 @@ class MiddlePlatformBridge:
                  timeout_seconds: float = USER_CONFIG["timeout_seconds"],
                  max_attempts: int = USER_CONFIG["max_attempts"],
                  retry_base_seconds: float = USER_CONFIG["retry_base_seconds"],
-                 lease_seconds: float = USER_CONFIG["lease_seconds"]):
+                 lease_seconds: float = USER_CONFIG["lease_seconds"],
+                 trade_inbox_active: Callable[[], bool] | None = None):
         if (not 0 < timeout_seconds <= 30 or not 1 <= max_attempts <= 100
                 or retry_base_seconds < 0 or lease_seconds <= timeout_seconds):
             raise ValueError("invalid_middle_platform_retry_settings")
@@ -245,6 +263,8 @@ class MiddlePlatformBridge:
         self.max_attempts = int(max_attempts)
         self.retry_base_seconds = float(retry_base_seconds)
         self.lease_seconds = float(lease_seconds)
+        self.trade_inbox_active = trade_inbox_active
+        self._trade_link: _TradeLinkObservation | None = None
 
     def settings(self, *, require_url: bool = False) -> dict:
         """Validate routing coordinates; network availability never changes ownership."""
@@ -510,6 +530,7 @@ class MiddlePlatformBridge:
                 connection, _wecom_source_id(binding, account, group, message_id), scope=payload["scope"],
                 binding=binding, account=account, group=group,
                 start_at=_wecom_positive_int(self.config().get("MIDDLE_PLATFORM_WECOM_START_AT"), "start_at"),
+                allow_recovery=True,
             )
             if accepted and accepted["sender_id"] == sender_id and accepted["occurred_at"] == sent_at:
                 return message_id
@@ -633,7 +654,7 @@ class MiddlePlatformBridge:
                     return False
         return True
 
-    def _claim(self, settings: dict) -> dict | None:
+    def _claim(self, settings: dict, *, trade_online_since: float | None = None) -> dict | None:
         current = self.clock()
         wecom = settings.get("messaging_channel") == "wecom"
         account = settings["wecom_source_account"] if wecom else settings["personal_wechat_account_wxid"]
@@ -641,6 +662,9 @@ class MiddlePlatformBridge:
         coordinates = (settings["MIDDLE_PLATFORM_SCOPE"], settings["binding_id"], account, int(wecom), group, group)
         source = (f"scope=? AND binding_id=? AND account_id=? AND ({WECOM_SOURCE_ROW})=? "
                   "AND (? IS NULL OR conversation_id=?) ")
+        if trade_online_since is not None:
+            source += TRADE_INBOUND_FILTER
+            coordinates += (settings["MIDDLE_PLATFORM_WECOM_START_AT"],)
         with closing(self.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
@@ -657,6 +681,13 @@ class MiddlePlatformBridge:
             if row is None:
                 return None
             record = dict(zip((column[1] for column in connection.execute("PRAGMA table_info(middle_platform_source_outbox)")), row))
+            if trade_online_since is not None and (record["created_at"] <= trade_online_since or record["attempts"]):
+                payload = json.loads(record["payload_json"])
+                if payload.get("delivery_mode") != TRADE_RECOVERY_MODE:
+                    payload["delivery_mode"] = TRADE_RECOVERY_MODE
+                    record["payload_json"] = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+                    connection.execute("UPDATE middle_platform_source_outbox SET payload_json=? WHERE event_id=?",
+                                       (record["payload_json"], record["event_id"]))
             token = uuid.uuid4().hex
             connection.execute(
                 "UPDATE middle_platform_source_outbox SET status='sending',attempts=attempts+1,lease_token=?,lease_until=?,"
@@ -665,13 +696,16 @@ class MiddlePlatformBridge:
             record.update(lease_token=token, attempts=record["attempts"] + 1)
             return record
 
-    def _send(self, record: dict, settings: dict) -> str:
+    def _source_access(self, settings: dict) -> tuple[str, str]:
         key = self.environ.get("MIDDLE_PLATFORM_API_KEY", "")
         if not key or key != key.strip() or any(ord(character) < 33 for character in key):
             raise ValueError("middle_platform_api_key_missing")
-        origin = middle_platform_url(settings["MIDDLE_PLATFORM_URL"])
+        return middle_platform_url(settings["MIDDLE_PLATFORM_URL"]), key
+
+    def _post(self, payload: bytes, settings: dict) -> dict:
+        origin, key = self._source_access(settings)
         request = urllib.request.Request(
-            origin + "/api/events", data=record["payload_json"].encode("utf-8"), method="POST",
+            origin + "/api/events", data=payload, method="POST",
             headers={"Content-Type": "application/json", "Authorization": "Bearer " + key,
                      "Accept": "application/json"},
         )
@@ -681,10 +715,55 @@ class MiddlePlatformBridge:
             if not 200 <= status < 300 or len(raw) > USER_CONFIG["max_response_bytes"]:
                 raise ValueError("middle_platform_invalid_receipt")
         receipt = json.loads(raw.decode("utf-8"))
-        if (not isinstance(receipt, dict) or receipt.get("scope") != record["scope"]
+        if not isinstance(receipt, dict) or receipt.get("scope") != settings["MIDDLE_PLATFORM_SCOPE"]:
+            raise ValueError("middle_platform_invalid_receipt")
+        return receipt
+
+    def _send(self, record: dict, settings: dict) -> str:
+        receipt = self._post(record["payload_json"].encode("utf-8"), settings)
+        if (receipt.get("scope") != record["scope"]
                 or receipt.get("event_id") != record["event_id"] or receipt.get("status") not in {"accepted", "duplicate"}):
             raise ValueError("middle_platform_invalid_receipt")
         return receipt["status"]
+
+    def _trade_identity(self, settings: dict) -> tuple | None:
+        if settings[WECOM_INGRESS_MODE] != WECOM_CONTINUOUS:
+            return None
+        try:
+            origin, key = self._source_access(settings)
+        except ValueError:
+            return None
+        return (origin, hashlib.sha256(key.encode("utf-8")).digest(), settings["MIDDLE_PLATFORM_SCOPE"],
+                settings["binding_id"], settings["wecom_source_account"], settings["MIDDLE_PLATFORM_WECOM_GROUP"],
+                settings["MIDDLE_PLATFORM_WECOM_START_AT"])
+
+    def _trade_observation(self, identity: tuple) -> _TradeLinkObservation | None:
+        observation = self._trade_link
+        if (observation is not None and observation.identity == identity
+                and 0 <= self.clock() - observation.checked_at <= USER_CONFIG["trade_observation_max_age_seconds"]):
+            return observation
+        return None
+
+    def _observe_trade_link(self, identity: tuple, state: str) -> _TradeLinkObservation:
+        prior, current = self._trade_observation(identity), self.clock()
+        online_since = None
+        if state == "online":
+            online_since = prior.online_since if prior and prior.state == "online" else current
+        self._trade_link = _TradeLinkObservation(identity, state, current, online_since)
+        return self._trade_link
+
+    def _probe_trade_link(self, settings: dict, identity: tuple) -> _TradeLinkObservation:
+        prior = self._trade_observation(identity)
+        if prior and self.clock() - prior.checked_at < USER_CONFIG["trade_probe_seconds"]:
+            return prior
+        probe = {"type": TRADE_HANDOFF_PROBE, "scope": settings["MIDDLE_PLATFORM_SCOPE"]}
+        try:
+            receipt = self._post(json.dumps(probe).encode("utf-8"), settings)
+            if receipt != {**probe, "status": "ready"}:
+                raise ValueError("middle_platform_invalid_probe")
+        except (OSError, ValueError, TypeError, http.client.HTTPException):
+            return self._observe_trade_link(identity, "offline")
+        return self._observe_trade_link(identity, "online")
 
     def deliver_once(self) -> bool:
         """Deliver one leased source event, retaining unknown or failed handoffs for review."""
@@ -692,7 +771,15 @@ class MiddlePlatformBridge:
         enabled_flag = WECOM_INGRESS_FLAG if settings.get("messaging_channel") == "wecom" else "MIDDLE_PLATFORM_ENABLED"
         if not settings[enabled_flag]:
             return False
-        record = self._claim(settings)
+        identity, online_since = None, None
+        if enabled_flag == WECOM_INGRESS_FLAG and self.trade_inbox_active and self.trade_inbox_active():
+            identity = self._trade_identity(settings)
+            if identity is None:
+                return False
+            online_since = self._probe_trade_link(settings, identity).online_since
+            if online_since is None:
+                return False
+        record = self._claim(settings, trade_online_since=online_since)
         if record is None:
             return False
         accepted, receipt_status, error = False, None, ""
@@ -701,6 +788,8 @@ class MiddlePlatformBridge:
             accepted = True
         except (OSError, ValueError, TypeError, urllib.error.URLError, http.client.HTTPException) as exception:
             error = "handoff_" + type(exception).__name__
+        if identity is not None:
+            self._observe_trade_link(identity, "online" if accepted else "offline")
         state = "accepted" if accepted else ("manual_required" if record["attempts"] >= self.max_attempts else "pending")
         current = self.clock()
         delay = min(float(USER_CONFIG["retry_max_seconds"]), self.retry_base_seconds * 2 ** (record["attempts"] - 1))
@@ -750,6 +839,32 @@ class MiddlePlatformBridge:
                 "ui_url": origin + "/ui" if origin else "", "api_key_configured": bool(self.environ.get("MIDDLE_PLATFORM_API_KEY")),
                 "executor_enabled": executor_enabled,
                 "executor_key_configured": bool(self.environ.get("MIDDLE_PLATFORM_EXECUTOR_KEY"))}
+
+    def trade_inbox_status(self) -> dict:
+        """Report recent authenticated handoff evidence and exact-route backlog without a network call."""
+        result = {"state": "unknown", "queued": 0, "attention": 0}
+        try:
+            settings = self.settings()
+            if (settings.get("messaging_channel") != "wecom" or not settings[WECOM_INGRESS_FLAG]
+                    or not self.trade_inbox_active or not self.trade_inbox_active()):
+                return result
+            coordinates = (settings["MIDDLE_PLATFORM_SCOPE"], settings["binding_id"], settings["wecom_source_account"],
+                           settings["MIDDLE_PLATFORM_WECOM_GROUP"], settings["MIDDLE_PLATFORM_WECOM_START_AT"])
+            with closing(self.connect()) as connection:
+                if self._table_exists(connection, "middle_platform_source_outbox"):
+                    counts = dict(connection.execute(
+                        "SELECT status,COUNT(*) FROM middle_platform_source_outbox WHERE scope=? AND binding_id=? "
+                        f"AND account_id=? AND conversation_id=? AND {WECOM_SOURCE_ROW} "
+                        + TRADE_INBOUND_FILTER + "GROUP BY status", coordinates,
+                    ).fetchall())
+                    result.update(queued=counts.get("pending", 0) + counts.get("sending", 0),
+                                  attention=counts.get("manual_required", 0) + counts.get("unsupported", 0))
+            identity = self._trade_identity(settings)
+            if identity is not None and (observation := self._trade_observation(identity)):
+                result["state"] = observation.state
+        except (ValueError, sqlite3.Error):
+            pass
+        return result
 
     def workbench_html(self) -> str:
         """Render a local entry; the platform authenticates its own browser session."""

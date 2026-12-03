@@ -142,6 +142,7 @@ class WeComGroupArrivalPush:
                     key = post["action_key"]
                     self.outbound.attempt(key, {"route": transition["route"], "transition_id": transition["id"],
                         "purchase_event_id": transition["purchase"]["event_id"],
+                        "arrival_event_id": transition["match"]["event_id"],
                         "target_event_id": post["event_id"], "product_id": post["product_id"]},
                         lambda: self._prepare(transition, key, post, plan["text"]))
         return pending

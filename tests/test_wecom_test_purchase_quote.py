@@ -22,7 +22,7 @@ from middle_platform.wecom_test_purchase_quote import PATH
 from tests.test_group_posting_compliance import PostingBackend
 from tests.test_trade_business import Recognizer
 from tests.test_wecom_workbench_ingress import (ACCOUNT, BINDING, CLIENT, GROUP, TEXT, callback,
-                                               post_callback, wecom_workbench)
+                                               _LocalResponse, post_callback, wecom_workbench)
 from tests.test_workbench_group_product_posts import LINK
 from tests.test_workbench_wecom_group_whitelist import submission
 
@@ -206,6 +206,55 @@ def test_wait_csv_result_native_quote_and_durable_deduplication(quote, available
     assert not quote.service.group_whitelist.permit(quote.route, sending=True)
     assert not quote.service.group_rules.before_send(event_id)["allowed"]
     quote.case.forbidden.assert_not_called()
+
+
+def test_fresh_looking_recovery_can_be_decided_but_neither_endpoint_sends_a_quote(quote):
+    quote.write_inventory()
+    ready = True
+    upstream = quote.case.open_upstream
+
+    def transport(request, timeout=None):
+        payload = json.loads(request.data)
+        if payload["type"] == "scrm.handoff.probe":
+            if not ready:
+                raise ConnectionRefusedError("fixture workbench outage")
+            response = quote.trade.client.post("/api/events", json=payload, headers=dict(request.header_items()))
+            return _LocalResponse(response)
+        assert ready
+        return upstream(request, timeout)
+
+    bridge = quote.scrm.MiddlePlatformBridge(quote.scrm.db_connect, lambda: quote.scrm.CONFIG, clock=quote.clock,
+                                             transport=transport, trade_inbox_active=lambda: True)
+    quote.patch.setattr(quote.scrm, "middle_platform_bridge", lambda: bridge)
+    assert bridge.deliver_once() is False
+    quote.clock.advance(1)
+    quote.offer()
+    ready = False
+    quote.clock.advance(11)
+    assert bridge.deliver_once() is False
+    quote.clock.advance(1)
+    quote.recognizer.plans[TEXT] = [{"intent": "buy", "filters": {"model": "15 Pro", "capacity": "256G"}, "quantity": 1}]
+    assert quote.case.submit(callback("820001", int(quote.clock()))) == (200, b"ok")
+    ready = True
+    quote.clock.advance(10)
+    assert bridge.deliver_once() is True
+    event_id = quote.case.receipts[-1]["event_id"]
+    receipt = quote.store.event_record(event_id)
+    assert receipt["payload"]["delivery_mode"] == "recovery"
+    assert receipt["created_at"] - receipt["payload"]["occurred_at"] == 10
+
+    quote.run(290)
+    result = quote.review(event_id)
+    assert result["state"] == "matched"
+    assert result["test_quote_reply"]["status"] == "not_sent"
+    assert result["test_quote_reply"]["reason"] == "wecom_recovery_no_send"
+    assert quote.requests == quote.commands == []
+    envelope = receipt["payload"]
+    body = {field: envelope[field] for field in ("scope", "binding_id", "account_id", "conversation_id", "message_id", "sender_id")}
+    body.update(source_event_id=event_id, text=result["reply_preview"]["text"], expires_at=int(quote.clock()) + 30)
+    status, data = quote.send_again(body)
+    assert status == 403 and json.loads(data)["error"] == "wecom_test_quote_source_unverified"
+    assert not quote.commands and not quote.case.rows("middle_platform_outbound")
 
 
 def human_reply(quote, *, formatted=False):

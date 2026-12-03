@@ -18,6 +18,7 @@ from .autoloop_client import AutoloopClient, AutoloopError, OutboxDispatcher
 from .business import TradeService
 from .config import Settings, read_secret
 from .contracts import IntegrationUnavailable, JsonEndpoint, Messenger, MissingTradeBackend, SemanticTradeBackend
+from .inbound import SCRM_HANDOFF_PROBE
 from .media import ScopedImageResolver
 from .notifications import FeishuIssueNotifier, IssueNotificationDispatcher
 from .phone_catalog import PhoneCatalog
@@ -234,6 +235,12 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
     @require("source")
     def ingest():
         event = body()
+        if event.get("type") == SCRM_HANDOFF_PROBE:
+            if set(event) != {"type", "scope"}:
+                raise ValueError("invalid SCRM handoff probe")
+            if event["scope"] != service.store.scope:
+                raise PermissionError("probe scope does not match deployment")
+            return jsonify({**event, "status": "ready"})
         result = service.ingest(event)
         status = "duplicate" if result.get("duplicate") else "accepted"
         return jsonify({**result, "event_id": event["event_id"], "scope": service.store.scope, "status": status}), 202

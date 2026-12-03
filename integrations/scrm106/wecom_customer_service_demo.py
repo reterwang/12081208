@@ -51,8 +51,14 @@ from scrm_personal_send_events import parse_personal_text_send_pair
 from scrm_personal_inbox import personal_event_key
 from scrm_middle_platform import (
     MIDDLE_PLATFORM_DEFAULTS, WECOM_UNOWNED_MESSAGE_SQL, ChannelExecutionError, MiddlePlatformBridge, MiddlePlatformExecutor,
-    apply_middle_platform_environment, ensure_middle_platform_schema,
+    WECOM_CONTINUOUS, WECOM_INGRESS_FLAG, WECOM_INGRESS_MODE, apply_middle_platform_environment,
+    ensure_middle_platform_schema, middle_platform_url,
 )
+from scrm_trade_inbox import (
+    TradeInbox, TradeInboxError, TradeInboxRoute, ensure_trade_inbox_schema, trade_inbox_callback_allowed,
+    trade_inbox_enabled, wecom_message_time,
+)
+from scrm_weling_clients import WelingDirectoryError, probe_client
 from scrm_wecom_test_quote import (ENABLED as WECOM_TEST_QUOTE_ENABLED, PATH as WECOM_TEST_QUOTE_PATH,
                                    WeComQuoteSession, WeComTestQuoteExecutor, vendor_command as wecom_test_quote_command)
 from scrm_personal_directory import (
@@ -463,6 +469,7 @@ USER_CONFIG = {
 
 DEFAULT_CONFIG = {
     **USER_CONFIG,
+    "trade_inbox_enabled": False,
     "auth_enabled": IS_FROZEN,
     "auth_server_url": "https://auth.example.invalid",
     "auth_public_key": "",
@@ -1098,6 +1105,7 @@ def ensure_column(conn, table, column, definition):
 
 def ensure_database():
     schema = SCHEMA_PATH.read_text(encoding="utf-8")
+    legacy_automation = not trade_inbox_enabled(CONFIG)
     with closing(db_connect()) as conn:
         reply_records_exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reply_records'"
@@ -1311,6 +1319,8 @@ def ensure_database():
         ensure_column(conn, "personal_callback_handoffs", "paired_event_key", "TEXT")
         ensure_personal_directory_schema(conn)
         ensure_middle_platform_schema(conn)
+        if trade_inbox_enabled(CONFIG):
+            ensure_trade_inbox_schema(conn)
         ensure_column(conn, "reply_review_events", "operator_id", "TEXT")
         ensure_column(conn, "reply_review_events", "reason_tags", "TEXT")
         ensure_column(
@@ -1397,43 +1407,8 @@ def ensure_database():
         }
         for column, definition in scene_columns.items():
             ensure_column(conn, "conversation_scene_assignments", column, definition)
-        for legacy_code, scene_code in LEGACY_SCENE_CODE_MAP.items():
-            stage_code, stage_name = CONVERSATION_SCENE_STAGES[scene_code]
-            scene_name = CONVERSATION_SCENES[scene_code]
-            conn.execute(
-                """UPDATE conversation_scene_assignments
-                      SET predicted_stage_code=?, predicted_stage_name=?,
-                          predicted_scene_code=?, predicted_scene_name=?
-                    WHERE predicted_scene_code=?""",
-                (stage_code, stage_name, scene_code, scene_name, legacy_code),
-            )
-            conn.execute(
-                """UPDATE conversation_scene_assignments
-                      SET effective_stage_code=?, effective_stage_name=?,
-                          effective_scene_code=?, effective_scene_name=?
-                    WHERE effective_scene_code=?""",
-                (stage_code, stage_name, scene_code, scene_name, legacy_code),
-            )
-        for scene_code, scene_name in CONVERSATION_SCENES.items():
-            stage_code, stage_name = CONVERSATION_SCENE_STAGES[scene_code]
-            conn.execute(
-                """UPDATE conversation_scene_assignments
-                      SET predicted_stage_code=?, predicted_stage_name=?, predicted_scene_name=?
-                    WHERE predicted_scene_code=?""",
-                (stage_code, stage_name, scene_name, scene_code),
-            )
-            conn.execute(
-                """UPDATE conversation_scene_assignments
-                      SET effective_stage_code=?, effective_stage_name=?, effective_scene_name=?
-                    WHERE effective_scene_code=?""",
-                (stage_code, stage_name, scene_name, scene_code),
-            )
-        conn.execute(
-            """UPDATE conversation_scene_assignments
-                  SET taxonomy_version=?
-                WHERE predicted_stage_code<>'' AND effective_stage_code<>''""",
-            (CONVERSATION_SCENE_TAXONOMY_VERSION,),
-        )
+        if legacy_automation:
+            migrate_conversation_scene_labels(conn)
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_reply_chain_annotations_processing "
             "ON reply_chain_annotations (processing_status, updated_at)"
@@ -1480,24 +1455,65 @@ def ensure_database():
             "CREATE INDEX IF NOT EXISTS idx_feishu_group_notifications_due "
             "ON feishu_group_notifications(status, notify_after)"
         )
-        conn.execute(
-            "UPDATE reply_records SET status = 'skipped', error = 'queue_interrupted_by_restart' "
-            "WHERE status IN ('queued', 'processing') AND task_json IS NULL"
-        )
-        conn.execute(
-            "UPDATE reply_records SET status='unknown', error='send_interrupted_by_restart' "
-            "WHERE status IN ('sending', 'scheduled') "
-            "AND (conversation_id LIKE 'PS:%' OR conversation_id LIKE 'PR:%')"
-        )
-        conn.execute(
-            "UPDATE reply_records SET status='queued' WHERE status='processing' AND task_json IS NOT NULL"
-        )
+        if legacy_automation:
+            conn.execute(
+                "UPDATE reply_records SET status = 'skipped', error = 'queue_interrupted_by_restart' "
+                "WHERE status IN ('queued', 'processing') AND task_json IS NULL"
+            )
+            conn.execute(
+                "UPDATE reply_records SET status='unknown', error='send_interrupted_by_restart' "
+                "WHERE status IN ('sending', 'scheduled') "
+                "AND (conversation_id LIKE 'PS:%' OR conversation_id LIKE 'PR:%')"
+            )
+            conn.execute(
+                "UPDATE reply_records SET status='queued' WHERE status='processing' AND task_json IS NOT NULL"
+            )
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value, updated_at) "
             "VALUES ('schema_version', '1', ?)",
             (int(now_ts()),),
         )
         conn.commit()
+
+
+def migrate_conversation_scene_labels(conn):
+    for legacy_code, scene_code in LEGACY_SCENE_CODE_MAP.items():
+        stage_code, stage_name = CONVERSATION_SCENE_STAGES[scene_code]
+        scene_name = CONVERSATION_SCENES[scene_code]
+        conn.execute(
+            """UPDATE conversation_scene_assignments
+                  SET predicted_stage_code=?, predicted_stage_name=?,
+                      predicted_scene_code=?, predicted_scene_name=?
+                WHERE predicted_scene_code=?""",
+            (stage_code, stage_name, scene_code, scene_name, legacy_code),
+        )
+        conn.execute(
+            """UPDATE conversation_scene_assignments
+                  SET effective_stage_code=?, effective_stage_name=?,
+                      effective_scene_code=?, effective_scene_name=?
+                WHERE effective_scene_code=?""",
+            (stage_code, stage_name, scene_code, scene_name, legacy_code),
+        )
+    for scene_code, scene_name in CONVERSATION_SCENES.items():
+        stage_code, stage_name = CONVERSATION_SCENE_STAGES[scene_code]
+        conn.execute(
+            """UPDATE conversation_scene_assignments
+                  SET predicted_stage_code=?, predicted_stage_name=?, predicted_scene_name=?
+                WHERE predicted_scene_code=?""",
+            (stage_code, stage_name, scene_name, scene_code),
+        )
+        conn.execute(
+            """UPDATE conversation_scene_assignments
+                  SET effective_stage_code=?, effective_stage_name=?, effective_scene_name=?
+                WHERE effective_scene_code=?""",
+            (stage_code, stage_name, scene_name, scene_code),
+        )
+    conn.execute(
+        """UPDATE conversation_scene_assignments
+              SET taxonomy_version=?
+            WHERE predicted_stage_code<>'' AND effective_stage_code<>''""",
+        (CONVERSATION_SCENE_TAXONOMY_VERSION,),
+    )
 
 
 SIMULATION_CONVERSATION_PREFIX = "SIM:"
@@ -2322,6 +2338,8 @@ def image_media_source_event(event):
     }
     if event.get("channel") == "personal":
         retained.update({key: deepcopy(data[key]) for key in ("personal_media", "account_id", "conversation_id") if key in data})
+    elif trade_inbox_enabled(CONFIG):
+        retained.update({key: deepcopy(data[key]) for key in ("send_time", "quote", "reply_conversation_id") if key in data})
     source = {
         "type": event.get("type"),
         "client": event.get("client"),
@@ -2332,7 +2350,7 @@ def image_media_source_event(event):
     return source
 
 
-def record_message(event, *, durable_handoff=None, wecom_handoff=None):
+def record_message(event, *, durable_handoff=None, wecom_handoff=None, trade_inbox_account=None):
     if not isinstance(event, dict):
         return
     data = event.get("data") or {}
@@ -2341,24 +2359,37 @@ def record_message(event, *, durable_handoff=None, wecom_handoff=None):
     conversation_id = data.get("conversation_id")
     if not conversation_id:
         return
+    legacy_automation = not trade_inbox_enabled(CONFIG)
+    if not legacy_automation and wecom_handoff is None and trade_inbox_account is None:
+        return
 
     current = int(now_ts())
     received_at = current
-    sent_at = wecom_handoff["occurred_at"] if wecom_handoff is not None else event_time(data, received_at)
+    if wecom_handoff is not None:
+        sent_at = wecom_handoff["occurred_at"]
+    elif not legacy_automation:
+        sent_at = wecom_message_time(data)
+    else:
+        sent_at = event_time(data, received_at)
     raw_content = event_content_text(event)
-    content = clean_message_content(raw_content)
-    if message_media_kind(data.get("content_type")) == "image":
-        if len(TRANSIENT_IMAGE_EVENTS) >= 1000:
-            TRANSIENT_IMAGE_EVENTS.pop(next(iter(TRANSIENT_IMAGE_EVENTS)), None)
-        TRANSIENT_IMAGE_EVENTS[message_id(event)] = deepcopy(event)
+    content = clean_message_content(raw_content) if legacy_automation else raw_content
+    image_message = message_media_kind(data.get("content_type")) == "image"
+    if image_message:
+        if legacy_automation:
+            if len(TRANSIENT_IMAGE_EVENTS) >= 1000:
+                TRANSIENT_IMAGE_EVENTS.pop(next(iter(TRANSIENT_IMAGE_EVENTS)), None)
+            TRANSIENT_IMAGE_EVENTS[message_id(event)] = deepcopy(event)
         content = "[图片]"
-    msg_type = "image" if message_media_kind(data.get("content_type")) == "image" else message_type_label(event)
+    msg_type = "image" if image_message else message_type_label(event)
     display_content = content or f"[{msg_type}]"
     sender = data.get("sender")
     sender_name = clean_sender_name(data.get("sender_name")) or data.get("sender_name") or sender or ""
     client_id = event_client_id(event)
     if wecom_handoff is not None:
         direction, account_id = "in", wecom_handoff["account_id"]
+    elif not legacy_automation:
+        account_id = trade_inbox_account
+        direction = "out" if str(sender) == account_id else "in"
     else:
         direction = "out" if is_self_message_event(event) else "in"
         account_id = sender if direction == "out" and sender else event_account_id(event)
@@ -2386,10 +2417,20 @@ def record_message(event, *, durable_handoff=None, wecom_handoff=None):
         else:
             display_name = str(data.get("receiver") or "").strip() or display_name
     msg_id = wecom_handoff["message_id"] if wecom_handoff is not None else message_id(event)
-    reactivate_closed_conversation = direction == "in" or not is_private_chat(conversation_id)
+    local_id, server_id = data.get("local_id"), data.get("server_id")
+    receiver = data.get("receiver")
+    if not legacy_automation:
+        if not msg_id:
+            return
+        msg_id = str(msg_id)
+        local_id = str(local_id) if local_id else None
+        server_id = str(server_id) if server_id else None
+        sender = str(sender) if sender is not None else None
+        receiver = str(receiver) if receiver is not None else None
+    reactivate_closed_conversation = legacy_automation and (direction == "in" or not is_private_chat(conversation_id))
 
     with closing(db_connect()) as conn, conn:
-        if wecom_handoff is not None:
+        if wecom_handoff is not None or not legacy_automation:
             conn.execute("BEGIN IMMEDIATE")
             previous = conn.execute(
                 "SELECT account_id,conversation_id FROM messages WHERE message_id=?", (msg_id,),
@@ -2398,6 +2439,7 @@ def record_message(event, *, durable_handoff=None, wecom_handoff=None):
                 if (previous["account_id"], previous["conversation_id"]) != (account_id, conversation_id):
                     raise sqlite3.IntegrityError("wecom_source_message_id_conflict")
                 return
+        if wecom_handoff is not None:
             bridge = middle_platform_bridge()
             if bridge.wecom_slot_used(conn, wecom_handoff):
                 return {"status": "slot_exhausted"}
@@ -2408,7 +2450,7 @@ def record_message(event, *, durable_handoff=None, wecom_handoff=None):
                 display_name, raw_conversation_id, last_message,
                 last_message_at, status, auto_reply_enabled, paused_until, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
             ON CONFLICT(conversation_id) DO UPDATE SET
                 account_id = excluded.account_id,
                 client_id = excluded.client_id,
@@ -2431,8 +2473,9 @@ def record_message(event, *, durable_handoff=None, wecom_handoff=None):
                 display_name,
                 conversation_id,
                 display_content,
-                sent_at,
-                STATE.get("handoff_paused_until", {}).get(conversation_id),
+                sent_at if sent_at is not None else received_at,
+                int(legacy_automation),
+                STATE.get("handoff_paused_until", {}).get(conversation_id) if legacy_automation else None,
                 current,
                 current,
                 int(reactivate_closed_conversation),
@@ -2452,15 +2495,15 @@ def record_message(event, *, durable_handoff=None, wecom_handoff=None):
             """,
             (
                 msg_id,
-                data.get("local_id"),
-                data.get("server_id"),
+                local_id,
+                server_id,
                 conversation_id,
                 account_id,
                 client_id,
                 conversation_type(conversation_id),
                 sender,
                 data.get("sender_name"),
-                data.get("receiver"),
+                receiver,
                 content,
                 data.get("content_type"),
                 msg_type,
@@ -2469,12 +2512,12 @@ def record_message(event, *, durable_handoff=None, wecom_handoff=None):
                 sent_at,
                 received_at,
                 json.dumps(image_media_source_event(event), ensure_ascii=False)
-                if message_media_kind(data.get("content_type")) == "image"
+                if image_message
                 else json.dumps(event, ensure_ascii=False),
                 current,
             ),
         )
-        if wecom_handoff is None and inserted_message.rowcount and direction == "in" and not is_internal_sender_event(event):
+        if legacy_automation and wecom_handoff is None and inserted_message.rowcount and direction == "in" and not is_internal_sender_event(event):
             current_draft_sql, current_draft_params = current_review_draft_sql()
             conn.execute(
                 f"""
@@ -2486,7 +2529,7 @@ def record_message(event, *, durable_handoff=None, wecom_handoff=None):
                 """,
                 [conversation_id, *current_draft_params],
             )
-        if direction == "out" and msg_id:
+        if legacy_automation and direction == "out" and msg_id:
             link_outbound_message_to_reply_record_with_conn(
                 conn,
                 message_id_value=msg_id,
@@ -2494,7 +2537,7 @@ def record_message(event, *, durable_handoff=None, wecom_handoff=None):
                 content=content,
                 message_time=sent_at,
             )
-            if message_media_kind(data.get("content_type")) == "image":
+            if image_message:
                 link_outbound_image_media_with_conn(conn, msg_id, conversation_id, data, current)
         if wecom_handoff is not None:
             if not inserted_message.rowcount:
@@ -2508,6 +2551,12 @@ def record_message(event, *, durable_handoff=None, wecom_handoff=None):
         if inserted_message.rowcount:
             notify_conversation_list_changed()
         return handoff_result
+    if not legacy_automation:
+        if inserted_message.rowcount:
+            if image_message and msg_id:
+                schedule_message_image_persist(msg_id)
+            notify_conversation_list_changed()
+        return
     if inserted_message.rowcount and should_recognize_customer_image_event(event):
         set_image_recognition_state(msg_id, "pending")
     if (
@@ -6466,6 +6515,7 @@ def save_config(new_config):
         cleaned.pop("_config_password", None)
         cleaned.pop("MIDDLE_PLATFORM_API_KEY", None)
         cleaned.pop("MIDDLE_PLATFORM_EXECUTOR_KEY", None)
+        cleaned["trade_inbox_enabled"] = CONFIG.get("trade_inbox_enabled") is True
         for key in LEGACY_DIFY_CONFIG_KEYS:
             cleaned.pop(key, None)
         if "quality_ai_token" not in cleaned and CONFIG.get("quality_ai_token"):
@@ -6752,9 +6802,12 @@ PERSONAL_CALLBACK_LOCK = threading.Lock()
 PERSONAL_DIRECTORY_LOCK = threading.Lock()
 
 
+MIDDLE_PLATFORM_BRIDGE = MiddlePlatformBridge(db_connect, lambda: CONFIG, clock=lambda: now_ts(),
+                                              trade_inbox_active=lambda: trade_inbox_enabled(CONFIG))
+
+
 def middle_platform_bridge():
-    """Build the thin source adapter against this instance's current coordinates."""
-    return MiddlePlatformBridge(db_connect, lambda: CONFIG, clock=now_ts)
+    return MIDDLE_PLATFORM_BRIDGE
 
 
 def middle_platform_recovery_loop(stop_event):
@@ -6763,6 +6816,170 @@ def middle_platform_recovery_loop(stop_event):
         stop_event,
         on_error=lambda error_type: log_event("middle_platform_handoff_failed", {"error_type": error_type}),
     )
+
+
+TRADE_INBOX_ASSETS = RESOURCE_DIR / "trade_inbox_assets"
+TRADE_INBOX_STATUS_LOCK = threading.Lock()
+TRADE_INBOX_REPLY_LOCK = threading.Lock()
+TRADE_INBOX_CLIENT_STATUS = (None, 0.0, False)
+TRADE_INBOX_TEXT_LENGTH = 4096
+
+
+def managed_trade_inbox_route():
+    try:
+        settings = middle_platform_bridge().settings()
+        if settings[WECOM_INGRESS_FLAG] is True and settings[WECOM_INGRESS_MODE] == WECOM_CONTINUOUS:
+            return TradeInboxRoute(settings["MIDDLE_PLATFORM_SCOPE"], settings["binding_id"],
+                                   settings["wecom_source_account"], settings["MIDDLE_PLATFORM_WECOM_GROUP"],
+                                   settings["MIDDLE_PLATFORM_WECOM_START_AT"])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def trade_inbox_connected_client(route, *, refresh=False):
+    global TRADE_INBOX_CLIENT_STATUS
+    if route is None:
+        return None
+    try:
+        client_id = middle_platform_bridge()._wecom_client(route.binding, route.account)
+    except ValueError:
+        return None
+    endpoint = CONFIG.get("wecom_api")
+    identity = (route, client_id, endpoint)
+    with TRADE_INBOX_STATUS_LOCK:
+        checked_identity, checked_at, online = TRADE_INBOX_CLIENT_STATUS
+        if refresh or identity != checked_identity or time.monotonic() - checked_at >= 5:
+            try:
+                state = probe_client(endpoint, client_id, timeout=1.5)
+                online = bool(state and state.get("user_id") == route.account)
+            except (WelingDirectoryError, OSError, ValueError, TypeError, AttributeError):
+                online = False
+            TRADE_INBOX_CLIENT_STATUS = (identity, time.monotonic(), online)
+    return client_id if online else None
+
+
+def trade_inbox_can_send():
+    return CONFIG.get("send_mode") == "live" and AUTH_CONTROLLER.device_lease_authorized()
+
+
+def trade_inbox_index(inbox):
+    client = trade_inbox_connected_client(inbox.route)
+    try:
+        workbench_url = middle_platform_url(CONFIG.get("MIDDLE_PLATFORM_WORKBENCH_URL")) + "/ui" if inbox.route else ""
+    except ValueError:
+        workbench_url = ""
+    return {"groups": inbox.groups(), "wecom": {"state": ("online" if client else ("offline" if inbox.route else "unknown")),
+                                              "can_send": bool(client and trade_inbox_can_send())},
+            "workbench": middle_platform_bridge().trade_inbox_status(), "workbench_url": workbench_url,
+            "reply_limits": trade_inbox_reply_limits()}
+
+
+def trade_inbox_reply_limits():
+    return {"images": max(0, int(CONFIG.get("manual_reply_max_images") or 5)),
+            "image_bytes": max(1, int(CONFIG.get("manual_reply_max_image_bytes") or 8 * 1024 * 1024)),
+            "text_length": TRADE_INBOX_TEXT_LENGTH}
+
+
+def trade_inbox_reply_parts(payload):
+    limits = trade_inbox_reply_limits()
+    text, images = payload.get("text", ""), payload.get("images", [])
+    if not isinstance(text, str) or not isinstance(images, list) or "\x00" in text or (not text.strip() and not images):
+        raise TradeInboxError("reply_invalid")
+    if len(text) > TRADE_INBOX_TEXT_LENGTH or len(images) > limits["images"]:
+        raise TradeInboxError("reply_too_large", 413)
+    parts = [("text", 0, text, None)] if text.strip() else []
+    for index, image in enumerate(images):
+        if not isinstance(image, dict) or not isinstance(image.get("base64"), str):
+            raise TradeInboxError("reply_invalid")
+        try:
+            raw = base64.b64decode(image["base64"], validate=True)
+        except ValueError as exc:
+            raise TradeInboxError("reply_invalid") from exc
+        if len(raw) > limits["image_bytes"]:
+            raise TradeInboxError("reply_too_large", 413)
+        mime = "image/bmp" if raw.startswith(b"BM") else media_content_type(raw)
+        suffixes = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp", "image/bmp": ".bmp"}
+        if mime not in suffixes:
+            raise TradeInboxError("reply_invalid")
+        parts.append(("image", index, raw, suffixes[mime]))
+    return parts
+
+
+def reserve_trade_reply(route, client_id, text):
+    current = int(now_ts())
+    with closing(db_connect()) as connection, connection:
+        connection.execute("""INSERT OR IGNORE INTO conversations
+            (conversation_id,account_id,client_id,conversation_type,display_name,auto_reply_enabled,created_at,updated_at)
+            VALUES (?,?,?,'group',?,0,?,?)""", (route.group, route.account, client_id, route.group, current, current))
+        return connection.execute("""INSERT INTO reply_records
+            (conversation_id,account_id,client_id,rule,reply_content,status,created_at)
+            VALUES (?,?,?,'trade_inbox_manual',?,'unknown',?)""", (route.group, route.account, client_id, text, current)).lastrowid
+
+
+def trade_inbox_send_part(route, client_id, kind, content, suffix):
+    image = None
+    if kind == "image":
+        try:
+            MANUAL_REPLY_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            path = MANUAL_REPLY_UPLOAD_DIR / (uuid.uuid4().hex + suffix)
+            path.write_bytes(content)
+            image = {"file_path": str(path)}
+        except OSError:
+            return "failed", "upload_unavailable"
+    record_id = reserve_trade_reply(route, client_id, content if kind == "text" else "[图片]")
+    try:
+        if kind == "text":
+            result = weiling_exec_command(11029, {"conversation_id": route.group, "content": content},
+                                          client_id=client_id, bound_only=True)
+        else:
+            result = weiling_exec_command(11030, {"conversation_id": route.group, "file": image["file_path"]},
+                                          timeout=30, client_id=client_id, bound_only=True)
+    except (OSError, ValueError, TypeError):
+        result = None
+    if MiddlePlatformExecutor._wecom_submitted(result):
+        status, reason = "submitted", ""
+    elif isinstance(result, dict) and str(result.get("code")) in {"400", "403", "404", "422"}:
+        status, reason = "failed", "channel_rejected"
+    else:
+        status, reason = "unknown", "verify_in_group"
+    outbound_id = extract_outbound_message_id(result) if status == "submitted" else None
+    if image and outbound_id:
+        try:
+            record_sent_image_media(route.group, image, result, account_id=route.account, client_id=client_id)
+        except (OSError, sqlite3.Error) as exc:
+            log_event("trade_inbox_image_index_failed", {"error_type": type(exc).__name__})
+    with closing(db_connect()) as connection, connection:
+        connection.execute("UPDATE reply_records SET status=?,error=?,outbound_message_id=?,sent_at=? WHERE id=?",
+                           (status, reason or None, outbound_id,
+                            int(now_ts()) if status == "submitted" else None, record_id))
+    return status, reason
+
+
+def trade_inbox_reply(inbox, payload):
+    inbox.group(payload.get("group"))
+    parts = trade_inbox_reply_parts(payload)
+    if not trade_inbox_can_send():
+        raise TradeInboxError("reply_not_enabled", 409)
+    if not TRADE_INBOX_REPLY_LOCK.acquire(blocking=False):
+        raise TradeInboxError("reply_busy", 409)
+    try:
+        responses = []
+        for kind, index, content, suffix in parts:
+            if responses and responses[-1]["status"] != "submitted":
+                status, reason = "failed", "not_attempted"
+            else:
+                client = trade_inbox_connected_client(inbox.route, refresh=True)
+                if not client and not responses:
+                    raise TradeInboxError("wecom_offline", 409)
+                if not client or not trade_inbox_can_send() or managed_trade_inbox_route() != inbox.route:
+                    status, reason = "failed", "not_attempted"
+                else:
+                    status, reason = trade_inbox_send_part(inbox.route, client, kind, content, suffix)
+            responses.append({"kind": kind, "index": index, "status": status, "reason": reason})
+        return {"parts": responses}
+    finally:
+        TRADE_INBOX_REPLY_LOCK.release()
 
 
 def middle_platform_executor():
@@ -8807,7 +9024,7 @@ def save_manual_reply_images(images):
     return saved
 
 
-def record_sent_image_media(conversation_id, image, response):
+def record_sent_image_media(conversation_id, image, response, *, account_id=None, client_id=None):
     """Map an already-saved manual reply image to its outbound message."""
     path = Path(str((image or {}).get("file_path") or "")).resolve()
     if not path.is_file():
@@ -8831,8 +9048,8 @@ def record_sent_image_media(conversation_id, image, response):
             (
                 message_id_value or None,
                 str(conversation_id or ""),
-                conversation["account_id"] if conversation else "",
-                conversation["client_id"] if conversation else runtime_client_id(),
+                account_id if account_id is not None else (conversation["account_id"] if conversation else ""),
+                client_id if client_id is not None else (conversation["client_id"] if conversation else runtime_client_id()),
                 path.name,
                 str(path),
                 len(raw),
@@ -10323,14 +10540,19 @@ def proactive_group_invite(payload):
         return {"ok": False, "action": action}
 
 
-def weiling_exec_command_bytes(command_type, data=None, timeout=30, client_id=None):
+def weiling_exec_command_bytes(command_type, data=None, timeout=30, client_id=None, *, bound_only=False):
     if personal_wechat_enabled():
         raise PersonalWeChatError("个人微信工作台尚不支持此媒体操作")
-    service = ensure_weiling_service_for_send()
-    if not service.get("available"):
-        raise RuntimeError(service.get("error") or "微灵服务不可用")
+    if bound_only:
+        if type(client_id) is not int or client_id <= 0:
+            raise ValueError("invalid_bound_wecom_client")
+    else:
+        service = ensure_weiling_service_for_send()
+        if not service.get("available"):
+            raise RuntimeError(service.get("error") or "微灵服务不可用")
+        client_id = int(client_id or configured_client_id())
     payload = {
-        "client": int(client_id or configured_client_id()),
+        "client": client_id,
         "type": int(command_type),
         "data": data or {},
     }
@@ -10508,27 +10730,33 @@ def read_wxwork_mapped_image(raw_json):
     return {}
 
 
-def read_message_media_file(message_id, variant="full"):
+def media_route_predicate(route):
+    return (" AND conversation_id=? AND account_id=?", (route.group, route.account)) if route else ("", ())
+
+
+def read_message_media_file(message_id, variant="full", *, route=None):
     """Read the media file mapped by media_files without downloading or caching it."""
     del variant  # media_files is the authoritative full-file mapping.
+    scope, coordinates = media_route_predicate(route)
+    media_kind_filter = " AND media_type = 'image'" if route else ""
     with closing(db_connect()) as conn:
         row = conn.execute(
-            """
+            f"""
             SELECT * FROM media_files
-            WHERE message_id = ? AND download_status = 'completed'
+            WHERE message_id = ? AND download_status = 'completed'{scope}{media_kind_filter}
             ORDER BY id DESC LIMIT 1
             """,
-            (str(message_id or ""),),
+            (str(message_id or ""), *coordinates),
         ).fetchone()
         message_row = conn.execute(
-            "SELECT content_type, raw_json FROM messages WHERE message_id = ? ORDER BY id DESC LIMIT 1",
-            (str(message_id or ""),),
+            f"SELECT content_type, raw_json FROM messages WHERE message_id = ?{scope} ORDER BY id DESC LIMIT 1",
+            (str(message_id or ""), *coordinates),
         ).fetchone()
     message_data = row_dict(message_row)
     media_kind = message_media_kind(message_data.get("content_type"))
     result = media_file_result(row)
     if not result.get("ok"):
-        if media_kind == "image":
+        if media_kind == "image" and route is None:
             wxwork_result = read_wxwork_mapped_image(message_data.get("raw_json"))
             if wxwork_result.get("ok"):
                 return {"message_id": message_id, "media_kind": media_kind, **wxwork_result}
@@ -10690,14 +10918,19 @@ def fetch_personal_message_media(message_id):
         return {"ok": False, "status": 503, "error": "personal_media_download_failed"}
 
 
-def fetch_message_media(message_id, variant="full", require_original=False):
+def fetch_message_media(message_id, variant="full", require_original=False, *, route=None):
     """Fetch message media, optionally accepting only the platform original."""
+    if route is not None or trade_inbox_enabled(CONFIG):
+        current_route = managed_trade_inbox_route()
+        if current_route is None or (route is not None and route != current_route):
+            return {"ok": False, "status": 404, "error": "message_not_found"}
+        route = current_route
     if personal_wechat_enabled():
         return fetch_personal_message_media(message_id)
     require_original = bool(require_original)
     variant = "origin" if require_original else str(variant or "full").lower()
     preview_key = (str(message_id), variant)
-    if not require_original:
+    if not require_original and route is None:
         with IMAGE_PREVIEWS_LOCK:
             preview = IMAGE_PREVIEWS.get(preview_key)
             if preview and preview[0] > now_ts():
@@ -10713,21 +10946,22 @@ def fetch_message_media(message_id, variant="full", require_original=False):
         if local_media_path and Path(local_media_path).is_file():
             raw = Path(local_media_path).read_bytes()
             return {"ok": True, "message_id": message_id, "content": raw, "content_type": media_content_type(raw)}
-    with db_connect() as conn:
+    scope, coordinates = media_route_predicate(route)
+    with closing(db_connect()) as conn:
         row = conn.execute(
-            """
-            SELECT message_id, conversation_id, client_id, content_type, raw_json
+            f"""
+            SELECT message_id, conversation_id, account_id, client_id, content_type, raw_json
             FROM messages
-            WHERE message_id = ?
+            WHERE message_id = ?{scope}
             ORDER BY id DESC
             LIMIT 1
             """,
-            (message_id,),
+            (message_id, *coordinates),
         ).fetchone()
     if not row:
         return {"ok": False, "status": 404, "error": "message not found"}
     try:
-        transient = TRANSIENT_IMAGE_EVENTS.get(str(message_id))
+        transient = TRANSIENT_IMAGE_EVENTS.get(str(message_id)) if route is None else None
         event = transient or json.loads(row["raw_json"] or "{}")
         data = event.get("data") or {}
     except (TypeError, json.JSONDecodeError):
@@ -10739,7 +10973,7 @@ def fetch_message_media(message_id, variant="full", require_original=False):
     # worker asks 微灵 to download it again and receives an empty/expired
     # response.  Keep the remote command as a fallback for installations that
     # do not expose the local WeCom data root.
-    if not require_original and variant != "full" and message_media_kind(row["content_type"] or data.get("content_type"), event.get("type")) == "image":
+    if route is None and not require_original and variant != "full" and message_media_kind(row["content_type"] or data.get("content_type"), event.get("type")) == "image":
         mapped = read_wxwork_mapped_image(row["raw_json"] or "")
         if mapped.get("ok"):
             return {"message_id": message_id, **mapped}
@@ -10747,7 +10981,13 @@ def fetch_message_media(message_id, variant="full", require_original=False):
     media_kind = message_media_kind(row["content_type"] or data.get("content_type"), event.get("type"))
     if require_original and media_kind != "image":
         return {"ok": False, "status": 400, "error": "original_image_required_for_non_image"}
-    client_id = runtime_client_id() or row["client_id"] or client_id_for_conversation(row["conversation_id"])
+    if route is not None:
+        client_id = trade_inbox_connected_client(route)
+        if not client_id:
+            return {"ok": False, "status": 503, "error": "wecom_offline"}
+    else:
+        client_id = runtime_client_id() or row["client_id"] or client_id_for_conversation(row["conversation_id"])
+    transport_options = {"bound_only": True} if route else {}
     cdn_type = data.get("cdn_type")
     cdn = data.get("cdn") if isinstance(data.get("cdn"), dict) else {}
     image_index = 0
@@ -10757,7 +10997,7 @@ def fetch_message_media(message_id, variant="full", require_original=False):
         cdn = image.get("cdn") if isinstance(image.get("cdn"), dict) else {}
 
     if not cdn:
-        if media_kind == "image" and not require_original:
+        if media_kind == "image" and not require_original and route is None:
             mapped = read_wxwork_mapped_image(row["raw_json"] or "")
             if mapped.get("ok"):
                 return {"message_id": message_id, **mapped}
@@ -10796,6 +11036,7 @@ def fetch_message_media(message_id, variant="full", require_original=False):
             },
             timeout=30,
             client_id=client_id,
+            **transport_options,
         )
         # Some WeCom CDN responses silently downgrade download_type=1 to the
         # low-resolution object.  When the payload size proves that happened,
@@ -10823,6 +11064,7 @@ def fetch_message_media(message_id, variant="full", require_original=False):
                 },
                 timeout=30,
                 client_id=client_id,
+                **transport_options,
             )
     elif int(cdn_type or 0) == 2:
         if media_kind == "image":
@@ -10842,9 +11084,10 @@ def fetch_message_media(message_id, variant="full", require_original=False):
             },
             timeout=30,
             client_id=client_id,
+            **transport_options,
         )
     else:
-        if media_kind == "image" and not require_original:
+        if media_kind == "image" and not require_original and route is None:
             mapped = read_wxwork_mapped_image(row["raw_json"] or "")
             if mapped.get("ok"):
                 return {"message_id": message_id, **mapped}
@@ -10967,19 +11210,25 @@ def persist_message_image(message_id, downloaded=None):
     message_id = str(message_id or "").strip()
     if not message_id:
         return {"ok": False, "download_status": "failed", "error": "message_id_missing"}
+    route = None
+    if trade_inbox_enabled(CONFIG):
+        route = managed_trade_inbox_route()
+        if route is None:
+            return {"ok": False, "download_status": "failed", "error": "message_not_found"}
+    scope, coordinates = media_route_predicate(route)
     row = None
     existing = None
     try:
         with closing(db_connect()) as conn:
             row = conn.execute(
                 "SELECT message_id, conversation_id, account_id, client_id, content_type, received_at "
-                "FROM messages WHERE message_id=? ORDER BY id DESC LIMIT 1",
-                (message_id,),
+                f"FROM messages WHERE message_id=?{scope} ORDER BY id DESC LIMIT 1",
+                (message_id, *coordinates),
             ).fetchone()
             existing = conn.execute(
-                "SELECT * FROM media_files WHERE message_id=? AND media_type='image' "
-                "ORDER BY id DESC LIMIT 1",
-                (message_id,),
+                "SELECT * FROM media_files WHERE message_id=? AND media_type='image'"
+                f"{scope} ORDER BY id DESC LIMIT 1",
+                (message_id, *coordinates),
             ).fetchone()
         if not row:
             return {"ok": False, "download_status": "failed", "error": "message_not_found"}
@@ -11012,7 +11261,8 @@ def persist_message_image(message_id, downloaded=None):
                 "error": str(existing["original_error"] or "original_image_retry_limit_reached"),
             }
         if not isinstance(downloaded, dict) or not downloaded.get("original_verified"):
-            downloaded = fetch_message_media(message_id, variant="origin", require_original=True)
+            fetch_options = {"route": route} if route else {}
+            downloaded = fetch_message_media(message_id, variant="origin", require_original=True, **fetch_options)
         if not isinstance(downloaded, dict) or not downloaded.get("ok") or not downloaded.get("original_verified"):
             return record_original_image_attempt(
                 row,
@@ -11026,7 +11276,8 @@ def persist_message_image(message_id, downloaded=None):
         suffix = media_file_extension(content_type)
         timestamp = int(row["received_at"] or now_ts())
         day = datetime.fromtimestamp(timestamp, CHINA_TZ).strftime("%Y-%m-%d")
-        safe_message_id = re.sub(r"[^A-Za-z0-9._-]+", "_", message_id).strip("._") or hashlib.sha256(raw).hexdigest()[:24]
+        safe_message_id = (hashlib.sha256(message_id.encode()).hexdigest() if route else
+                           re.sub(r"[^A-Za-z0-9._-]+", "_", message_id).strip("._") or hashlib.sha256(raw).hexdigest()[:24])
         media_dir = local_media_directory() / "images" / day
         media_dir.mkdir(parents=True, exist_ok=True)
         file_path = (media_dir / f"{safe_message_id}{suffix}").resolve()
@@ -11038,7 +11289,8 @@ def persist_message_image(message_id, downloaded=None):
         md5 = hashlib.md5(raw).hexdigest()
         original_attempt_count = previous_attempts + 1
         with closing(db_connect()) as conn:
-            conn.execute("DELETE FROM media_files WHERE message_id=? AND media_type='image'", (message_id,))
+            conn.execute(f"DELETE FROM media_files WHERE message_id=? AND media_type='image'{scope}",
+                         (message_id, *coordinates))
             conn.execute(
                 """
                 INSERT INTO media_files (
@@ -11475,18 +11727,23 @@ def schedule_message_image_persist(message_id):
     message_id = str(message_id or "").strip()
     if not message_id:
         return False
+    trade_inbox_active = trade_inbox_enabled(CONFIG)
     with MEDIA_PERSIST_LOCK:
         if message_id in MEDIA_PERSIST_IN_FLIGHT:
             return False
-        # Completed jobs are only coordination state. Keep abandoned entries
-        # bounded if their conversation never reaches Agent processing.
-        if len(MESSAGE_IMAGE_RECOGNITION_JOBS) >= 1000:
-            completed_ids = [key for key, value in MESSAGE_IMAGE_RECOGNITION_JOBS.items() if value["event"].is_set()]
-            for completed_id in completed_ids[:500]:
-                MESSAGE_IMAGE_RECOGNITION_JOBS.pop(completed_id, None)
-        job = {"event": threading.Event(), "result": None}
-        MESSAGE_IMAGE_RECOGNITION_JOBS[message_id] = job
         MEDIA_PERSIST_IN_FLIGHT.add(message_id)
+        if not trade_inbox_active:
+            # Completed jobs are only coordination state. Keep abandoned entries
+            # bounded if their conversation never reaches Agent processing.
+            if len(MESSAGE_IMAGE_RECOGNITION_JOBS) >= 1000:
+                completed_ids = [key for key, value in MESSAGE_IMAGE_RECOGNITION_JOBS.items() if value["event"].is_set()]
+                for completed_id in completed_ids[:500]:
+                    MESSAGE_IMAGE_RECOGNITION_JOBS.pop(completed_id, None)
+            job = {"event": threading.Event(), "result": None}
+            MESSAGE_IMAGE_RECOGNITION_JOBS[message_id] = job
+    if trade_inbox_active:
+        threading.Thread(target=persist_trade_inbox_image, args=(message_id,), daemon=True).start()
+        return True
     recognition_allowed = should_recognize_persisted_message(message_id)
     if recognition_allowed:
         set_image_recognition_state(message_id, "processing")
@@ -11537,14 +11794,36 @@ def schedule_message_image_persist(message_id):
     return True
 
 
+def persist_trade_inbox_image(message_id):
+    try:
+        result = persist_message_image(message_id)
+        if not result.get("ok"):
+            log_event("image_persistence_failed", {"message_id": message_id, "error": result.get("error")})
+    finally:
+        with MEDIA_PERSIST_LOCK:
+            MEDIA_PERSIST_IN_FLIGHT.discard(message_id)
+
+
 def schedule_pending_image_persists():
     """Schedule due original-image retries, including legacy unverified files."""
+    route = None
+    if trade_inbox_enabled(CONFIG):
+        route = managed_trade_inbox_route()
+        if route is None:
+            return 0
+        try:
+            middle_platform_bridge()._wecom_client(route.binding, route.account)
+        except ValueError:
+            return 0
     limit = max(1, min(100, int(CONFIG.get("media_retry_startup_limit") or 100)))
     max_attempts = original_image_max_attempts()
     current = int(now_ts())
+    route_filter = "AND m.conversation_id = ? AND m.account_id = ? AND m.conversation_type = 'group'" if route else "AND m.direction = 'in'"
+    media_filter = "AND latest.conversation_id = m.conversation_id AND latest.account_id = m.account_id" if route else ""
+    route_params = (route.group, route.account) if route else ()
     with closing(db_connect()) as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT m.message_id, f.file_path, f.original_status,
                    COALESCE(f.original_attempt_count, 0) AS original_attempt_count,
                    COALESCE(f.original_updated_at, 0) AS original_updated_at
@@ -11553,15 +11832,17 @@ def schedule_pending_image_persists():
               ON f.id = (
                   SELECT latest.id FROM media_files AS latest
                    WHERE latest.message_id = m.message_id AND latest.media_type = 'image'
+                     {media_filter}
                    ORDER BY latest.id DESC LIMIT 1
               )
-            WHERE m.message_type = 'image' AND m.direction = 'in'
+            WHERE m.message_type = 'image'
+              {route_filter}
               AND COALESCE(f.original_attempt_count, 0) < ?
             ORDER BY CASE WHEN COALESCE(f.original_status, '') = 'verified' THEN 1 ELSE 0 END,
                      m.received_at ASC, m.id ASC
             LIMIT ?
             """,
-            (max_attempts, min(1000, limit * 10)),
+            (*route_params, max_attempts, min(1000, limit * 10)),
         ).fetchall()
     scheduled = 0
     for row in rows:
@@ -22733,6 +23014,93 @@ def high_intent_operations_scheduler_loop(stop_event):
 
 
 class CallbackHandler(BaseHTTPRequestHandler):
+    def trade_inbox_get(self, path, query):
+        assets = {
+            "/dashboard": ("index.html", "text/html; charset=utf-8"),
+            "/trade-inbox": ("index.html", "text/html; charset=utf-8"),
+            "/trade-inbox/settings": ("settings.html", "text/html; charset=utf-8"),
+            "/trade-inbox/assets/inbox.css": ("inbox.css", "text/css; charset=utf-8"),
+            "/trade-inbox/assets/inbox.js": ("inbox.js", "text/javascript; charset=utf-8"),
+            "/trade-inbox/assets/settings.js": ("settings.js", "text/javascript; charset=utf-8"),
+        }
+        if path in assets:
+            filename, content_type = assets[path]
+            content = (TRADE_INBOX_ASSETS / filename).read_bytes()
+            if content_type.startswith("text/html"):
+                self.write_html(content.decode("utf-8"), headers={
+                    "Content-Security-Policy": "default-src 'self'; img-src 'self' blob: data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+                })
+            else:
+                self.write_bytes(content, content_type=content_type)
+            return
+        inbox = TradeInbox(db_connect, managed_trade_inbox_route())
+
+        def argument(name):
+            values = query.get(name)
+            if values and len(values) != 1:
+                raise TradeInboxError("invalid_inbox_query")
+            return values[0] if values else None
+
+        try:
+            if path == "/api/trade-inbox":
+                self.write_json(trade_inbox_index(inbox))
+            elif path == "/api/trade-inbox/messages":
+                self.write_json(inbox.messages(argument("group"), before=argument("before"), after=argument("after"),
+                                               around=argument("around")))
+            elif path == "/api/trade-inbox/media":
+                variant = argument("variant") or "full"
+                if variant not in {"preview", "full"}:
+                    raise TradeInboxError("invalid_media_variant")
+                message_id = inbox.image_id(argument("group"), argument("message"))
+                result = read_message_media_file(message_id, variant=variant, route=inbox.route)
+                if not result.get("ok") and trade_inbox_connected_client(inbox.route):
+                    result = fetch_message_media(message_id, variant="md" if variant == "preview" else variant,
+                                                 route=inbox.route)
+                content = result.get("content") if result.get("ok") else None
+                mime = ("image/bmp" if content.startswith(b"BM") else media_content_type(content)) if content else ""
+                if not mime.startswith("image/"):
+                    raise TradeInboxError("media_unavailable", 404)
+                self.write_bytes(content, content_type=mime)
+            else:
+                self.write_json({"error": "not_found"}, status=404)
+        except TradeInboxError as exc:
+            self.write_json({"error": str(exc)}, status=exc.status)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, ContactGuardError):
+            self.write_json({"error": "inbox_unavailable"}, status=503)
+
+    def trade_inbox_post(self, path):
+        origin = self.headers.get("Origin")
+        host = self.headers.get("Host", "").lower()
+        if (self.headers.get("Sec-Fetch-Site") not in (None, "same-origin")
+                or origin is not None and origin.lower() not in {"http://" + host, "https://" + host}):
+            self.write_json({"error": "invalid_origin"}, status=403)
+            return
+        if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+            self.write_json({"error": "invalid_content_type"}, status=415)
+            return
+        limits = trade_inbox_reply_limits()
+        maximum = 4096 if path.endswith("/read") else (limits["images"] * (((limits["image_bytes"] + 2) // 3) * 4 + 1024)
+                                                        + TRADE_INBOX_TEXT_LENGTH * 12 + 4096)
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= maximum:
+                raise TradeInboxError("reply_too_large", 413)
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise TradeInboxError("invalid_inbox_request")
+            inbox = TradeInbox(db_connect, managed_trade_inbox_route())
+            if path.endswith("/read"):
+                inbox.mark_read(payload.get("group"), payload.get("through"))
+                self.write_json({"ok": True})
+            else:
+                self.write_json(trade_inbox_reply(inbox, payload))
+        except TradeInboxError as exc:
+            self.write_json({"error": str(exc)}, status=exc.status)
+        except (ValueError, RecursionError):
+            self.write_json({"error": "invalid_inbox_request"}, status=400)
+        except (OSError, sqlite3.Error):
+            self.write_json({"error": "inbox_unavailable"}, status=503)
+
     def personal_route_unavailable(self, path):
         """Stop unadapted operations before queues, external reads or writes."""
         prefixes = ("/api/smart-pick/", "/api/high-intent/", "/api/proactive-", "/api/feishu-handoff/",
@@ -22792,15 +23160,23 @@ class CallbackHandler(BaseHTTPRequestHandler):
             self.redirect("/dashboard" if AUTH_CONTROLLER.browser_authorized(cookie_header) else "/login")
             return
 
-        if path == "/dashboard":
-            if not AUTH_CONTROLLER.browser_authorized(cookie_header):
+        managed = trade_inbox_enabled(CONFIG)
+        if path == "/dashboard" or managed and path in {"/trade-inbox", "/trade-inbox/settings"}:
+            if (managed and not AUTH_CONTROLLER.enabled) or not AUTH_CONTROLLER.browser_authorized(cookie_header):
                 self.redirect("/login?next=/dashboard")
                 return
-            self.write_html(DASHBOARD_HTML)
+            if managed:
+                self.trade_inbox_get(path, query)
+            else:
+                self.write_html(DASHBOARD_HTML)
             return
 
-        if not AUTH_CONTROLLER.browser_authorized(cookie_header):
+        if (managed and not AUTH_CONTROLLER.enabled) or not AUTH_CONTROLLER.browser_authorized(cookie_header):
             self.write_json({"error": "请先登录", "code": "not_authenticated"}, status=401)
+            return
+
+        if managed:
+            self.trade_inbox_get(path, query)
             return
 
         if path == "/middle-platform":
@@ -23499,6 +23875,19 @@ class CallbackHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         cookie_header = self.headers.get("Cookie")
+
+        if trade_inbox_enabled(CONFIG):
+            if path in {"/api/trade-inbox/read", "/api/trade-inbox/reply"}:
+                if not AUTH_CONTROLLER.enabled or not AUTH_CONTROLLER.browser_authorized(cookie_header):
+                    self.write_json({"error": "not_authenticated"}, status=401)
+                else:
+                    self.trade_inbox_post(path)
+                return
+            if path not in {"/wecom", "/v1/channel/send", "/v1/channel/inspect", WECOM_TEST_QUOTE_PATH,
+                            "/api/auth/apply", "/api/auth/login", "/api/auth/continue", "/api/auth/logout",
+                            "/api/auth/renew", "/api/update/install"}:
+                self.write_json({"error": "not_found"}, status=404)
+                return
 
         if path == WECOM_TEST_QUOTE_PATH:
             if self.client_address[0] not in {"127.0.0.1", "::1"}:
@@ -24276,9 +24665,13 @@ class CallbackHandler(BaseHTTPRequestHandler):
             self.write_json({"error": "invalid_wecom_callback"}, status=400)
             return
         recordable_message = should_record_message(event)
+        trade_inbox_active = trade_inbox_enabled(CONFIG)
+        local_callback = self.client_address[0] in {"127.0.0.1", "::1"}
+        if trade_inbox_active and not local_callback:
+            self.write_json({"error": "callback_requires_local_router"}, status=403)
+            return
         try:
             if CONFIG.get("messaging_channel") == "wecom":
-                local_callback = self.client_address[0] in {"127.0.0.1", "::1"}
                 with CONFIG_LOCK:
                     if (path == "/wecom" and local_callback and os.environ.get(WECOM_TEST_QUOTE_ENABLED) == "true"
                             and event.get("type") in (11024, 11026, 11027, 11179)):
@@ -24300,8 +24693,30 @@ class CallbackHandler(BaseHTTPRequestHandler):
             self.write_json({"error": "middle_platform_wecom_account_mismatch"}, status=403)
             return
         except (ValueError, OSError, sqlite3.Error) as exc:
-            log_event("middle_platform_wecom_handoff_failed", {"error_type": type(exc).__name__})
-            self.write_json({"error": "middle_platform_wecom_handoff_failed"}, status=503)
+            if not (trade_inbox_active and isinstance(exc, ValueError)
+                    and str(exc) == "invalid_middle_platform_wecom_send_time"):
+                log_event("middle_platform_wecom_handoff_failed", {"error_type": type(exc).__name__})
+                self.write_json({"error": "middle_platform_wecom_handoff_failed"}, status=503)
+                return
+
+        if trade_inbox_active:
+            if recordable_message:
+                try:
+                    with CONFIG_LOCK:
+                        route = managed_trade_inbox_route()
+                        data = event.get("data") or {}
+                        if (route is not None and event.get("type") in (11041, 11042)
+                                and data.get("conversation_id") == route.group):
+                            client = middle_platform_bridge()._wecom_client(route.binding, route.account)
+                            if trade_inbox_callback_allowed(event, route, client):
+                                record_message(event, trade_inbox_account=route.account)
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    log_event("trade_inbox_callback_failed", {"error_type": type(exc).__name__})
+                    self.write_json({"error": "trade_inbox_callback_failed"}, status=503)
+                    return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
             return
 
         image_callback = message_media_kind((event.get("data") or {}).get("content_type")) == "image"
@@ -24619,17 +25034,78 @@ class CallbackHandler(BaseHTTPRequestHandler):
         print("%s - %s" % (self.address_string(), fmt % args))
 
 
+def start_runtime_background_workers():
+    legacy_automation = not trade_inbox_enabled(CONFIG)
+    if legacy_automation:
+        closed_private_duplicates = close_existing_superseded_private_conversations()
+        if closed_private_duplicates:
+            print("closed superseded private conversations:", len(closed_private_duplicates))
+        closed_system_notice_conversations = close_system_notice_only_conversations()
+        if closed_system_notice_conversations:
+            print("closed system notice conversations:", len(closed_system_notice_conversations))
+        closed_expired_private_conversations = close_expired_private_conversations()
+        if closed_expired_private_conversations:
+            print("closed expired private conversations:", len(closed_expired_private_conversations))
+        archived_private_conversations = archive_all_private_conversations_on_start()
+        if CONFIG.get("private_conversation_archive_all_on_start", False):
+            updated_config = deepcopy(CONFIG)
+            updated_config["private_conversation_archive_all_on_start"] = False
+            save_config(updated_config)
+        if archived_private_conversations:
+            print("archived private conversations on start:", len(archived_private_conversations))
+        threading.Thread(target=refresh_group_names_background, daemon=True).start()
+        worker = threading.Thread(target=worker_loop, daemon=True)
+        threading.Thread(target=personal_callback_recovery_loop, args=(AUTH_STOP_EVENT,), daemon=True,
+                         name="personal-callback-recovery").start()
+    threading.Thread(target=middle_platform_recovery_loop, args=(AUTH_STOP_EVENT,), daemon=True,
+                     name="middle-platform-source-handoff").start()
+    if legacy_automation:
+        worker.start()
+        quality_weekly_check()
+        threading.Thread(target=quality_background_daemon, daemon=True).start()
+        threading.Thread(target=high_intent_scheduler_loop, args=(AUTH_STOP_EVENT,), daemon=True).start()
+        threading.Thread(target=high_intent_operations_scheduler_loop, args=(AUTH_STOP_EVENT,), daemon=True).start()
+        threading.Thread(
+            target=pick_record_scheduler_loop,
+            args=(AUTH_STOP_EVENT,),
+            daemon=True,
+            name="pick-record-scheduler",
+        ).start()
+    threading.Thread(
+        target=AUTH_CONTROLLER.renewal_loop,
+        args=(AUTH_STOP_EVENT, max(60, int(CONFIG.get("auth_renew_check_seconds") or 300))),
+        daemon=True,
+    ).start()
+    if legacy_automation:
+        threading.Thread(
+            target=CLOUD_SYNC_WORKER.loop,
+            args=(AUTH_STOP_EVENT,),
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=handoff_notification_loop,
+            args=(AUTH_STOP_EVENT,),
+            daemon=True,
+            name="handoff-notifications",
+        ).start()
+
+
 if __name__ == "__main__":
     import multiprocessing
     multiprocessing.freeze_support()
-    apply_proactive_cli_overrides()
+    trade_inbox_active = trade_inbox_enabled(CONFIG)
+    if trade_inbox_active and ({"--dry-run-high-intent-dimension", "--initialize-high-intent"} & set(sys.argv)):
+        raise SystemExit("旧高意向运营命令在贸易群模式下不可用")
+    if not trade_inbox_active:
+        apply_proactive_cli_overrides()
     if "--dry-run-high-intent-dimension" in sys.argv:
         outcome = high_intent_customer_dimension_dry_run()
         print(json.dumps(outcome, ensure_ascii=False))
         raise SystemExit(0 if outcome.get("ok") else 2)
     ensure_runtime_files()
-    recover_personal_tasks()
-    start_bundled_weiling_for_live_pipeline()
+    if not trade_inbox_active:
+        recover_personal_tasks()
+        start_bundled_weiling_for_live_pipeline()
     schedule_pending_image_persists()
     threading.Thread(
         target=image_persist_retry_loop,
@@ -24646,55 +25122,7 @@ if __name__ == "__main__":
             print("high-intent workspace initialization failed:", redact_proactive_error(exc), file=sys.stderr)
             raise SystemExit(1)
         raise SystemExit(0)
-    closed_private_duplicates = close_existing_superseded_private_conversations()
-    if closed_private_duplicates:
-        print("closed superseded private conversations:", len(closed_private_duplicates))
-    closed_system_notice_conversations = close_system_notice_only_conversations()
-    if closed_system_notice_conversations:
-        print("closed system notice conversations:", len(closed_system_notice_conversations))
-    closed_expired_private_conversations = close_expired_private_conversations()
-    if closed_expired_private_conversations:
-        print("closed expired private conversations:", len(closed_expired_private_conversations))
-    archived_private_conversations = archive_all_private_conversations_on_start()
-    if CONFIG.get("private_conversation_archive_all_on_start", False):
-        updated_config = deepcopy(CONFIG)
-        updated_config["private_conversation_archive_all_on_start"] = False
-        save_config(updated_config)
-    if archived_private_conversations:
-        print("archived private conversations on start:", len(archived_private_conversations))
-    threading.Thread(target=refresh_group_names_background, daemon=True).start()
-    worker = threading.Thread(target=worker_loop, daemon=True)
-    threading.Thread(target=personal_callback_recovery_loop, args=(AUTH_STOP_EVENT,), daemon=True,
-                     name="personal-callback-recovery").start()
-    threading.Thread(target=middle_platform_recovery_loop, args=(AUTH_STOP_EVENT,), daemon=True,
-                     name="middle-platform-source-handoff").start()
-    worker.start()
-    quality_weekly_check()
-    threading.Thread(target=quality_background_daemon, daemon=True).start()
-    threading.Thread(target=high_intent_scheduler_loop, args=(AUTH_STOP_EVENT,), daemon=True).start()
-    threading.Thread(target=high_intent_operations_scheduler_loop, args=(AUTH_STOP_EVENT,), daemon=True).start()
-    threading.Thread(
-        target=pick_record_scheduler_loop,
-        args=(AUTH_STOP_EVENT,),
-        daemon=True,
-        name="pick-record-scheduler",
-    ).start()
-    threading.Thread(
-        target=AUTH_CONTROLLER.renewal_loop,
-        args=(AUTH_STOP_EVENT, max(60, int(CONFIG.get("auth_renew_check_seconds") or 300))),
-        daemon=True,
-    ).start()
-    threading.Thread(
-        target=CLOUD_SYNC_WORKER.loop,
-        args=(AUTH_STOP_EVENT,),
-        daemon=True,
-    ).start()
-    threading.Thread(
-        target=handoff_notification_loop,
-        args=(AUTH_STOP_EVENT,),
-        daemon=True,
-        name="handoff-notifications",
-    ).start()
+    start_runtime_background_workers()
 
     host = CONFIG.get("listen_host") or "127.0.0.1"
     port = int(CONFIG.get("listen_port") or 18080)
@@ -24712,8 +25140,9 @@ if __name__ == "__main__":
     ).start()
     print(f"callback server listening on http://{host}:{port}/wecom")
     print(f"dashboard: http://{host}:{port}/dashboard")
-    print("keyword customer service enabled:", CONFIG.get("auto_reply_enabled"))
-    print("group whitelist:", ", ".join(CONFIG.get("group_whitelist") or []))
+    if not trade_inbox_active:
+        print("keyword customer service enabled:", CONFIG.get("auto_reply_enabled"))
+        print("group whitelist:", ", ".join(CONFIG.get("group_whitelist") or []))
     if CONFIG.get("open_dashboard_on_start", False):
         browser_host = "127.0.0.1" if host in ("0.0.0.0", "::", "*") else host
         opener = threading.Timer(1.0, webbrowser.open, args=(f"http://{browser_host}:{port}/",))

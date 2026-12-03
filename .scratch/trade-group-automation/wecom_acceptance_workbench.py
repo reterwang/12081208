@@ -68,6 +68,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from middle_platform.business import TradeService
 from middle_platform.config import Settings, read_secret
 from middle_platform.contracts import IntegrationUnavailable, JsonEndpoint, Messenger, MissingTradeBackend
+from middle_platform.inbound import is_wecom_recovery
 from middle_platform.phone_catalog import PhoneCatalog
 from middle_platform.recognition import CatalogPurchaseTradeRecognizer, ControlledRecognizer
 from middle_platform.scoped_inventory import MANIFEST_LIMIT, ScopedInventoryBackend
@@ -116,6 +117,8 @@ class AcceptanceTrade(TradeService):
 
     def _validate_source_event(self, event):
         required = {*self.expected, "sender_id", "content", "message_id", "event_id", "occurred_at"}
+        if isinstance(event, dict) and self.start_at is not None and is_wecom_recovery(event):
+            required.add("delivery_mode")
         if not isinstance(event, dict) or set(event) != required or any(
                 event[key] != value for key, value in self.expected.items()):
             raise PermissionError("outside this WeCom acceptance scope")

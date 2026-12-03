@@ -20,6 +20,7 @@ from middle_platform.server import create_app as create_backend
 from middle_platform.store import TradeStore
 from middle_platform.workbench import create_app
 from middle_platform.workbench_simulation import LimitedRecognizer
+from tests.test_trade_business import Recognizer
 from tests.test_workbench_bridge import BridgeHarness
 
 
@@ -287,6 +288,130 @@ def test_wecom_continuous_group_text_reaches_the_same_workbench(wecom_workbench,
         (receipt["event_id"], receipt["batch_id"], sample["data"]["content"], sample["data"]["sender"],
          sample["data"]["send_time"], GROUP, ACCOUNT, "in")
         for sample, receipt in zip(originals, case.receipts, strict=True)]
+
+
+def test_trade_inbox_probe_verifies_source_identity_and_scope_without_admitting_an_event(wecom_workbench):
+    case, patch = wecom_workbench
+    client = case.trade.client
+    probe = {"type": "scrm.handoff.probe", "scope": case.trade.settings.scope}
+    patch.setattr(case.trade.service, "ingest", case.forbidden)
+    assert client.post("/api/events", json=probe).status_code == 401
+    assert client.post("/api/events", json=probe, headers=case.trade.token("internal")).status_code == 401
+    source = case.trade.token("api")
+    assert client.post("/api/events", json={**probe, "scope": "other"}, headers=source).status_code == 403
+    assert client.post("/api/events", json={**probe, "text": "fixture"}, headers=source).status_code == 400
+    response = client.post("/api/events", json=probe, headers=source)
+    assert response.status_code == 200 and response.json == {**probe, "status": "ready"}
+    assert not case.trade.store.list("batch") and not case.trade.store.actions()
+
+
+def test_trade_inbox_persists_outage_and_retries_with_readback_without_automatic_reply(wecom_workbench, tmp_path):
+    case, _patch = wecom_workbench
+    clock = case.trade.clock
+    case.scrm.CONFIG.update(MIDDLE_PLATFORM_WECOM_INGRESS_MODE="continuous", MIDDLE_PLATFORM_WECOM_SENDER="",
+                            MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT="")
+    service = case.trade.service
+    service.settings = replace(service.settings, send_enabled=True, reply_planning_enabled=True)
+    service.recognizer = Recognizer()
+    service.recognizer.plans[TEXT] = [{"intent": "buy", "filters": {"model": "15 Pro", "capacity": "256G"}, "quantity": 1}]
+    notice = "这批先帮我确认一下"
+    service.recognizer.plans[notice] = [{"intent": "clarify", "text": "具体是哪一款？"}]
+    network = {"available": True, "drop_receipt": False}
+    calls = []
+
+    def transport(request, timeout=None):
+        assert request.full_url == ORIGIN + "/api/events" and request.get_method() == "POST"
+        payload = json.loads(request.data)
+        calls.append(payload)
+        if not network["available"]:
+            raise ConnectionRefusedError("isolated outage")
+        if payload["type"] == "scrm.handoff.probe":
+            response = case.trade.client.post("/api/events", json=payload, headers=dict(request.header_items()))
+            assert response.status_code == 200
+            return _LocalResponse(response)
+        response = case.open_upstream(request, timeout)
+        if network["drop_receipt"]:
+            network["drop_receipt"] = False
+            raise TimeoutError("isolated lost acceptance receipt")
+        return response
+
+    def worker():
+        return case.scrm.MiddlePlatformBridge(case.scrm.db_connect, lambda: case.scrm.CONFIG, clock=clock,
+                                               transport=transport, trade_inbox_active=lambda: True)
+
+    bridge = worker()
+    assert bridge.trade_inbox_status() == {"state": "unknown", "queued": 0, "attention": 0} and not calls
+    assert bridge.deliver_once() is False
+    assert bridge.trade_inbox_status() == {"state": "online", "queued": 0, "attention": 0}
+    network["available"] = False
+    clock.advance(11)
+    assert bridge.deliver_once() is False
+    assert bridge.trade_inbox_status() == {"state": "offline", "queued": 0, "attention": 0}
+    clock.advance(1)
+    first = callback("930001", int(clock()))
+    second = callback("930002", int(clock()) + 1, text=notice)
+    for sample in (first, second, first):
+        assert case.submit(sample) == (200, b"ok")
+    assert {row["server_id"]: json.loads(row["raw_json"]) for row in case.rows("messages")} == {
+        sample["data"]["server_id"]: sample for sample in (first, second)}
+    original = {row["event_id"]: json.loads(row["payload_json"]) for row in case.rows("middle_platform_source_outbox")}
+    for _attempt in range(6):
+        clock.advance(11)
+        assert bridge.deliver_once() is False
+        assert bridge.trade_inbox_status() == {"state": "offline", "queued": 2, "attention": 0}
+    assert all(row["attempts"] == 0 for row in case.rows("middle_platform_source_outbox"))
+    assert not case.receipts and len(calls) == 8 and all(payload["type"] == "scrm.handoff.probe" for payload in calls)
+
+    network.update(available=True, drop_receipt=True)
+    clock.advance(11)
+    assert bridge.deliver_once() is True
+    assert bridge.trade_inbox_status() == {"state": "offline", "queued": 2, "attention": 0}
+    assert len(case.receipts) == 1 and case.receipts[0]["status"] == "accepted"
+    clock.advance(11)
+    bridge = worker()
+    assert bridge.trade_inbox_status() == {"state": "unknown", "queued": 2, "attention": 0}
+    assert bridge.deliver_once() is True and bridge.deliver_once() is True and bridge.deliver_once() is False
+    assert bridge.trade_inbox_status() == {"state": "online", "queued": 0, "attention": 0}
+    for row in case.rows("middle_platform_source_outbox"):
+        event_id = row["event_id"]
+        accepted = service.store.event_record(event_id)
+        assert json.loads(row["payload_json"]) == accepted["payload"] == {**original[event_id], "delivery_mode": "recovery"}
+        assert row["status"] == "accepted"
+    assert [receipt["status"] for receipt in case.receipts] == ["accepted", "duplicate", "accepted"]
+    recovered_batches = {receipt["batch_id"] for receipt in case.receipts}
+    source = case.trade.token("api")
+    replay = next(iter(original.values()))
+    assert case.trade.client.post("/api/events", json=replay, headers=source).json["status"] == "duplicate"
+    assert service.store.event_record(replay["event_id"])["payload"]["delivery_mode"] == "recovery"
+    edited = {**replay, "occurred_at": replay["occurred_at"] + 1}
+    assert case.trade.client.post("/api/events", json=edited, headers=source).status_code == 409
+
+    clock.advance(1)
+    assert case.submit(callback("930003", int(clock()), text="恢复后的新消息")) == (200, b"ok")
+    assert bridge.deliver_once() is True
+    fresh_receipt = case.receipts[-1]
+    assert fresh_receipt["batch_id"] not in recovered_batches
+    fresh_event = service.store.event_record(fresh_receipt["event_id"])["payload"]
+    assert "delivery_mode" not in fresh_event
+    original[fresh_event["event_id"]] = fresh_event
+    clock.advance(service.settings.batch_seconds + 1)
+    assert case.trade.worker()["outcome"] == "done"
+    assert all(batch["state"] == "processed" for batch in service.store.list("batch"))
+    assert all(action["state"] == "cancelled" and action["outcome"]["reason"] == "wecom_recovery_no_send"
+               for action in service.store.actions() if action["kind"] == "message")
+    assert any(action["kind"] == "message" for action in service.store.actions())
+    assert not case.rows("middle_platform_outbound")
+
+    frontend = case.workbench_app(tmp_path / "recovery-workbench").test_client()
+    assert frontend.post("/api/session", json={"username": "operator", "password": "isolated-q13-operator-fixture"}).status_code == 200
+    state = frontend.get("/api/state").json
+    assert state["readiness"]["sending_enabled"] is True
+    assert {item["id"]: (item["text"], item["at"]) for item in state["messages"]} == {
+        event_id: (event["content"]["text"], event["occurred_at"]) for event_id, event in original.items()}
+    demand, = state["demands"]
+    assert demand["filters"] == {"model": "15 Pro", "capacity": "256G"} and demand["quantity"] == 1
+    clock.advance(31)
+    assert bridge.trade_inbox_status()["state"] == "unknown"
 
 
 def test_wecom_posting_evidence_distinguishes_group_echo_from_quote(wecom_workbench):

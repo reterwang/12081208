@@ -101,6 +101,25 @@ def test_empty_is_one_quote_without_ack_even_after_restart(replies):
     assert case.channel.calls == [action] and not case.messenger.sends
 
 
+@pytest.mark.parametrize("recovered_source", ["purchase", "offer"])
+def test_recovered_source_still_matches_but_never_sends_a_native_quote(replies, recovered_source):
+    case = replies
+    original = offer(case)
+    if recovered_source == "offer":
+        original["delivery_mode"] = "recovery"
+    case.ingest(original)
+    run(case, 31)
+    enable(case)
+    buy = purchase(case, **({"delivery_mode": "recovery"} if recovered_source == "purchase" else {}))
+    run(case, 300)
+    record = records(case)[buy["event_id"]]
+    assert record["state"] == "matched"
+    assert [entry["event_id"] for entry in record["matches"]] == [original["event_id"]]
+    result, = review(case, buy)["actions"]
+    assert (result["status"], result["reason"]) == ("not_sent", "wecom_recovery_no_send")
+    assert not case.channel.calls and not case.messenger.sends
+
+
 @pytest.mark.parametrize("blocked", ["capability", "route", "duplicate_member", "late_reply", "remaining", "activation",
                                     "stale_empty", "stale_product", "paused", "global"])
 def test_keeps_unsafe_results_out_of_channel(replies, blocked):

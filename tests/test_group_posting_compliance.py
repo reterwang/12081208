@@ -230,6 +230,17 @@ def test_posting_reminders_can_submit_with_general_execution_disabled(posting):
     assert posting.backend.executions == []
 
 
+def test_recovered_post_is_judged_but_never_enqueues_a_group_reminder(posting):
+    posting.start()
+    event = posting.event(delivery_mode="recovery")
+    posting.ingest(event)
+    posting.run()
+    state = posting.state()
+    verdict, = state["posting_compliance"]["records"]
+    assert verdict["event_id"] == event["event_id"] and verdict["state"] == "violation"
+    assert not reminder_actions(state) and not posting.messenger.sends
+
+
 def test_posting_rules_keep_purchase_intake_and_check_quote_evidence(posting):
     posting.start()
     publication = posting.event(PUBLICATION, sender="seller")

@@ -11,9 +11,9 @@ from typing import Any
 
 from .contracts import FILTER_KEYS, IntegrationUnavailable, exact_match, normalize_filters, validate_snapshot
 from .group_product_csv import GroupTestInventory
-from .inbound import select_source_references, source_message_evidence
+from .inbound import is_wecom_recovery, select_source_references, source_message_evidence
 from .group_product_posts import GroupProductPosts
-from .posting_compliance import GroupPostingCompliance, ISSUE_REASON, REMINDER_KIND
+from .posting_compliance import GroupPostingCompliance, ISSUE_REASON, REMINDER_KIND, valid_id, wecom_event_id
 from .posting_publication import PostingPublication
 from .posting_roster import PostingRoster
 from .store import TradeConflict, TradeStore, encode
@@ -97,6 +97,8 @@ class TradeService:
         return epoch["id"] if epoch and occurred > epoch["started_at"] else None
 
     def wecom_source_current(self, event, *, sending=False, expected_epoch=None):
+        if sending and is_wecom_recovery(event):
+            return False
         if not self.group_whitelist.managed:
             return True
         if sending and self.group_whitelist.mode != "production":
@@ -108,7 +110,13 @@ class TradeService:
             source = self.store.event_record(event["event_id"])
             return bool(source and source["payload"] == event and source["result"].get("wecom_epoch") == epoch)
 
+    @staticmethod
+    def _wecom_recovery_batch(batch):
+        return bool(batch and any(is_wecom_recovery(event) for event in batch.get("events", ())))
+
     def group_work_current(self, batch, *, sending=False):
+        if sending and self._wecom_recovery_batch(batch):
+            return False
         if not self.group_whitelist.managed or not self._group_related(batch):
             return True
         source = next(iter(batch["events"]), None)
@@ -123,9 +131,13 @@ class TradeService:
         return self.store.get("batch", entity.get("batch_id", entity.get("last_batch_id", "")))
 
     def _entity_group_current(self, entity, *, sending=False):
-        if not self.group_whitelist.managed or not self._group_related(entity):
+        if not self._group_related(entity) or not (sending or self.group_whitelist.managed):
             return True
         batch = self._source_batch(entity)
+        if sending and self._wecom_recovery_batch(batch):
+            return False
+        if not self.group_whitelist.managed:
+            return True
         return bool(batch and batch["group_id"] == entity.get("group_id") and self.group_work_current(batch, sending=sending))
 
     def _same_group_work(self, first, second):
@@ -133,11 +145,18 @@ class TradeService:
             return True
         return bool(first.get("wecom_epoch") and first["wecom_epoch"] == second.get("wecom_epoch"))
 
+    def _recovered_action_source(self, action, batch):
+        return self._wecom_recovery_batch(batch) or any(
+            self._wecom_recovery_batch(self._source_batch(self.store.get("demand", entry["demand_id"])))
+            for entry in action["payload"].get("entries", ()))
+
     def group_action_current(self, action, *, sending=True):
-        if not self.group_whitelist.managed:
-            return True
         payload = action["payload"]
         batch = self.store.get("batch", payload.get("batch_id", ""))
+        if sending and self._recovered_action_source(action, batch):
+            return False
+        if not self.group_whitelist.managed:
+            return True
         if not any(self._group_related(row) for row in (action, payload, batch or {})):
             return True
         if (not batch or not batch.get("group_id") or not self.group_work_current(batch, sending=sending)
@@ -156,19 +175,22 @@ class TradeService:
     def ingest(self, event: dict) -> dict:
         """Persist a scoped event and one stable orchestrator work item."""
         self._validate_event(event)
+        original = {field: value for field, value in event.items() if field != "delivery_mode"}
+        recovered = is_wecom_recovery(event)
         with self.store.transaction():
             prior = self.store.event_record(event["event_id"])
             if prior:
-                expected = ({"ignored_digest": stable_id(event)} if prior["result"].get("ignored") == "wecom_group_not_active"
-                            and "ignored_digest" in prior["payload"] else event)
-                if encode(prior["payload"]) != encode(expected):
+                previously_saved = {field: value for field, value in prior["payload"].items() if field != "delivery_mode"}
+                expected = ({"ignored_digest": stable_id(original)} if prior["result"].get("ignored") == "wecom_group_not_active"
+                            and "ignored_digest" in previously_saved else original)
+                if encode(previously_saved) != encode(expected):
                     raise TradeConflict("event identity was reused with different content")
                 return {**prior["result"], "duplicate": True}
             group_work = self.group_whitelist.managed and event["type"] != "catalog.changed" and self._group_related(event)
             epoch = self._input_epoch(event) if group_work else None
             if group_work and epoch is None:
                 result = {"accepted": True, "ignored": "wecom_group_not_active", "event_id": event["event_id"]}
-                self.store.finish_event(event["event_id"], {"ignored_digest": stable_id(event)}, result)
+                self.store.finish_event(event["event_id"], {"ignored_digest": stable_id(original)}, result)
                 return result
             group_grant = {"wecom_epoch": epoch} if epoch else {}
             if event.get("direction", "in") == "out":
@@ -186,6 +208,7 @@ class TradeService:
             isolated = self.group_rules.isolate_purchase_source(event)
             pending = [item for item in self.store.list("batch") if item["subject"] == subject
                        and item["state"] == "waiting" and item["type"] == event["type"]
+                       and self._wecom_recovery_batch(item) == recovered
                        and item.get("wecom_epoch") == epoch
                        and all(item["events"][0].get(field, "") == event.get(field, "")
                                for field in ("group_id", "account_id", "binding_id"))
@@ -309,6 +332,15 @@ class TradeService:
             raise ValueError("invalid event identity")
         if event.get("direction", "in") not in {"in", "out"}:
             raise ValueError("invalid event direction")
+        if "delivery_mode" in event:
+            group, binding, account, message, sender = (event.get(field) for field in
+                ("group_id", "binding_id", "account_id", "message_id", "sender_id"))
+            if (not is_wecom_recovery(event) or event["type"] != "wechat.message" or event.get("direction") != "in"
+                    or not all(valid_id(value) for value in (group, binding, account, message, sender))
+                    or not group.startswith("R:") or event.get("conversation_id") != group or sender == account
+                    or event["event_id"] != wecom_event_id(binding, account, group, message)
+                    or type(event.get("occurred_at")) is not int or not 0 < event["occurred_at"] <= 9_999_999_999):
+                raise ValueError("invalid recovered WeCom inbound event")
         if event["type"] == "wechat.message":
             for key in ("conversation_id", "sender_id"):
                 if not isinstance(event.get(key), str) or not event[key]:
@@ -1072,7 +1104,7 @@ class TradeService:
         payload = {"operation": "mark_sold", "publication_id": publication["id"], "product_ids": product_ids,
                    "merchant_id": batch["merchant_id"], "group_id": publication["group_id"], "sale_quantity": quantity,
                    "all_sold": all_sold, "source": "seller_report", "event_ids": [event["event_id"] for event in batch["events"]]}
-        if self.group_whitelist.managed:
+        if self.group_whitelist.managed or self._wecom_recovery_batch(batch):
             payload["batch_id"] = batch["id"]
         action_key = "sale:" + stable_id(key)
         if self.workbench_control is not None:
@@ -1088,6 +1120,8 @@ class TradeService:
         payload = {"conversation_id": conversation, "group_id": group_id, "merchant_id": entity["merchant_id"],
                    "text": text, "entries": entries or [], "followup": followup, "category": category,
                    "batch_id": entity.get("batch_id", entity.get("last_batch_id", ""))}
+        if self._wecom_recovery_batch(entity):
+            payload["batch_id"] = entity["id"]
         if self.group_whitelist.managed and (self._group_related(entity) or self._group_related(payload)):
             batch = self._source_batch(entity)
             if not batch or batch["group_id"] != group_id or conversation != group_id or not self.group_work_current(batch):
@@ -1290,8 +1324,11 @@ class TradeService:
         key = action["action_key"]
         with self.store.transaction():
             current = self.store.action(key)
-            if current and current["state"] == action["state"] and self.store.settle(
-                    key, "cancelled", {"reason": "wecom_group_not_active"}, token=action.get("lease_token") or None):
+            if not current or current["state"] != action["state"]:
+                return
+            batch = self.store.get("batch", action["payload"].get("batch_id", ""))
+            reason = "wecom_recovery_no_send" if self._recovered_action_source(action, batch) else "wecom_group_not_active"
+            if self.store.settle(key, "cancelled", {"reason": reason}, token=action.get("lease_token") or None):
                 self._release_quota(action)
 
     def _technical_message(self, action: dict, outcome: dict) -> bool:

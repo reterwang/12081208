@@ -1,0 +1,277 @@
+"""First purchase replies through the existing offline runner and review API."""
+
+from datetime import datetime, timezone
+from pathlib import Path
+from subprocess import run as run_command
+
+import pytest
+
+from middle_platform.wecom_group_outbound import OfflineWeComChannel
+from tests import test_group_posting_compliance as posting
+from tests.test_workbench_group_product_posts import LINK, offer
+from tests.test_workbench_wecom_group_rules import case, enable, offline, purchase, records, run, settings, write
+
+
+@pytest.fixture
+def replies(case, monkeypatch):
+    case.roster = [{"merchant_id": "buyer", "member_id": "buyer", "current": True, "verified": True,
+                   "mentionable": True}]
+    case.capabilities = ["native_mention_and_quote", "native_quote"]
+    case.channel_route = case.route
+    case.channel = OfflineWeComChannel(
+        lambda route: {"route": case.channel_route, "operations": case.capabilities},
+        lambda route: {"route": case.channel_route, "members": case.roster},
+    )
+    factory = posting.TradeService
+    monkeypatch.setattr(posting, "TradeService", lambda *args, **kwargs: factory(
+        *args, **kwargs, group_rule_outbound=case.channel))
+    case.start(reminders=False)
+    return case
+
+
+def review(case, buy):
+    return records(case)[buy["event_id"]]["first_reply"]
+
+
+def adjudicate(case, buy):
+    case.clock.advance(300)
+    case.service.group_rules.run()
+    assert records(case)[buy["event_id"]]["state"] in ("matched", "empty")
+
+
+def originals_for(case, product_ids):
+    products = {}
+    read = case.service.group_product_posts.evidence.reader
+    catalog = case.service.group_rules.catalog
+    case.service.group_product_posts.evidence.reader = lambda key: {**read(key), "product_id": products[key["event_id"]]}
+
+    def specifications(route, posts):
+        result = catalog(route, posts)
+        for event_id, product in result["products"].items():
+            product["product_id"] = products[event_id]
+        return result
+
+    case.service.group_rules.catalog = specifications
+    originals = []
+    for index, product in enumerate(product_ids):
+        original = offer(case, text=f"  出售 15 Pro 256G #{index}\n合成原文 {LINK}  ")
+        products[original["event_id"]] = product
+        originals.append(original)
+        case.ingest(original)
+        run(case, 31)
+    return originals
+
+
+def test_latest_three_distinct_products_with_native_quote_and_verbatim_original(replies):
+    case = replies
+    originals = originals_for(case, ("older-fourth", "third", "second", "latest", "latest"))
+    enable(case)
+    buy = purchase(case)
+    run(case, 299)
+    assert not case.channel.calls
+    run(case, 1)
+    assert [act["quote"]["event_id"] for act in case.channel.calls] == [originals[index]["event_id"] for index in (4, 2, 1)]
+    for action, original in zip(case.channel.calls, (originals[4], originals[2], originals[1])):
+        assert action["route"] == case.route
+        assert action["operation"] == "native_mention_and_quote"
+        assert action["mention_member_ids"] == [buy["sender_id"]]
+        assert action["quote"]["message_id"] == original["message_id"]
+        assert action["quote"]["text"] == original["content"]["text"]
+        assert action["quote"]["text"].count(LINK) == 1 and LINK not in action["text"]
+        assert action["text"] == settings(case)[0]["settings"]["matched_text"]
+    assert [act["status"] for act in review(case, buy)["actions"]] == ["submitted"] * 3
+    assert not case.messenger.sends
+
+
+def test_empty_is_one_quote_without_ack_even_after_restart(replies):
+    case = replies
+    values = {**settings(case)[0]["settings"], "empty_text": "仅离线：没有符合条件的本群商品"}
+    assert write(case, "/settings", {"route": case.route, "settings": values}).status_code == 200
+    enable(case)
+    buy = purchase(case)
+    run(case, 300)
+    action, = case.channel.calls
+    assert action["operation"] == "native_quote" and action["mention_member_ids"] == []
+    assert action["text"] == values["empty_text"] and action["quote"]["event_id"] == buy["event_id"]
+    assert action["quote"]["message_id"] == buy["message_id"]
+    assert review(case, buy)["actions"][0]["status"] == "submitted"
+    case.start(reminders=False)
+    case.ingest(buy)
+    run(case, 600)
+    assert case.channel.calls == [action] and not case.messenger.sends
+
+
+@pytest.mark.parametrize("blocked", ["capability", "route", "duplicate_member", "late_reply", "remaining", "activation",
+                                    "stale_empty", "stale_product", "paused", "global"])
+def test_keeps_unsafe_results_out_of_channel(replies, blocked):
+    case = replies
+    if blocked == "stale_product":
+        case.ingest(offer(case))
+        run(case, 31)
+    enable(case)
+    buy = purchase(case, quantity=2)
+    run(case, 31)
+    adjudicate(case, buy)
+    if blocked == "capability":
+        case.capabilities = ["native_mention_and_quote"]
+    elif blocked == "route":
+        case.channel_route = case.other
+    elif blocked == "duplicate_member":
+        case.roster.append({**case.roster[0], "member_id": "duplicate"})
+    elif blocked == "late_reply":
+        event = case.event("有符合条件的合成商品", sender="seller", quote_status="linked", quoted=buy)
+        case.reply_matches.add(event["event_id"])
+        accepted = case.ingest(event)
+        assert case.store.get("batch", accepted["batch_id"])["state"] == "waiting"
+    elif blocked == "remaining":
+        row = records(case)[buy["event_id"]]
+        demand = case.store.get("demand", row["demand_id"])
+        case.store.put("demand", demand["id"], {**demand, "state": "partial", "completed_quantity": 1})
+    elif blocked == "activation":
+        clock = case.clock.now
+        enable(case, enabled=False)
+        enable(case)
+        case.clock.now = clock
+    elif blocked == "stale_empty":
+        case.ingest(offer(case))
+    elif blocked == "stale_product":
+        case.availability = "off_shelf"
+    elif blocked == "paused":
+        bridge = case.client.application.extensions["workbench_bridge"]
+        bridge.management.put("control", "fixture-pause", {"scope_type": "global", "scope_id": "all", "paused": True})
+    else:
+        case.start(reminders=False, send_enabled=False)
+    run(case, 31 if blocked == "stale_empty" else 0)
+    assert not case.channel.calls and not case.messenger.sends
+    assert review(case, buy)["status"] == "not_sent"
+
+
+def test_rechecks_late_accepted_reply_between_distinct_actions(replies):
+    case = replies
+    originals_for(case, ("older", "newer"))
+    enable(case)
+    buy = purchase(case)
+
+    def respond(action):
+        event = case.event("有符合条件的合成货", sender="seller", quote_status="linked", quoted=buy)
+        case.reply_matches.add(event["event_id"])
+        accepted = case.service.ingest(event)
+        assert case.store.get("batch", accepted["batch_id"])["state"] == "waiting"
+        return {"action": action, "status": "submitted", "receipt_id": "offline-first"}
+
+    case.channel.respond = respond
+    run(case, 300)
+    assert len(case.channel.calls) == 1
+    row = records(case)[buy["event_id"]]
+    assert row["state"] == "skipped" and row["reason"] == "verified_native_reply"
+    assert [act["status"] for act in row["first_reply"]["actions"]] == ["submitted", "not_sent"]
+
+
+@pytest.mark.parametrize("state", ["unknown", "skipped", "historical", "unverified"])
+def test_never_plans_ineligible_results(replies, state):
+    case = replies
+    enable(case)
+    if state == "unknown":
+        case.covered = False
+    buy = purchase(case, **({"quote_status": None} if state == "unverified" else {}))
+    run(case, 31)
+    if state == "skipped":
+        event = case.event("有符合条件的合成商品", sender="seller", quote_status="linked", quoted=buy)
+        case.reply_matches.add(event["event_id"])
+        case.ingest(event)
+    if state == "historical":
+        adjudicate(case, buy)
+        kind = case.service.group_rules.decision_kind
+        row = case.store.get(kind, buy["event_id"])
+        del row["first_reply_gate"]
+        case.store.put(kind, row["event_id"], row)
+    run(case, 300)
+    row = records(case)[buy["event_id"]]
+    assert row["state"] == {"unverified": "unknown", "historical": "empty"}.get(state, state)
+    assert "first_reply" not in row and not case.channel.calls and not case.messenger.sends
+
+
+@pytest.mark.parametrize("at_decision", [True, False])
+def test_silence_is_terminal_at_decision_or_attempt(replies, at_decision):
+    case = replies
+    if at_decision:
+        case.clock.now = datetime(2026, 11, 13, 0, 30, tzinfo=timezone.utc).timestamp()
+    enable(case)
+    buy = purchase(case)
+    run(case, 31)
+    adjudicate(case, buy)
+    if not at_decision:
+        case.clock.now = datetime(2026, 11, 13, 13, tzinfo=timezone.utc).timestamp()
+    run(case)
+    assert review(case, buy)["reason"] == ("silent_at_decision" if at_decision else "silent_at_attempt")
+    case.start(reminders=False)
+    case.clock.now = datetime(2026, 11, 14, 2, tzinfo=timezone.utc).timestamp()
+    run(case)
+    assert not case.channel.calls and review(case, buy)["status"] == "not_sent"
+
+
+@pytest.mark.parametrize("outcome", ["failed", "unknown", "mismatched"])
+def test_receipt_uncertainty_is_not_retried_or_treated_as_delivered(replies, outcome):
+    case = replies
+
+    def respond(action):
+        if outcome == "unknown":
+            raise TimeoutError("unverified details")
+        return {"action": action if outcome == "failed" else {**action, "route": case.other},
+                "status": "failed" if outcome == "failed" else "submitted", "receipt_id": "offline-result",
+                "untrusted_detail": "never expose this"}
+
+    case.channel.respond = respond
+    enable(case)
+    buy = purchase(case)
+    run(case, 300)
+    case.start(reminders=False)
+    run(case, 301)
+    assert len(case.channel.calls) == 1
+    entry, = review(case, buy)["actions"]
+    assert entry["status"] == ("failed" if outcome == "failed" else "unknown")
+    assert "unverified details" not in str(entry) and "never expose this" not in str(entry)
+
+
+def test_interrupted_attempt_stays_reserved_after_restart(replies):
+    case = replies
+    enable(case)
+    buy = purchase(case)
+    run(case, 31)
+    adjudicate(case, buy)
+
+    def interrupted(action):
+        raise KeyboardInterrupt
+
+    case.channel.respond = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        case.service.group_replies.run()
+    case.start(reminders=False)
+    run(case)
+    assert len(case.channel.calls) == 1
+    assert review(case, buy)["actions"][0]["status"] == "unknown"
+
+
+def test_admin_first_reply_review_smoke():
+    script = r"""
+import assert from 'node:assert/strict';
+import {renderAdminPage, handleAdminAction} from './middle_platform/web/workbench/admin.js';
+const route = {scope: 'offline', account_id: 'receiver', binding_id: 'binding', group_id: 'R:sample'};
+const settings = {purchase_wait_minutes: 5, followup_hours: 12, new_seller_gap_days: 3, new_seller_last_day: 14,
+  work_start: '09:00', work_end: '21:00', matched_text: 'matched', empty_text: 'empty', new_seller_text: 'seller'};
+const ctx = {ui: {}, state: {}, session: {role: 'operator', operator: 'staff'}, escape: String, icon: () => '', badge: String,
+  formatTime: String, render() {}, toast() {}, api: async () => ({rules: ['purchase_lookup'], routes: [{route, settings,
+    activation: {}, records: [{state: 'empty', first_reply: {status: 'not_sent', reason: 'silent_at_decision', actions: []}},
+      {state: 'matched', first_reply: {status: 'mixed', actions: [{status: 'submitted', receipt_id: 'offline-receipt'},
+        {status: 'unknown', reason: 'offline_receipt_unverified'}]}}]}]})};
+await handleAdminAction('admin-wecom-rules-read', {dataset: {}}, ctx);
+const page = renderAdminPage('policies', ctx);
+assert.match(page, /静默未发/);
+assert.match(page, /已提交（离线回执）/);
+assert.match(page, /offline-receipt/);
+assert.match(page, /待核实/);
+assert.doesNotMatch(page, /data-action="admin-wecom-rules-save"/);
+"""
+    result = run_command(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
+                         cwd=Path(__file__).resolve().parents[1], timeout=15)
+    assert result.returncode == 0, result.stderr

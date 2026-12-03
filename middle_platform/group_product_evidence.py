@@ -1,0 +1,232 @@
+"""Evidence contract for the group tray and its 04/08 consumers.
+
+Read `group_product_posts` via the existing scoped workbench state. Each row's
+`event_id` addresses one immutable original; the authorization key is deployment
+scope + account + binding + group, not the group name or link. `recommendation`
+and `first_sale` are separate projections with source time, coverage and reasons.
+Only `recommendable` (as of the stated observation) is a positive eligibility
+result; only `confirmed` proves a sale and `no_evidence` requires full coverage.
+
+Call `GroupProductPosts.recheck(event_id)` explicitly before consuming current
+eligibility. It uses only the injected read-only reader, never the platform
+inventory. The reader must echo the full key (including the original link,
+native message ID and seller), attest one associated product, and supply its
+source and integer observation time. `orders_complete` covers shipment history
+and pending shipments for that association; `claims_complete` attests complete
+verified same-scope claim coverage from the original through that observation.
+Absent coverage is false. Orders supply `order_id`, `product_id`, `status` and
+`occurred_at`. The existing authenticated WeCom intake independently supplies
+positive quote evidence. Reads, rechecks and intake never mutate an order, send
+a message or create a new original. No live reader is installed by default.
+"""
+
+from .contracts import IntegrationUnavailable
+from .posting_compliance import CLAIM_TEXT, valid_id, wecom_event_id
+
+
+class GroupProductEvidence:
+    read_kind = "group_product_evidence_read"
+    claim_kind = "group_product_claims"
+    recommendation_kind = "group_product_recommendation"
+    sale_kind = "group_product_first_sale"
+
+    def __init__(self, posts, reader):
+        self.posts = posts
+        self.store = posts.store
+        self.reader = reader
+
+    def observe_claims(self, batch, member):
+        handled = set()
+        if not self.posts.handles(batch):
+            return handled
+        eligible = (member.get("approved") is True and member.get("member_role") in ("merchant", "buyer")
+                    and member.get("membership_state") != "left" and valid_id(member.get("merchant_id")))
+        coordinates = self.posts._coordinates()
+        with self.store.transaction():
+            for event in batch["events"]:
+                posting = event["content"].get("wecom_posting")
+                if not isinstance(posting, dict) or posting.get("quote_status") != "linked" or event["content"].get("media"):
+                    continue
+                reply, target_message = posting.get("reply_text"), posting.get("quoted_message_id")
+                if (not isinstance(reply, str) or len(reply) > 4096 or reply.strip() not in CLAIM_TEXT
+                        or not self.posts._accepted(event, batch["id"], coordinates)):
+                    continue
+                handled.add(event["event_id"])
+                if not eligible or not valid_id(target_message):
+                    continue
+                if any(posting.get("quoted_" + key, value) != value for key, value in coordinates.items()):
+                    continue
+                target_id = wecom_event_id(event["binding_id"], event["account_id"], event["group_id"], target_message)
+                if target_id == event["event_id"] or posting.get("quoted_event_id", target_id) != target_id:
+                    continue
+                claim = {"kind": "claim", "source": "wecom_native_quote", "event_id": event["event_id"],
+                         "message_id": event["message_id"], "occurred_at": event["occurred_at"],
+                         "buyer_id": member["merchant_id"], "sender_id": event["sender_id"], "reply": reply.strip()}
+                if "quoted_sender_id" in posting:
+                    if not valid_id(posting["quoted_sender_id"]):
+                        continue
+                    claim["quoted_sender_id"] = posting["quoted_sender_id"]
+                original = self.posts.get(target_id)
+                row = self.store.get(self.claim_kind, target_id) or {}
+                pending = row.get("pending", {})
+                by_buyer = row.get("by_buyer", {})
+                if original is None:
+                    if claim["event_id"] in pending:
+                        continue
+                    pending[claim["event_id"]] = claim
+                else:
+                    if not self._claim_matches(original, claim):
+                        continue
+                    buyer_id = claim["buyer_id"]
+                    previous = by_buyer.get(buyer_id)
+                    if previous and self._claim_order(previous) <= self._claim_order(claim):
+                        continue
+                    by_buyer[buyer_id] = claim
+                self.store.put(self.claim_kind, target_id, {"by_buyer": by_buyer, "pending": pending})
+                if original:
+                    self.update(original)
+        return handled
+
+    @staticmethod
+    def _claim_matches(original, claim):
+        return (claim["buyer_id"] != original["merchant_id"] and claim["sender_id"] != original["sender_id"]
+                and claim.get("quoted_sender_id", original["sender_id"]) == original["sender_id"]
+                and original["occurred_at"] <= claim["occurred_at"])
+
+    @staticmethod
+    def _claim_order(claim):
+        return claim["occurred_at"], claim["event_id"]
+
+    def key(self, original):
+        return {"scope": self.store.scope, **{field: original[field] for field in (
+            "group_id", "account_id", "binding_id", "event_id", "message_id", "merchant_id", "short_link")}}
+
+    def _snapshot(self, raw, key, original):
+        if (not isinstance(raw, dict) or raw.get("key") != key or not valid_id(raw.get("source"))
+                or not valid_id(raw.get("product_id"))):
+            return None, "association_unverified"
+        observed = raw.get("observed_at")
+        if type(observed) is not int or not original["occurred_at"] <= observed <= self.posts.trade.clock() + 5:
+            return None, "observation_time_unverified"
+        orders = raw.get("orders", [])
+        if not isinstance(orders, list):
+            return None, "orders_unverified"
+        normalized = {}
+        for order in orders:
+            if (not isinstance(order, dict) or not valid_id(order.get("order_id")) or order.get("order_id") in normalized
+                    or order.get("product_id") != raw["product_id"]
+                    or order.get("status") not in ("pending_shipment", "shipped", "cancelled", "refunded")
+                    or type(order.get("occurred_at")) is not int
+                    or not original["occurred_at"] <= order["occurred_at"] <= observed):
+                return None, "orders_unverified"
+            normalized[order["order_id"]] = {field: order[field] for field in ("order_id", "status", "occurred_at")}
+        availability = raw.get("availability")
+        original_status = raw.get("original_status")
+        return {"source": raw["source"], "observed_at": observed, "product_id": raw["product_id"],
+                "orders": [normalized[order_id] for order_id in sorted(normalized)],
+                "availability": availability if availability in ("sellable", "off_shelf", "unavailable") else None,
+                "original_status": original_status if original_status in ("active", "withdrawn") else None,
+                "orders_complete": raw.get("orders_complete") is True and "orders" in raw,
+                "claims_complete": raw.get("claims_complete") is True}, None
+
+    def recheck(self, event_id):
+        original = self.posts.get(event_id)
+        if original is None:
+            raise KeyError(event_id)
+        key = self.key(original)
+        snapshot, error = None, "reader_unavailable"
+        if self.reader is not None:
+            try:
+                raw = self.reader(dict(key))
+            except (IntegrationUnavailable, PermissionError, OSError, ValueError):
+                pass
+            else:
+                snapshot, error = self._snapshot(raw, key, original)
+        with self.store.transaction():
+            if self.posts.get(event_id) is None:
+                raise KeyError(event_id)
+            row = self.store.get(self.read_kind, event_id) or {}
+            prior = row.get("snapshot") or {}
+            blocks = row.get("blocks", {})
+            shipment = row.get("shipment")
+            if snapshot is not None and prior:
+                if snapshot["product_id"] != prior["product_id"]:
+                    snapshot, error = None, "association_unverified"
+                elif snapshot["observed_at"] < prior["observed_at"]:
+                    return self.view(original)
+                elif snapshot["observed_at"] == prior["observed_at"] and snapshot != prior:
+                    snapshot, error = None, "conflicting_observation"
+            if snapshot is not None:
+                provenance = {field: snapshot[field] for field in ("source", "product_id", "observed_at")}
+                if snapshot["original_status"] == "withdrawn":
+                    blocks.setdefault("withdrawn", {"kind": "withdrawn", **provenance})
+                for order in snapshot["orders"]:
+                    fact = {**provenance, "order_id": order["order_id"], "occurred_at": order["occurred_at"]}
+                    if order["status"] == "pending_shipment":
+                        blocks.setdefault("pending_shipment", {"kind": "pending_shipment", **fact})
+                    if order["status"] == "shipped" and (shipment is None or (order["occurred_at"], order["order_id"])
+                            < (shipment["occurred_at"], shipment["order_id"])):
+                        shipment = {"kind": "shipment", **fact}
+            self._put(self.read_kind, event_id, {"snapshot": snapshot or prior, "error": error, "blocks": blocks, "shipment": shipment})
+            self.update(original)
+            return self.view(original)
+
+    def _put(self, kind, event_id, body):
+        previous = self.store.get(kind, event_id)
+        if previous is None or any(previous.get(key) != value for key, value in body.items()):
+            self.store.put(kind, event_id, body)
+
+    def _states(self, original):
+        event_id = original["event_id"]
+        row = self.store.get(self.read_kind, event_id) or {}
+        snapshot = {} if row.get("error") else row.get("snapshot", {})
+        orders = snapshot.get("orders", [])
+        shipment = row.get("shipment")
+        has_refund_gap = any(order["status"] == "refunded" and (not shipment or order["order_id"] != shipment["order_id"])
+                             for order in orders)
+        orders_complete = snapshot.get("orders_complete", False) and not has_refund_gap
+        claims_complete = snapshot.get("claims_complete", False)
+        coverage = {"orders_complete": orders_complete, "claims_complete": claims_complete,
+                    "source": snapshot.get("source"), "observed_at": snapshot.get("observed_at")}
+        gaps = []
+        if not snapshot:
+            gaps.append(row.get("error") or "not_checked")
+        if not orders_complete:
+            gaps.append("shipment_history_uncovered" if has_refund_gap else "orders_uncovered")
+        if not claims_complete:
+            gaps.append("claims_uncovered")
+        claims = self.store.get(self.claim_kind, event_id) or {}
+        candidates = (*claims.get("by_buyer", {}).values(), *claims.get("pending", {}).values())
+        claim = min((fact for fact in candidates if self._claim_matches(original, fact)), key=self._claim_order, default=None)
+        sales = sorted((fact for fact in (shipment, claim) if fact), key=lambda fact: (fact["occurred_at"], fact["kind"]))
+        blocks = list(row.get("blocks", {}).values())
+        availability = snapshot.get("availability")
+        if availability in ("off_shelf", "unavailable"):
+            blocks.append({"kind": availability, **{field: snapshot[field] for field in ("source", "product_id", "observed_at")}})
+        reasons = [fact["kind"] for fact in (*blocks, *sales)] + gaps
+        if not snapshot.get("original_status"):
+            reasons.append("original_status_unverified")
+        if not availability:
+            reasons.append("availability_unverified")
+        if "pending_shipment" not in row.get("blocks", {}) and any(order["status"] == "cancelled" for order in orders):
+            reasons.append("cancellation_not_rechecked")
+        state = "excluded" if blocks or sales else "unknown" if reasons else "recommendable"
+        recommendation = {"state": state, "reasons": reasons, "coverage": coverage, "evidence": [*blocks, *sales],
+                          "product_id": snapshot.get("product_id")}
+        sale = {"state": "confirmed" if sales else "unknown" if gaps else "no_evidence",
+                "reasons": gaps, "coverage": coverage, "evidence": sales, "first": sales[0] if sales else None}
+        return recommendation, sale
+
+    def update(self, original):
+        recommendation, sale = self._states(original)
+        self._put(self.recommendation_kind, original["event_id"], recommendation)
+        self._put(self.sale_kind, original["event_id"], sale)
+
+    def view(self, original):
+        recommendation = self.store.get(self.recommendation_kind, original["event_id"])
+        sale = self.store.get(self.sale_kind, original["event_id"])
+        if recommendation is None or sale is None:
+            recommendation, sale = self._states(original)
+        metadata = {"id", "_version", "created_at", "updated_at"}
+        return {role: {key: value for key, value in item.items() if key not in metadata}
+                for role, item in (("recommendation", recommendation), ("first_sale", sale))}

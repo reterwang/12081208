@@ -20,6 +20,7 @@ from werkzeug.exceptions import HTTPException
 
 from .contracts import IntegrationUnavailable
 from .store import TradeConflict
+from .workbench_group_send import authorize_operator, simulation_group_sends
 
 
 WEB_DIRECTORY = Path(__file__).parent / "web" / "workbench"
@@ -99,6 +100,9 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
 
             runtime = WorkbenchRuntime(data_dir, initial_scenario=initial_scenario)
     runtime_mode = getattr(runtime, "mode", "simulation")
+    offline_group_sends = (simulation_group_sends(data_dir, (name for name, account in accounts.items()
+                                                           if account["role"] in {"admin", "operator"}))
+                           if runtime_mode == mode == "simulation" else None)
     application = Flask(__name__, static_folder=None)
     application.secret_key = secrets.token_bytes(32)
     application.json.ensure_ascii = False
@@ -428,6 +432,67 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
     @require("reply_templates")
     def save_wecom_reply_templates():
         return call_runtime("save_wecom_reply_templates", body(), current_operator())
+
+    @application.get("/api/workbench/wecom-group-arrivals")
+    @require()
+    def wecom_group_arrivals():
+        operator = current_operator()
+        authorize_operator(operator)
+        return call_runtime("wecom_group_arrivals", operator)
+
+    @application.post("/api/workbench/wecom-group-arrivals/<identifier>/followed")
+    @require()
+    def follow_wecom_group_arrival(identifier):
+        operator = current_operator()
+        authorize_operator(operator)
+        payload = body()
+        if payload:
+            raise ValueError("follow-up accepts no client-supplied fields")
+        return call_runtime("follow_wecom_group_arrival", identifier, payload, operator)
+
+    @application.get("/api/workbench/wecom-group-rules")
+    @require()
+    def wecom_group_rules():
+        operator = current_operator()
+        authorize_operator(operator)
+        return call_runtime("wecom_group_rules", operator)
+
+    @application.put("/api/workbench/wecom-group-rules/settings")
+    @require("admin")
+    def save_wecom_group_rules():
+        payload = body()
+        if "_operator" in payload:
+            raise ValueError("operator identity must come from the local session")
+        return call_runtime("save_wecom_group_rules", payload, current_operator())
+
+    @application.put("/api/workbench/wecom-group-rules/activation")
+    @require("admin")
+    def activate_wecom_group_rule():
+        payload = body()
+        if "_operator" in payload:
+            raise ValueError("operator identity must come from the local session")
+        return call_runtime("activate_wecom_group_rule", payload, current_operator())
+
+    @application.get("/api/workbench/group-sends")
+    @require()
+    def group_sends():
+        operator = current_operator()
+        authorize_operator(operator)
+        if offline_group_sends is not None:
+            return jsonify(offline_group_sends.snapshot(operator))
+        return call_runtime("group_sends", operator)
+
+    @application.post("/api/workbench/group-sends")
+    @require()
+    def submit_group_send():
+        operator = current_operator()
+        authorize_operator(operator)
+        payload = body()
+        if "_operator" in payload:
+            raise ValueError("operator identity must come from the local session")
+        if offline_group_sends is not None:
+            return jsonify(offline_group_sends.submit(payload, operator))
+        return call_runtime("submit_group_send", payload, operator)
 
     @application.post("/api/workbench/directory/<kind>/<identifier>")
     @require("admin")

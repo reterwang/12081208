@@ -20,6 +20,7 @@ from .posting_compliance import ISSUE_REASON
 from .sandbox_state import MERCHANTS
 from .scoped_inventory import ScopedInventoryBackend
 from .store import TradeConflict, TradeStore, encode
+from .workbench_group_send import UNAVAILABLE
 from .workbench_runtime import DEFAULT_POLICIES, WorkbenchBackend, WorkbenchRuntime, WorkbenchTradeService, require_object, require_operator, require_reason
 from .workbench_simulation import DEFAULT_PRODUCTS, DIRECTORY, SCENARIOS
 
@@ -40,6 +41,7 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         self.autoloop = autoloop
         self.dispatcher = dispatcher
         self.notifications = notifications
+        self.group_sends = None
         directory = Path(settings.data_dir)
         directory.mkdir(parents=True, exist_ok=True)
         self.management = TradeStore(directory / "workbench-management.sqlite3", settings.scope + ":workbench")
@@ -562,6 +564,58 @@ def register_workbench_bridge(application, service, settings, require, body, run
     @require("operator")
     def bridge_directory(kind, identifier):
         return mutate(manager.directory_update, kind, identifier)
+
+    @application.get(PREFIX + "/wecom-group-arrivals")
+    @require("operator")
+    def bridge_wecom_group_arrivals():
+        return jsonify(manager.wecom_group_arrivals(actor()))
+
+    @application.post(PREFIX + "/wecom-group-arrivals/<identifier>/followed")
+    @require("operator")
+    def bridge_follow_wecom_group_arrival(identifier):
+        payload = body()
+        operator = actor(payload)
+        return jsonify(manager.follow_wecom_group_arrival(identifier, payload, operator))
+
+    @application.get(PREFIX + "/wecom-group-rules")
+    @require("operator")
+    def bridge_wecom_group_rules():
+        with run_lock:
+            return jsonify(manager.wecom_group_rules(actor()))
+
+    @application.put(PREFIX + "/wecom-group-rules/settings")
+    @require("operator")
+    def bridge_save_wecom_group_rules():
+        payload = body()
+        operator = actor(payload)
+        with run_lock:
+            return jsonify(manager.save_wecom_group_rules(payload, operator))
+
+    @application.put(PREFIX + "/wecom-group-rules/activation")
+    @require("operator")
+    def bridge_activate_wecom_group_rule():
+        payload = body()
+        operator = actor(payload)
+        with run_lock:
+            return jsonify(manager.activate_wecom_group_rule(payload, operator))
+
+    @application.get(PREFIX + "/group-sends")
+    @require("operator")
+    def bridge_group_sends():
+        forwarded = {"_operator": {"id": request.args.get("operator_id"), "role": request.args.get("operator_role")}}
+        operator = actor(forwarded if request.args else None)
+        with run_lock:
+            return jsonify(manager.group_sends.snapshot(operator) if manager.group_sends else UNAVAILABLE)
+
+    @application.post(PREFIX + "/group-sends")
+    @require("operator")
+    def bridge_submit_group_send():
+        payload = body()
+        operator = actor(payload)
+        with run_lock:
+            if manager.group_sends is None:
+                raise IntegrationUnavailable("manual WeCom group submission is not configured")
+            return jsonify(manager.group_sends.submit(payload, operator))
 
     @application.post(PREFIX + "/simulation/scenes")
     @require("operator")

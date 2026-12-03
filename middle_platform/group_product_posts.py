@@ -1,0 +1,154 @@
+"""Source-bound WeCom product candidates, independent of inventory and delivery."""
+
+from .group_product_evidence import GroupProductEvidence
+from .inbound import extract_source_links, select_source_references, source_message_evidence
+from .posting_compliance import valid_id, wecom_event_id
+from .wecom_group_arrivals import WeComGroupArrivals
+
+
+class GroupProductPosts:
+    kind = "group_product_post"
+    pending_repeat_kind = "group_product_pending_repeats"
+
+    def __init__(self, trade, reader=None):
+        self.trade = trade
+        self.store = trade.store
+        self.evidence = GroupProductEvidence(self, reader)
+
+    def _coordinates(self):
+        settings = self.trade.settings
+        group, account, binding = settings.posting_group_id, settings.posting_account_id, settings.posting_binding_id
+        if (not settings.sandbox_enabled and all(valid_id(value) for value in (group, account, binding))
+                and group.startswith("R:") and len(group) > 2):
+            return {"group_id": group, "account_id": account, "binding_id": binding}
+        return None
+
+    def handles(self, batch):
+        coordinates = self._coordinates()
+        return coordinates is not None and batch["group_id"] == coordinates["group_id"]
+
+    def _accepted(self, event, batch_id, coordinates):
+        if (event.get("scope") != self.store.scope or any(event.get(key) != value for key, value in coordinates.items())
+                or event.get("type") != "wechat.message" or event.get("direction") != "in"
+                or event.get("conversation_id") != coordinates["group_id"]
+                or not valid_id(event.get("sender_id")) or event["sender_id"] == coordinates["account_id"]
+                or type(event.get("occurred_at")) is not int or not 0 < event["occurred_at"] <= self.trade.clock() + 5
+                or not valid_id(event.get("message_id"))
+                or event["event_id"] != wecom_event_id(event["binding_id"], event["account_id"],
+                                                       event["group_id"], event["message_id"])):
+            return False
+        source = self.store.event_record(event["event_id"])
+        return bool(source and source["result"].get("accepted") is True
+                    and source["result"].get("batch_id") == batch_id and source["payload"] == event)
+
+    def _original(self, event, batch_id, coordinates):
+        if not self._accepted(event, batch_id, coordinates):
+            return None
+        content = event["content"]
+        posting = content.get("wecom_posting", {"quote_status": "none"})
+        if (content.get("media") or not isinstance(posting, dict) or posting.get("quote_status") != "none"
+                or "quoted_message_id" in posting or "reply_text" in posting):
+            return None
+        return posting
+
+    def _withhold_repeat(self, original, posting):
+        target = posting.get("confirmed_duplicate_of_message_id")
+        if not valid_id(target) or target == original["message_id"]:
+            return False
+        target_id = wecom_event_id(original["binding_id"], original["account_id"], original["group_id"], target)
+        prior = self.get(target_id)
+        if prior is not None:
+            return self._same_earlier_seller(prior, original)
+        pending = (self.store.get(self.pending_repeat_kind, target_id) or {}).get("candidates", {})
+        if original["event_id"] not in pending:
+            self.store.put(self.pending_repeat_kind, target_id, {"candidates": {**pending, original["event_id"]: original}})
+        return True
+
+    @staticmethod
+    def _same_earlier_seller(prior, candidate):
+        return prior["merchant_id"] == candidate["merchant_id"] and prior["occurred_at"] <= candidate["occurred_at"]
+
+    def _admit(self, original):
+        ready = [original]
+        admitted_posts = []
+        while ready:
+            candidate = ready.pop()
+            event_id = candidate["event_id"]
+            if self.get(event_id) is not None:
+                continue
+            admitted = self.store.put(self.kind, event_id, candidate)
+            self.evidence.update(admitted)
+            self.trade.new_seller.capture(admitted)
+            admitted_posts.append(admitted)
+            pending = self.store.get(self.pending_repeat_kind, event_id)
+            if pending and pending["candidates"]:
+                ready.extend(item for item in pending["candidates"].values() if not self._same_earlier_seller(admitted, item))
+                self.store.put(self.pending_repeat_kind, event_id, {"candidates": {}})
+        return admitted_posts
+
+    def collect(self, batch, member):
+        coordinates = self._coordinates()
+        merchant = member["merchant_id"]
+        if (not coordinates or batch["group_id"] != coordinates["group_id"] or batch.get("corrected_by")
+                or member.get("member_role") != "merchant" or member.get("membership_state") == "left"
+                or not valid_id(merchant)):
+            return
+        events = {event["event_id"]: event for event in batch["events"]}
+        sources = source_message_evidence([{"message_id": event_id, "text": event["content"].get("text", "")}
+                                           for event_id, event in events.items()])
+        sells = [intent for intent in batch["recognition"]["intents"]
+                 if isinstance(intent, dict) and intent.get("intent") == "sell"]
+        mapped = {}
+        for intent in sells:
+            try:
+                links, message_ids = select_source_references(intent, sources, allow_fallback=len(sells) == len(events) == 1)
+            except ValueError:
+                continue
+            for event_id in message_ids:
+                mapped.setdefault(event_id, []).append((links, message_ids, intent.get("product_ids", [])))
+
+        verified = []
+        admitted = []
+        with self.store.transaction():
+            for event_id, event in events.items():
+                mappings = mapped.get(event_id, [])
+                if len(mappings) != 1:
+                    continue
+                links, message_ids, products = mappings[0]
+                text = event["content"].get("text", "")
+                if (len(message_ids) != 1 or len(links) != 1 or extract_source_links(text) != links
+                        or not isinstance(products, list) or len(products) > 1):
+                    continue
+                posting = self._original(event, batch["id"], coordinates)
+                if posting is not None:
+                    verified.append((event, posting, text, links[0]))
+
+            for event, posting, text, link in sorted(verified, key=lambda item: item[0]["occurred_at"]):
+                event_id = event["event_id"]
+                if self.get(event_id) is not None:
+                    continue
+                original = {key: event[key] for key in ("event_id", "message_id", "sender_id", "occurred_at", *coordinates)}
+                original.update(merchant_id=merchant, text=text, short_link=link, state="candidate")
+                if not self._withhold_repeat(original, posting):
+                    admitted.extend(self._admit(original))
+            if admitted and (rules := getattr(self.trade, "group_rules", None)) and rules.routes:
+                WeComGroupArrivals(self.trade).observe_batch(admitted)
+
+    def get(self, event_id):
+        coordinates = self._coordinates()
+        original = self.store.get(self.kind, event_id) if coordinates else None
+        if original and all(original.get(key) == value for key, value in coordinates.items()):
+            return original
+        return None
+
+    def recheck(self, event_id):
+        return self.evidence.recheck(event_id)
+
+    def list(self):
+        coordinates = self._coordinates()
+        if coordinates is None:
+            return []
+        with self.store.transaction():
+            return sorted(({**post, **self.evidence.view(post)} for post in self.store.list(self.kind)
+                           if all(post.get(key) == value for key, value in coordinates.items())),
+                          key=lambda post: (post["occurred_at"], post["event_id"]), reverse=True)

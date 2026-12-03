@@ -9,7 +9,8 @@ class WeComGroupReplies:
 
     def __init__(self, trade, channel):
         self.trade, self.store = trade, trade.store
-        self.outbound = WeComGroupOutbound(trade.store, trade.clock, channel)
+        source_current = trade.wecom_source_current if trade.group_whitelist.managed else None
+        self.outbound = WeComGroupOutbound(trade.store, trade.clock, channel, source_current)
 
     @property
     def rules(self):

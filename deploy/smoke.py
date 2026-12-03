@@ -30,35 +30,57 @@ USER_CONFIG = {
 
 PROBE = r'''
 import collections
+import hashlib
 import http.cookiejar
 import json
 import pathlib
 import sys
+import time
 import urllib.request
 
-mode, scope, occurred_at = sys.argv[1:]
+mode, raw_route, occurred_at = sys.argv[1:]
+route = json.loads(raw_route)
 keys = pathlib.Path("/run/trade-secrets")
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
     urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
-def request(url, key_name=None, payload=None):
+def request(url, key_name=None, payload=None, *, method=None, csrf=None):
     headers = {"Content-Type": "application/json"}
     if key_name:
         headers["Authorization"] = "Bearer " + (keys / (key_name + ".key")).read_text().strip()
+    if csrf:
+        headers["X-CSRF-Token"] = csrf
     raw = json.dumps(payload).encode() if payload is not None else None
-    with opener.open(urllib.request.Request(url, raw, headers), timeout=10) as response:
+    with opener.open(urllib.request.Request(url, raw, headers, method=method), timeout=10) as response:
         return json.load(response)
 
-event = {"event_id": "synthetic-inbound-1", "scope": scope, "type": "wechat.message",
-    "conversation_id": "synthetic-room", "group_id": "synthetic-room", "sender_id": "synthetic-buyer",
+session = request("http://trade:8000/api/session", payload={"username": "pilot-operator",
+    "password": (keys / "operator.key").read_text().strip()})
+if mode == "authorize":
+    url = "http://trade:8000/api/workbench/bridge/wecom-group-whitelist"
+    snapshot = request(url)
+    routes = snapshot["routes"]
+    if (snapshot["available"] is not True or snapshot["mode"] != "production"
+            or len(routes) != 1 or routes[0]["route"] != route or routes[0]["category"] != "off"):
+        raise AssertionError("synthetic trusted route must begin disabled")
+    saved = request(url, payload={"expected_version": snapshot["version"], "route_revision": snapshot["route_revision"],
+        "selections": [{"route": route, "category": "production"}]}, method="PUT", csrf=session["csrf"])
+    if len(saved["routes"]) != 1 or saved["routes"][0]["route"] != route or saved["routes"][0]["active"] is not True:
+        raise AssertionError("synthetic group activation was not confirmed")
+    print(json.dumps({"occurred_at": time.time()}))
+    sys.exit(0)
+
+message_id = "synthetic-inbound-1"
+event_id = "scrm:wecom:" + hashlib.sha256(json.dumps([
+    route["binding_id"], route["account_id"], route["group_id"], message_id], separators=(",", ":")).encode()).hexdigest()
+event = {**route, "event_id": event_id, "message_id": message_id, "type": "wechat.message",
+    "conversation_id": route["group_id"], "sender_id": "synthetic-buyer",
     "occurred_at": float(occurred_at), "direction": "in",
     "content": {"text": "\u6c42\u8d2d iPhone 14\uff0c2500\u4ee5\u5185", "media": []}}
 result = {}
 if mode in {"seed", "replay"}:
     result["admission"] = request("http://trade:8000/api/events", "api", event)
     result["duplicate"] = request("http://trade:8000/api/events", "api", event)
-request("http://trade:8000/api/session", payload={"username": "pilot-operator",
-    "password": (keys / "operator.key").read_text().strip()})
 state = request("http://trade:8000/api/state")
 hub = request("http://hub:3350/v1/state", "owner")
 result.update({"demand_count": len(state["demands"]), "batch_count": len(state["batches"]),
@@ -144,6 +166,11 @@ def main(argv=None) -> int:
     (directory / "external-catalog").mkdir()
     context = directory / "build-context"
     scope = project
+    route = {"scope": scope, "account_id": "synthetic-receiver", "binding_id": "synthetic-binding",
+             "group_id": "R:synthetic-room"}
+    route_catalog = "smoke-wecom-routes.json"
+    (directory / "external-catalog" / route_catalog).write_text(json.dumps([
+        {"route": route, "name": "Synthetic smoke room"}]), encoding="utf-8")
     hub_image = project + "-hub:smoke" if arguments.build else arguments.hub_image
     trade_image = project + "-trade:smoke" if arguments.build else arguments.trade_image
     environment = {**os.environ, "AUTOLOOP_HOST_PORT": str(port()), "TRADE_HOST_PORT": str(port()),
@@ -161,9 +188,11 @@ def main(argv=None) -> int:
                       "TRADE_WORKBENCH_URL": "",
                       "TRADE_CUSTOMER_SERVICE_URL": "", "TRADE_CUSTOMER_SERVICE_KEY_FILE": "",
                       "TRADE_MESSENGER_URL": "http://fake:8080", "TRADE_MESSENGER_KEY_FILE": "/run/trade-secrets/api.key",
+                      "TRADE_WECOM_GROUP_MODE": "production", "TRADE_WECOM_GROUP_ROUTES_FILE": "/run/external-catalog/" + route_catalog,
+                      "TRADE_POSTING_COMPLIANCE_ENABLED": "false", "TRADE_POSTING_REMINDERS_ENABLED": "false",
                       "TRADE_SEND_ENABLED": "false", "TRADE_BACKGROUND_ENABLED": "true", "TRADE_BATCH_SECONDS": "0", "TRADE_AGGREGATE_SECONDS": "1800"},
                   "depends_on": {"fake": {"condition": "service_healthy"}}},
-        "fake": {"image": trade_image, "command": ["python", "/fixture/smoke_fake.py"],
+        "fake": {"image": trade_image, "command": ["python", "/fixture/smoke_fake.py", "--group-id", route["group_id"]],
                  "volumes": ["service_secrets:/run/trade-secrets:ro", {"type": "bind",
                      "source": str(workspace / "deploy/smoke_fake.py"), "target": "/fixture/smoke_fake.py", "read_only": True}],
                  "depends_on": {"hub": {"condition": "service_healthy"}},
@@ -185,13 +214,14 @@ def main(argv=None) -> int:
         print("Starting isolated fake-only containers", flush=True)
         started = True
         run(compose + ["up", "-d", "--no-build", "--wait", "--wait-timeout", "90"], environment=environment)
-        occurred_at = str(time.time())
+        occurred_at = "0"
 
         def probe(mode="observe"):
-            raw = run(compose + ["exec", "-T", "hub", "python3", "-c", PROBE, mode, scope, occurred_at],
+            raw = run(compose + ["exec", "-T", "hub", "python3", "-c", PROBE, mode, json.dumps(route), occurred_at],
                       environment=environment, timeout=30)
             return json.loads(raw)
 
+        occurred_at = str(probe("authorize")["occurred_at"])
         initial = probe("seed")
         if initial["admission"].get("status") != "accepted" or initial["duplicate"].get("status") != "duplicate":
             raise AssertionError("source event admission and duplicate receipts are inconsistent")

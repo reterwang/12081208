@@ -473,6 +473,41 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
             raise ValueError("operator identity must come from the local session")
         return call_runtime("activate_wecom_group_rule", payload, current_operator())
 
+    @application.get("/api/workbench/wecom-group-whitelist")
+    @require()
+    def wecom_group_whitelist():
+        operator = current_operator()
+        authorize_operator(operator)
+        return call_runtime("wecom_group_whitelist", operator)
+
+    @application.put("/api/workbench/wecom-group-whitelist")
+    @require("admin")
+    def save_wecom_group_whitelist():
+        payload = body()
+        if "_operator" in payload:
+            raise ValueError("operator identity must come from the local session")
+        return call_runtime("save_wecom_group_whitelist", payload, current_operator())
+
+    @application.get("/api/workbench/wecom-patrol-members")
+    @require()
+    def posting_roster():
+        operator = current_operator()
+        authorize_operator(operator)
+        if request.args:
+            group_ids = request.args.getlist("group_id")
+            if set(request.args) != {"group_id"} or len(group_ids) != 1 or not group_ids[0]:
+                raise ValueError("one WeCom group_id selector is required")
+            return call_runtime("posting_roster", operator, group_ids[0])
+        return call_runtime("posting_roster", operator)
+
+    @application.put("/api/workbench/wecom-patrol-members")
+    @require("admin")
+    def confirm_posting_roster():
+        payload = body()
+        if "_operator" in payload:
+            raise ValueError("operator identity must come from the local session")
+        return call_runtime("confirm_posting_roster", payload, current_operator())
+
     @application.get("/api/workbench/group-sends")
     @require()
     def group_sends():

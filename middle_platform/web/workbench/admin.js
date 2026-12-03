@@ -18,6 +18,10 @@ const GROUP_SEND_PATH = "/api/workbench/group-sends";
 const GROUP_SEND_ADDRESS = ["scope", "account_id", "binding_id", "group_id"];
 const GROUP_SEND_KINDS = {group_notice: "群通知（不 @）", targeted_group_message: "定向群消息（原生 @ 一名商户）"};
 const GROUP_SEND_STATES = {submitted: "已提交 · 未核实送达", failed: "失败 · 替身拒收", pending_review: "待核实"};
+const PATROL_MEMBERS_PATH = "/api/workbench/wecom-patrol-members";
+const GROUP_WHITELIST_PATH = "/api/workbench/wecom-group-whitelist";
+const GROUP_WHITELIST_LABELS = {off: "不参与", test: "测试群", production: "正式群"};
+const GROUP_WHITELIST_MODES = {test: "测试模式", production: "正式模式"};
 const WECOM_RULE_PATH = "/api/workbench/wecom-group-rules";
 const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_followup: "同日到货推送与跨日跟进建议（离线）", new_seller: "新卖家首台未成交提醒（离线）"};
 const WECOM_RULE_FIELDS = {purchase_wait_minutes: "求购等待（分钟）", followup_hours: "跟进建议时限（小时）",
@@ -430,13 +434,404 @@ function merchantTable(ctx) {
   return `<section class="card admin-directory-card"><div class="admin-table-heading"><h2>商户与成员</h2><p class="muted">商户身份与微信接入账号分别管理。</p></div>${table(ctx, ["商户", "业务身份", "关联群", "当前货源可见范围", "操作"], rows, "暂无商户档案记录")}</section>`;
 }
 
+const canReadPatrolMembers = (ctx) => ctx.session?.authenticated !== false && ["admin", "operator"].includes(ctx.session?.role);
+const patrolIdentifier = (value) => typeof value === "string" && value.length > 0 && !/\s/.test(value);
+const patrolRoute = (route) => route && GROUP_SEND_ADDRESS.every((field) => patrolIdentifier(route[field]))
+  ? Object.fromEntries(GROUP_SEND_ADDRESS.map((field) => [field, route[field]])) : null;
+
+function patrolMemberState(ctx) {
+  const settings = ui(ctx);
+  const session = ctx.session;
+  if (settings.patrolMembers?.session !== session || settings.patrolMembers?.role !== session.role) {
+    settings.patrolMembers = {session, role: session.role, groupId: "", selected: new Set(), query: ""};
+  }
+  return settings.patrolMembers;
+}
+
+const currentPatrolState = (ctx, store) => canReadPatrolMembers(ctx) && ctx.session === store.session
+  && ctx.session.role === store.role && ctx.ui.admin?.patrolMembers === store;
+const patrolCanEdit = (ctx, store) => currentPatrolState(ctx, store) && store.role === "admin" && !mobile()
+  && Boolean(store.snapshot) && !store.busy && !store.stale;
+const patrolHasChanges = (store) => Boolean(store.snapshot?.members.some((member) => member.employee !== store.selected.has(member.member_id)));
+const patrolCanConfirm = (ctx, store) => patrolCanEdit(ctx, store) && (store.snapshot.version === 0
+  || store.snapshot.members.some((member) => !member.confirmed) || patrolHasChanges(store));
+const patrolSelectionText = (store) => `已勾选 ${store.selected.size} 人为员工${patrolHasChanges(store) ? " · 尚未保存" : ""}`;
+const patrolSearchValue = (member) => `${member.nickname} ${member.member_id}`.toLowerCase();
+
+function readPatrolSnapshot(value) {
+  const route = patrolRoute(value?.route);
+  if (value?.available !== true || !route || !patrolIdentifier(value.roster_revision) || !Number.isSafeInteger(value.version)
+      || value.version < 0 || !Array.isArray(value.members) || (value.confirmed_at !== null && !Number.isSafeInteger(value.confirmed_at))) return null;
+  const members = value.members;
+  if (members.some((member) => !patrolIdentifier(member?.member_id) || typeof member.nickname !== "string"
+      || typeof member.confirmed !== "boolean" || typeof member.employee !== "boolean" || member.employee && !member.confirmed)
+      || new Set(members.map((member) => member.member_id)).size !== members.length) return null;
+  return {route, members, roster_revision: value.roster_revision, version: value.version, confirmed_at: value.confirmed_at};
+}
+
+function applyPatrolSnapshot(store, snapshot) {
+  store.route = snapshot.route;
+  store.snapshot = snapshot;
+  store.selected = new Set(snapshot.members.filter((member) => member.employee).map((member) => member.member_id));
+  store.stale = false;
+}
+
+function clearPatrolMembers(store, route = null) {
+  store.route = route;
+  store.snapshot = null;
+  store.selected.clear();
+  store.query = "";
+  store.stale = false;
+}
+
+function readPatrolGroups(entries) {
+  if (!Array.isArray(entries)) throw new Error("invalid patrol group choices");
+  const groups = new Map();
+  for (const entry of entries) {
+    const route = patrolRoute(entry?.route);
+    if (!route?.group_id.startsWith("R:") || route.group_id.length <= 2 || typeof entry.name !== "string" || groups.has(route.group_id)) {
+      throw new Error("unverified patrol group choice");
+    }
+    groups.set(route.group_id, {route, name: entry.name});
+  }
+  return groups;
+}
+
+function patrolScope(ctx, route) {
+  return `<p class="admin-help admin-patrol-scope">群 ${escape(ctx, route.group_id)} · 接收账号 ${escape(ctx, route.account_id)} · 绑定 ${escape(ctx, route.binding_id)} · 作用域 ${escape(ctx, route.scope)}</p>`;
+}
+
+function renderPatrolMembers(ctx) {
+  if (!canReadPatrolMembers(ctx)) return "";
+  const store = patrolMemberState(ctx);
+  const {snapshot, route, busy, feedback, groups, groupId} = store;
+  const mobileView = mobile();
+  const editable = patrolCanEdit(ctx, store);
+  const groupOptions = groups ? [{value: "", label: "请选择群"}, ...[...groups.values()].map(({route: groupRoute, name}) => ({
+    value: groupRoute.group_id, label: `${name ? `${name} · ` : ""}${groupRoute.group_id} · ${groupRoute.account_id} / ${groupRoute.binding_id}`,
+  }))] : [];
+  const query = store.query.trim().toLowerCase();
+  const rows = list(snapshot?.members).map((member) => {
+    const name = member.nickname || "未提供昵称";
+    const search = patrolSearchValue(member);
+    const status = member.confirmed ? ctx.badge(member.employee ? "已确认员工" : "已确认商户", member.employee ? "brand" : "neutral") : ctx.badge("待确认", "warning");
+    return `<li data-patrol-member-search="${escape(ctx, search)}"${search.includes(query) ? "" : " hidden"}><label class="admin-checkbox"><input type="checkbox" data-action="admin-input" data-draft="patrol-member" value="${escape(ctx, member.member_id)}" aria-label="将 ${escape(ctx, name)}（${escape(ctx, member.member_id)}）标记为员工"${store.selected.has(member.member_id) ? " checked" : ""}${editable ? "" : " disabled"}><span>${escape(ctx, name)}<small class="admin-cell-meta">${escape(ctx, member.member_id)}</small></span></label>${status}</li>`;
+  });
+  const pending = list(snapshot?.members).filter((member) => !member.confirmed).length;
+  const loading = busy === "groups" ? "正在读取可巡查群…" : busy === "read" ? "正在读取当前群成员…" : busy === "save" ? "正在确认巡查员工名单…" : "";
+  const idle = !groups ? "尚未读取当前群成员。" : groupId ? "尚未读取所选群成员。"
+    : groups.size ? "请选择当前模式下的群，再读取成员。" : "当前模式没有可巡查的白名单群。";
+  const readLabel = groups ? snapshot ? "刷新所选群成员" : "读取所选群成员" : snapshot || feedback ? "刷新当前成员" : "读取当前成员";
+  return `<section class="card admin-policy-card admin-patrol-card" aria-labelledby="admin-patrol-title" aria-busy="${Boolean(busy)}">
+    <div class="admin-card-heading"><div><h2 id="admin-patrol-title">巡查员工名单</h2><p class="muted">仅核对已授权群的当前成员；与下方本地档案和商户业务身份无关。</p></div><div class="admin-heading-actions">
+    ${groups ? button(ctx, "刷新可巡查群", "admin-patrol-members-groups", {disabled: busy, disabledReason: "正在处理请求"}) : ""}
+    ${button(ctx, readLabel, "admin-patrol-members-read", {disabled: busy || groups && !groupId, disabledReason: busy ? "正在处理请求" : "请先选择群"})}</div></div>
+    ${groups?.size ? select(ctx, "当前模式下可巡查的群", "patrol_group", groupOptions, groupId, `data-action="admin-input" data-draft="patrol-group"${busy ? " disabled" : ""}`) : ""}
+    ${route ? patrolScope(ctx, route) : ""}
+    <p class="admin-help" role="status">${loading || (!snapshot && !feedback ? idle : snapshot ? `${store.stale ? "上次读取" : "当前"} ${snapshot.members.length} 人 · ${pending} 人待确认 · ${snapshot.confirmed_at === null ? "名单尚未确认" : `最近确认 ${time(ctx, snapshot.confirmed_at)}`}` : "")}</p>
+    ${feedback ? `<div role="status">${notice(ctx, feedback.text, feedback.tone)}</div>` : ""}
+    ${snapshot ? `<p class="admin-help">勾选员工后确认名单；已确认的未勾选成员按商户巡查。新加入或重新入群的成员在确认前只待核实。</p>
+      ${rows.length ? `${field(ctx, "按昵称或成员 ID 筛选", "patrol_member_query", store.query, {type: "search", autocomplete: "off", draft: "patrol-member-query"})}<ul class="admin-patrol-roster" aria-label="${store.stale ? "上次读取的群成员" : "当前群成员"}">${rows.join("")}</ul><p class="admin-help" role="status" data-patrol-search-status>${snapshot.members.some((member) => patrolSearchValue(member).includes(query)) ? "" : "没有匹配的成员。"}</p>` : `<p class="admin-help">${store.stale ? "上次读取未查到成员。" : "已核实当前群没有成员。"}</p>`}
+      <footer class="admin-card-footer"><span class="muted" data-patrol-selection role="status">${patrolSelectionText(store)}</span>${store.role === "admin" && !mobileView ? button(ctx, "确认员工名单", "admin-patrol-members-confirm", {className: "primary admin-desktop-write", disabled: !patrolCanConfirm(ctx, store), disabledReason: store.stale ? "请先刷新当前成员" : "名单未变化或正在处理请求"}) : '<span class="muted">仅电脑端管理员可以确认名单。</span>'}</footer>` : ""}
+  </section>`;
+}
+
+async function loadPatrolMembers(ctx, store, requested, listOnly) {
+  if (!currentPatrolState(ctx, store) || store.busy) return;
+  store.busy = listOnly ? "groups" : "read";
+  store.feedback = null;
+  ctx.render();
+  try {
+    const value = await ctx.api(requested ? `${PATROL_MEMBERS_PATH}?group_id=${encoded(requested.group_id)}` : PATROL_MEMBERS_PATH);
+    if (!currentPatrolState(ctx, store)) return;
+    if (Object.hasOwn(value ?? {}, "routes")) {
+      const groups = readPatrolGroups(value.routes);
+      if (!requested && (value.available !== false || value.route !== null || !Array.isArray(value.members) || value.members.length
+          || value.roster_revision !== null || value.version !== 0 || value.confirmed_at !== null)) throw new Error("invalid unselected patrol roster");
+      const previous = store.groups?.get(store.groupId)?.route;
+      const current = groups.get(store.groupId)?.route;
+      store.groups = groups;
+      if (!current || !previous || groupSendKey(current) !== groupSendKey(previous)) store.groupId = "";
+      if (!requested || !store.groupId) {
+        clearPatrolMembers(store, store.groupId ? current : null);
+        if (requested) store.feedback = {text: "所选群已不在当前巡查范围，请重新选择。", tone: "warning"};
+        return;
+      }
+      const returned = patrolRoute(value.route);
+      if ((value.available === true || value.route !== null) && (!returned || groupSendKey(returned) !== groupSendKey(requested))) {
+        throw new Error("patrol roster route changed");
+      }
+    } else if (requested) throw new Error("missing patrol group choices");
+    else { store.groups = undefined; store.groupId = ""; }
+    const snapshot = readPatrolSnapshot(value);
+    if (snapshot) applyPatrolSnapshot(store, snapshot);
+    else {
+      clearPatrolMembers(store, requested || patrolRoute(value?.route));
+      store.feedback = {text: "当前企微群成员名单不可用；不会使用本地档案替代，请稍后刷新。", tone: "warning"};
+    }
+  } catch {
+    if (!currentPatrolState(ctx, store)) return;
+    if (!requested && store.groups) { store.groups = new Map(); store.groupId = ""; }
+    clearPatrolMembers(store, store.groups?.get(store.groupId)?.route);
+    store.feedback = {text: "未能读取当前企微群成员名单；请检查连接后刷新。", tone: "warning"};
+  } finally {
+    store.busy = "";
+    if (currentPatrolState(ctx, store)) ctx.render();
+  }
+}
+
+function reloadPatrolMembers(ctx, listOnly = false) {
+  const store = patrolMemberState(ctx);
+  if (store.busy) return;
+  const {groups, groupId} = store;
+  if (!listOnly && groups && !groups.has(groupId)) return;
+  const requested = listOnly ? null : groups?.get(groupId)?.route;
+  if (!patrolHasChanges(store)) return loadPatrolMembers(ctx, store, requested, listOnly);
+  ctx.openModal({title: listOnly ? "刷新可巡查群" : "刷新当前群成员", body: notice(ctx, "刷新会丢弃当前尚未保存的勾选。请按最新名单重新核对。", "warning"),
+    footer: footer(ctx, "刷新名单"), onSubmit: async () => {
+      if (!currentPatrolState(ctx, store) || store.busy || store.groups !== groups || store.groupId !== groupId) return;
+      ctx.closeModal();
+      await loadPatrolMembers(ctx, store, requested, listOnly);
+    }});
+}
+
+function choosePatrolGroup(ctx, element, value) {
+  if (!canReadPatrolMembers(ctx)) return;
+  const store = patrolMemberState(ctx);
+  const {groups, groupId} = store;
+  if (!groups || store.busy || groupId === value || typeof value !== "string" || value && !groups.has(value)) return;
+  const selectGroup = () => {
+    store.groupId = value;
+    clearPatrolMembers(store, groups.get(value)?.route);
+    store.feedback = null;
+    ctx.render();
+  };
+  if (!patrolHasChanges(store)) return selectGroup();
+  element.value = groupId;
+  ctx.openModal({title: "切换巡查群", body: notice(ctx, "切换会丢弃当前尚未保存的员工勾选。", "warning"),
+    footer: footer(ctx, "切换群"), onSubmit: async () => {
+      if (!currentPatrolState(ctx, store) || store.busy || store.groups !== groups || store.groupId !== groupId) return;
+      ctx.closeModal();
+      selectGroup();
+    }});
+}
+
+function confirmPatrolMembers(ctx) {
+  const store = patrolMemberState(ctx);
+  if (!patrolCanConfirm(ctx, store)) return;
+  const snapshot = store.snapshot;
+  const employeeIds = [...store.selected].sort();
+  const body = {route: snapshot.route, roster_revision: snapshot.roster_revision, expected_version: snapshot.version, employee_ids: employeeIds};
+  ctx.openModal({title: "确认巡查员工名单", subtitle: "仅适用于以下授权群的后续巡查，不会发送消息或改变接入范围。",
+    body: patrolScope(ctx, snapshot.route) + notice(ctx, employeeIds.length ? `本次确认 ${employeeIds.length} 名员工。其他当前成员按商户巡查。` : "本次明确确认没有员工。当前名单中的成员均按商户巡查。", "warning"),
+    footer: footer(ctx, employeeIds.length ? "确认保存" : "确认无员工"), onSubmit: async () => {
+      if (!patrolCanConfirm(ctx, store) || store.snapshot !== snapshot || employeeIds.length !== store.selected.size
+          || employeeIds.some((memberId) => !store.selected.has(memberId))) throw new Error("当前名单、勾选或会话已变化，请关闭后重新核对。");
+      store.busy = "save";
+      store.feedback = null;
+      ctx.closeModal();
+      ctx.render();
+      try {
+        const result = readPatrolSnapshot(await ctx.api(PATROL_MEMBERS_PATH, {method: "PUT", body}));
+        if (!currentPatrolState(ctx, store)) return;
+        const saved = list(result?.members).filter((member) => member.employee).map((member) => member.member_id).sort();
+        if (!result || groupSendKey(result.route) !== groupSendKey(body.route) || result.roster_revision !== body.roster_revision
+            || result.version < body.expected_version || result.members.some((member) => !member.confirmed)
+            || JSON.stringify(saved) !== JSON.stringify(employeeIds)) throw new Error("patrol roster confirmation not verified");
+        applyPatrolSnapshot(store, result);
+        store.feedback = {text: `已确认巡查员工名单（${employeeIds.length} 名员工），未发送消息。`, tone: "brand"};
+      } catch (error) {
+        if (!currentPatrolState(ctx, store)) return;
+        store.stale = true;
+        const text = error?.status === 409 ? "群成员或确认版本已变化。本次未保存，请刷新后重新核对。"
+          : error?.status === 403 ? "当前会话无权保存。请核对管理员身份后刷新名单。"
+            : "未能核实保存结果。请刷新名单确认生效状态，不要直接重试。";
+        store.feedback = {text, tone: "warning"};
+      } finally {
+        store.busy = "";
+        if (currentPatrolState(ctx, store)) ctx.render();
+      }
+    }});
+}
+
+function groupWhitelistState(ctx) {
+  const settings = ui(ctx);
+  const session = ctx.session;
+  if (settings.groupWhitelist?.session !== session || settings.groupWhitelist?.role !== session.role) {
+    settings.groupWhitelist = {session, role: session.role, draft: new Map()};
+  }
+  return settings.groupWhitelist;
+}
+
+const currentGroupWhitelist = (ctx, store) => canReadPatrolMembers(ctx) && environment(ctx).connected
+  && ctx.session === store.session && ctx.session.role === store.role && ctx.ui.admin?.groupWhitelist === store;
+const canEditGroupWhitelist = (ctx, store) => currentGroupWhitelist(ctx, store) && store.role === "admin"
+  && !mobile() && Boolean(store.snapshot) && !store.stale && !store.busy;
+const groupWhitelistChanges = (store) => list(store.snapshot?.routes).filter((entry) => store.draft.get(groupSendKey(entry.route)) !== entry.category);
+const groupWhitelistStatus = (changes) => changes.length ? `${changes.length} 个路由的分组尚未保存` : "未修改分组";
+
+function readGroupWhitelist(value) {
+  if (value?.available !== true || typeof value.mode !== "string" || !Object.hasOwn(GROUP_WHITELIST_MODES, value.mode)
+      || !Number.isSafeInteger(value.version) || value.version < 0 || !patrolIdentifier(value.route_revision)
+      || !Array.isArray(value.routes)) return null;
+  const routes = [];
+  const groupIds = new Set();
+  for (const entry of value.routes) {
+    const route = patrolRoute(entry?.route);
+    if (!route?.group_id.startsWith("R:") || route.group_id.length <= 2 || typeof entry.name !== "string"
+        || typeof entry.category !== "string" || !Object.hasOwn(GROUP_WHITELIST_LABELS, entry.category) || typeof entry.active !== "boolean"
+        || entry.active !== (entry.category === value.mode) || groupIds.has(route.group_id)) return null;
+    groupIds.add(route.group_id);
+    routes.push({route, name: entry.name, category: entry.category, active: entry.active});
+  }
+  return {mode: value.mode, version: value.version, route_revision: value.route_revision, routes};
+}
+
+function applyGroupWhitelist(store, snapshot) {
+  store.snapshot = snapshot;
+  store.draft = new Map(list(snapshot?.routes).map(({route, category}) => [groupSendKey(route), category]));
+  store.stale = false;
+}
+
+function renderGroupWhitelist(ctx) {
+  if (!canReadPatrolMembers(ctx)) return "";
+  const connected = environment(ctx).connected;
+  const store = groupWhitelistState(ctx);
+  const {snapshot, busy, feedback, stale} = store;
+  const editable = canEditGroupWhitelist(ctx, store);
+  const canConfigure = store.role === "admin" && !mobile();
+  const options = Object.entries(GROUP_WHITELIST_LABELS).map(([value, label]) => ({value, label}));
+  const rows = list(snapshot?.routes).map(({route, name, category, active}) => {
+    const key = groupSendKey(route);
+    const adjustment = select(ctx, "分组草稿", "whitelist_category", options, store.draft.get(key),
+      `data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" aria-label="调整 ${escape(ctx, route.group_id)}（${escape(ctx, route.account_id)} / ${escape(ctx, route.binding_id)}）的分组"${editable ? "" : " disabled"}`);
+    return [`<strong>${escape(ctx, name || route.group_id)}</strong>${patrolScope(ctx, route)}`,
+      escape(ctx, GROUP_WHITELIST_LABELS[category]),
+      ctx.badge(active ? "在白名单内" : "不参与", active ? "brand" : "neutral"), ...(canConfigure ? [adjustment] : [])];
+  });
+  const changes = groupWhitelistChanges(store);
+  const status = busy === "read" ? "正在读取群白名单…" : busy === "save" ? "正在核对群白名单保存结果…"
+    : snapshot ? `${stale ? "上次核实模式" : "当前运行模式"}：${GROUP_WHITELIST_MODES[snapshot.mode]}（只读）`
+      : feedback ? "" : "尚未读取群白名单。";
+  return `<section class="card admin-policy-card admin-group-whitelist" aria-labelledby="admin-group-whitelist-title" aria-busy="${Boolean(connected && busy)}">
+    <div class="admin-card-heading"><div><h2 id="admin-group-whitelist-title">企微群白名单</h2><p class="muted">仅可选择中台已授权的接入路由；当前模式只纳入对应分组，其他群不参与。</p></div>
+    ${connected ? button(ctx, snapshot || feedback ? "刷新群白名单" : "读取群白名单", "admin-group-whitelist-read", {disabled: busy, disabledReason: "正在处理请求"}) : ""}</div>
+    ${connected ? `<p class="admin-help" role="status">${status}</p>${feedback ? `<div role="status">${notice(ctx, feedback.text, feedback.tone)}</div>` : ""}`
+      : notice(ctx, "仅连接中台时可读取群白名单；本地演练不能配置正式接入范围。")}
+    ${connected && snapshot ? `${table(ctx, ["已授权路由", stale ? "上次保存分组" : "已保存分组", stale ? "上次白名单状态" : "当前模式白名单", ...(canConfigure ? ["调整分组"] : [])], rows, "没有可配置的授权群路由")}
+      <p class="admin-help">测试模式不外发；正式模式仍须遵守独立的规则和发送开关。保存不启用规则、不回放历史、不发送消息。</p>
+      ${canConfigure ? `<footer class="admin-card-footer"><span class="muted" data-whitelist-status role="status">${groupWhitelistStatus(changes)}</span>${button(ctx, "核对后保存", "admin-group-whitelist-confirm", {className: "primary admin-desktop-write", disabled: !editable || !changes.length, disabledReason: stale ? "请先刷新群白名单" : "没有修改或正在处理请求"})}</footer>`
+        : '<p class="admin-help">仅电脑端管理员可以修改分组。</p>'}` : ""}
+  </section>`;
+}
+
+async function loadGroupWhitelist(ctx, store) {
+  if (!currentGroupWhitelist(ctx, store) || store.busy) return;
+  store.busy = "read";
+  store.feedback = null;
+  ctx.render();
+  try {
+    const value = await ctx.api(GROUP_WHITELIST_PATH);
+    if (!currentGroupWhitelist(ctx, store)) return;
+    if (value?.available === false) {
+      applyGroupWhitelist(store, null);
+      store.feedback = {text: "中台未提供可核实的群白名单；不会从本地档案或入站记录补充群。", tone: "warning"};
+      return;
+    }
+    const snapshot = readGroupWhitelist(value);
+    if (!snapshot) throw new Error("invalid whitelist snapshot");
+    applyGroupWhitelist(store, snapshot);
+  } catch {
+    if (!currentGroupWhitelist(ctx, store)) return;
+    store.stale = true;
+    store.feedback = {text: "未能核实当前群白名单，请检查连接后刷新。", tone: "warning"};
+  } finally {
+    store.busy = "";
+    if (currentGroupWhitelist(ctx, store)) ctx.render();
+  }
+}
+
+function reloadGroupWhitelist(ctx, store) {
+  if (store.busy) return;
+  if (store.stale || !groupWhitelistChanges(store).length) return loadGroupWhitelist(ctx, store);
+  ctx.openModal({title: "刷新群白名单", body: notice(ctx, "刷新将丢弃尚未保存的分组修改。", "warning"),
+    footer: footer(ctx, "刷新白名单"), onSubmit: async () => {
+      if (!currentGroupWhitelist(ctx, store) || store.busy) return;
+      ctx.closeModal();
+      await loadGroupWhitelist(ctx, store);
+    }});
+}
+
+function confirmGroupWhitelist(ctx, store) {
+  if (!canEditGroupWhitelist(ctx, store)) return;
+  const snapshot = store.snapshot;
+  const changes = groupWhitelistChanges(store);
+  if (!changes.length) return;
+  const draft = new Map(store.draft);
+  const selections = snapshot.routes.map(({route}) => ({route, category: draft.get(groupSendKey(route))}));
+  const productionChange = changes.some(({route, category}) => category === "production" || draft.get(groupSendKey(route)) === "production");
+  const rows = changes.map(({route, name, category}) => [`<strong>${escape(ctx, name || route.group_id)}</strong>${patrolScope(ctx, route)}`,
+    escape(ctx, GROUP_WHITELIST_LABELS[category]), escape(ctx, GROUP_WHITELIST_LABELS[draft.get(groupSendKey(route))])]);
+  ctx.openModal({title: "确认企微群白名单变更", subtitle: `当前运行模式：${GROUP_WHITELIST_MODES[snapshot.mode]}（只读）`,
+    body: `${productionChange ? notice(ctx, "本次变更涉及正式群，请逐一核对接收账号、绑定、群及作用域。", "warning") : ""}
+      ${table(ctx, ["已授权路由", "修改前", "修改后"], rows)}${notice(ctx, "仅保存分组，不开启规则、不回放历史，也不发送消息。")}`,
+    footer: footer(ctx, productionChange ? "确认保存正式群变更" : "确认保存分组"), onSubmit: async () => {
+      if (!canEditGroupWhitelist(ctx, store) || store.snapshot !== snapshot
+          || selections.some(({route, category}) => store.draft.get(groupSendKey(route)) !== category)) {
+        throw new Error("白名单、分组或会话已变化，请关闭后重新核对。");
+      }
+      store.busy = "save";
+      store.feedback = null;
+      ctx.closeModal();
+      ctx.render();
+      try {
+        const body = {expected_version: snapshot.version, route_revision: snapshot.route_revision, selections};
+        const saved = readGroupWhitelist(await ctx.api(GROUP_WHITELIST_PATH, {method: "PUT", body}));
+        if (!currentGroupWhitelist(ctx, store)) return;
+        if (!saved || saved.mode !== snapshot.mode || saved.route_revision !== snapshot.route_revision || saved.version <= snapshot.version
+            || saved.routes.length !== selections.length || saved.routes.some(({route, category}) => draft.get(groupSendKey(route)) !== category)) {
+          throw new Error("unverified whitelist save");
+        }
+        applyGroupWhitelist(store, saved);
+        store.feedback = {text: "已核实群分组保存结果，未开启规则或发送消息。", tone: "brand"};
+      } catch (error) {
+        if (!currentGroupWhitelist(ctx, store)) return;
+        store.stale = true;
+        const text = error?.status === 409 ? "群路由或配置版本已变化，本次未保存。请刷新后重新核对。"
+          : error?.status === 403 ? "当前会话无权修改群白名单，请核对管理员身份后刷新。"
+            : "未能核实保存结果。请刷新群白名单确认当前状态，不要直接重试。";
+        store.feedback = {text, tone: "warning"};
+      } finally {
+        store.busy = "";
+        if (currentGroupWhitelist(ctx, store)) ctx.render();
+      }
+    }});
+}
+
+function updateGroupWhitelistDraft(ctx, element, value) {
+  if (!canReadPatrolMembers(ctx)) return;
+  const store = groupWhitelistState(ctx);
+  const key = element.dataset.routeKey;
+  if (!canEditGroupWhitelist(ctx, store) || typeof value !== "string" || !Object.hasOwn(GROUP_WHITELIST_LABELS, value) || !store.draft.has(key)) return;
+  store.draft.set(key, value);
+  const changes = groupWhitelistChanges(store);
+  const panel = element.closest?.(".admin-group-whitelist");
+  const status = panel?.querySelector("[data-whitelist-status]");
+  const confirm = panel?.querySelector('[data-action="admin-group-whitelist-confirm"]');
+  if (status) status.textContent = groupWhitelistStatus(changes);
+  if (confirm) {
+    confirm.disabled = !changes.length;
+    confirm.title = confirm.disabled ? "没有修改" : "";
+  }
+}
+
 function renderAccounts(ctx) {
   const selected = ui(ctx).directoryTab || "accounts";
   const active = controls(ctx).filter((item) => item.paused === true);
   const tabs = [["accounts", "接入账号"], ["groups", "群与范围"], ["merchants", "商户与成员"]];
   const firstAccount = rowsFor(ctx, "accounts")[0];
   const summary = rowsFor(ctx, "merchants").map((item) => `${item.id} ${list(item.groups).join(" / ") || "未关联群"}`).join("；");
-  return `${mobileNotice(ctx)}${heading(ctx, "账号与群", "管理接入账号、群范围和商户关系，明确每个自动动作的归属。", firstAccount ? button(ctx, "编辑本地档案", "admin-directory-edit", {disabled: !admin(ctx), className: "secondary admin-desktop-write", data: {kind: "account", id: firstAccount.id}}) : "")}${!admin(ctx) ? notice(ctx, "运营人员可查看档案和当前权限；编辑档案、权限及大范围控制需要管理员身份。") : ""}<nav class="tabs admin-directory-tabs" aria-label="档案分类">${tabs.map(([value, label]) => `<button type="button" class="${value === selected ? "active" : ""}" data-action="admin-directory-tab" data-tab="${value}" aria-current="${value === selected ? "page" : "false"}">${label}</button>`).join("")}</nav>${notice(ctx, active.length ? `${active.map((item) => `${item.scope_type === "global" ? "全局" : item.scope_id} 已暂停`).join("；")}。入站照常记录，其他获准且未暂停的范围可以继续。` : "暂停群或账号仅限制对应范围的自动动作；入站继续记录，其他获准范围可以继续。", active.length ? "warning" : "brand")}${selected === "merchants" ? merchantTable(ctx) : selected === "groups" ? groupTable(ctx) : `${accountTable(ctx)}${groupTable(ctx)}`}<footer class="admin-directory-footer"><div><strong>商户是独立业务身份</strong><p class="muted">${escape(ctx, summary || "尚无商户与群关联。")}</p></div>${button(ctx, "查看商户与权限", "admin-directory-tab", {data: {tab: "merchants"}})}</footer>`;
+  return `${mobileNotice(ctx)}${heading(ctx, "账号与群", "管理接入账号、群范围和商户关系，明确每个自动动作的归属。", firstAccount ? button(ctx, "编辑本地档案", "admin-directory-edit", {disabled: !admin(ctx), className: "secondary admin-desktop-write", data: {kind: "account", id: firstAccount.id}}) : "")}${!admin(ctx) ? notice(ctx, "运营人员可查看档案和当前权限；编辑档案、权限及大范围控制需要管理员身份。") : ""}${renderGroupWhitelist(ctx)}${renderPatrolMembers(ctx)}<nav class="tabs admin-directory-tabs" aria-label="档案分类">${tabs.map(([value, label]) => `<button type="button" class="${value === selected ? "active" : ""}" data-action="admin-directory-tab" data-tab="${value}" aria-current="${value === selected ? "page" : "false"}">${label}</button>`).join("")}</nav>${notice(ctx, active.length ? `${active.map((item) => `${item.scope_type === "global" ? "全局" : item.scope_id} 已暂停`).join("；")}。入站照常记录，其他获准且未暂停的范围可以继续。` : "暂停群或账号仅限制对应范围的自动动作；入站继续记录，其他获准范围可以继续。", active.length ? "warning" : "brand")}${selected === "merchants" ? merchantTable(ctx) : selected === "groups" ? groupTable(ctx) : `${accountTable(ctx)}${groupTable(ctx)}`}<footer class="admin-directory-footer"><div><strong>商户是独立业务身份</strong><p class="muted">${escape(ctx, summary || "尚无商户与群关联。")}</p></div>${button(ctx, "查看商户与权限", "admin-directory-tab", {data: {tab: "merchants"}})}</footer>`;
 }
 
 const canGroupSend = (ctx) => ["admin", "operator"].includes(ctx.session?.role);
@@ -1005,6 +1400,38 @@ async function exportRun(ctx) {
 
 function updateDraft(ctx, element) {
   const value = element.type === "checkbox" ? element.checked : element.value;
+  if (element.dataset.draft === "patrol-group") {
+    choosePatrolGroup(ctx, element, value);
+    return;
+  }
+  if (element.dataset.draft === "group-whitelist") {
+    updateGroupWhitelistDraft(ctx, element, value);
+    return;
+  }
+  if (["patrol-member", "patrol-member-query"].includes(element.dataset.draft) && canReadPatrolMembers(ctx)) {
+    const store = patrolMemberState(ctx);
+    if (!store.snapshot) return;
+    const panel = element.closest?.(".admin-patrol-card");
+    if (element.dataset.draft === "patrol-member-query") {
+      store.query = value;
+      const query = store.query.trim().toLowerCase();
+      const rows = [...(panel?.querySelectorAll("[data-patrol-member-search]") || [])];
+      for (const row of rows) row.hidden = !row.dataset.patrolMemberSearch.includes(query);
+      const feedback = panel?.querySelector("[data-patrol-search-status]");
+      if (feedback) feedback.textContent = rows.some((row) => !row.hidden) ? "" : "没有匹配的成员。";
+    } else if (patrolCanEdit(ctx, store) && store.snapshot.members.some((member) => member.member_id === element.value)) {
+      if (value) store.selected.add(element.value);
+      else store.selected.delete(element.value);
+      const status = panel?.querySelector("[data-patrol-selection]");
+      const confirm = panel?.querySelector('[data-action="admin-patrol-members-confirm"]');
+      if (status) status.textContent = patrolSelectionText(store);
+      if (confirm) {
+        confirm.disabled = !patrolCanConfirm(ctx, store);
+        confirm.title = confirm.disabled ? "名单未变化" : "";
+      }
+    }
+    return;
+  }
   if (element.dataset.draft === "wecom-rules") {
     const store = ruleState(ctx);
     if (store.busy) return;
@@ -1065,6 +1492,20 @@ export async function handleAdminAction(action, element, ctx) {
   }
   if (ctx.event && ctx.event.type !== "click") return true;
   ctx.event?.preventDefault();
+  if (action.startsWith("admin-group-whitelist-")) {
+    if (!canReadPatrolMembers(ctx) || !environment(ctx).connected) return true;
+    const store = groupWhitelistState(ctx);
+    if (action === "admin-group-whitelist-read") await reloadGroupWhitelist(ctx, store);
+    if (action === "admin-group-whitelist-confirm") confirmGroupWhitelist(ctx, store);
+    return true;
+  }
+  if (action.startsWith("admin-patrol-members-")) {
+    if (!canReadPatrolMembers(ctx)) return true;
+    if (action === "admin-patrol-members-read") await reloadPatrolMembers(ctx);
+    if (action === "admin-patrol-members-groups") await reloadPatrolMembers(ctx, true);
+    if (action === "admin-patrol-members-confirm") confirmPatrolMembers(ctx);
+    return true;
+  }
   if (action.startsWith("admin-wecom-rules-")) {
     await useWecomRules(ctx, action, element);
     return true;

@@ -25,6 +25,10 @@ class WeComGroupArrivals:
 
     def _live(self, transition):
         route, purchase, empty = (transition[field] for field in ("route", "purchase", "empty"))
+        if self.trade.group_whitelist.managed:
+            source = self.store.event_record(purchase["event_id"])
+            if not source or not self.trade.wecom_source_current(source["payload"]):
+                return None
         active, lookup, config = self._policy(route)
         demand = self.store.get("demand", empty["demand_id"])
         decision = self.store.get(self.rules.decision_kind, purchase["event_id"])
@@ -48,8 +52,13 @@ class WeComGroupArrivals:
     def observe_batch(self, admitted):
         originals = self.trade.group_product_posts.list()
         for post in sorted(admitted, key=lambda item: item["occurred_at"]):
-            later = {item["event_id"]: item["short_link"] for item in admitted if item["occurred_at"] > post["occurred_at"]}
-            visible = [item for item in originals if item["event_id"] not in later]
+            def same_group(item):
+                return all(item[field] == post[field] for field in ROUTE_FIELDS[1:])
+
+            later = {item["event_id"]: item["short_link"] for item in admitted
+                     if item["occurred_at"] > post["occurred_at"] and same_group(item)}
+            visible = [item for item in originals if item["event_id"] not in later
+                       and item.get("wecom_group_current", True) and same_group(item)]
             visible_links = {item["short_link"] for item in visible}
             if not visible_links.isdisjoint(later.values()):
                 continue

@@ -10,7 +10,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
-USER_CONFIG = {"listen_host": "0.0.0.0", "listen_port": 8080, "key_file": "/run/trade-secrets/api.key"}
+USER_CONFIG = {"listen_host": "0.0.0.0", "listen_port": 8080, "key_file": "/run/trade-secrets/api.key",
+               "group_id": "R:synthetic-room"}
 
 
 def main(argv=None):
@@ -18,6 +19,7 @@ def main(argv=None):
     parser.add_argument("--listen-host", default=USER_CONFIG["listen_host"])
     parser.add_argument("--listen-port", type=int, default=USER_CONFIG["listen_port"])
     parser.add_argument("--key-file", default=USER_CONFIG["key_file"])
+    parser.add_argument("--group-id", default=USER_CONFIG["group_id"])
     arguments = parser.parse_args(argv)
     counts = Counter()
     lock = threading.Lock()
@@ -66,7 +68,7 @@ def main(argv=None):
             elif self.path == "/v1/trade/query-goods":
                 result = {"permission_checked": True, "quantity_reliable": True, "products": [
                     {"id": "synthetic-product", "stock_id": "synthetic-stock", "model": "iPhone 14", "price": 2000,
-                     "quantity": 2, "status": "available", "version": 1, "seller_id": "synthetic-seller", "group_id": "synthetic-room"},
+                     "quantity": 2, "status": "available", "version": 1, "seller_id": "synthetic-seller", "group_id": arguments.group_id},
                 ]}
             elif self.path == "/v1/trade/result-link":
                 result = {"url": "https://example.invalid/results/" + str(body.get("result_id", "synthetic"))}

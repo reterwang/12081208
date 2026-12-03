@@ -64,6 +64,19 @@ input.admin-toggle { appearance: none; box-sizing: border-box; width: 34px; min-
 .admin-group-send { margin-top: 20px; }
 .admin-group-send-form { display: grid; gap: 12px; }
 .admin-group-send .admin-table td { overflow-wrap: anywhere; white-space: pre-wrap; }
+.admin-patrol-card, .admin-group-whitelist { margin-bottom: 20px; }
+.admin-patrol-card .admin-card-heading, .admin-patrol-card .admin-card-footer,
+.admin-group-whitelist .admin-card-heading, .admin-group-whitelist .admin-card-footer { flex-wrap: wrap; }
+.admin-group-whitelist .admin-field { min-width: 110px; }
+.admin-patrol-scope, .admin-patrol-roster .admin-checkbox span { overflow-wrap: anywhere; }
+.admin-patrol-roster { max-height: 380px; overflow-y: auto; margin: 0; padding: 0; border: 1px solid var(--border, #e0e8eb); border-radius: 6px; list-style: none; }
+.admin-patrol-roster li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; }
+.admin-patrol-roster li[hidden] { display: none; }
+.admin-patrol-roster li + li { border-top: 1px solid var(--border, #e0e8eb); }
+.admin-patrol-roster .admin-checkbox { flex: 1; min-width: 0; font-size: 14px; white-space: normal; cursor: pointer; }
+.admin-patrol-roster .admin-checkbox input { flex-shrink: 0; }
+.admin-patrol-roster .admin-checkbox:has(input:disabled) { cursor: default; }
+.admin-patrol-card [role="status"]:empty, .admin-group-whitelist [role="status"]:empty { display: none; }
 .admin-wecom-rule-card { margin-top: 20px; }
 .admin-wecom-rule-form, .admin-wecom-rule-toggles { display: grid; gap: 12px; }
 .admin-wecom-rule-card td { overflow-wrap: anywhere; }

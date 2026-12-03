@@ -56,6 +56,8 @@ class Settings:
     posting_group_id: str = ""
     posting_account_id: str = ""
     posting_binding_id: str = ""
+    wecom_group_mode: str = ""
+    wecom_group_routes_file: str = ""
     api_key_file: str = ""
     internal_key_file: str = ""
     operator_key_file: str = ""
@@ -102,11 +104,13 @@ class Settings:
             raise ValueError("posting switches must be booleans")
         if self.posting_reminders_enabled and not self.posting_compliance_enabled:
             raise ValueError("posting reminders require posting compliance")
-        if self.posting_compliance_enabled and (self.sandbox_enabled
-                or any(not isinstance(value, str) or not 0 < len(value) <= 512 or any(
+        if self.wecom_group_mode not in ("", "test", "production") or not isinstance(self.wecom_group_routes_file, str):
+            raise ValueError("invalid WeCom group whitelist configuration")
+        if self.posting_compliance_enabled and (self.sandbox_enabled or not self.wecom_group_mode and (
+                any(not isinstance(value, str) or not 0 < len(value) <= 512 or any(
                     not character.isprintable() or character.isspace() for character in value)
                     for value in (self.posting_group_id, self.posting_account_id, self.posting_binding_id))
-                or not self.posting_group_id.startswith("R:") or len(self.posting_group_id) <= 2):
+                or not self.posting_group_id.startswith("R:") or len(self.posting_group_id) <= 2)):
             raise ValueError("posting compliance requires exact WeCom group, account and binding")
         if not self.scope or len(self.scope) > 100 or any(ord(char) < 32 for char in self.scope):
             raise ValueError("invalid deployment scope")
@@ -126,7 +130,7 @@ class Settings:
             raise ValueError("invalid image pixel budget")
         if not 1 <= self.sandbox_model_max_requests <= 5000:
             raise ValueError("invalid sandbox model request budget")
-        if self.sandbox_enabled and (not self.scope.startswith("e2e") or self.feishu_enabled or self.platform_url
+        if self.sandbox_enabled and (self.wecom_group_mode or not self.scope.startswith("e2e") or self.feishu_enabled or self.platform_url
                                      or self.messenger_url or self.customer_service_url):
             raise ValueError("sandbox requires an e2e scope and isolated synthetic integrations")
 
@@ -153,6 +157,8 @@ class Settings:
             elif field in {"batch_seconds", "aggregate_seconds"}:
                 value = float(value)
             values[field] = value
+        if not values.get("wecom_group_mode") and not values.get("sandbox_enabled"):
+            values["wecom_group_mode"] = "production"
         return cls(**values)
 
     def readiness(self) -> dict:

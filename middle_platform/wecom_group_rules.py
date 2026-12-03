@@ -1,7 +1,6 @@
 """Scoped purchase decisions over accepted WeCom sources and injected read-only evidence."""
 from __future__ import annotations
 
-import hashlib
 import math
 import re
 from datetime import datetime, timedelta, timezone
@@ -10,10 +9,9 @@ from uuid import uuid4
 from .contracts import IntegrationUnavailable, exact_match, validate_filters
 from .inbound import extract_source_links
 from .posting_compliance import valid_id, wecom_event_id
-from .store import encode
+from .wecom_group_whitelist import ROUTE_FIELDS, route_key
 
 
-ROUTE_FIELDS = ("scope", "account_id", "binding_id", "group_id")
 RULES = ("purchase_lookup", "purchase_followup", "new_seller")
 SETTINGS = {"purchase_wait_minutes": 5, "followup_hours": 12, "new_seller_gap_days": 3,
             "new_seller_last_day": 14, "work_start": "09:00", "work_end": "21:00",
@@ -23,10 +21,6 @@ SETTINGS = {"purchase_wait_minutes": 5, "followup_hours": 12, "new_seller_gap_da
 BEIJING = timezone(timedelta(hours=8))
 SOURCE_FIELDS = (*ROUTE_FIELDS, "event_id", "message_id", "sender_id", "occurred_at")
 EVIDENCE_ERRORS = (IntegrationUnavailable, PermissionError, OSError, ValueError, TypeError, KeyError)
-
-
-def route_key(route):
-    return hashlib.sha256(encode([route[field] for field in ROUTE_FIELDS]).encode()).hexdigest()
 
 
 def _minutes(value, *, end=False):
@@ -69,13 +63,18 @@ class WeComGroupRules:
     def __init__(self, trade, routes=(), catalog=None, reply=None):
         self.trade, self.store = trade, trade.store
         self.catalog, self.reply = catalog, reply
-        self.routes = {}
+        self._legacy_routes = {}
         for route in routes:
             if (not isinstance(route, dict) or set(route) != set(ROUTE_FIELDS)
                     or not all(valid_id(value) for value in route.values()) or route["scope"] != self.store.scope
                     or not route["group_id"].startswith("R:") or len(route["group_id"]) <= 2):
                 raise ValueError("invalid trusted WeCom group rule route")
-            self.routes[route_key(route)] = dict(route)
+            self._legacy_routes[route_key(route)] = dict(route)
+
+    @property
+    def routes(self):
+        whitelist = self.trade.group_whitelist
+        return whitelist.routes() if whitelist.managed else self._legacy_routes
 
     def _authorize(self, route):
         if (not isinstance(route, dict) or set(route) != set(ROUTE_FIELDS)
@@ -157,7 +156,8 @@ class WeComGroupRules:
         if (not self.routes or not all(valid_id(value) for value in route.values())
                 or self.routes.get(route_key(route)) != route
                 or event.get("type") != "wechat.message" or event.get("direction", "in") != "in"
-                or event.get("conversation_id") != route["group_id"]):
+                or event.get("conversation_id") != route["group_id"]
+                or not self.trade.group_whitelist.permit(route)):
             return None
         return route
 
@@ -177,7 +177,8 @@ class WeComGroupRules:
 
     def _accepted_inbound(self, event):
         stored = self.store.event_record(event["event_id"])
-        return stored if stored and stored["result"].get("accepted") is True and stored["payload"] == event else None
+        return stored if (stored and stored["result"].get("accepted") is True and stored["payload"] == event
+                          and self.trade.wecom_source_current(event)) else None
 
     def purchase_takeover(self, intent, batch):
         if not self.routes:
@@ -235,6 +236,8 @@ class WeComGroupRules:
             return None
         event = next((item for item in events if item["event_id"] == ids[0]), None)
         if not event or not self._accepted(event):
+            return None
+        if self.trade.group_whitelist.managed and self._activation(route_key(event)).get("purchase_lookup", {}).get("enabled") is not True:
             return None
         content = event["content"]
         quote = content.get("wecom_posting")
@@ -378,9 +381,10 @@ class WeComGroupRules:
     def _lookup(self, row, filters, quantity, *, links=None):
         route = _coordinates(row)
         originals = self.trade.group_product_posts
-        if not self.catalog or originals._coordinates() != {field: route[field] for field in ROUTE_FIELDS if field != "scope"}:
+        if not self.catalog or originals._coordinates(route) != {field: route[field] for field in ROUTE_FIELDS if field != "scope"}:
             return "unknown", "group_post_coverage_unavailable", []
         posts = [post for post in originals.list() if all(post[field] == route[field] for field in ROUTE_FIELDS[1:])
+                 and post.get("wecom_group_current", True)
                  and post["occurred_at"] <= self.trade.clock() and (links is None or post["short_link"] in links)]
         observed = int(self.trade.clock())
         try:
@@ -428,6 +432,8 @@ class WeComGroupRules:
         except PermissionError:
             return None, None, "route_not_authorized"
         active = self._activation(key).get("purchase_lookup", {})
+        if not self.trade.group_whitelist.permit(_coordinates(row)):
+            return None, None, "route_not_authorized"
         if (active.get("enabled") is not True or active.get("activated_at") != row["activated_at"]
                 or "activation_id" in row and row["activation_id"] != active.get("activation_id")):
             return None, None, "activation_changed"
@@ -501,5 +507,6 @@ class WeComGroupRules:
                     or row.get("filters") != filters or row.get("quantity") != remaining):
                 return {"allowed": False, "state": "unknown", "reason": "purchase_conditions_changed"}
             window = self.automatic_window(_coordinates(row), "purchase_lookup")
-            return {"allowed": row["state"] in ("matched", "empty") and window["allowed"],
+            return {"allowed": row["state"] in ("matched", "empty") and window["allowed"]
+                    and self.trade.group_whitelist.permit(_coordinates(row), sending=True),
                     "state": row["state"], "reason": row["reason"], "record": row, "window": window}

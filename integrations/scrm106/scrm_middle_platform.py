@@ -449,7 +449,8 @@ class MiddlePlatformBridge:
             return payload
         data = event["data"]
         quote = data.get("quote")
-        has_quote_indicator = "quote" in data or "reply_conversation_id" in data
+        has_quote_indicator = ("quote" in data or ("reply_conversation_id" in data
+                                                   and data["reply_conversation_id"] != payload["group_id"]))
         evidence = {"quote_status": "unavailable" if has_quote_indicator or data["content"].strip() in {"1", "１", "一"} else "none"}
         if isinstance(quote, dict):
             reply_text = quote.get("display_text")

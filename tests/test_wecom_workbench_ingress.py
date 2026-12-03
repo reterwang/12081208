@@ -289,6 +289,46 @@ def test_wecom_continuous_group_text_reaches_the_same_workbench(wecom_workbench,
         for sample, receipt in zip(originals, case.receipts, strict=True)]
 
 
+def test_wecom_posting_evidence_distinguishes_group_echo_from_quote(wecom_workbench):
+    case, _patch = wecom_workbench
+    case.scrm.CONFIG.update(MIDDLE_PLATFORM_WECOM_INGRESS_MODE="continuous", MIDDLE_PLATFORM_WECOM_SENDER="",
+                            MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT="", MIDDLE_PLATFORM_WECOM_POSTING_EVIDENCE_ENABLED=True)
+    clock = case.trade.clock
+    offer = "出售 iPhone 15 Pro 256G 1 台 https://short.example/test-phone"
+
+    def receive(message_id, text, **metadata):
+        clock.advance(1)
+        sample = callback(message_id, int(clock()), text=text)
+        sample["data"].update(metadata)
+        assert case.submit(sample) == (200, b"ok")
+        assert case.deliver_once() is True
+        receipt = case.receipts[-1]
+        event = case.trade.store.event_record(receipt["event_id"])["payload"]
+        assert (event["message_id"], event["group_id"], event["content"]["text"]) == (message_id, GROUP, text)
+        return event["content"]["wecom_posting"]
+
+    assert receive("920001", offer, reply_conversation_id=GROUP, clientMsgId=921001) == {"quote_status": "none"}
+    assert receive("920002", offer) == {"quote_status": "none"}
+
+    quote = {"fields": [{"number": 2, "utf8": "921001"}], "display_text": "1"}
+    assert receive("920003", "1", reply_conversation_id=GROUP, quote=quote) == {
+        "quote_status": "linked", "quoted_message_id": "920001", "reply_text": "1",
+    }
+    for index, (text, metadata) in enumerate((
+        (offer, {"reply_conversation_id": GROUP, "quote": None}),
+        (offer, {"reply_conversation_id": GROUP, "quote": {}}),
+        (offer, {"reply_conversation_id": "R:fixture-other-group"}),
+        (offer, {"reply_conversation_id": "R:fixture-other-group", "quote": quote}),
+        (offer, {"reply_conversation_id": ""}),
+        (offer, {"reply_conversation_id": None}),
+        (offer, {"reply_conversation_id": 0}),
+        (" 1 ", {"reply_conversation_id": GROUP}),
+        ("１", {"reply_conversation_id": GROUP}),
+        ("一", {"reply_conversation_id": GROUP}),
+    ), start=920004):
+        assert receive(str(index), text, **metadata)["quote_status"] == "unavailable"
+
+
 def exercise_ingress(case, patch, directory):
     now = int(case.trade.clock())
     sample = callback("900001", str(now))

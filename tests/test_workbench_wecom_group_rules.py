@@ -421,8 +421,10 @@ const ctx = {ui: {}, state: {}, session: {role: 'admin', operator: 'admin'}, esc
     calls.push([path, options]);
     if (path.endsWith('/settings')) return {route, settings: options.body.settings};
     if (path.endsWith('/activation')) return {route, activation: {purchase_lookup: {enabled: true, activated_at: 123}}};
-    return {rules: ['purchase_lookup'], routes: [{route, settings, activation: {},
-      records: [{event_id: 'native-event', message_id: 'message', state: 'unknown', reason: 'coverage'}]}]};
+    return {rules: ['purchase_lookup'], routes: [{route, settings, activation: {}, inventory_source: 'group-test-csv',
+      records: [{event_id: 'native-event', message_id: 'message', state: 'unknown', reason: 'coverage'},
+        {event_id: 'purchase-event', message_id: 'original-purchase', state: 'matched', reason: 'confirmed_group_posts',
+          reply_preview: {quote: {message_id: 'original-purchase', text: '求购 iPhone 15 Pro'}, text: '【样本库存】本群有匹配'}}]}]};
   }};
 const render = () => renderAdminPage('policies', ctx);
 const action = (name, element = {}) => handleAdminAction(name, {dataset: {}, ...element}, ctx);
@@ -430,6 +432,10 @@ assert.match(render(), /企微授权群规则/);
 await action('admin-wecom-rules-read');
 assert.match(render(), /未知 \/ 待核实/);
 assert.match(render(), /native-event/);
+assert.match(render(), /CSV 演练 · 未发送/);
+assert.match(render(), /引用求购原消息 original-purchase/);
+assert.match(render(), /求购 iPhone 15 Pro/);
+assert.match(render(), /本群有匹配/);
 await action('admin-input', {dataset: {draft: 'wecom-rules'}, name: 'purchase_wait_minutes', value: '7'});
 await action('admin-wecom-rules-save', {closest: () => ({reportValidity: () => true})});
 assert.deepEqual(calls[1][1].body, {route, settings: {...settings, purchase_wait_minutes: 7}});

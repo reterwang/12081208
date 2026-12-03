@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -58,6 +59,10 @@ class Settings:
     posting_binding_id: str = ""
     wecom_group_mode: str = ""
     wecom_group_routes_file: str = ""
+    group_test_inventory_file: str = ""
+    wecom_test_quote_enabled: bool = False
+    wecom_test_quote_url: str = ""
+    wecom_test_quote_key_file: str = ""
     api_key_file: str = ""
     internal_key_file: str = ""
     operator_key_file: str = ""
@@ -106,12 +111,27 @@ class Settings:
             raise ValueError("posting reminders require posting compliance")
         if self.wecom_group_mode not in ("", "test", "production") or not isinstance(self.wecom_group_routes_file, str):
             raise ValueError("invalid WeCom group whitelist configuration")
-        if self.posting_compliance_enabled and (self.sandbox_enabled or not self.wecom_group_mode and (
-                any(not isinstance(value, str) or not 0 < len(value) <= 512 or any(
+        if (self.group_test_inventory_file or self.posting_compliance_enabled and not self.wecom_group_mode) and (
+                self.sandbox_enabled or any(not isinstance(value, str) or not 0 < len(value) <= 512 or any(
                     not character.isprintable() or character.isspace() for character in value)
                     for value in (self.posting_group_id, self.posting_account_id, self.posting_binding_id))
-                or not self.posting_group_id.startswith("R:") or len(self.posting_group_id) <= 2)):
-            raise ValueError("posting compliance requires exact WeCom group, account and binding")
+                or not self.posting_group_id.startswith("R:") or len(self.posting_group_id) <= 2):
+            label = "CSV test inventory" if self.group_test_inventory_file else "posting compliance"
+            raise ValueError(label + " requires exact WeCom group, account and binding")
+        if self.posting_compliance_enabled and self.sandbox_enabled:
+            raise ValueError("posting compliance cannot run in the synthetic sandbox")
+        if self.group_test_inventory_file and (self.send_enabled or self.posting_reminders_enabled
+                                              or self.wecom_group_mode == "production"):
+            raise ValueError("CSV test inventory is preview-only by default; ordinary sends, reminders and production mode must be off")
+        if type(self.wecom_test_quote_enabled) is not bool:
+            raise ValueError("invalid WeCom test purchase quote switch")
+        if self.wecom_test_quote_enabled:
+            origin = (re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/?", self.wecom_test_quote_url)
+                      if isinstance(self.wecom_test_quote_url, str) else None)
+            if (self.wecom_group_mode != "test" or not self.group_test_inventory_file or self.reply_planning_enabled
+                    or not origin or not 1 <= int(origin[1]) <= 65535
+                    or not isinstance(self.wecom_test_quote_key_file, str) or not Path(self.wecom_test_quote_key_file).is_absolute()):
+                raise ValueError("WeCom test purchase quoting requires test mode, CSV, a loopback origin and a private key file")
         if not self.scope or len(self.scope) > 100 or any(ord(char) < 32 for char in self.scope):
             raise ValueError("invalid deployment scope")
         if not 0 <= self.batch_seconds <= 3600 or not 0 <= self.aggregate_seconds <= 86400:
@@ -148,7 +168,8 @@ class Settings:
                 continue
             value = environment[variable]
             if field in {"send_enabled", "reply_planning_enabled", "background_enabled", "feishu_enabled", "sandbox_enabled",
-                         "publication_links_required", "posting_compliance_enabled", "posting_reminders_enabled"}:
+                         "publication_links_required", "posting_compliance_enabled", "posting_reminders_enabled",
+                         "wecom_test_quote_enabled"}:
                 if value.lower() not in {"true", "false", "1", "0"}:
                     raise ValueError("invalid boolean configuration: " + variable)
                 value = value.lower() in {"true", "1"}

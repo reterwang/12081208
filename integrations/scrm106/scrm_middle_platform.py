@@ -363,7 +363,7 @@ class MiddlePlatformBridge:
             raise ValueError("invalid_middle_platform_wecom_runtime_binding")
         return account
 
-    def _wecom_client(self, binding: str, account: str) -> int:
+    def _wecom_client_state(self, binding: str, account: str) -> dict:
         state_path = self.environ.get("SCRM_CLIENT_STATE_FILE")
         if not state_path:
             raise ValueError("invalid_middle_platform_wecom_runtime_binding")
@@ -374,7 +374,10 @@ class MiddlePlatformBridge:
         if (not isinstance(state, dict) or state.get("binding_id") != binding
                 or state.get("weling_user_id") != account or state.get("online") is not True):
             raise ValueError("invalid_middle_platform_wecom_runtime_binding")
-        return _wecom_positive_int(state.get("client_id"), "client")
+        return state
+
+    def _wecom_client(self, binding: str, account: str) -> int:
+        return _wecom_positive_int(self._wecom_client_state(binding, account).get("client_id"), "client")
 
     def wecom_source_event(self, event: dict, *, recordable: bool = True) -> tuple[bool, dict | None]:
         """Decide exclusive ownership before legacy processing; on replay return no new payload."""

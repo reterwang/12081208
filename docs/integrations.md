@@ -20,7 +20,7 @@
 
 ## 企微群白名单
 
-连接模式在「账号与群 → 群白名单」配置每个已接入群：**不启用**（默认）、**测试群**、**正式群**。运营人员可只读查看，电脑端管理员核对变更后保存。组别必须匹配部署的运行模式才生效：`TRADE_WECOM_GROUP_MODE=test` 仅测试群可处理新消息并留痕，禁止企微外发和来源于该群的自动业务写入；`production`（默认）仅正式群生效，仍须满足对应规则、暂停控制、外发开关和通道授权。未启用或模式不匹配的入站只保留去重凭据，不存原文，不进入识别、巡查或回复计划。
+连接模式在「账号与群 → 群白名单」配置每个已接入群：**不启用**（默认）、**测试群**、**正式群**。运营人员可只读查看，电脑端管理员核对变更后保存。组别必须匹配部署的运行模式才生效：`TRADE_WECOM_GROUP_MODE=test` 仅测试群可处理新消息并留痕，禁止常规企微外发和来源于该群的自动业务写入；仅[测试群 CSV 首查引用](#测试群-csv-首查引用)可单独授权。`production`（默认）仅正式群生效，仍须满足对应规则、暂停控制、外发开关和通道授权。未启用或模式不匹配的入站只保留去重凭据，不存原文，不进入识别、巡查或回复计划。
 
 部署通过 `TRADE_WECOM_GROUP_ROUTES_FILE` 指定获准接入的私有 UTF-8 JSON 文件，可在容器内使用现有的 `/run/external-catalog/` 只读挂载；测试替身可注入 `group_route_reader()`。根节点为数组，每项为 `{ "route": { "scope": "…", "account_id": "…", "binding_id": "…", "group_id": "R:…" }, "name": "…" }`。四个路由坐标必须完全匹配，一份目录内原生群 ID 不得重复，名称只用于显示。目录不可用或格式无效时不启用任何群，恢复后须重新确认；服务读到目录撤下单个群时，只撤销该群的配置。更新时用完整文件替换，不要把真实群目录提交到 Git。新增群先由接入方确认其账号、绑定、群和通道可用性，再加入目录，刷新页面并单独配置；工作台不从聊天记录或可编辑档案推断授权，不修改 SCRM 回调、绑定或通道权限。
 
@@ -69,6 +69,21 @@
 07/08 可复用 `WeComGroupOutbound.native_action` 与 `attempt`：调用方以动作种类、精确路由、业务来源和目标构造稳定 `outbound_key`，从最外层事务之外调用 `attempt`；其 `prepare` 在与入站共享的写事务中校验各自业务授权及原生来源，传入 `native_action`，然后在同一事务中提交替身。能力须精确回显四维路由并显式给出 `native_quote` 或 `native_mention_and_quote`；单人 @ 要求路由名录中唯一当前、已核实、可 @ 的本群原生 ID（与指定发送人 ID 一致），只引用可不传 @ 目标。引用的事件 ID 必须由该路由和原生消息 ID 推导；调用方仍须使用可信入站或原帖补齐并核对发送人、原文。占位在提交前独立持久化；中断或不明回执不重试。替身回执须回显完整动作语义和路由，且提供有限格式的回执 ID；只保留可核对字段。群规则回看可见 `first_reply` 的未发、失败、待核实或已提交状态与独立动作；已提交不是已送达。本契约仅用合成数据验证。
 
 ## 货盘、模型与调度
+
+### 测试群 CSV 首查引用
+
+`TRADE_GROUP_TEST_INVENTORY_FILE` 指向本机私有 UTF-8 CSV，配合 `TRADE_WECOM_GROUP_MODE=test` 和同一白名单内的 `TRADE_POSTING_GROUP_ID`、`TRADE_POSTING_ACCOUNT_ID`、`TRADE_POSTING_BINDING_ID` 使用。CSV 只核实此群工作台已经收录的商品原帖：按原短链和稳定卖家 ID 对照，排除已被合规引用认领和不可售的商品，最多保留最新三个不同商品。必填列 `short_link,merchant_id,product_id,model,quantity,status`，可选 `brand,memory,capacity,condition,color,price`。`available` 需要正整数数量，`off_shelf`、`out_of_stock`、`pending_shipment`、`shipped` 数量填零；CSV 不产生真实订单或成交证据。缺行、读表异常、证据不足或库存未知不可当作无匹配。
+
+默认预览，不外发。只有在独立获准的本机测试部署中才同时配置：
+
+| 服务 | 专用配置 | 边界 |
+| --- | --- | --- |
+| 工作台中台 | `TRADE_WECOM_TEST_QUOTE_ENABLED=true`、`TRADE_WECOM_TEST_QUOTE_URL`、`TRADE_WECOM_TEST_QUOTE_KEY_FILE` | URL 只接受 SCRM 的 `http://127.0.0.1:<端口>` 源站；`TRADE_SEND_ENABLED`、`TRADE_POSTING_REMINDERS_ENABLED`、`TRADE_REPLY_PLANNING_ENABLED` 均为 `false`。 |
+| 同机 SCRM | `MIDDLE_PLATFORM_WECOM_TEST_QUOTE_ENABLED=true`、`MIDDLE_PLATFORM_WECOM_TEST_QUOTE_GROUP`、`MIDDLE_PLATFORM_WECOM_TEST_QUOTE_KEY_FILE` | 群须与现有 continuous 收件组完全相等；原生入站证据开启，旧外发执行器和巡检提醒保持关闭。不改回调、绑定或接收端口。 |
+
+两端从绝对路径读同一份独立机器密钥，不复用入站、通用执行或工作台登录密钥。授权目录先核对固定测试群，管理员再在「群白名单」选择测试群，随后在「自动化策略 → 企微授权群规则」从现在开启「求购等待与查货」。默认等待 5 分钟且可调；有已核实的真人货源回复时跳过。到期及提交时都须在北京时间工作窗口内。发送前重新核对身份、群授权及启用批次、暂停状态、求购条件、库存和已收到的引用回复。重启前的求购、收件超过 30 秒、到期超过 60 秒、已识别的断连补同步都不补发。
+
+已核实有匹配／无匹配都只在此群原生引用这条求购一次，带固定样本声明，不 @、不转发，不发普通文本兜底。SCRM 复核租约、绑定、实时客户端资料、时效和原始 `11041`，只用 `server_id` 作为 `11068` 的引用 `message_id`。工作台「首次结果回复 / 回执」保留预览与真实提交记录；两端先占位再提交，不重试超时或不明回执。`submitted` 只是通道应答，不等同已送达。离线回归用合成入站、临时 CSV 和替身微灵；运行中的真实渠道及接收端仍须单独验收。
 
 `.scratch/trade-group-automation/fixtures/on-shelf-inventory.json` 是包含缺货和下架对照的合成库存，可用于样本查数。前端与平台数据沿用同一列表及详情，按数据来源标记和筛选。权限不足、查询异常和有权但无匹配分别处理。正式身份、库存和访问权限以经授权的平台适配器为准。
 

@@ -53,6 +53,8 @@ from scrm_middle_platform import (
     MIDDLE_PLATFORM_DEFAULTS, WECOM_UNOWNED_MESSAGE_SQL, ChannelExecutionError, MiddlePlatformBridge, MiddlePlatformExecutor,
     apply_middle_platform_environment, ensure_middle_platform_schema,
 )
+from scrm_wecom_test_quote import (ENABLED as WECOM_TEST_QUOTE_ENABLED, PATH as WECOM_TEST_QUOTE_PATH,
+                                   WeComQuoteSession, WeComTestQuoteExecutor, vendor_command as wecom_test_quote_command)
 from scrm_personal_directory import (
     PersonalDirectoryError, ensure_personal_directory_schema, load_personal_directory,
     parse_personal_directory, store_personal_directory,
@@ -902,6 +904,7 @@ CONFIG = apply_instance_environment(CONFIG)
 STATE = load_json(STATE_PATH, DEFAULT_STATE)
 STATE_LOCK = threading.RLock()
 CONFIG_LOCK = threading.RLock()
+WECOM_QUOTE_SESSION = WeComQuoteSession()
 REVIEW_SEND_LOCK = threading.RLock()
 WELING_START_LOCK = threading.Lock()
 _WELING_SEND_START_ATTEMPTED = False
@@ -6783,6 +6786,15 @@ def middle_platform_executor():
         db_connect, lambda: CONFIG, send_text=send_text,
         validate_target=verified_personal_conversation, inspect_echo=inspect_echo, clock=now_ts, send_wecom_text=send_wecom_text,
     )
+
+
+def wecom_test_quote_executor():
+    def command(client, operation, data, *, verify):
+        return wecom_test_quote_command(client, operation, data, verify=verify, lock=CONFIG_LOCK)
+
+    return WeComTestQuoteExecutor(db_connect, lambda: CONFIG,
+                                  lease_authorized=lambda: AUTH_CONTROLLER.enabled and AUTH_CONTROLLER.device_lease_authorized(),
+                                  cutoff=lambda: WECOM_QUOTE_SESSION.live_since, command=command, clock=now_ts)
 
 
 def personal_directory_scope() -> tuple[str, str]:
@@ -23488,6 +23500,29 @@ class CallbackHandler(BaseHTTPRequestHandler):
         path = parsed.path
         cookie_header = self.headers.get("Cookie")
 
+        if path == WECOM_TEST_QUOTE_PATH:
+            if self.client_address[0] not in {"127.0.0.1", "::1"}:
+                self.write_json({"error": "wecom_test_quote_requires_loopback"}, status=403)
+                return
+            try:
+                executor = wecom_test_quote_executor()
+                authorization = self.headers.get("Authorization")
+                executor.authorize(authorization)
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 32 * 1024:
+                    self.write_json({"error": "invalid_wecom_test_quote_body_size"}, status=413)
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                self.write_json(executor.send(payload, authorization))
+            except ChannelExecutionError as exc:
+                self.write_json({"error": exc.code}, status=exc.status)
+            except (ValueError, TypeError, RecursionError):
+                self.write_json({"error": "invalid_wecom_test_quote_body"}, status=400)
+            except Exception as exc:
+                log_event("wecom_test_quote_execution_failed", {"error_type": type(exc).__name__})
+                self.write_json({"error": "wecom_test_quote_requires_reconciliation"}, status=503)
+            return
+
         if path in {"/v1/channel/send", "/v1/channel/inspect"}:
             try:
                 executor = middle_platform_executor()
@@ -24245,6 +24280,9 @@ class CallbackHandler(BaseHTTPRequestHandler):
             if CONFIG.get("messaging_channel") == "wecom":
                 local_callback = self.client_address[0] in {"127.0.0.1", "::1"}
                 with CONFIG_LOCK:
+                    if (path == "/wecom" and local_callback and os.environ.get(WECOM_TEST_QUOTE_ENABLED) == "true"
+                            and event.get("type") in (11024, 11026, 11027, 11179)):
+                        WECOM_QUOTE_SESSION.observe(event)
                     owned, source_payload = middle_platform_bridge().wecom_source_event(event, recordable=recordable_message)
                     result = (record_message(event, wecom_handoff=source_payload)
                               if local_callback and source_payload is not None else None)

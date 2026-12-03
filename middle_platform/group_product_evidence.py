@@ -21,6 +21,7 @@ a message or create a new original. No live reader is installed by default.
 """
 
 from .contracts import IntegrationUnavailable
+from .inbound import native_reply_text_matches
 from .posting_compliance import CLAIM_TEXT, valid_id, wecom_event_id
 
 
@@ -34,6 +35,11 @@ class GroupProductEvidence:
         self.posts = posts
         self.store = posts.store
         self.reader = reader
+        self.test_inventory = bool(posts.trade.settings.group_test_inventory_file)
+        if self.test_inventory:
+            self.read_kind += "_test"
+            self.recommendation_kind += "_test"
+            self.sale_kind += "_test"
 
     def observe_claims(self, batch, member):
         handled = set()
@@ -61,6 +67,12 @@ class GroupProductEvidence:
                 target_id = wecom_event_id(event["binding_id"], event["account_id"], event["group_id"], target_message)
                 if target_id == event["event_id"] or posting.get("quoted_event_id", target_id) != target_id:
                     continue
+                if self.test_inventory:
+                    source = self.store.event_record(target_id)
+                    original_text = source["payload"].get("content", {}).get("text", "") if source else ""
+                    if not native_reply_text_matches(event["content"].get("text", ""), reply, original_text):
+                        handled.discard(event["event_id"])
+                        continue
                 claim = {"kind": "claim", "source": "wecom_native_quote", "event_id": event["event_id"],
                          "message_id": event["message_id"], "occurred_at": event["occurred_at"],
                          "buyer_id": member["merchant_id"], "sender_id": event["sender_id"], "reply": reply.strip()}
@@ -90,6 +102,54 @@ class GroupProductEvidence:
                 if original:
                     self.update(original)
         return handled
+
+    def test_claim_gaps(self, originals):
+        """Check local accepted claims before their normal recognition batch is due."""
+        coordinates = self.posts._coordinates()
+        if not originals or not coordinates:
+            return set()
+        targets = {post["message_id"]: post for post in originals}
+        gaps = set()
+        for batch in self.store.list("batch"):
+            if batch["group_id"] != coordinates["group_id"] or not self.posts.trade.group_work_current(batch):
+                continue
+            for event in batch["events"]:
+                content = event.get("content", {})
+                quote = content.get("wecom_posting")
+                reply_text = quote.get("reply_text") if isinstance(quote, dict) else None
+                if (content.get("text", "").strip() not in CLAIM_TEXT
+                        and (not isinstance(reply_text, str) or reply_text.strip() not in CLAIM_TEXT)):
+                    continue
+                if (content.get("media")
+                        or not self.posts._accepted(event, batch["id"], coordinates)):
+                    continue
+                status = quote.get("quote_status") if isinstance(quote, dict) else None
+                if status == "none" and "quoted_message_id" not in quote and "reply_text" not in quote:
+                    continue
+                if status != "linked" or not valid_id(quote.get("quoted_message_id")):
+                    gaps.update(post["event_id"] for post in originals if post["occurred_at"] <= event["occurred_at"]
+                                and post["sender_id"] != event["sender_id"])
+                    continue
+                target = targets.get(quote["quoted_message_id"])
+                if (not target or target["occurred_at"] > event["occurred_at"] or target["sender_id"] == event["sender_id"]
+                        or quote.get("quoted_event_id", target["event_id"]) != target["event_id"]
+                        or quote.get("quoted_sender_id", target["sender_id"]) != target["sender_id"]
+                        or any(quote.get("quoted_" + field, value) != value for field, value in coordinates.items())):
+                    continue
+                if not native_reply_text_matches(content.get("text", ""), reply_text, target["text"]):
+                    gaps.add(target["event_id"])
+                    continue
+                if batch["state"] == "processed":
+                    continue
+                try:
+                    member = self.posts.trade._resolve(event["sender_id"], event["group_id"])
+                except (IntegrationUnavailable, PermissionError, OSError, ValueError, TypeError, KeyError):
+                    gaps.add(target["event_id"])
+                else:
+                    handled = self.observe_claims({**batch, "events": [event]}, member)
+                    if not handled or not member.get("member_role"):
+                        gaps.add(target["event_id"])
+        return gaps
 
     @staticmethod
     def _claim_matches(original, claim):
@@ -133,7 +193,7 @@ class GroupProductEvidence:
                 "orders_complete": raw.get("orders_complete") is True and "orders" in raw,
                 "claims_complete": raw.get("claims_complete") is True}, None
 
-    def recheck(self, event_id):
+    def recheck(self, event_id, *, reader=None):
         original = self.posts.get(event_id)
         if original is None:
             raise KeyError(event_id)
@@ -141,9 +201,10 @@ class GroupProductEvidence:
             return self.view(original)
         key = self.key(original)
         snapshot, error = None, "reader_unavailable"
-        if self.reader is not None:
+        reader = self.reader if reader is None else reader
+        if reader is not None:
             try:
-                raw = self.reader(dict(key))
+                raw = reader(dict(key))
             except (IntegrationUnavailable, PermissionError, OSError, ValueError):
                 pass
             else:
@@ -194,6 +255,8 @@ class GroupProductEvidence:
         claims_complete = snapshot.get("claims_complete", False)
         coverage = {"orders_complete": orders_complete, "claims_complete": claims_complete,
                     "source": snapshot.get("source"), "observed_at": snapshot.get("observed_at")}
+        if self.test_inventory:
+            coverage["data_domain"] = "sample"
         gaps = []
         if not snapshot:
             gaps.append(row.get("error") or "not_checked")

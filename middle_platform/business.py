@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .contracts import FILTER_KEYS, IntegrationUnavailable, exact_match, normalize_filters, validate_snapshot
+from .group_product_csv import GroupTestInventory
 from .inbound import select_source_references, source_message_evidence
 from .group_product_posts import GroupProductPosts
 from .posting_compliance import GroupPostingCompliance, ISSUE_REASON, REMINDER_KIND
@@ -22,6 +23,7 @@ from .wecom_group_replies import WeComGroupReplies
 from .wecom_group_rules import WeComGroupRules, _coordinates
 from .wecom_group_whitelist import WeComGroupWhitelist, wecom_group_route_file_reader
 from .wecom_new_seller import WeComNewSeller
+from .wecom_test_purchase_quote import WeComTestPurchaseQuotes
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -58,13 +60,25 @@ class TradeService:
         if group_route_reader is None and settings.wecom_group_routes_file:
             group_route_reader = wecom_group_route_file_reader(settings.wecom_group_routes_file)
         self.group_whitelist = WeComGroupWhitelist(store, clock, mode=settings.wecom_group_mode, reader=group_route_reader)
+        test_inventory = None
+        if settings.group_test_inventory_file:
+            if any((group_product_reader, group_rule_routes, group_rule_catalog, group_rule_reply,
+                    group_rule_outbound, new_seller_reader)):
+                raise ValueError("CSV test inventory cannot be combined with another group rule integration")
+            route = {"scope": settings.scope, "group_id": settings.posting_group_id,
+                     "account_id": settings.posting_account_id, "binding_id": settings.posting_binding_id}
+            group_rule_routes = (route,)
+            test_inventory = GroupTestInventory(settings.group_test_inventory_file, route, self.clock)
         self.posting = GroupPostingCompliance(self, posting_classifier, PostingRoster(self, posting_roster_reader),
                                               PostingPublication(posting_product_reader),
                                               WeComGroupOutbound(store, clock, posting_outbound,
                                                                  self.wecom_source_current if self.group_whitelist.managed else None))
-        self.group_product_posts = GroupProductPosts(self, group_product_reader)
-        self.group_rules = WeComGroupRules(self, group_rule_routes, group_rule_catalog, group_rule_reply)
+        self.group_product_posts = GroupProductPosts(self, group_product_reader,
+                                                     test_route=test_inventory.route if test_inventory else None)
+        self.group_rules = WeComGroupRules(self, group_rule_routes, group_rule_catalog, group_rule_reply,
+                                          test_inventory=test_inventory)
         self.group_replies = WeComGroupReplies(self, group_rule_outbound)
+        self.test_purchase_quotes = WeComTestPurchaseQuotes(self)
         self.group_arrival_push = WeComGroupArrivalPush(self)
         self.new_seller = WeComNewSeller(self, new_seller_reader)
 
@@ -268,6 +282,7 @@ class TradeService:
             later.append(self._later("posting-compliance", self.clock() + 1, "继续核查授权贸易群发言"))
         group_rule_due = self.group_rules.run()
         self.group_replies.run()
+        self.test_purchase_quotes.run()
         arrival_due = self.group_arrival_push.run()
         self.new_seller.run()
         if arrival_due:

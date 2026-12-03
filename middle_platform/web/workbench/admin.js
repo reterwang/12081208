@@ -238,6 +238,12 @@ function renderFirstReply(ctx, reply) {
     `<div>${escape(ctx, FIRST_REPLY_STATES[action.status])} · ${escape(ctx, action.product_id ?? action.quoted_message_id ?? action.target_event_id)}<span class="admin-cell-meta">${escape(ctx, action.receipt_id ?? action.reason)}</span></div>`).join("")}`;
 }
 
+function renderCsvReply(ctx, preview, reply) {
+  const label = ({submitted: "已提交 · 未验证送达", unknown: "结果待核实 · 不重试", not_sent: "未发送"})[reply?.status] ?? "未发送";
+  return `<strong>CSV 演练 · ${escape(ctx, label)}</strong>${reply ? `<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.updated_at)}</span>` : ""}<details><summary>引用求购原消息 ${escape(ctx, preview.quote?.message_id)}</summary>
+    <pre class="source-quote">${escape(ctx, preview.quote?.text)}</pre><p>${escape(ctx, preview.text)}</p></details>`;
+}
+
 function renderArrivalPush(ctx, push) {
   if (!push) return "—";
   const label = ({ready: "待复核", waiting: "静默待开工", suggested: "已转跨日人工建议"})[push.status] ?? FIRST_REPLY_STATES[push.status];
@@ -264,7 +270,7 @@ function renderWecomRules(ctx) {
     `${escape(ctx, record.reason)}<span class="admin-cell-meta">${time(ctx, record.decided_at)}</span>`,
     record.reply ? `${escape(ctx, record.reply.message_id)} · ${time(ctx, record.reply.occurred_at)}<span class="admin-cell-meta">${escape(ctx, record.reply.text)}</span>` : "—",
     list(record.matches).map((post) => `<div>${escape(ctx, post.product_id)} · ${escape(ctx, post.message_id)}<span class="admin-cell-meta">${escape(ctx, post.short_link)}</span></div>`).join("") || "—",
-    renderFirstReply(ctx, record.first_reply),
+    record.reply_preview ? renderCsvReply(ctx, record.reply_preview, record.test_quote_reply) : renderFirstReply(ctx, record.first_reply),
     renderArrivalPush(ctx, record.arrival_push),
   ]);
   const sellerRows = list(entry?.new_seller_records).map((record) => [
@@ -278,10 +284,13 @@ function renderWecomRules(ctx) {
       <span class="admin-cell-meta">${escape(ctx, record.receipt?.receipt_id ?? "")}</span>`,
   ]);
   return `<section class="card admin-policy-card admin-wecom-rule-card" aria-labelledby="wecom-group-rules-title">
-    <div class="admin-card-heading"><div><h2 id="wecom-group-rules-title">企微授权群规则</h2><p class="muted">默认停用；保存参数不启用规则。工作时间只约束自动外发；首次结果仅支持离线替身，已提交不是已送达。</p></div>
+    <div class="admin-card-heading"><div><h2 id="wecom-group-rules-title">企微授权群规则</h2><p class="muted">默认停用；保存参数不启用规则。工作时间只约束自动外发；已提交不是已送达。</p></div>
     ${button(ctx, store.snapshot ? "刷新设置与判定" : "读取授权群规则", "admin-wecom-rules-read", {disabled: busy, disabledReason: "正在处理请求"})}</div>
     ${store.error ? notice(ctx, store.error, "warning") : ""}
     ${store.snapshot && !entries.length ? notice(ctx, "没有已核实的企微规则授权路由。") : ""}
+    ${entry?.inventory_source === "group-test-csv" ? notice(ctx, entry.test_quote_configured
+      ? "当前只查本群 CSV 样本库存。首查规则启用后，符合条件的新求购会在此测试群原生引用回复一次。"
+      : "当前只查本群 CSV 样本库存。结果引用求购原消息，只有工作台预览，不发送。") : ""}
     ${entry ? `${select(ctx, "授权路由", "rule_route", options, store.route, `data-action="admin-input" data-draft="wecom-rules"${busy ? " disabled" : ""}`)}
       <form class="admin-wecom-rule-form">
         <div class="admin-field-grid">${Object.entries(WECOM_RULE_FIELDS).map(([name, label]) => field(ctx, label, name, store.draft[name], {type: name.startsWith("work_") ? "text" : "number", required: true, min: name.startsWith("work_") ? undefined : 1, disabled, draft: "wecom-rules"})).join("")}</div>

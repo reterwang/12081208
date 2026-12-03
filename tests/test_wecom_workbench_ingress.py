@@ -46,13 +46,13 @@ def callback(message_id, timestamp, *, conversation=GROUP, sender=BUYER, text=TE
     }}
 
 
-def post_callback(scrm, payload):
+def post_callback(scrm, payload, *, path="/wecom", headers=None, address="127.0.0.1"):
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler = scrm.CallbackHandler.__new__(scrm.CallbackHandler)
-    handler.path = "/wecom"
+    handler.path = path
     handler.command = "POST"
-    handler.client_address = ("127.0.0.1", 0)
-    handler.headers = {"Content-Length": str(len(encoded)), "Content-Type": "application/json"}
+    handler.client_address = (address, 0)
+    handler.headers = {"Content-Length": str(len(encoded)), "Content-Type": "application/json", **(headers or {})}
     handler.rfile = io.BytesIO(encoded)
     handler.wfile = io.BytesIO()
     handler.send_response = Mock()

@@ -10,13 +10,18 @@ class GroupProductPosts:
     kind = "group_product_post"
     pending_repeat_kind = "group_product_pending_repeats"
 
-    def __init__(self, trade, reader=None):
+    def __init__(self, trade, reader=None, *, test_route=None):
         self.trade = trade
         self.store = trade.store
+        self.test_route = test_route
         self.evidence = GroupProductEvidence(self, reader)
 
     def _coordinates(self, route=None):
         whitelist = self.trade.group_whitelist
+        if self.test_route:
+            if (route is not None and route != self.test_route) or not whitelist.permit(self.test_route):
+                return None
+            return {field: self.test_route[field] for field in ("group_id", "account_id", "binding_id")}
         if whitelist.managed:
             if route and self._managed_enabled() and whitelist.permit(route):
                 return {field: route[field] for field in ("group_id", "account_id", "binding_id")}
@@ -33,7 +38,7 @@ class GroupProductPosts:
         return coordinates is not None and batch["group_id"] == coordinates["group_id"]
 
     def _managed_enabled(self):
-        return self.evidence.reader is not None or self.trade.settings.posting_compliance_enabled
+        return self.test_route is not None or self.evidence.reader is not None or self.trade.settings.posting_compliance_enabled
 
     def batch_coordinates(self, batch):
         if not self.trade.group_whitelist.managed:
@@ -41,7 +46,7 @@ class GroupProductPosts:
         if not self._managed_enabled() or not batch.get("wecom_epoch") or not self.trade.group_work_current(batch):
             return None
         event = batch["events"][0]
-        return {field: event[field] for field in ("group_id", "account_id", "binding_id")}
+        return self._coordinates({field: event.get(field) for field in ("scope", "group_id", "account_id", "binding_id")})
 
     def current(self, original):
         if not self.trade.group_whitelist.managed:
@@ -160,7 +165,7 @@ class GroupProductPosts:
                 WeComGroupArrivals(self.trade).observe_batch(admitted)
 
     def get(self, event_id):
-        if self.trade.group_whitelist.managed:
+        if self.trade.group_whitelist.managed and not self.test_route:
             return self.store.get(self.kind, event_id)
         coordinates = self._coordinates()
         original = self.store.get(self.kind, event_id) if coordinates else None
@@ -168,14 +173,26 @@ class GroupProductPosts:
             return original
         return None
 
-    def recheck(self, event_id):
-        return self.evidence.recheck(event_id)
+    def has_unprocessed_originals(self):
+        coordinates = self._coordinates()
+        return bool(coordinates and any(
+            self._original(event, batch["id"], coordinates) is not None
+            and len(extract_source_links(event["content"].get("text", ""))) == 1
+            for batch in self.store.list("batch") if batch["group_id"] == coordinates["group_id"]
+            and batch["state"] in ("waiting", "processing", "blocked") and self.trade.group_work_current(batch)
+            for event in batch["events"]))
+
+    def recheck(self, event_id, *, reader=None):
+        return self.evidence.recheck(event_id, reader=reader)
 
     def list(self):
         if self.trade.group_whitelist.managed:
             with self.store.transaction():
+                coordinates = self._coordinates() if self.test_route else None
                 return sorted(({**post, **self.evidence.view(post), "wecom_group_current": self.current(post)}
-                               for post in self.store.list(self.kind)),
+                               for post in self.store.list(self.kind)
+                               if not self.test_route or coordinates and all(post.get(field) == value
+                                                                           for field, value in coordinates.items())),
                               key=lambda post: (post["occurred_at"], post["event_id"]), reverse=True)
         coordinates = self._coordinates()
         if coordinates is None:

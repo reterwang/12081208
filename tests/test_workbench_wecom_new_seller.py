@@ -92,6 +92,15 @@ def test_beijing_window_and_exact_native_action(seller, day, send):
     assert not seller.messenger.sends
 
 
+def test_recovered_seller_post_is_reviewable_without_triggering_the_reminder(seller):
+    seller.clock.now = at(4)
+    event = post(seller, delivery_mode="recovery")
+    row = reviewed(seller, event)
+    assert row["day"] == 4 and row["trigger"]["event_id"] == event["event_id"]
+    assert (row["status"], row["reason"]) == ("not_sent", "wecom_recovery_no_send")
+    assert not seller.channel.calls and not seller.messenger.sends
+
+
 def test_pending_quote_at_submit_blocks_without_03_mutation(seller, monkeypatch):
     first, = seller.history
     seller.clock.now = at(4)

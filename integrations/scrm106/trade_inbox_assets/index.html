@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>贸易群收件箱 · SCRM</title>
+  <link rel="stylesheet" href="/trade-inbox/assets/inbox.css">
+  <script defer src="/trade-inbox/assets/inbox.js"></script>
+</head>
+<body>
+  <svg class="svg-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="icon-message" viewBox="0 0 24 24"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2V8a4 4 0 0 1 4-4h5.5a7.5 7.5 0 0 1 7.5 7.5Z"/><path d="M8 10h7M8 14h4"/></symbol>
+    <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4.5 4.5"/></symbol>
+    <symbol id="icon-external" viewBox="0 0 24 24"><path d="M13 5h6v6m0-6-8 8m6 0v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1h5"/></symbol>
+    <symbol id="icon-settings" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="17" r="2"/></symbol>
+    <symbol id="icon-panel" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M10 5v14"/></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="icon-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8" cy="9" r="1.5"/><path d="m4 17 5-4 3 2 4-5 5 6"/></symbol>
+    <symbol id="icon-send" viewBox="0 0 24 24"><path d="m3 10 18-7-7 18-3.5-7.5L3 10Zm7.5 3.5L21 3"/></symbol>
+    <symbol id="icon-expand" viewBox="0 0 24 24"><path d="M15 4h5v5m0-5-5 5M9 20H4v-5m0 5 5-5"/></symbol>
+    <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+  </svg>
+  <a class="skip-link" href="#conversation">跳到群会话</a>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#icon-message"/></svg></span>
+      <div><strong>贸易群 SCRM</strong><span>聊天收件箱</span></div>
+    </div>
+    <div class="connections" role="group" aria-label="连接状态">
+      <button class="connection" type="button" id="wecomStatus" data-state="unknown" aria-haspopup="dialog">企微待确认</button>
+      <button class="connection" type="button" id="workbenchStatus" data-state="unknown" aria-haspopup="dialog">工作台待确认</button>
+    </div>
+    <nav class="tools" aria-label="工作台与通道设置">
+      <a id="workbenchLink" class="utility" target="_blank" rel="noopener noreferrer" aria-disabled="true">打开工作台<svg class="icon" aria-hidden="true"><use href="#icon-external"/></svg></a>
+      <a class="utility icon-button" href="/trade-inbox/settings" target="_blank" rel="noopener" aria-label="技术设置（新标签页）" title="技术设置"><svg class="icon" aria-hidden="true"><use href="#icon-settings"/></svg></a>
+    </nav>
+  </header>
+  <div class="workspace">
+    <aside class="directory" id="groupPanel" aria-labelledby="directoryTitle">
+      <div class="directory-header">
+        <div class="directory-title">
+          <h1 id="directoryTitle">群消息</h1><span id="groupCount" class="directory-count"></span>
+          <button id="closeGroups" class="utility icon-button narrow-only" type="button" aria-controls="groupPanel" aria-label="收起群列表"><svg class="icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
+        </div>
+        <label class="search-label" for="groupSearch">搜索群名</label>
+        <div class="search-field">
+          <svg class="icon" aria-hidden="true"><use href="#icon-search"/></svg>
+          <input type="search" id="groupSearch" placeholder="输入贸易群名称" autocomplete="off">
+        </div>
+        <div class="filters" role="group" aria-label="筛选群列表">
+          <button type="button" id="allGroups" aria-pressed="true">全部</button>
+          <button type="button" id="unreadGroups" aria-pressed="false">未读<span id="unreadGroupCount"></span></button>
+        </div>
+      </div>
+      <div class="groups" id="groupScroll">
+        <div id="directoryNote" class="list-note" role="status">正在读取贸易群…</div>
+        <button id="retryDirectory" class="utility list-retry" type="button" hidden>重新读取群列表</button>
+        <ul id="groupList"></ul>
+      </div>
+      <p class="directory-footer">按最近消息排序 · 仅显示受管贸易群</p>
+    </aside>
+    <main class="conversation" id="conversation" tabindex="-1" aria-label="群会话">
+      <div class="room-header">
+        <button id="openGroups" class="utility icon-button narrow-only" type="button" aria-controls="groupPanel" aria-expanded="false" aria-label="打开群列表"><svg class="icon" aria-hidden="true"><use href="#icon-panel"/></svg></button>
+        <span class="room-mark"><svg class="icon" aria-hidden="true"><use href="#icon-message"/></svg></span>
+        <div class="room-heading">
+          <h2><button id="roomName" type="button" class="room-name" aria-haspopup="dialog" disabled>群会话</button></h2>
+          <p id="roomDetail" hidden></p>
+        </div>
+        <button class="utility" id="returnQuote" type="button" hidden>返回引用处</button>
+      </div>
+      <section id="emptyRoom" class="empty-room" aria-labelledby="emptyTitle">
+        <div>
+          <svg class="empty-art" viewBox="0 0 168 124" fill="none" aria-hidden="true">
+            <rect x="20" y="16" width="128" height="96" rx="28" fill="var(--accent-soft)"/>
+            <path d="M32 88V41a11 11 0 0 1 11-11h61a11 11 0 0 1 11 11v20a11 11 0 0 1-11 11H51L32 88Z" fill="var(--accent)"/>
+            <path d="M50 46h43M50 57h26" stroke="var(--paper)" stroke-width="3" stroke-linecap="round"/>
+            <path d="M81 61h44a13 13 0 0 1 13 13v29l-12-8H81a12 12 0 0 1-12-12V73a12 12 0 0 1 12-12Z" fill="var(--paper)" stroke="var(--accent-line)" stroke-width="1.5"/>
+            <path d="M87 77h31m-31 8h18" stroke="var(--accent)" stroke-width="3" stroke-linecap="round"/>
+          </svg>
+          <h2 id="emptyTitle">选一个群，开始看消息</h2>
+          <p id="emptyDescription">看报价原文、验机图片和引用，也可以直接回复原群。</p>
+        </div>
+      </section>
+      <section id="chatRoom" class="chat-room" aria-label="当前群会话" hidden>
+        <div class="scroll-frame">
+          <div id="timeline" class="timeline" tabindex="0" role="region" aria-label="群消息记录">
+            <div class="stream">
+              <div id="historyNote" class="stream-note" role="status"></div>
+              <button id="loadOlder" class="utility history-button" type="button" hidden>查看更早消息</button>
+              <div id="messageList"></div>
+            </div>
+          </div>
+          <button id="latest" class="utility latest" type="button" hidden><span id="latestText">回到最新</span><svg class="icon" aria-hidden="true"><use href="#icon-chevron"/></svg></button>
+        </div>
+        <form class="composer" id="replyForm" aria-label="人工回复">
+          <div class="composer-inner">
+            <div class="compose-heading">
+              <label for="reply">人工回复</label>
+              <button id="expandReply" type="button" class="utility" aria-controls="reply" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#icon-expand"/></svg><span>展开输入</span></button>
+            </div>
+            <div id="attachments" class="attachments" hidden></div>
+            <textarea id="reply" rows="1" placeholder="写消息或粘贴图片…" aria-describedby="targetGroup composeNote"></textarea>
+            <div class="compose-actions">
+              <button id="attach" class="utility" type="button" aria-label="添加图片"><svg class="icon" aria-hidden="true"><use href="#icon-image"/></svg><span>图片</span></button>
+              <input id="imageInput" type="file" accept="image/jpeg,image/png,image/gif,image/webp,image/bmp,.jpg,.jpeg,.png,.gif,.webp,.bmp" multiple hidden>
+              <div class="compose-meta"><button id="targetGroup" type="button" aria-haspopup="dialog"></button><span id="composeNote" role="status"></span></div>
+              <button id="send" class="primary" type="submit" disabled><svg class="icon" aria-hidden="true"><use href="#icon-send"/></svg><span>发送</span></button>
+            </div>
+            <div id="composeFeedback" class="compose-feedback" hidden>
+              <p id="feedbackText" role="status"></p>
+              <button id="reviewSend" class="utility" type="button" aria-haspopup="dialog" hidden>核对结果</button>
+            </div>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+  <dialog id="overlay" aria-labelledby="overlayTitle">
+    <div class="overlay-header"><h2 id="overlayTitle"></h2><button id="closeOverlay" class="utility icon-button" type="button" aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#icon-close"/></svg></button></div>
+    <div id="overlayBody" class="overlay-body"></div>
+  </dialog>
+</body>
+</html>

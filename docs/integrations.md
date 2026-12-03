@@ -16,7 +16,7 @@
 
 仅开工作台端口时用 `--ui-only`；要复用既有验收账本还须指定 `--resume`，先核对既有库、作用域、接收账号、绑定、群、起点和样本货盘。只开页面不会接收消息；需额外获准并显式指定 `--wecom-ingress`，才在同一回环端口把 `POST /api/events` 交给同一个后端并校验独立来源凭据。库或作用域不符时停止，不另建空库，不更改 SCRM 回调或外发设置。
 
-[企微 SCRM 源码组件](../integrations/scrm106/README.md) 与工作台同仓，仍独立运行。执行 `python -m pytest -q tests/test_wecom_workbench_ingress.py` 默认使用同仓源码；需要验证其他获准版本时，才用 `Q13_WECOM_SCRM_SOURCE_DIR` 指定其他 `scrm106` 源码目录。用例注入合成回调、拦截真实网络和发送，不需要启动企微服务。导入源码不改变在用 SCRM、回调、工作台部署或真实群验收边界。
+[企微 SCRM 源码组件](../integrations/scrm106/README.md) 与工作台同仓，仍独立运行。受管企微实例可单独启用[贸易群收件箱](../integrations/scrm106/README.md#贸易群收件箱)：工作台继续管理规则和任务，企微 SCRM 保留正式登录、原文、人工回复及技术执行。断连恢复的入站仍可查看和判定，不触发自动外发；真实群联调另获授权并分别验证通道提交和独立收件人读回。执行 `python -m pytest -q tests/test_wecom_workbench_ingress.py` 默认使用同仓源码；需要验证其他获准版本时，才用 `Q13_WECOM_SCRM_SOURCE_DIR` 指定其他 `scrm106` 源码目录。用例注入合成回调、拦截真实网络和发送，不需要启动企微服务。
 
 ## 企微群白名单
 

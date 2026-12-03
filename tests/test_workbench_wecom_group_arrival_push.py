@@ -65,6 +65,22 @@ def test_morning_silence_wakes_once_at_open(replies):
     assert len(case.channel.calls) == 1 and case.channel.calls[0]["quote"]["event_id"] == post["event_id"]
 
 
+def test_recovered_arrival_does_not_push_even_if_later_recheck_can_quote_a_fresh_post(replies):
+    case = replies
+    buy, = setup(case, 0, 30)
+    recovered = admit(case, advance=10, delivery_mode="recovery")
+    assert review(case, buy)["status"] == "waiting"
+    fresh = admit(case, "更新一条在架 https://short.example/phone", advance=10)
+    assert not case.channel.calls
+    case.clock.now = datetime(2026, 11, 13, 1, tzinfo=timezone.utc).timestamp()
+    run(case)
+    result = review(case, buy)
+    assert result["trigger"]["event_id"] == recovered["event_id"]
+    assert fresh["message_id"] in {item["quoted_message_id"] for item in result["actions"]}
+    assert all((item["status"], item["reason"]) == ("not_sent", "wecom_recovery_no_send") for item in result["actions"])
+    assert not case.channel.calls
+
+
 @pytest.mark.parametrize("late_discovery", [False, True])
 def test_same_day_stock_released_after_midnight_only_suggests(replies, late_discovery):
     case = replies

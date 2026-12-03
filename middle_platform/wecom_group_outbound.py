@@ -4,6 +4,7 @@ from copy import deepcopy
 import hashlib
 import re
 
+from .inbound import is_wecom_recovery
 from .posting_compliance import valid_id, wecom_event_id
 from .store import encode
 from .wecom_group_rules import ROUTE_FIELDS
@@ -132,6 +133,11 @@ class WeComGroupOutbound:
                 return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": reason})
             if action["action_key"] != key or action["route"] != identity["route"] or self.channel is None:
                 return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": "native_action_unverified"})
+            sources = {action["quote"]["event_id"], identity.get("purchase_event_id"), identity.get("arrival_event_id")} - {None}
+            for source_id in sources:
+                source = self.store.event_record(source_id)
+                if source and is_wecom_recovery(source["payload"]):
+                    return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": "wecom_recovery_no_send"})
             if self.source_current is not None:
                 try:
                     sources_current = self._sources_current(action, identity)

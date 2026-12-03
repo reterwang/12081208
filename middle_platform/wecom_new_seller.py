@@ -72,7 +72,8 @@ class WeComNewSeller:
         if not live["allowed"]:
             return "silent_at_decision_or_attempt"
         control = self.trade.workbench_control
-        if self.trade.settings.send_enabled is not True or (control and not control.group_allowed(route["group_id"])):
+        if (self.trade.settings.send_enabled is not True or not self.trade.group_whitelist.permit(route, sending=True)
+                or (control and not control.group_allowed(route["group_id"]))):
             return "automatic_paused_or_disabled"
         if self.outbound.channel is None:
             return "offline_channel_unavailable"

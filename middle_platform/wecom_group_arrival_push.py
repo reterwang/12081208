@@ -44,7 +44,8 @@ class WeComGroupArrivalPush:
 
     def _automatic(self, transition):
         row = {**transition["purchase"], **transition["empty"]}
-        return self.trade.settings.send_enabled is True and self.trade.group_replies._workbench_allowed(row)
+        return (self.trade.settings.send_enabled is True and self.trade.group_replies._workbench_allowed(row)
+                and self.trade.group_whitelist.permit(transition["route"], sending=True))
 
     def _live(self, transition):
         if not transition or not transition.get("arrival_push_gate"):

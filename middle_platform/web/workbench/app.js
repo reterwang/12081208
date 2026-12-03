@@ -330,6 +330,7 @@ const postEvidenceReasons = {
   conflicting_observation: '同一观察时间的证据冲突', orders_uncovered: '订单覆盖不足', claims_uncovered: '本群认领覆盖不足',
   shipment_history_uncovered: '缺少退款前的发货历史', original_status_unverified: '原帖是否撤回未核实',
   availability_unverified: '可售状态未核实', cancellation_not_rechecked: '取消订单不自动恢复推荐',
+  wecom_group_not_active: '群未启用或该原帖来自上次启用，仅供回看',
 };
 
 function postEvidenceBadges(post) {
@@ -419,7 +420,15 @@ const POSTING_REASONS = {
   non_trade_message: '不属于允许的交易发言', uncited_claim: '回复 1 但未引用商品消息',
   invalid_quote_target: '引用目标不符合群规', quote_unavailable: '缺少可核验的引用信息',
   quote_target_unavailable: '暂不能核实被引用的原消息', classification_uncertain: '证据不足，无法可靠分类',
-  unsupported_content: '当前无法判定此消息类型',
+  unsupported_content: '当前无法判定此消息类型', patrol_identity_unverified: '巡查身份待确认',
+  publication_link_missing: '未附合规的小程序商品链接', publication_unrelated_promotion: '商品帖夹带无关引流',
+  publication_link_unverified: '暂不能核实小程序商品链接',
+};
+const POSTING_DAY = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' });
+const POSTING_NOT_SENT = {
+  offline_channel_unavailable: '未配置原生引用加 @ 的通道，仅登记本次违规。',
+  native_capability_unverified: '未核实原群通道支持原生引用加 @，仅登记本次违规。',
+  current_member_unverified: '无法核实原群中可 @ 的发帖人，仅登记本次违规。',
 };
 const POSTING_DECISIONS = {
   record_penalty: ['记录处罚决定', '处罚决定已记录，工作台未执行处罚。'],
@@ -439,16 +448,38 @@ function postingReminder(record) {
   return record?.action_key && state.actions.find(action => action.action_key === record.action_key);
 }
 
+function renderPostingCounts(counts, limit, provided) {
+  if (!provided) return '<p class="caption muted">当前中台未提供违规次数。</p>';
+  const total = counts.reduce((sum, row) => sum + row.count, 0);
+  const rows = counts.slice(0, limit).map(row => `<tr><td>${escape(groupName(row.group_id))}</td><td class="source-quote">${escape(row.sender_id)}</td><td class="number">${escape(row.date)}</td><td class="number">${escape(row.count)}</td></tr>`);
+  return `<section class="card table-card" aria-label="确认违规次数"><div class="card-header"><h2>确认违规次数</h2>${badge(`${total} 次`, total ? 'warning' : 'neutral')}</div>
+    ${rows.length ? `<div class="table-scroll"><table class="data-table"><thead><tr>${['来源群', '发言人 ID', '日期（北京时间）', '违规次数'].map(label => `<th scope="col">${label}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>` : '<p class="caption muted">当前筛选无已确认的违规次数。</p>'}</section>`;
+}
+
 function renderPostingCompliance() {
   const compliance = state.posting_compliance;
   const mode = !compliance.enabled ? '未启用' : compliance.reminders_enabled ? '已配置提醒' : '仅观察';
   const group = compliance.group_id;
-  const entries = [...(compliance.records || [])].sort((first, second) => second.occurred_at - first.occurred_at);
+  const records = (compliance.records || []).map(record => ({ ...record, date: Number.isFinite(record.occurred_at) ? POSTING_DAY.format(record.occurred_at * 1000) : '' }));
+  const hasCounts = Array.isArray(compliance.violation_counts);
+  const counts = hasCounts ? compliance.violation_counts : [];
+  const options = (field, label, format = value => value) => [['', label], ...Array.from(
+    new Set([...records, ...counts].map(row => row[field]).filter(Boolean))).sort().map(value => [value, format(value)])];
+  const fields = [
+    ['posting-group', '来源群', 'group_id', options('group_id', '全部来源群', groupName)],
+    ['posting-sender', '发言人 ID', 'sender_id', options('sender_id', '全部发言人')],
+    ['posting-date', '日期（北京时间）', 'date', options('date', '全部日期')],
+  ];
+  const filters = ui.filters.records || {};
+  const selectedFilters = fields.filter(([name, , , choices]) => filters[name] && choices.some(([value]) => value === filters[name]));
+  const matches = row => selectedFilters.every(([name, , field]) => row[field] === filters[name]);
+  const entries = records.filter(matches).sort((first, second) => second.occurred_at - first.occurred_at);
+  const dailyCounts = counts.filter(matches).sort((first, second) => second.date.localeCompare(first.date));
   const limit = ui.recordLimit || 20;
   const rows = entries.slice(0, limit).map(record => {
     const [label, tone] = POSTING_RESULTS[record.state] || ['未提供', 'neutral'];
     const action = postingReminder(record);
-    const [reminder, reminderTone] = action ? messageSendStatus(action) : [record.action_key ? '未读到回执' : '无关联提醒动作', 'neutral'];
+    const [reminder, reminderTone, reminderReason] = action ? messageSendStatus(action) : [record.action_key ? '未读到回执' : '未生成提醒', 'neutral'];
     const resolution = POSTING_DECISIONS[record.resolution]?.[1];
     const source = record.event_id && state.messages.some(message => message.id === record.event_id) ?
       `<button class="text-button" data-action="record-detail" data-kind="message" data-id="${escape(record.event_id)}">查看原消息</button>` :
@@ -457,10 +488,12 @@ function renderPostingCompliance() {
       `<button class="text-button" data-action="record-detail" data-kind="message" data-id="${escape(record.quoted_event_id)}">查看被引消息</button>` : '';
     const issue = record.issue_id ? `<button class="text-button" data-action="matter" data-kind="issue" data-id="${escape(record.issue_id)}">查看待办</button>` : '';
     const excerpt = record.excerpt ? `<small class="source-quote">${escape(record.excerpt)}</small>` : '';
-    return `<tr><td class="caption muted number">${formatTime(record.occurred_at, true)}</td><td><div class="primary-cell"><strong>${escape(groupName(record.group_id))}</strong><small>${escape(record.sender_id || '未记录发言人')}</small></div></td><td>${badge(resolution ? `原判定：${label}` : label, tone)}${resolution ? `<p class="caption muted">${escape(resolution)}</p>` : ''}</td><td><div class="primary-cell">${escape(postingComplianceReason(record))}${excerpt}</div></td><td>${badge(reminder, reminderTone)}</td><td>${source}${original}${issue}</td></tr>`;
+    return `<tr><td class="caption muted number">${formatTime(record.occurred_at, true)}</td><td><div class="primary-cell"><strong>${escape(groupName(record.group_id))}</strong><small>${escape(record.sender_id || '未记录发言人')}</small></div></td><td>${badge(resolution ? `原判定：${label}` : label, tone)}${resolution ? `<p class="caption muted">${escape(resolution)}</p>` : ''}</td><td><div class="primary-cell">${escape(postingComplianceReason(record))}${excerpt}</div></td><td>${badge(reminder, reminderTone)}${reminderReason ? `<p class="caption muted">${escape(reminderReason)}</p>` : ''}</td><td>${source}${original}${issue}</td></tr>`;
   });
   return `<section class="notice"><div>${badge(mode, compliance.enabled ? 'brand' : 'neutral')} <strong>${escape(group ? groupName(group) : '未配置群')}</strong>${group && groupName(group) !== group ? ` <span class="caption muted">${escape(group)}</span>` : ''}</div><p>仅显示授权群的巡检记录。提醒配置不代表已发送；接收方可见须核实。处罚仅记录人工决定。</p></section>
-    <section class="card table-card" aria-label="最近群规判定">${rows.length ? `<div class="table-scroll"><table class="data-table"><thead><tr>${['时间', '来源群 / 发言人', '判定与处置', '判定依据', '提醒状态', '关联记录'].map(label => `<th scope="col">${label}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>` : empty('暂无群规巡检记录', '暂无可读回的判定，不代表没有违规发言。')}</section>${entries.length > limit ? '<div class="pagination"><button data-action="more-records">加载更多记录</button></div>' : ''}`;
+    <div class="filters">${fields.map(([name, label, , choices]) => selectFilter(name, label, choices)).join('')}</div>
+    ${renderPostingCounts(dailyCounts, limit, hasCounts)}<p class="page-footnote">每条原消息最多计一次；待核、误报不计，提醒结果不影响次数。</p>
+    <section class="card table-card" aria-label="最近群规判定">${rows.length ? `<div class="table-scroll"><table class="data-table"><thead><tr>${['时间', '来源群 / 发言人', '判定与处置', '判定依据', '提醒状态', '关联记录'].map(label => `<th scope="col">${label}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>` : empty('暂无对应的群规巡检记录', '调整筛选；暂无可读回的判定不代表没有违规发言。')}</section>${entries.length > limit || dailyCounts.length > limit ? '<div class="pagination"><button data-action="more-records">加载更多记录</button></div>' : ''}`;
 }
 
 function records() {
@@ -590,15 +623,18 @@ function messageSendStatus(action) {
   if (action.state === 'queued') return isPaused(action) ? ['范围已暂停', 'warning', '当前暂停提交此通知。'] : ['待提交', 'neutral', '等待工作台按现有规则处理。'];
   if (action.state === 'executing') return ['发送处理中', 'warning', '尚未取得发送结果。'];
   if (action.state === 'submitted' || action.state === 'confirmed') {
+    if (action.kind === 'posting_reminder' && proof.synthetic === true) return ['合成提交已记录', 'brand', '仅验证原生动作契约，不代表真实群里可见。'];
     if (proof.synthetic === true || environment().synthetic) return ['合成回执已核对', 'brand', '这是合成回执，不代表真实微信送达。'];
     if (proof.receiver_visible === true) return ['接收方可见已核实', 'success', '已核实接收方可见，不代表已读。'];
     return ['已提交、送达未核实', 'warning', proof.local_echo_confirmed === true ? '已核对本机出站记录，接收方是否可见仍未核实。' : '已有通道执行回执，尚未核实接收方是否可见。'];
   }
   if (['blocked', 'failed'].includes(action.state) && (proof.definitely_not_sent === true || proof.definitely_not_executed === true)) {
-    const reason = proof.reason === 'external execution disabled' ? '工作台未开启外发，此通知未进入发送通道。' :
-      /[\u3400-\u9fff]/.test(proof.reason || '') ? proof.reason : '现有账本有明确证据证明此通知未发出。';
+    const nativeReason = action.kind === 'posting_reminder' && Object.hasOwn(POSTING_NOT_SENT, proof.reason) ? POSTING_NOT_SENT[proof.reason] : '';
+    const reason = nativeReason || (proof.reason === 'external execution disabled' ? '工作台未开启外发，此通知未进入发送通道。' :
+      /[\u3400-\u9fff]/.test(proof.reason || '') ? proof.reason : '现有账本有明确证据证明此通知未发出。');
     return ['确认未发', 'warning', reason];
   }
+  if (action.kind === 'posting_reminder' && action.state === 'failed' && proof.synthetic === true) return ['合成提交失败', 'warning', '替身返回失败，不自动重试。'];
   return ['发送结果待核实', 'warning', '现有回执不足以判断是否发出；先核对记录，不自动重发。'];
 }
 

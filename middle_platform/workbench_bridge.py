@@ -154,10 +154,14 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
     def demand_group(self, demand):
         identifiers = list(reversed(demand.get("source_batch_ids", [])))
         sources = [(batch.get("group_id", ""), batch.get("sender_id", "")) for identifier in identifiers
-                   if (batch := self.store.get("batch", identifier))]
+                   if (batch := self.store.get("batch", identifier)) and self.service.group_work_current(batch)]
+        if self.service.group_whitelist.managed and not self.service._entity_group_current(demand):
+            return ""
         if not sources and demand.get("group_id"):
             sources = [(demand["group_id"], demand.get("sender_id", ""))]
         for group, sender in dict.fromkeys(sources):
+            if self.service.group_whitelist.managed and group != demand["group_id"]:
+                continue
             if not group or not self.group_allowed(group):
                 continue
             if not sender:
@@ -215,7 +219,7 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         WorkbenchTradeService._reassess_messages(service)
         for action in self.store.due(("backend",), limit=len(self.store.actions(("queued",)))):
             payload = action["payload"]
-            if payload.get("operation") != "mark_sold":
+            if payload.get("operation") != "mark_sold" or not service.group_action_current(action):
                 continue
             reservation = self.store.get("inventory_reservation", action["action_key"])
             publication = self.store.get("publication", payload.get("publication_id", ""))
@@ -599,13 +603,55 @@ def register_workbench_bridge(application, service, settings, require, body, run
         with run_lock:
             return jsonify(manager.activate_wecom_group_rule(payload, operator))
 
+    @application.get(PREFIX + "/wecom-group-whitelist")
+    @require("operator")
+    def bridge_wecom_group_whitelist():
+        forwarded = None
+        if request.args:
+            fields = ("operator_id", "operator_role")
+            if set(request.args) != set(fields) or any(len(request.args.getlist(field)) != 1 for field in fields):
+                raise ValueError("one workbench operator identity is required")
+            forwarded = {"_operator": {"id": request.args["operator_id"], "role": request.args["operator_role"]}}
+        with run_lock:
+            return jsonify(manager.wecom_group_whitelist(actor(forwarded)))
+
+    @application.put(PREFIX + "/wecom-group-whitelist")
+    @require("operator")
+    def bridge_save_wecom_group_whitelist():
+        payload = body()
+        operator = actor(payload)
+        with run_lock:
+            return jsonify(manager.save_wecom_group_whitelist(payload, operator))
+
+    @application.get(PREFIX + "/wecom-patrol-members")
+    @require("operator")
+    def bridge_posting_roster():
+        with run_lock:
+            if request.args:
+                group_ids = request.args.getlist("group_id")
+                if set(request.args) != {"group_id"} or len(group_ids) != 1 or not group_ids[0]:
+                    raise ValueError("one WeCom group_id selector is required")
+                return jsonify(manager.posting_roster(actor(), group_ids[0]))
+            return jsonify(manager.posting_roster(actor()))
+
+    @application.put(PREFIX + "/wecom-patrol-members")
+    @require("operator")
+    def bridge_confirm_posting_roster():
+        payload = body()
+        operator = actor(payload)
+        with run_lock:
+            return jsonify(manager.confirm_posting_roster(payload, operator))
+
     @application.get(PREFIX + "/group-sends")
     @require("operator")
     def bridge_group_sends():
         forwarded = {"_operator": {"id": request.args.get("operator_id"), "role": request.args.get("operator_role")}}
         operator = actor(forwarded if request.args else None)
         with run_lock:
-            return jsonify(manager.group_sends.snapshot(operator) if manager.group_sends else UNAVAILABLE)
+            if manager.group_sends is None:
+                return jsonify(UNAVAILABLE)
+            return jsonify(manager.group_sends.snapshot(operator,
+                route_allowed=lambda route: manager.service.group_whitelist.permit(route, sending=True)))
 
     @application.post(PREFIX + "/group-sends")
     @require("operator")
@@ -615,7 +661,8 @@ def register_workbench_bridge(application, service, settings, require, body, run
         with run_lock:
             if manager.group_sends is None:
                 raise IntegrationUnavailable("manual WeCom group submission is not configured")
-            return jsonify(manager.group_sends.submit(payload, operator))
+            return jsonify(manager.group_sends.submit(payload, operator,
+                route_allowed=lambda route: manager.service.group_whitelist.permit(route, sending=True)))
 
     @application.post(PREFIX + "/simulation/scenes")
     @require("operator")

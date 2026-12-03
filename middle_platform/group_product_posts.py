@@ -15,7 +15,12 @@ class GroupProductPosts:
         self.store = trade.store
         self.evidence = GroupProductEvidence(self, reader)
 
-    def _coordinates(self):
+    def _coordinates(self, route=None):
+        whitelist = self.trade.group_whitelist
+        if whitelist.managed:
+            if route and self._managed_enabled() and whitelist.permit(route):
+                return {field: route[field] for field in ("group_id", "account_id", "binding_id")}
+            return None
         settings = self.trade.settings
         group, account, binding = settings.posting_group_id, settings.posting_account_id, settings.posting_binding_id
         if (not settings.sandbox_enabled and all(valid_id(value) for value in (group, account, binding))
@@ -24,8 +29,25 @@ class GroupProductPosts:
         return None
 
     def handles(self, batch):
-        coordinates = self._coordinates()
+        coordinates = self.batch_coordinates(batch)
         return coordinates is not None and batch["group_id"] == coordinates["group_id"]
+
+    def _managed_enabled(self):
+        return self.evidence.reader is not None or self.trade.settings.posting_compliance_enabled
+
+    def batch_coordinates(self, batch):
+        if not self.trade.group_whitelist.managed:
+            return self._coordinates()
+        if not self._managed_enabled() or not batch.get("wecom_epoch") or not self.trade.group_work_current(batch):
+            return None
+        event = batch["events"][0]
+        return {field: event[field] for field in ("group_id", "account_id", "binding_id")}
+
+    def current(self, original):
+        if not self.trade.group_whitelist.managed:
+            return True
+        source = self.store.event_record(original["event_id"])
+        return bool(source and self.trade.wecom_source_current(source["payload"]))
 
     def _accepted(self, event, batch_id, coordinates):
         if (event.get("scope") != self.store.scope or any(event.get(key) != value for key, value in coordinates.items())
@@ -74,7 +96,7 @@ class GroupProductPosts:
         while ready:
             candidate = ready.pop()
             event_id = candidate["event_id"]
-            if self.get(event_id) is not None:
+            if self.get(event_id) is not None or not self.current(candidate):
                 continue
             admitted = self.store.put(self.kind, event_id, candidate)
             self.evidence.update(admitted)
@@ -87,7 +109,7 @@ class GroupProductPosts:
         return admitted_posts
 
     def collect(self, batch, member):
-        coordinates = self._coordinates()
+        coordinates = self.batch_coordinates(batch)
         merchant = member["merchant_id"]
         if (not coordinates or batch["group_id"] != coordinates["group_id"] or batch.get("corrected_by")
                 or member.get("member_role") != "merchant" or member.get("membership_state") == "left"
@@ -109,20 +131,23 @@ class GroupProductPosts:
 
         verified = []
         admitted = []
-        with self.store.transaction():
-            for event_id, event in events.items():
-                mappings = mapped.get(event_id, [])
-                if len(mappings) != 1:
-                    continue
-                links, message_ids, products = mappings[0]
-                text = event["content"].get("text", "")
-                if (len(message_ids) != 1 or len(links) != 1 or extract_source_links(text) != links
-                        or not isinstance(products, list) or len(products) > 1):
-                    continue
-                posting = self._original(event, batch["id"], coordinates)
-                if posting is not None:
-                    verified.append((event, posting, text, links[0]))
+        for event_id, event in events.items():
+            mappings = mapped.get(event_id, [])
+            if len(mappings) != 1 or self.get(event_id) is not None:
+                continue
+            links, message_ids, products = mappings[0]
+            text = event["content"].get("text", "")
+            if (len(message_ids) != 1 or len(links) != 1 or extract_source_links(text) != links
+                    or not isinstance(products, list) or len(products) > 1):
+                continue
+            posting = self._original(event, batch["id"], coordinates)
+            if posting is None:
+                continue
+            decision = self.trade.posting.check_for_intake(event)
+            if decision is None or (decision.get("state"), decision.get("category")) == ("allowed", "publication"):
+                verified.append((event, posting, text, links[0]))
 
+        with self.store.transaction():
             for event, posting, text, link in sorted(verified, key=lambda item: item[0]["occurred_at"]):
                 event_id = event["event_id"]
                 if self.get(event_id) is not None:
@@ -135,6 +160,8 @@ class GroupProductPosts:
                 WeComGroupArrivals(self.trade).observe_batch(admitted)
 
     def get(self, event_id):
+        if self.trade.group_whitelist.managed:
+            return self.store.get(self.kind, event_id)
         coordinates = self._coordinates()
         original = self.store.get(self.kind, event_id) if coordinates else None
         if original and all(original.get(key) == value for key, value in coordinates.items()):
@@ -145,6 +172,11 @@ class GroupProductPosts:
         return self.evidence.recheck(event_id)
 
     def list(self):
+        if self.trade.group_whitelist.managed:
+            with self.store.transaction():
+                return sorted(({**post, **self.evidence.view(post), "wecom_group_current": self.current(post)}
+                               for post in self.store.list(self.kind)),
+                              key=lambda post: (post["occurred_at"], post["event_id"]), reverse=True)
         coordinates = self._coordinates()
         if coordinates is None:
             return []

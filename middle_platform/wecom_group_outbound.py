@@ -36,16 +36,21 @@ class OfflineWeComChannel:
 class WeComGroupOutbound:
     kind = "wecom_group_native_outbound"
 
-    def __init__(self, store, clock, channel=None):
+    def __init__(self, store, clock, channel=None, source_current=None):
         if channel is not None and type(channel) is not OfflineWeComChannel:
             raise ValueError("native outbound requires an explicit offline channel")
         self.store, self.clock, self.channel = store, clock, channel
+        self.source_current = source_current
 
-    def native_action(self, *, key, route, quote, text, merchant=None, sender=None, mention=False):
+    def native_action(self, *, key, route, quote, text, merchant=None, sender=None, mention=False, member_only=False):
         """Validate native capability and (when targeted) the exact current group member."""
         channel = self.channel
         if channel is None:
             return None, "offline_channel_unavailable"
+        if (type(member_only) is not bool or member_only and (
+                not isinstance(route, dict) or not isinstance(quote, dict) or not valid_id(key)
+                or mention is not True or merchant is not None or sender != quote.get("sender_id"))):
+            return None, "native_action_unverified"
         if (set(route) != set(ROUTE_FIELDS) or route["scope"] != self.store.scope
                 or not all(valid_id(value) for value in route.values()) or not route["group_id"].startswith("R:")
                 or not isinstance(text, str) or not text.strip() or not isinstance(quote.get("text"), str)
@@ -59,14 +64,15 @@ class WeComGroupOutbound:
                 or not isinstance(proof.get("operations"), (list, tuple)) or operation not in proof["operations"]):
             return None, "native_capability_unverified"
         if merchant is not None or mention:
-            if not valid_id(merchant) or not valid_id(sender):
+            if not valid_id(sender) or (not member_only and not valid_id(merchant)):
                 return None, "current_member_unverified"
             proof = channel.roster(dict(route))
             members = proof.get("members") if isinstance(proof, dict) and proof.get("route") == route else None
             if not isinstance(members, (list, tuple)) or any(not isinstance(member, dict) for member in members):
                 return None, "current_member_unverified"
             current = [member for member in members if member.get("current") is True]
-            targets = [member for member in current if member.get("merchant_id") == merchant]
+            target_field, target_id = ("member_id", sender) if member_only else ("merchant_id", merchant)
+            targets = [member for member in current if member.get(target_field) == target_id]
             if (len(targets) != 1 or targets[0].get("member_id") != sender or targets[0].get("verified") is not True
                     or mention and targets[0].get("mentionable") is not True
                     or sum(member.get("member_id") == sender for member in current) != 1):
@@ -75,6 +81,38 @@ class WeComGroupOutbound:
                 "mention_member_ids": [sender] if mention else [],
                 "quote": {field: quote[field] for field in ("event_id", "message_id", "sender_id", "text")},
                 "text": text}, None
+
+    def _approved_source(self, route, event_id):
+        if not valid_id(event_id):
+            return None
+        receipt = self.store.event_record(event_id)
+        if not receipt or receipt["result"].get("accepted") is not True or receipt["result"].get("ignored"):
+            return None
+        event = receipt["payload"]
+        if (event.get("type") != "wechat.message" or event.get("direction") != "in"
+                or event.get("conversation_id") != route["group_id"]
+                or any(event.get(field) != route[field] for field in ROUTE_FIELDS)
+                or event.get("event_id") != event_id or not valid_id(event.get("message_id"))
+                or not valid_id(event.get("sender_id")) or event_id != wecom_event_id(
+                    route["binding_id"], route["account_id"], route["group_id"], event["message_id"])
+                or self.source_current(event, sending=True) is not True):
+            return None
+        return event
+
+    def _sources_current(self, action, identity):
+        route, quote = action["route"], action["quote"]
+        event_id = quote["event_id"]
+        if any(field in identity and identity[field] != event_id for field in ("source_event_id", "target_event_id")):
+            return False
+        source = self._approved_source(route, event_id)
+        if (not source or any(quote[field] != source[field] for field in ("sender_id", "message_id"))
+                or quote["text"] != source["content"].get("text")):
+            return False
+        trigger = identity.get("trigger")
+        if trigger and any(trigger[field] != source[field] for field in ("event_id", "message_id", "occurred_at")):
+            return False
+        purchase = identity.get("purchase_event_id", event_id)
+        return purchase == event_id or self._approved_source(route, purchase) is not None
 
     def attempt(self, key, identity, prepare):
         """Reserve durably; prepare and submit under the same ingest transaction lock."""
@@ -94,6 +132,13 @@ class WeComGroupOutbound:
                 return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": reason})
             if action["action_key"] != key or action["route"] != identity["route"] or self.channel is None:
                 return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": "native_action_unverified"})
+            if self.source_current is not None:
+                try:
+                    sources_current = self._sources_current(action, identity)
+                except Exception:
+                    sources_current = False
+                if not sources_current:
+                    return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": "native_source_not_authorized"})
             entry = {**entry, "operation": action["operation"], "mention_member_ids": action["mention_member_ids"],
                      "quoted_message_id": action["quote"]["message_id"], "attempted_at": self.clock()}
             try:

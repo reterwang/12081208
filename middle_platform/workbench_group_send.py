@@ -91,10 +91,12 @@ class GroupSendService:
                 and route.group_id.startswith("R:") and len(route.group_id) > 2
                 and sum(other.address == route.address for other in scoped) == 1]
 
-    def snapshot(self, operator):
+    def snapshot(self, operator, *, route_allowed=None):
         actor = authorize_operator(operator)
         targets = []
         for route in self._routes(actor):
+            if route_allowed is not None and not route_allowed(route.address):
+                continue
             merchant_ids = dict.fromkeys(member.merchant_id for member in route.members)
             members = [{"merchant_id": merchant_id, "nickname": member.nickname}
                        for merchant_id in merchant_ids
@@ -103,10 +105,13 @@ class GroupSendService:
         records = [row for row in self.store.list(ENTITY) if row["operator"] == actor]
         return {"available": True, "targets": targets, "records": list(reversed(records[-50:]))}
 
-    def submit(self, payload, operator):
+    def submit(self, payload, operator, *, route_allowed=None):
         actor = authorize_operator(operator)
         command = self._command(payload)
         request_id = command["request_id"]
+        address = {field: command[field] for field in ADDRESS}
+        if route_allowed is not None and not route_allowed(address):
+            raise PermissionError("group send route is not authorized")
         with self.store.transaction():
             existing = self.store.get(ENTITY, request_id)
             if existing is not None:
@@ -115,19 +120,19 @@ class GroupSendService:
                 if any(existing.get(field) != command.get(field) for field in (*ADDRESS, "kind", "merchant_id", "text")):
                     raise TradeConflict("group send request already names a different action")
                 return existing
-            route = next((route for route in self._routes(actor)
-                          if all(command[field] == value for field, value in route.address.items())), None)
+            route = next((route for route in self._routes(actor) if route.address == address), None)
             if route is None:
                 raise PermissionError("group send route is not authorized")
             member = route.member(command["merchant_id"]) if "merchant_id" in command else None
             if "merchant_id" in command and member is None:
                 raise PermissionError("merchant is not uniquely verified and mentionable in this group")
+            action = {**address, **{field: command[field] for field in ("request_id", "kind", "text")},
+                      "mention_member_ids": [member.member_id] if member else []}
             record = self.store.put(ENTITY, request_id, {**command, "operator": actor, "group_name": route.name,
                 "status": "pending_review", "receiver_visible": False,
                 "receipt": {"channel": "offline_scrm", "status": "unknown"}}, expected_version=0)
-
-        action = {field: command[field] for field in (*ADDRESS, "request_id", "kind", "text")}
-        action["mention_member_ids"] = [member.member_id] if member else []
+            if route_allowed is not None and not route_allowed(address):
+                raise PermissionError("group send route is not authorized")
         receipt = self._receipt(action)
         status = {"accepted": "submitted", "rejected": "failed"}.get(receipt["status"], "pending_review")
         return self.store.put(ENTITY, request_id, {**record, "status": status, "receipt": receipt},

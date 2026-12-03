@@ -41,7 +41,9 @@ class GroupProductEvidence:
             return handled
         eligible = (member.get("approved") is True and member.get("member_role") in ("merchant", "buyer")
                     and member.get("membership_state") != "left" and valid_id(member.get("merchant_id")))
-        coordinates = self.posts._coordinates()
+        coordinates = self.posts.batch_coordinates(batch)
+        if coordinates is None:
+            return handled
         with self.store.transaction():
             for event in batch["events"]:
                 posting = event["content"].get("wecom_posting")
@@ -67,6 +69,8 @@ class GroupProductEvidence:
                         continue
                     claim["quoted_sender_id"] = posting["quoted_sender_id"]
                 original = self.posts.get(target_id)
+                if original and not self.posts.current(original):
+                    continue
                 row = self.store.get(self.claim_kind, target_id) or {}
                 pending = row.get("pending", {})
                 by_buyer = row.get("by_buyer", {})
@@ -133,6 +137,8 @@ class GroupProductEvidence:
         original = self.posts.get(event_id)
         if original is None:
             raise KeyError(event_id)
+        if not self.posts.current(original):
+            return self.view(original)
         key = self.key(original)
         snapshot, error = None, "reader_unavailable"
         if self.reader is not None:
@@ -227,6 +233,9 @@ class GroupProductEvidence:
         sale = self.store.get(self.sale_kind, original["event_id"])
         if recommendation is None or sale is None:
             recommendation, sale = self._states(original)
+        if not self.posts.current(original):
+            recommendation = {**recommendation, "state": "excluded",
+                              "reasons": ["wecom_group_not_active", *recommendation["reasons"]]}
         metadata = {"id", "_version", "created_at", "updated_at"}
         return {role: {key: value for key, value in item.items() if key not in metadata}
                 for role, item in (("recommendation", recommendation), ("first_sale", sale))}

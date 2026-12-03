@@ -56,6 +56,14 @@ def require_operator(operator, *, admin=False):
     return operator["id"]
 
 
+def _offline_patrol_roster(route):
+    return {"route": route, "members": [
+        {"member_id": member_id, "membership_id": "join:" + member_id, "nickname": nickname,
+         "current": True, "verified": True}
+        for member_id, nickname in (("offline-patrol-member-one", "演练成员甲"), ("offline-patrol-member-two", "演练成员乙"))
+    ]}
+
+
 class WorkbenchBackend(SandboxBackend):
     @staticmethod
     def sale_snapshot(state, payload):
@@ -141,6 +149,7 @@ class WorkbenchTradeService(TradeService):
         for batch in self.store.list("batch"):
             if (batch["type"] != "wechat.message" or batch["state"] not in {"waiting", "processing", "blocked"}
                     or batch.get("human_dismissed") or batch.get("manual_hold_event") or batch.get("human_paused")
+                    or not self.group_work_current(batch)
                     or not self.runtime.group_allowed(batch["group_id"])):
                 continue
             try:
@@ -181,6 +190,8 @@ class WorkbenchTradeService(TradeService):
         queued = []
         with self.store.transaction():
             for demand in self.store.list("demand"):
+                if not self._entity_group_current(demand, sending=True):
+                    continue
                 group = self.runtime.demand_group(demand)
                 if not group and (demand.get("group_id") or not self.runtime.group_allowed("")):
                     continue
@@ -201,10 +212,15 @@ class WorkbenchTradeService(TradeService):
                 tokens = [item["token"] for item in demand["current_matches"].values() if item["token"] not in demand["notified_tokens"]]
                 if not result or not tokens:
                     continue
-                try:
-                    private = self.backend.can_private_message(demand["merchant_id"])
-                except IntegrationUnavailable:
-                    private = ""
+                private = ""
+                if self.group_whitelist.managed and self._group_related(demand):
+                    if group != demand["group_id"]:
+                        continue
+                else:
+                    try:
+                        private = self.backend.can_private_message(demand["merchant_id"])
+                    except IntegrationUnavailable:
+                        pass
                 channel = private if isinstance(private, str) and private else group or demand["conversation_id"]
                 grouped.setdefault((demand["merchant_id"], channel, group), []).append((demand, result, tokens))
             for (merchant, channel, group), items in grouped.items():
@@ -217,20 +233,9 @@ class WorkbenchTradeService(TradeService):
                     prior = self.store.action(key)
                 if prior:
                     continue
-                entries, texts = [], []
-                for demand, result, tokens in items:
-                    quota = dict(demand["quota"])
-                    quota[day] = quota.get(day, 0) + 1
-                    unanswered = demand["unanswered"] + 1
-                    paused = unanswered >= self.settings.unanswered_limit
-                    self.store.put("demand", demand["id"], {**demand, "quota": quota, "unanswered": unanswered,
-                        "pending_notification": key, "state": "paused" if paused else "active",
-                        "pause_reason": "no_response" if paused else ""})
-                    self.store.put("quota_reservation", stable_id(key, demand["id"]), {"day": day, "state": "held", "demand_id": demand["id"]})
-                    entries.append({"demand_id": demand["id"], "tokens": tokens, "condition_version": demand["condition_version"], "quota_day": day})
-                    texts.append(self._summary(demand, result, reply_group_id=group if channel == group else "")
-                                 + (" 如仍需继续找，请回复；主动跟进已暂停。" if paused else ""))
-                queued.append(self._message(key, items[0][0], channel, "\n".join(texts), entries=entries, followup=True, group_id=group))
+                action = self._queue_followup(key, items, day, channel, group_id=group)
+                if action is not None:
+                    queued.append(action)
         return queued
 
     def _reassess_messages(self):
@@ -238,7 +243,7 @@ class WorkbenchTradeService(TradeService):
         for action in self.store.due(("message",), limit=len(self.store.actions(("queued",)))):
             payload = action["payload"]
             entries = payload.get("entries", [])
-            if (not entries or self._pending_input(action["merchant_id"])
+            if (not entries or not self.group_action_current(action) or self._pending_input(action["merchant_id"])
                     or (self.store.get("action_hold", action["action_key"]) or {}).get("state") == "active"):
                 continue
             demands = [self.store.get("demand", entry["demand_id"]) for entry in entries]
@@ -360,6 +365,21 @@ class WorkbenchRuntime:
     def activate_wecom_group_rule(self, payload, operator):
         return self.service.group_rules.activate(payload, require_operator(operator, admin=True))
 
+    def wecom_group_whitelist(self, operator):
+        require_operator(operator)
+        return self.service.group_whitelist.snapshot()
+
+    def save_wecom_group_whitelist(self, payload, operator):
+        return self.service.group_whitelist.save(payload, require_operator(operator, admin=True))
+
+    def posting_roster(self, operator, group_id=None):
+        require_operator(operator)
+        roster = self.service.posting.roster
+        return roster.snapshot() if group_id is None else roster.snapshot(group_id)
+
+    def confirm_posting_roster(self, payload, operator):
+        return self.service.posting.roster.confirm(payload, require_operator(operator, admin=True))
+
     def wecom_reply_templates(self):
         stored = self.management.get("wecom_reply_templates", "current")
         if stored is None:
@@ -426,7 +446,8 @@ class WorkbenchRuntime:
     def _settings(self, directory, scope):
         values = {key: value for key, value in self.policy()["values"].items() if key != "automation_enabled"}
         return Settings(scope=scope, data_dir=str(directory), send_enabled=True, publication_links_required=True,
-                        background_enabled=False, **values)
+                        background_enabled=False, posting_group_id="R:offline-patrol",
+                        posting_account_id="offline-patrol-account", posting_binding_id="offline-patrol-binding", **values)
 
     def _load(self, run_id):
         if not isinstance(run_id, str) or re.fullmatch(r"run-[a-f0-9]{24}", run_id) is None:
@@ -443,7 +464,7 @@ class WorkbenchRuntime:
         self.store = WorkbenchStore(directory / "trade.sqlite3", run_id, clock=self.clock, runtime=self)
         backend = WorkbenchBackend(self.sandbox)
         self.service = WorkbenchTradeService(self.store, backend, self.sandbox.messenger, LimitedRecognizer(self.store),
-                    self._settings(directory, run_id), clock=self.clock, runtime=self)
+                    self._settings(directory, run_id), clock=self.clock, runtime=self, posting_roster_reader=_offline_patrol_roster)
 
     def _audit(self, name, operator, data, *, subject="", group="", management=False):
         store = self.management if management else self.store

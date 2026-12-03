@@ -14,7 +14,9 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 
 from .contracts import IntegrationUnavailable
+from .posting_roster import unavailable_roster
 from .store import TradeConflict
+from .wecom_group_whitelist import unavailable_whitelist
 from .workbench_group_send import UNAVAILABLE
 
 
@@ -256,6 +258,31 @@ class WorkbenchRemoteRuntime:
 
     def activate_wecom_group_rule(self, payload, operator):
         return self._request("PUT", "/wecom-group-rules/activation", _payload(payload, operator))
+
+    def wecom_group_whitelist(self, operator):
+        actor = _operator(operator)
+        query = urllib.parse.urlencode({"operator_id": actor["id"], "operator_role": actor["role"]})
+        try:
+            return self._request("GET", "/wecom-group-whitelist?" + query, object_path=True)
+        except KeyError:
+            return unavailable_whitelist()
+
+    def save_wecom_group_whitelist(self, payload, operator):
+        actor = _operator(operator)
+        if actor["role"] != "admin":
+            raise PermissionError("a local workbench administrator is required")
+        return self._request("PUT", "/wecom-group-whitelist", _payload(payload, actor))
+
+    def posting_roster(self, operator, group_id=None):
+        _operator(operator)
+        query = "" if group_id is None else "?" + urllib.parse.urlencode({"group_id": group_id})
+        try:
+            return self._request("GET", "/wecom-patrol-members" + query, object_path=True)
+        except KeyError:
+            return unavailable_roster()
+
+    def confirm_posting_roster(self, payload, operator):
+        return self._request("PUT", "/wecom-patrol-members", _payload(payload, operator))
 
     def group_sends(self, operator):
         actor = _operator(operator)

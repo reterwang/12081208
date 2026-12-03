@@ -204,6 +204,8 @@ def test_replaced_image_fails_sha256_check(tmp_path):
 
 def test_image_changed_after_preflight_is_rejected_before_model_request(tmp_path, monkeypatch):
     descriptor, path, _raw = staged_image(tmp_path)
+    replacement = path.with_name("replacement.png")
+    replacement.write_bytes(image_bytes(size=(8, 8)))
     resolver = ScopedImageResolver(tmp_path, "synthetic")
     checked_stat = resolver._checked_stat
     checked = []
@@ -212,8 +214,7 @@ def test_image_changed_after_preflight_is_rejected_before_model_request(tmp_path
         information = checked_stat(candidate)
         if not checked:
             checked.append(True)
-            path.unlink()
-            path.write_bytes(image_bytes(size=(8, 8)))
+            replacement.replace(path)
         return information
 
     monkeypatch.setattr(resolver, "_checked_stat", replace_after_preflight)

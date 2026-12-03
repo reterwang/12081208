@@ -1,4 +1,4 @@
-"""Offline acceptance from an explicitly configured WeCom checkout to this workbench."""
+"""Offline acceptance from the WeCom SCRM source to this workbench."""
 import hashlib
 import importlib.util
 import io
@@ -171,11 +171,9 @@ class WeComWorkbenchCase:
 @pytest.fixture
 def wecom_workbench(tmp_path, monkeypatch):
     configured = os.environ.get("Q13_WECOM_SCRM_SOURCE_DIR")
-    if not configured:
-        pytest.skip("Set Q13_WECOM_SCRM_SOURCE_DIR to run offline cross-repo acceptance")
-    source = Path(configured).resolve()
+    source = (Path(configured) if configured else ROOT / "integrations" / "scrm106").resolve()
     if not (source / "wecom_customer_service_demo.py").is_file():
-        pytest.fail("Q13_WECOM_SCRM_SOURCE_DIR must point to the WeCom checkout's scrm106 source directory")
+        pytest.fail("WeCom source missing; use integrations/scrm106 or set Q13_WECOM_SCRM_SOURCE_DIR to a source checkout")
     previous = _scrm_modules(source)
     for name in previous:
         sys.modules.pop(name)

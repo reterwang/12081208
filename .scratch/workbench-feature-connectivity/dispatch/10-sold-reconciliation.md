@@ -1,8 +1,10 @@
 # 10 卖家报售、状态操作与核对：完整接力准备合同
 
-主控准备，尚未授锁、建树或指定开工SHA。沿用Run `run_9a35a14b3d78`、唯一集成分支及总PR #10。05已验收，08须先形成已独立验收集成的严格原帖/商品证据；09若先交付共享operation/同动作回执保护，直接消费其最终代码，不再造另一套合同。正式读写/版本/权限外缺继续传递，不据隔离成功关闭整票。
+主控已授本票完整写锁。沿用Run `run_9a35a14b3d78`、唯一集成分支及总PR #10。固定开工 `e381ac23a46144fccc801ea5b09d77d260ca6a8b` 已push精确读回，产品为09验收集成3d7746a；主控已创建并核对干净独立票树 `C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-10`、分支 `codex/connectivity-local-10`，复用owner `/root/review_04_final`。05/08代码及09共享operation修正已独立验收，可消费最终合同；正式读写/版本/权限外缺继续传递，不据隔离成功关闭整票。开工再核精确HEAD与干净状态，无新远程Task/Dispatch。
 
 读取AGENTS、GLOSSARY、tracker、父spec、issues/10、05/08及适用09验收、CI决定、docs/integrations.md和主控忽略 `runtime/10-local-preparation.md`。只接既有 `mark_sold`，不新增商品、改价、订单后台、权限体系或动作队列。
+
+另读主控忽略的 `runtime/10-after-08-preflight.md`：08公共get/current/public/recheck已提供正常原帖唯一商品关联，当前无证据需要扩08或识别schema。主成功优先原文字面短链，显式publication失败不得fallback另一帖；08复核revision不是库存CAS版本，不能因新读取自然改变hash而拒绝全部合法报售。具体原生引用或锚点维护失败需公开反例后交主控决定，准备记录不代替实现验收。
 
 ## 正常原帖到报售锚点的方法
 

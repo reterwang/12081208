@@ -69,7 +69,7 @@ Updated: 2026-12-05 07:21 Asia/Shanghai
 | 07 | platform-queries | 无 | local | 隔离代码已验收集成/push读回并解锁；正式提供方缺项保留，未整票关闭 | 产品f421ead、交付c924a078、集成9cebdd67；见07-sol-acceptance |
 | 08 | group-product-evidence | 07 | local | 隔离代码已独立验收集成/push读回并解锁，正式缺项保留 | 产品7127488、交付097fc67f、集成8f17ca65；见08-sol-acceptance，无新远程Task/Dispatch |
 | 09 | membership-sync | 07 | local | 隔离代码已独立验收集成/push读回，完整代码锁释放；正式外缺保留 | 产品6fbbfbf、交付1b581a77、集成3d7746a4；见09-sol-acceptance |
-| 10 | sold-reconciliation | 05,08 | laptop32 | 未开始，等前置验收 | — |
+| 10 | sold-reconciliation | 05,08 | local | 整票授锁接力，05/08及09共享代码已验收，正式外缺保留 | 基线e381ac23，树/分支connectivity-local-10，原owner /root/review_04_final |
 | 11 | buyer-access | 07 | laptop32 | 未开始，等前置验收 | — |
 | 12 | manual-group-notice | 无 | asus16交付、local修复验收 | 隔离代码已验收集成；正式11029响应/权限/路由证据阻塞，未整票关闭 | 原Task/Dispatch保留；最终产品集成daecad524… |
 | 13 | manual-targeted-message | 07,12 | asus16 | 未开始，等前置验收 | — |
@@ -88,7 +88,7 @@ Updated: 2026-12-05 07:21 Asia/Shanghai
 
 ## 整票锁与调度合同
 
-- 当前锁：01、02、03、04、05、22、23及07/08/09/12隔离代码均已独立验收、集成复验和push精确读回，原完整写锁释放，正式缺项保持。17仍持dispatch/17完整5产品/明确测试及docs/wecom-group-arrivals直至串行集成/push读回。09解锁后立即接10，不能拆半票绕锁。只有Sol可修改本账本/正式票/dispatch。
+- 当前锁：01、02、03、04、05、22、23及07/08/09/12隔离代码均已独立验收、集成复验和push精确读回，原完整写锁释放，正式缺项保持。10持dispatch/10完整5产品/具名测试及docs/seller-intake；17仍持dispatch/17完整5产品/明确测试及docs/wecom-group-arrivals直至串行集成/push读回，两票全范围无交锁。不能拆半票绕锁。只有Sol可修改本账本/正式票/dispatch。
 - 01：工作台/中台运行、启动、状态及测试；不得改 SCRM 或交接结构/来源身份/recovery/原时间语义。
 - 23已交付：SCRM组件及交接专项测试；后续若新问题返工交原Dispatch并重新授全票锁，不允许迟到变更自动集成。
 - 每票一次性取得完整 UI/API/bridge/执行/测试文件锁；新增文件先交 Sol 决定。

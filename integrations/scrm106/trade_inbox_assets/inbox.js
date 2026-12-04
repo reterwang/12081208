@@ -18,17 +18,19 @@ const preflightErrors = {
   reply_invalid: [400, "回复内容不受支持，草稿未提交。请检查文字或图片。"],
   reply_too_large: [413, "回复超过通道限制，草稿未提交。请检查文字长度或图片大小。"],
   invalid_origin: [403, "当前页面来源未通过校验，草稿未提交。"],
+  reply_target_changed: [409, "登录人员或会话绑定已变更，草稿未提交。"],
 };
 const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 const calendar = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "long", day: "numeric" });
 const state = {
   groups: [], nameCounts: new Map(), filter: "all", active: null, directoryReady: false,
-  refreshing: false, directoryError: false, wecom: {}, workbench: {}, limits: {},
+  refreshing: false, directoryError: false, wecom: {}, workbench: {}, limits: {}, draftScope: "",
 };
 let directorySignature = "";
 let restoreOverlayFocus = null;
 let composing = false;
 let pickerGroup = null;
+let draftDatabase;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -212,6 +214,12 @@ async function refreshDirectory() {
     state.wecom = data.wecom || {};
     state.workbench = data.workbench || {};
     state.limits = data.reply_limits || {};
+    const draftScope = typeof data.draft_scope === "string" ? data.draft_scope : "";
+    if (state.draftScope !== draftScope) {
+      if (state.active) closeGroup("登录人员或会话绑定已变更，请重新打开群。");
+      state.draftScope = draftScope;
+      pickerGroup = null;
+    }
     renderWorkbenchLink(data.workbench_url);
     if (state.active && !groupFor(state.active.id)) closeGroup("该群当前不在收件范围内。");
     if (state.active) renderRoomHeading();
@@ -436,6 +444,7 @@ async function openGroup(id, retry = false) {
   renderDirectory();
   renderMessages(view);
   renderComposer(true);
+  if (!localReadOnly) void loadDraft(draftFor(id), view);
   if (narrow.matches) setGroupsOpen(false);
   if (!retry) byId("roomName").focus({ preventScroll: true });
   try {
@@ -693,15 +702,79 @@ function showConnection(which, trigger) {
 }
 
 function draftFor(id) {
-  if (!drafts.has(id)) drafts.set(id, { text: "", attachments: [], expanded: false, sending: false, uncertain: [], feedback: null });
-  return drafts.get(id);
+  const key = JSON.stringify([state.draftScope, id]);
+  if (!drafts.has(key)) drafts.set(key, { key, scope: state.draftScope, text: "", attachments: [], expanded: false,
+    sending: false, uncertain: [], feedback: null, loaded: false, storageError: false });
+  return drafts.get(key);
+}
+
+function openDraftDatabase() {
+  draftDatabase ??= new Promise((resolve, reject) => {
+    const request = indexedDB.open("scrm-trade-inbox", 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("drafts");
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+    request.onblocked = () => reject(new Error("draft_storage_blocked"));
+  });
+  return draftDatabase;
+}
+
+async function draftStorage(key, value) {
+  const database = await openDraftDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction("drafts", value === undefined ? "readonly" : "readwrite");
+    const store = transaction.objectStore("drafts");
+    const request = value === undefined ? store.get(key) : store.put(value, key);
+    transaction.oncomplete = () => resolve(request.result);
+    transaction.onabort = () => reject(transaction.error);
+  });
+}
+
+async function loadDraft(draft, view) {
+  if (!draft.scope || draft.loaded) return;
+  try {
+    const saved = await draftStorage(draft.key);
+    if (draft.loaded) return;
+    if (saved) {
+      draft.text = saved.text;
+      draft.attachments = saved.files.map((file) => ({ file, url: URL.createObjectURL(file) }));
+      draft.uncertain = saved.uncertain.map(({ kind, index }) => ({ kind, index,
+        attachment: kind === "image" ? draft.attachments[index] : null }));
+      draft.feedback = saved.feedback;
+    }
+    draft.loaded = true;
+  } catch {
+    draft.storageError = true;
+  }
+  if (state.active === view) renderComposer(true);
+}
+
+async function saveDraft(draft, uncertain = draft.uncertain, feedback = draft.feedback) {
+  try {
+    await draftStorage(draft.key, { text: draft.text, files: draft.attachments.map(({ file }) => file), feedback,
+      uncertain: uncertain.map(({ kind, attachment }) => ({ kind, index: draft.attachments.indexOf(attachment) })) });
+    draft.storageError = false;
+    return true;
+  } catch {
+    draft.storageError = true;
+    return false;
+  }
+}
+
+function persistDraft(draft) {
+  void saveDraft(draft).then(() => {
+    if (state.active && draftFor(state.active.id) === draft) renderComposer();
+  });
 }
 
 function draftLocked(draft) {
-  return draft.sending || draft.uncertain.length > 0;
+  return !draft.loaded || draft.sending || draft.uncertain.length > 0;
 }
 
 function sendAvailability(view, draft) {
+  if (!draft.scope) return "无法确认草稿所属的登录人员与会话";
+  if (draft.storageError) return "无法保存草稿或提交状态，请检查浏览器存储";
+  if (!draft.loaded) return "正在读取本地草稿…";
   if (!view.ready || !groupFor(view.id)) return "群消息未就绪，暂不可发送";
   const status = connectionState(state.wecom);
   if (status === "offline") return "企微断开，草稿会保留";
@@ -787,6 +860,7 @@ function addAttachments(files, group = state.active?.id) {
     draft.attachments.push({ file, url: URL.createObjectURL(file) });
   }
   draft.feedback = issue ? { tone: "error", text: issue } : null;
+  persistDraft(draft);
   if (state.active?.id === group) renderComposer(true);
 }
 
@@ -839,6 +913,8 @@ async function sendReply(view) {
   if (document.activeElement === byId("send")) reply.focus({ preventScroll: true });
   renderComposer();
   let attempted = false;
+  let pendingSaved = false;
+  const target = groupFor(view.id)?.name || view.id;
   try {
     const images = await Promise.all(attachments.map(async ({ file }) => ({ name: file.name, base64: await fileBase64(file) })));
     const unavailable = sendAvailability(view, draft);
@@ -846,9 +922,14 @@ async function sendReply(view) {
       draft.feedback = { tone: "warning", text: `${unavailable}，草稿未提交。` };
       return;
     }
+    const pendingFeedback = { tone: "warning", text: "页面上次未确认提交结果，请先去企微原群核对。" };
+    pendingSaved = await saveDraft(draft, expected, pendingFeedback);
+    if (!pendingSaved) return;
+    if (state.draftScope !== draft.scope) return;
     attempted = true;
-    const response = await jsonRequest("/api/trade-inbox/reply", { group: view.id, text, images });
-    summarizeParts(draft, response.parts, expected);
+    const response = await jsonRequest("/api/trade-inbox/reply", { group: view.id, draft_scope: draft.scope, text, images });
+    summarizeParts(draft, response.group === view.id ? response.parts : null, expected);
+    draft.feedback.text = `目标：${target}。${draft.feedback.text}`;
     void refreshDirectory();
   } catch (error) {
     const known = Object.hasOwn(preflightErrors, error.code) ? preflightErrors[error.code] : null;
@@ -864,8 +945,9 @@ async function sendReply(view) {
       summarizeParts(draft, null, expected);
     }
   } finally {
+    if (pendingSaved) await saveDraft(draft);
     draft.sending = false;
-    if (state.active?.id === view.id) renderComposer(true);
+    if (state.active && draftFor(state.active.id) === draft) renderComposer(true);
   }
 }
 
@@ -900,6 +982,7 @@ function reviewUncertain(view) {
     removeAttachments(draft, seen.flatMap((item) => item.attachment ? [item.attachment] : []));
     draft.uncertain = [];
     draft.feedback = { tone: "success", text: "已记录人工核对结果，没有自动重发。" };
+    persistDraft(draft);
     if (state.active === view) renderComposer(true);
     restoreOverlayFocus = () => reply;
     overlay.close();
@@ -969,7 +1052,10 @@ byId("expandReply").addEventListener("click", () => {
 reply.addEventListener("input", () => {
   if (!state.active) return;
   const draft = draftFor(state.active.id);
-  if (!draftLocked(draft)) draft.text = reply.value;
+  if (!draftLocked(draft)) {
+    draft.text = reply.value;
+    persistDraft(draft);
+  }
   renderComposer();
 });
 reply.addEventListener("compositionstart", () => { composing = true; });
@@ -985,12 +1071,12 @@ reply.addEventListener("paste", (event) => {
   if (images.length) { event.preventDefault(); addAttachments(images); }
 });
 byId("attach").addEventListener("click", () => {
-  pickerGroup = state.active?.id;
+  pickerGroup = { id: state.active?.id, scope: state.draftScope };
   byId("imageInput").click();
 });
 byId("imageInput").addEventListener("cancel", () => { pickerGroup = null; });
 byId("imageInput").addEventListener("change", (event) => {
-  addAttachments(event.target.files, pickerGroup ?? state.active?.id);
+  if (pickerGroup?.scope === state.draftScope) addAttachments(event.target.files, pickerGroup.id);
   pickerGroup = null;
   event.target.value = "";
 });
@@ -1006,6 +1092,7 @@ byId("attachments").addEventListener("click", (event) => {
   } else if (remove && !draftLocked(draft)) {
     const index = Number(remove.dataset.remove);
     removeAttachments(draft, [draft.attachments[index]]);
+    persistDraft(draft);
     renderComposer(true);
     const neighbor = Math.min(index, draft.attachments.length - 1);
     (byId("attachments").querySelector(`[data-remove="${neighbor}"]`) || reply).focus({ preventScroll: true });

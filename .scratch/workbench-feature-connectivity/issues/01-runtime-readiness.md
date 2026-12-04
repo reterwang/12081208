@@ -26,3 +26,8 @@ Execution: 执行中；laptop32 / task_65d1f932e136 / ctx_0887d0f6282d；整票�
 - launch为ready、turnStart=observed、setup=skip，沿用默认Codex，无model/effort覆盖；实际Worker已执行工具，交付提交及Sol验收均待完成。
 - 完整允许写入集合见`../dispatch/01-runtime-readiness.md`；锁持有至Sol独立验收、集成、复验和push成功，不因Worker自报完成释放。
 - 19:09按原问题`msg_2e966a58a346`批准增加`middle_platform/wecom_group_outbound.py`单文件锁，仅full mode可选事务内门禁；默认/旧模式及全部既有安全校验保持。边界和行为测试见`../dispatch/01-scope-reply-outbound.md`。
+
+### 2026-12-04 Sol回复提交身份问题
+
+- 原问题`msg_728e8ee6884a`：01实际Worker缺Git author/committer，批准本次commit及必要merge仅命令级`git -c`沿用已核实Sol身份，不写任何Git配置。完整回复见`../dispatch/01-git-author-reply.md`。
+- 当前集成文档tip为48adb626…；23产品正在独立验收，不以未集成分支作接力基线。若01交付前已有新产品集成SHA，按原合同同步并复验。

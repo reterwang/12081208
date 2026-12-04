@@ -1,6 +1,6 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-04 19:19 Asia/Shanghai
+Updated: 2026-12-04 19:36 Asia/Shanghai
 
 ## 恢复入口与授权
 
@@ -24,8 +24,8 @@ Updated: 2026-12-04 19:19 Asia/Shanghai
 | 正式工单 | 已完整审阅父规格、评审及25张草案；已发布issues/01–25，01–24 ready-for-agent、25 needs-info；历史草案原样保留 |
 | 可共享基线 | 首派固定`582912bc620f471688fa1adbfbab32ab2487c848`，已push并ls-remote读回；含最新正式main ecaabd2…，无原脏目录源码复制 |
 | laptop32 / asus16 | 两机实时预检通过：setup=ready/kind=git/hostId=local；后台身份、干净检出、精确SHA、项目imports、Git读与dry-run写已核实；默认Magpie provider/gateway在线，实际Worker已执行工具，launch均turnStart=observed |
-| 01 / 23 | 已启动执行，实际Task/Dispatch见下表；setup=skip、默认Codex、无model/effort覆盖；两组整票写锁互不相交 |
-| 验收结果 | 通过 0，失败 0，跳过 0，取消 0；尚无票完成 |
+| 01 / 23 | 01执行中，23已通过交付独立审查待集成；实际Task/Dispatch见下表；两组整票写锁保留且互不相交 |
+| 验收结果 | 23交付独立验证已通过，尚待集成复验push才完成；其余0票完成。测试及早期失败单列在验收证据，不与整票数混算 |
 
 ## 完整任务图与执行账本
 
@@ -55,7 +55,7 @@ Updated: 2026-12-04 19:19 Asia/Shanghai
 | 20 | patrol-counts | 无 | asus16 | 未开始 | — |
 | 21 | native-correction | 15,20 | asus16 | 未开始，等前置验收 | — |
 | 22 | issue-notifications | 无 | asus16 | 未开始 | — |
-| 23 | scrm-inbox-recovery | 无 | asus16 | 准备交付；一次性Git作者身份已批准，待提交推送及Sol验收，锁保留 | `task_6967578bb7ad` / `ctx_48dfd84a3a07` / 待交付 |
+| 23 | scrm-inbox-recovery | 无 | asus16 | 独立验收通过待集成复验push，锁保留 | `task_6967578bb7ad` / `ctx_48dfd84a3a07` / `ad58e82a26ca8ac7237d01841a2d1cf920ce07db` |
 | 24 | full-regression-release | 01–23 | laptop32 唯一可写 Owner；asus16 只读证据协助 | 未开始，等全部前置验收 | — |
 | 25 | managed-live-acceptance | 24 及独立授权 | local Sol | needs-info，未授权不执行 | — |
 
@@ -131,3 +131,19 @@ Updated: 2026-12-04 19:19 Asia/Shanghai
 - `orca orchestration reply`已成功，回复消息`msg_f03ce5bad7a0`，没有新建Task或重派Worker。
 - Worker继续原Task/Dispatch/分支，以已经核实的集成tip `7b966275e951391075f541aed812a1f01e550a13`完成提交前同步、复验和push；仅后续账本文档不构成无限追赶，新产品集成SHA再核对。
 - 当前01仍持锁实施，23待交付和Sol独立验收；全图frontier仍为02/03/04/05/07/12/20/22，待资源及完整文件锁释放后按批准顺序接力。没有用户待答事项，不需要下一批授权。
+
+### 2026-12-04 23交付独立验收中 / 01提交身份恢复
+
+- 23原Worker通过`msg_ce63354d5ff9`回报succeeded；正式远端`refs/heads/connectivity-23-scrm`已由Sol读回并fetch核实为`ad58e82a26ca8ac7237d01841a2d1cf920ce07db`。产品测试版为`b5575fa52f110e137c3ee698a4ad8de2ba268877`，其子提交仅证据文件；Sol已核对产品目录diff为空、7b966275…祖先成立、完整八文件差异均在23锁范围内、diff --check通过。
+- Worker最终自测为30主链路/浏览器、70机器引用、68相邻组件通过，未报告最终失败/跳过/取消。真实通道/生产媒体/独立收件人及受管部署未执行，不据此宣称正式依赖就绪。
+- Sol从精确交付SHA以git archive建立本机忽略目录下隔离快照，用独立Python3.12.13开发venv复验；未启动默认SCRM或触碰受管数据/端口。标准/安全实现与规格两轴并行只读审查，当前未验收集成，不释放锁。
+- 01原问题`msg_728e8ee6884a`来自原Dispatch：缺Git作者/提交者。批准仅本票命令级`git -c`沿用已核实Sol身份，不写任何Git配置；完整回复`dispatch/01-git-author-reply.md`。不借23单票授权，也不重派。
+- 01回复成功，消息`msg_8cbed5ffed0f`；仍在原Task/Dispatch继续。
+- 下一图计算：02/03/12/20/22整票均需01持锁UI或bridge/runtime，现阶段只有调度锁等待，不伪造业务依赖或拆半票。等待01释放后优先02，23若需返工仍交原Worker。
+
+### 2026-12-04 23独立验证通过，待串行集成
+
+- 标准/安全实现轴与规格轴分别审固定差异，均无阻断发现；Sol复核结果与完整diff。独立命令、范围、初次工具路由失败及纠正、CI、协议资料和边界见`evidence/23-sol-acceptance.md`。
+- 本机固定SHA快照复验：主链路/机器引用99 passed及1浏览器工具路由失败；清除Sol误加的ORCA_ENVIRONMENT参数后，同SHA浏览器1 passed；组件68 passed。独立覆盖共168个用例，当前0未闭环失败、0跳过、0取消；早期1次工具失败保留，不冒充从未失败。
+- 交付SHA的push CI `47324683891`：Ubuntu/Windows × workbench/core四任务均completed/success；无失败或取消。未读取CI测试计数，不虚报全量用例数；默认CI不含显式Orca浏览器，浏览器由本机另验。
+- 下一步：提交本机接管/验收文档，串行合入23交付SHA；核对产品树一致性并做相邻行为复验，push读回后才释放23锁。首个功能集成后建立唯一draft总PR。01后续必须基于实际新产品集成SHA同步复验。

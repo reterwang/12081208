@@ -1,0 +1,50 @@
+# 08 本群原帖、证据复核和认领语义：完整本机接力合同
+
+本文件为主控准备合同，尚未授锁或创建票树。沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10。07的本方查询/短链代码契约必须先独立验收集成；具体树、分支和完整基线SHA由主控指定。正式平台合同不足继续保留外部阻塞，不把下游隔离开发或替身成功计为正式接通。
+
+## 必读和方法
+
+读取根AGENTS、GLOSSARY、tracker、docs/integrations.md、父spec、issues/08、CI决定、07已验收证据、05已集成原帖证据及本票公开反例 `evidence/08-claim-semantics-probe.md`。只读准备在主控树 `runtime/08-local-preparation.md`，不把准备的旧行号/SHA当当前源码。
+
+复用现有TradeStore、原帖、规则读源和connected链路，不新增库存、订单、权限系统或调度器。标准 `create_app(settings, trade_adapters=...)` 已有显式注入，不以预构造service或构造后赋值替代正常装配。
+
+## 完整写锁预准
+
+```text
+middle_platform/group_product_evidence.py
+middle_platform/group_product_posts.py
+middle_platform/business.py
+middle_platform/server.py
+middle_platform/config.py
+middle_platform/workbench_bridge.py
+middle_platform/workbench_remote.py
+middle_platform/workbench_api.py
+middle_platform/wecom_new_seller.py
+middle_platform/web/workbench/app.js
+```
+
+`wecom_new_seller.py`仅为认领投影改变后的安全兼容，不能提前做19的窗口/模板/执行改造。允许新增 `tests/test_workbench_connectivity_group_product_evidence.py`、`tests/test_workbench_group_product_evidence_ui.py`；必要精确相邻修改限 `test_workbench_group_product_evidence.py`、`test_workbench_group_product_posts.py`、`test_workbench_wecom_new_seller.py`、`test_middle_platform_api.py`、`test_wecom_whitelist_enforcement.py`、`test_workbench_connectivity_runtime.py`。说明仅 `docs/integrations.md` 与本票 `evidence/08-group-product-evidence.md`。其他具体兼容失败先交主控决定最小扩锁，不批量改断言。
+
+## 必须贯通的行为
+
+1. 正常群货盘提供明确的单原帖受控复核，贯通workbench API、remote、bridge和service，沿用当前操作者权限、CSRF、版本冲突及完整四维路由/白名单。GET、展开、刷新页面只读；复核不启用规则、不外发、不写平台、不创造原帖。撤群/换代及身份不明不得用旧可推荐状态冒充当前结果。
+2. 保留原文、原短链、原生event/message、稳定卖家和商品关联。逐次复核分别显示我方读取时间、源观测时间和源覆盖依据，失败/缺覆盖/错关联应回读unknown及安全原因；历史claim/shipment等正证据继续保留。不能发明TTL、用查询时间代源观测或用库存complete代订单/认领历史覆盖。
+3. 修复主控已复现的认领当成交：准确引用独立 `1/１/一`只产生交易认领，显示“已认领”及来源，不能标为“首台成交已核实”或平台发货。使用最小投影区分认领和严格关联的shipment；如保留既有`first_sale`字段，单claim不得继续以无区别的`confirmed`表达成交。认领始终排除推荐并抑制新卖家提醒；未知seller提取不得覆盖已有认领/发货的排除事实。保留乱序/重投/重启和同短链不同原帖隔离。
+4. 对正常群规则的送前复核，已接受且尚待批次处理的有效认领不能被遗漏。无法证明当前覆盖时unknown，不用直接调用私有observe或改库来造成功。订单/发货/退款的历史正证据不因读源失败或后续空列表消失；确无订单的完整覆盖与缺省orders必须成对测试。
+5. 通过现有受控复核承担08变化读取入口；合法catalog事件继续保留旧普通需求/待核publication刷新语义，不以单帖reader替代该业务。08不接membership读取及09的实际成员同步。
+
+## Sol已决定的最小事件来源授权
+
+保留 `/api/events` 现有载荷和事件去重，不信客户端 `source`、`synthetic`或任何自报权限。普通 `api_key_file` 仅授权 `wechat.message` 与既有SCRM handoff probe。新增两种独立可选的catalog和membership机器凭据文件/部署配置，各自默认未配拒绝；必须与彼此及既有服务/操作员等凭据区分，错误类型、消息凭据或页面会话不能发布相应变化。08只做共享入口的静态授权接线，保留既有合法membership域内行为，09仍负责该来源时效、真实状态核验及执行/核对整票。不要修改内部已受控的 `TradeService.ingest` 域内事件契约，合法catalog/member在新具名可信凭据下仍可处理。
+
+只有服务端已明确配置 `settings.sandbox_enabled` 的既有隔离sandbox可保留其旧同key合成事件能力，以兼容 `SandboxSourceEndpoint`回投catalog；不能由event中的synthetic字段、任意scope或full模式来开启例外。现有探针不落业务批次、不触发发送的语义不变。事件凭据和普通页面会话各守边界，不提供网页密钥编辑或新增成员权限后台。
+
+这是机器入口按事件类型的最小授权校验，不是新权限体系。必须用公开HTTP永久验证普通消息成功、正确catalog和旧合法member行为成功、缺/错类型key及消息key伪造catalog/member拒绝、同event重复无副作用、sandbox既有合法回投不坏。旧HTTP测试若曾把普通消息key当全事件授权，保留其domain业务阳性并改为明确可信的对应凭据；尤其01的标准full回归保留合法member执行和重复去重阳性，不能删除、改成拒绝或跳过而推迟到09。
+
+## 验收与交付
+
+按已批准公开接缝先红后绿。主成功为合成SCRM回调→持久原文/outbox→标准full→connected正常群货盘复核/结果，配同最终源码实际Orca浏览器；覆盖可推荐、认领、待发货、发货、缺订单历史、无权/超时/错关联、撤群和重启。GET零读源/零执行及认领抑制需永久保留。07的provider/分页/观测合同与正式订单历史依赖分别记录，不拿替身接线关闭正式缺项。
+
+先专项及必要原帖/新卖家/事件授权/规则送前接缝，不重跑无关整仓或已验收12全矩阵。浏览器使用独立 `ORCA_CONNECTIVITY_GROUP_PRODUCT_BROWSER=1`和主控核实的 `ORCA_BROWSER_WORKTREE`，finally关页/随机回环fixture，不focus；不用被SCRM夹具清除的SCRM_*标志。
+
+CI用户豁免，不查询、触发、重跑或等待Actions，commit带 `[skip ci]`。不合main、不部署、不访问正式凭据/库、不调真实模型/平台/通知、不群发或启用真实规则。只在票分支提交推送，交固定基线/最终完整SHA、远端读回、范围、首次失败/修正和实际结果；主控独立验收、串行集成、必要接缝/push读回后释放整票锁。

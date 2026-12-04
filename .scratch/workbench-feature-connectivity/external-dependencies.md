@@ -9,6 +9,7 @@
 | 能力与受影响票 | 已核对的仓库/文档依据 | 尚需的最小正式证据 | 缺项时的行为 |
 | --- | --- | --- | --- |
 | 平台稳定商户、按权查货、卖家查询与短链，07及08–11下游 | `contracts.SemanticTradeBackend`是本方语义协议；标准工厂可注入获准backend。限定审阅未找到实际提供方接口及映射材料，不能认定其提供`/v1/trade/*` | 明确提供方；真实方法/请求响应；稳定身份/群/卖家权限语义；分页终止与完整覆盖；源观测时效和短链绑定；授权方式 | 本方查询保护与隔离实现继续；正式平台未就绪，不把权限标志、空数组或全平台库存当作本群完整无货 |
+| 买家本人认证交接及实际生成链接，11 | 已有Bearer认证API/remote/bridge且拒绝管理员身份替代；普通goods.js未交接本人凭据，生成链接还被本地路径重建。既有合法转发按实际查看者权限重查，不能机械限制为原买家 | 具名提供方的凭据发行、受控浏览器交接/续期/退出/撤销；真实链接域名/路径、有效期和撤销合同；07当前身份/覆盖证据 | 不新增猜测的登录体系、URL/localStorage token或TTL，不以测试header/管理员登录声称普通页面已认证；保留授权转发、旧条件与跨授权群语义，真实访问未就绪 |
 | 普通人工群文字，12 | 已实现11029请求`conversation_id/content`及两端独立授权、持久占位和只读核对。提供方回包判定默认`MANUAL_NOTICE_RECEIPT_VERIFIER=None` | 当前提供方11029明确接受/拒绝/不明响应契约；实际机器与绑定、完整群路由、独立人工权限；另获授权后的独立收件人读回 | 正式发送保持不可用；保留已验收隔离代码，不用HTTP200或本地请求ID假称受理，不明不补发 |
 | 单人原生群@，13 | 本地API文档有11069主动请求`conversation_id/content/at_list`；普通文字成功不能证明@寻址和回执 | 稳定业务商户到当前原生成员的可信唯一映射、可@权限、11069响应契约与当前提供方版本；真实效果另验 | 缺映射/成员离群/权限/契约则拒绝；不靠昵称或私聊兜底，不借公告授权 |
 | 原生引用，14及相关样本 | 本地`weiling-api`文档将11068登记为`POST /CallBack`图文回调；仓内`scrm_wecom_test_quote.py`将其用于主动ExecCommand，是当前资料未能佐证的样本假设 | 当前提供方已发布的主动原生引用type、请求/响应、原帖身份及权限语义；不能仅凭旧样本或类型号推定 | 不把该样本当正式native_quote适配器，不猜主动命令或借用11068回调契约，不降级普通消息 |
@@ -27,4 +28,4 @@
 - 没有读取当前正式配置，不将“本轮未核实”写成“用户没有配置”。缺业务协议与缺25操作授权也分别记录。
 - CI依用户决定豁免，不查询/触发/重跑/等待，不计通过。真实依赖不足不阻止其它独立工单开发，也不关闭要求实际成功的验收项。
 
-只读准备详细记录在主控忽略目录`runtime/07-local-preparation.md`、`runtime/20-local-preparation.md`、`runtime/06-local-preparation.md`及`runtime/channel-contract-preparation.md`；正式工单与精确验收以`program-status.md`、各票dispatch和evidence为准。
+只读准备详细记录在主控忽略目录`runtime/07-local-preparation.md`、`runtime/07-contract-preflight.md`、`runtime/09-local-preparation.md`、`runtime/11-local-preparation.md`、`runtime/20-local-preparation.md`、`runtime/06-local-preparation.md`及`runtime/channel-contract-preparation.md`；正式工单与精确验收以`program-status.md`、各票dispatch和evidence为准。

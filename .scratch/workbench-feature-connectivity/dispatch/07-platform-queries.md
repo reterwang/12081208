@@ -7,6 +7,7 @@
 读取根AGENTS、GLOSSARY、docs/agents/issue-tracker.md、docs/integrations.md、父spec、issues/07-platform-queries.md和CI决定。只读准备位于主控树真正忽略的`runtime/07-local-preparation.md`，执行机使用主控给定的绝对路径；它不是已交付功能或当前行号承诺。
 
 - 原`test_trade_business.py`中所有有权群库存与镜像去重是有效旧契约；保留跨授权群查询及“其他可查看货源”，不能机械给所有调用加group过滤并删旧断言。
+- `test_trade_group_priority.py`的真实`TradeRecognizer`工具同样保留所有有权群查询，当前群仅作可信排序/群小计。回执区分实际`all_authorized`查询范围和`preferred_group_id`；模型不能覆盖viewer、group或seller，不把07范围保护解释成一律本群过滤。
 - managed本群原帖由精确路由已收录原帖及其独立证据判定，平台库存的group字段不能替代本群原帖货盘。模型工具继承可信发言人和查询范围，不能让模型自填身份、群或卖家扩权。
 - `SemanticTradeBackend`是我方协议，不是正式提供方的已发布接口。未找到实际提供方身份、权限、分页、时效或短链契约时，继续本方归一化、隔离成功接线和失败保护；正式依赖保留阻塞，不能猜URL/字段或把本票整票关掉。
 - 不发明业务TTL，不把我方查询时间当提供方观测时间，不以`permission_checked=true`代替完整覆盖；失败只保留当前范围和脱敏原因，不强求伪造成功证据。
@@ -21,9 +22,10 @@ middle_platform/recognition.py
 middle_platform/scoped_inventory.py
 middle_platform/sandbox_state.py
 middle_platform/web/workbench/app.js
+.scratch/workbench-main-switch/sample_inventory.py
 ```
 
-新增测试可写`tests/test_workbench_connectivity_platform_queries.py`和`tests/test_workbench_platform_queries_ui.py`；必要精确相邻测试范围为`test_trade_business.py`、`test_trade_inbound_references.py`、`test_scoped_inventory.py`、`test_trade_sandbox_runtime.py`。说明仅`docs/integrations.md`和本票`evidence/07-platform-queries.md`。其它文件只读；确需修正已有fixture时先向主控给出具体失败、旧契约与最小扩锁，不批量放宽校验或更新无关断言。
+新增测试可写`tests/test_workbench_connectivity_platform_queries.py`和`tests/test_workbench_platform_queries_ui.py`；必要精确相邻测试范围为`test_trade_business.py`、`test_trade_inbound_references.py`、`test_scoped_inventory.py`、`test_trade_sandbox_runtime.py`、`test_trade_group_priority.py`、`test_purchase_model_options.py`。后两者仅为保留已核对的跨授权群真实工具、结构化样本合法正例及其准确fixture，不删除断言或把阳性改为unknown。`sample_inventory.py`只补当前指纹固定且完整枚举的查询来源/覆盖证据，不改成员/路由/发送或其它脚本流程；保留顶部USER_CONFIG与CLI覆盖。说明仅`docs/integrations.md`和本票`evidence/07-platform-queries.md`。其它文件只读；确需修正已有fixture时先向主控给出具体失败、旧契约与最小扩锁，不批量放宽校验或更新无关断言。
 
 标准工厂已有`trade_adapters`，不机械扩大server/config/run_business范围。只有正式具名提供方契约和所需标准装配明确后，主控才批准具体新增provider及实际必要装配文件。不创建任意插件加载器、新查询服务或库存后台。
 

@@ -684,20 +684,24 @@ function wecomReplyPreview(entity) {
   if (!preview) return '';
   const { quote } = preview;
   const event = quote?.event_id ? sourceEvents(entity).find(item => item.event_id === quote.event_id) : null;
-  const originalText = event?.content?.text || event?.text;
+  const originalText = event?.content?.text || event?.text || quote?.text;
   const messageIdLabel = entity.synthetic === true ? '模拟原消息 ID' : entity.synthetic === false ? '企微原消息 ID' : '原消息 ID';
   const reason = {
     native_quote_unverified: '原消息已定位；企微原生引用发送尚未验收，当前不会外发。',
     quote_source_unverified: '无法核实这条求购的原消息；不会用其他消息替代，不外发。',
     inventory_unverified: '本次查数暂未核实；不会按“无匹配”回复，不外发。',
+    group_rule_recorded_preview: '此处显示首查判定时保存的正文；提交结果见授权群规则。',
   }[preview.reason] || '仅供工作台查看，不外发。';
   const template = { matched: '有匹配', empty: '无匹配' }[preview.template];
+  const copy = preview.reply_text;
+  const version = copy?.source === 'group_override' ? `分群覆盖 v${copy.group_version}`
+    : copy ? `全局默认 v${copy.global_version}` : preview.template_version !== undefined ? `v${preview.template_version}` : '';
   return `<section class="detail-block" aria-labelledby="wecom-reply-preview">
-    <div class="card-header"><h2 id="wecom-reply-preview">企微引用回复预览</h2>${badge(preview.status === 'preview' ? '仅预览，未发送' : '不外发', preview.status === 'preview' ? 'neutral' : 'warning')}</div>
+    <div class="card-header"><h2 id="wecom-reply-preview">企微引用回复预览</h2>${badge(preview.reason === 'group_rule_recorded_preview' ? '判定正文留档' : preview.status === 'preview' ? '仅预览，未发送' : '不外发', preview.status === 'preview' ? 'neutral' : 'warning')}</div>
     ${preview.data_domain === 'sample' ? '<p class="caption muted">库存来源：演练样本，不可作为真实可售或下单依据。</p>' : ''}
     <p class="muted">${reason}</p>
-    ${quote ? `<div><h3>拟引用的求购原消息</h3>${originalText ? `<p class="source-quote">${escape(originalText)}</p>` : '<p class="muted">详情中未找到此 ID 对应的原文。</p>'}<p class="caption muted source-quote">${messageIdLabel}：${escape(quote.message_id)} · 发送人 ID：${escape(quote.sender_id)} · 会话 ID：${escape(quote.conversation_id)}</p></div>` : ''}
-    ${preview.text ? `<div><h3>回复正文${template ? ` · ${template} v${escape(preview.template_version)}` : ' · 核实提示'}</h3><p class="source-quote">${escape(preview.text)}</p></div>` : ''}
+    ${quote ? `<div><h3>拟引用的求购原消息</h3>${originalText ? `<p class="source-quote">${escape(originalText)}</p>` : '<p class="muted">详情中未找到此 ID 对应的原文。</p>'}<p class="caption muted source-quote">${messageIdLabel}：${escape(quote.message_id)} · 发送人 ID：${escape(quote.sender_id)} · 会话 ID：${escape(quote.conversation_id ?? preview.route?.group_id)}</p></div>` : ''}
+    ${preview.text ? `<div><h3>回复正文${template ? ` · ${template} ${escape(version)}` : ' · 核实提示'}</h3><p class="source-quote">${escape(preview.text)}</p></div>` : ''}
   </section>`;
 }
 

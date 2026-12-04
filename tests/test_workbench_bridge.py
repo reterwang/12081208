@@ -236,7 +236,7 @@ def test_bridge_wecom_templates_save_to_management_only_without_running_pending_
     headers = bridge.login()
     defaults = bridge.client.get(route)
     assert defaults.status_code == 200
-    assert set(defaults.json) == {"matched", "empty", "_version"}
+    assert set(defaults.json) == {"matched", "empty", "new_seller", "_version"}
     templates = {"matched": "查到：{group_result}{other_result}。", "empty": "查数：{group_result}{other_result}。"}
     payload = {**templates, "expected_version": defaults.json["_version"],
                "_operator": {"id": "local-admin", "role": "admin"}}
@@ -251,7 +251,7 @@ def test_bridge_wecom_templates_save_to_management_only_without_running_pending_
     assert any(action["state"] == "queued" for action in pending)
     saved = bridge.client.put(route, json=payload, headers=headers)
     assert saved.status_code == 200, saved.text
-    assert saved.json == {**templates, "_version": defaults.json["_version"] + 1}
+    assert saved.json == {**templates, "new_seller": defaults.json["new_seller"], "_version": defaults.json["_version"] + 1}
     assert bridge.client.put(route, json=payload, headers=headers).status_code == 409
     assert bridge.client.get(route).json == saved.json
 

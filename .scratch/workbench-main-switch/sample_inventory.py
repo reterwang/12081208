@@ -275,20 +275,21 @@ class LocalSampleRules(WeComGroupRules):
     def _test_reply_preview(self, row, state):
         if state not in ("matched", "empty"):
             return None
-        preview = super()._test_reply_preview(row, state)
-        if preview is None:
-            return None
         demand, filters, reason = self._current(row)
         if reason:
             return None
         current, _, matches = self._lookup(row, filters, self._remaining(demand))
         if current != state:
             return None
-        lines = [PREVIEW_NOTICE]
-        if state == "empty":
-            lines.append("模拟小程序查询：样本货盘中暂无符合条件的商品。")
-        else:
-            lines.append("模拟小程序查询，符合条件的样本商品：")
+        verified = "本群找到符合条件的样本商品" if state == "matched" else "样本货盘中暂无符合条件的商品"
+        preview = super()._test_reply_preview(row, state, verified_result=verified)
+        if preview is None:
+            return None
+        rendered = preview["text"].removeprefix(PREVIEW_NOTICE)
+        lines = [PREVIEW_NOTICE, "模拟小程序查询", rendered]
+        if preview["reply_text"]["mode"] == "override" and verified not in rendered:
+            lines.append(verified + "。")
+        if state == "matched":
             for index, match in enumerate(matches, 1):
                 specs = match["specs"]
                 details = [label + " " + str(specs[field]) for field, label in (

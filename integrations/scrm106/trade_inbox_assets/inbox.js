@@ -6,6 +6,7 @@ const messageList = byId("messageList");
 const reply = byId("reply");
 const overlay = byId("overlay");
 const narrow = window.matchMedia("(max-width: 760px)");
+const localReadOnly = document.body.dataset.localReadOnly === "true";
 const drafts = new Map();
 const readThrough = new Map();
 const statusNames = { online: "在线", offline: "断开", unknown: "待确认" };
@@ -470,6 +471,11 @@ async function openGroup(id, retry = false) {
 
 async function markRead(view, sequence) {
   if (!safeSequence(sequence) || state.active !== view || !viewingConversation()) return;
+  if (localReadOnly) {
+    readThrough.set(view.id, Math.max(sequence, readThrough.get(view.id) || 0));
+    renderDirectory();
+    return;
+  }
   view.readTarget = Math.max(sequence, view.readTarget || 0);
   const target = view.readTarget;
   if (view.reading || target <= (readThrough.get(view.id) || 0)) return;
@@ -715,7 +721,7 @@ function resetTextarea(draft) {
 }
 
 function renderComposer(sync = false) {
-  if (!state.active) return;
+  if (localReadOnly || !state.active) return;
   const draft = draftFor(state.active.id);
   if (sync) {
     resetTextarea(draft);
@@ -1007,10 +1013,13 @@ byId("attachments").addEventListener("click", (event) => {
 });
 byId("replyForm").addEventListener("submit", (event) => {
   event.preventDefault();
-  if (state.active && !composing) void sendReply(state.active);
+  if (!localReadOnly && state.active && !composing) void sendReply(state.active);
 });
 byId("reviewSend").addEventListener("click", () => { if (state.active) reviewUncertain(state.active); });
 
+if (localReadOnly) {
+  setText(byId("emptyDescription"), "本机只读 · 可以查看原文、图片和引用，不会发送消息。");
+}
 setGroupsOpen(true);
 window.addEventListener("online", refreshDirectory);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) void refreshDirectory(); });

@@ -1,6 +1,6 @@
 # 01：Sol独立验收
 
-日期：2026-12-04，Asia/Shanghai。当前阶段：独立开发验收通过，待Sol串行集成、相邻复验及push读回；整票锁仍保留。不是25受管部署或真实业务验收。
+日期：2026-12-04，Asia/Shanghai。当前阶段：独立开发验收、串行集成、相邻复验及push读回均通过，整票锁释放。不是25受管部署或真实业务验收。
 
 ## 固定版本与范围
 
@@ -36,7 +36,7 @@
 - Sol从同一741356a快照创建仅本机回环的合成backend及正常connected前台，随机未占用端口11491/11492，临时凭据和数据在忽略的`runtime/connectivity-acceptance/01-browser/`内。发送、巡检和飞书开关关闭，不注入真实服务。
 - Orca浏览器正常登录`/#settings`，读回“完整业务入口 · 合成”、完整741356a版本、北京时间、源码指纹`04297a211dff627593e1741cfb84e6f232d31f755f7e427c5611ac5a1394ef00`、前后端资产匹配。
 - 页面真实区分本地轮询和通知线程的近期心跳、内部执行入口尚未观察、已载入但待核验的合成适配器，以及群货盘、原帖、名册、原生通道和飞书缺项。刷新后完成时间从19:57:41推进到19:58:24，不以配置布尔值冒充心跳。页面明确实际通道尚未独立验收、账本受理不等于送达。
-- 首次3个浏览器动作因PowerShell未引用`@eN`参数在CLI参数解析阶段被拒，未执行页面动作；引用参数后同页正常完成。不是产品测试失败，不隐瞒工具调用纠正。已关闭本票tab并请求关闭两个自建监听。
+- 首次3个浏览器动作因PowerShell未引用`@eN`参数在CLI参数解析阶段被拒，未执行页面动作；引用参数后同页正常完成。不是产品测试失败，不隐瞒工具调用纠正。已关闭本票tab；合成服务进程已exit=0，两个自建监听均关闭。
 
 ## CI与边界
 
@@ -46,4 +46,4 @@
 
 ## 集成门禁
 
-待Sol串行merge741356a、核对产品树与独立快照一致、相邻复验及正式开发分支push/精确读回后，才释放01全票锁并向asus16派02。唯一总PR继续为#10，不另开PR。
+Sol串行merge741356a得到`1f8d9d0a22f6d799051d645954b4d6351c1de90f`，无冲突。核对middle_platform/integrations/tests、main-switch、trade-group专项及README与固定验收快照产品树一致。集成树运行`python -m pytest -q tests/test_workbench_connectivity_runtime.py tests/test_wecom_workbench_ingress.py tests/test_scrm_trade_inbox.py -k 'connected_full_runtime or persists_outage or revalidates or separates_partial'`，5 passed、29 deselected、0 failed/skipped/cancelled；diff检查通过。正式开发分支push并精确读回1f8d9d0a…后释放01全票锁。接力02使用该精确已验收产品SHA，唯一总PR继续为#10，不另开PR。新集成SHA的CI另行跟踪，不能冒用交付版结果。

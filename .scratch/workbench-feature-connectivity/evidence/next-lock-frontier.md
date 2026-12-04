@@ -15,3 +15,12 @@
 这是调度锁等待，不是业务或外部Blocked by。01验收、串行集成、复验、push后释放时，Sol先在实际最终SHA重审02所需全票UI/API/bridge/执行/测试清单，再一次性授锁并在asus16继续；不能在旧基线提前开工。02优先，其后每次重算全图。
 
 02重点：bridge.control和runtime恢复目前可能即时run/刷新due任务，必须通过捕获实际适配器动作验证暂停叠加、恢复不补历史/过期/recovery/未知/已提交动作；区分合法新触发重新判定，避免全局破坏已有控制语义。浏览器须同版connected验证四层控制、权限/CSRF/版本冲突和重启读回。精确允许文件和命令在01最终版本审核后才正式派发，不在此预授权。
+
+## 01完成后按实际产品741356a重审
+
+01已于20:08前完成独立验收、串行集成、相邻复验及push读回，集成SHA`1f8d9d0a22f6d799051d645954b4d6351c1de90f`；全部01锁释放。02完整范围/命令现在正式写在`../dispatch/02-pause-resume.md`。
+
+- 02只需app/admin、workbench API/remote/bridge/runtime、business、既有native outbound及专用test purchase quote接缝和对应测试。无需默认占run_business/runtime_readiness/server/config或样本启动脚本。
+- 01的`runtime_send_after`是进程起点，不等于pause/resume起点；02必须按适用作用域持久复核未来触发，不靠改变全局进程起点来做分群恢复。native按业务触发区分purchase/arrival/source/trigger，不能误拒绝新到货引用旧求购。
+- 受限样本引用直接走专用端点，`wecom_test_purchase_quote._block()`为LocalSampleQuotes共用接缝，一并纳入02全锁，避免样本路径穿透控制。
+- laptop32的04/05整票必须修改business及正常UI；07现有`business._snapshot()`未传精确group，持久snapshot丢提供方覆盖/时效信息，app将零结果直接视作empty。仅做recognizer或adapter不能交付整票，三者均与02锁相交，因此串行等待。没有为了表面并发拆票，也没有伪造业务依赖。

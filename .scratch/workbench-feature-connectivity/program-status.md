@@ -1,6 +1,6 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-04 20:03 Asia/Shanghai
+Updated: 2026-12-04 20:10 Asia/Shanghai
 
 ## 恢复入口与授权
 
@@ -23,10 +23,10 @@ Updated: 2026-12-04 20:03 Asia/Shanghai
 | 项目规则与 skills | 已完整读取本机/原目录根AGENTS、tracker、triage、domain、接入边界、GLOSSARY、implement-spec、to-tickets、tdd及当前Orca指引 |
 | 正式工单 | 已完整审阅父规格、评审及25张草案；已发布issues/01–25，01–24 ready-for-agent、25 needs-info；历史草案原样保留 |
 | 可共享基线 | 首派固定`582912bc620f471688fa1adbfbab32ab2487c848`，已push并ls-remote读回；含最新正式main ecaabd2…，无原脏目录源码复制 |
-| 最新已验收产品集成 | `9209516203de019dd4c0819e92e19aafcb017c58`，仅合入23；已相邻复验和push读回。后续主控文档tip不改变该产品版本事实 |
+| 最新已验收产品集成 | `1f8d9d0a22f6d799051d645954b4d6351c1de90f`，含01＋23；已相邻复验和push读回。后续主控文档tip不改变该产品版本事实 |
 | laptop32 / asus16 | 两机实时预检通过：setup=ready/kind=git/hostId=local；后台身份、干净检出、精确SHA、项目imports、Git读与dry-run写已核实；默认Magpie provider/gateway在线，实际Worker已执行工具，launch均turnStart=observed |
-| 01 / 23 | 01独立开发验收通过、待串行集成复验及push，完整锁保留；23已验收集成且释放锁；02待01释放整票锁 |
-| 验收结果 | 01–24中已验收集成1票（23），未完成23票；整票失败0/跳过0/取消0。测试早期失败/重跑单列，不与票数混算 |
+| 01 / 23 / 02 | 01与23均已验收集成且释放锁；02已实际派发asus16，ready/turnStart=observed，默认Codex及setup=skip；当前唯一实施Worker |
+| 验收结果 | 01–24中已验收集成2票（01、23），未完成22票；整票失败0/跳过0/取消0。测试早期失败/重跑单列，不与票数混算 |
 
 ## 完整任务图与执行账本
 
@@ -34,13 +34,13 @@ Updated: 2026-12-04 20:03 Asia/Shanghai
 
 | 票 | 名称 | 业务前置 | 执行机 | 阶段 | Task / Dispatch / 提交 |
 | --- | --- | --- | --- | --- | --- |
-| 01 | runtime-readiness | 无 | laptop32 | 独立开发验收通过，待串行集成/复验/push；锁保留 | `task_65d1f932e136` / `ctx_0887d0f6282d` / `741356a378009c89cc7f3fc7f65ddcb1a5fd67c5` |
-| 02 | pause-resume | 无 | asus16 | 未开始；下个优先，等待01完整锁释放（不是业务前置） | — |
+| 01 | runtime-readiness | 无 | laptop32 | 已验收集成，整票锁释放；25真实验证不计入 | `task_65d1f932e136` / `ctx_0887d0f6282d` / 交付`741356a…` / 集成`1f8d9d0a…` |
+| 02 | pause-resume | 无 | asus16 | 执行中，持完整UI/API/bridge/执行/测试锁；01锁已释放 | `task_f3d369c223f7` / `ctx_3434badd8a4c` / 基线`1f8d9d0a…` |
 | 03 | effective-reply-text | 无 | asus16 | 未开始 | — |
-| 04 | demand-lifecycle | 无 | laptop32 | 未开始，先审查原工作树可复用成果 | — |
-| 05 | seller-intake | 无 | laptop32 | 未开始，先审查原工作树可复用成果 | — |
+| 04 | demand-lifecycle | 无 | laptop32 | 未开始，原工作只读审阅已记录；02共享整票锁等待 | — |
+| 05 | seller-intake | 无 | laptop32 | 未开始，原工作只读审阅已记录；02共享整票锁等待 | — |
 | 06 | image-recognition | 04,05 | laptop32 | 未开始，等前置验收 | — |
-| 07 | platform-queries | 无 | laptop32 | 未开始 | — |
+| 07 | platform-queries | 无 | laptop32 | 未开始，02共享整票锁等待；非业务前置 | — |
 | 08 | group-product-evidence | 07 | laptop32 | 未开始，等前置验收 | — |
 | 09 | membership-sync | 07 | laptop32 | 未开始，等前置验收 | — |
 | 10 | sold-reconciliation | 05,08 | laptop32 | 未开始，等前置验收 | — |
@@ -62,7 +62,7 @@ Updated: 2026-12-04 20:03 Asia/Shanghai
 
 ## 整票锁与调度合同
 
-- 当前锁：仅01全票集合见`dispatch/01-runtime-readiness.md`，含19:09批准的`middle_platform/wecom_group_outbound.py`单文件扩锁。23完成独立验收、串行集成复验及push读回后已释放全部锁，不再写入；其他票未持锁。只有Sol可修改本账本/正式票/dispatch。
+- 当前锁：仅02全票集合见`dispatch/02-pause-resume.md`，由`task_f3d369c223f7 / ctx_3434badd8a4c`持有。01、23全部写锁已释放，原Worker均settled，不再写入。只有Sol可修改本账本/正式票/dispatch。
 - 01：工作台/中台运行、启动、状态及测试；不得改 SCRM 或交接结构/来源身份/recovery/原时间语义。
 - 23已交付：SCRM组件及交接专项测试；后续若新问题返工交原Dispatch并重新授全票锁，不允许迟到变更自动集成。
 - 每票一次性取得完整 UI/API/bridge/执行/测试文件锁；新增文件先交 Sol 决定。
@@ -170,3 +170,19 @@ Updated: 2026-12-04 20:03 Asia/Shanghai
 - 通知竞态疑点经正式action_guard链与三组确定性插入反例闭环，原P1撤销；无产品返工或额外扩锁。浏览器首次CLI的@参数引用错误在动作前被拒，纠正后通过，已记录而非隐去。
 - 01交付CI `47328092316`四任务success；23集成CI `47326836235`四任务success，后者原in_progress记录已闭环。
 - 仍未集成/释放01；下一步仅Sol串行merge、产品树核对、接缝复验与push读回，随后02优先asus16。实际741356a审查确认02与laptop32的04/05/07都争用business.py/app.js等，必须整票串行等待，不拆半票、不伪造业务依赖。
+
+### 2026-12-04 20:08 01验收集成解锁 / 02预检通过
+
+- 01串行merge为`1f8d9d0a22f6d799051d645954b4d6351c1de90f`，无冲突；完整产品树与固定741356a验收快照一致。集成树full入口及SCRM恢复/逐项授权专项5 passed、29 deselected、0 failed/skipped/cancelled；diff通过。开发分支push及正式远端精确读回成功，01全部锁释放。
+- 02固定接力SHA为上述1f8d9d0a…；完整自足派单见`dispatch/02-pause-resume.md`。asus16实时仍为kind=environment、setupState=ready/kind=git/hostId=local、repoId=e085d02f…；原23 Worker已settled。
+- 通过原Sol预检shell、实际asus16后台身份`zz-20241028swys\administrator`从正式远端fetch并解析1f8d9d0a…，登记检出始终clean；Python3.12.13及imports、Node20.18.0、后台Git读和dry-run写、现有默认Magpie gateway均通过。无凭据复制、无main写入、无受管启动；实际新Worker执行仍以launch/工具回执证明。
+- 业务frontier仍02/03/04/05/07/12/20/22。02优先且一次授全锁；04/05/07与其business/UI锁相交，其余asus16票需等机器及共享锁，因此暂不并行，不算外部阻塞。立即启动02后按合同结束回合等Orca唤醒，自主继续全图。
+
+### 2026-12-04 20:09 02正式派发，完整程序持续
+
+- `worker-start --environment local --run run_9a35a14b3d78 --on 0f09929b-c61d-46a6-aaac-4068bf64518a --worktree new-top-level --repo id:e085d02f-93c7-4f19-9a1f-d49b1c727ac7 --name connectivity-02-pause-resume --base-branch 1f8d9d0a22f6d799051d645954b4d6351c1de90f --agent codex --setup skip --spec-file dispatch/02-pause-resume.md`成功。
+- 实际Task `task_f3d369c223f7` / Dispatch `ctx_3434badd8a4c`，工作树`C:/Users/Administrator/orca/workspaces/automated-group-operations/connectivity-02-pause-resume`；实际Git分支待Worker开工读回，不从工作树名冒认。launch ready、stage=input_accepted、turnStart=observed；agent=codex且model/effort均未覆盖，setup有效skip；Run仍唯一原Run，未新建程序。
+- 02取得全票锁，正常页面四层控制、持久未来执行起点、不补历史、unknown保护、同事务提交门禁及受限样本接缝均列齐；派单经独立只读复核无阻断。04/05/07必须整票等待，不能靠只派recognizer/adapter维持表面并发。
+- 01验收尝试回复原`msg_18dec1f68cc5`被Orca拒为`terminal_not_found`，明确effectsApplied=false、没有发出回复；原终端已结算，无需为确认性通知重新激活Worker。未重试、未换ID。01实际验收和解锁结果持久在本账本/正式票/证据中，需要返工仍通过原Dispatch处理。
+- 唯一总PR #10已更新01＋23通过、02进行中及全部边界，仍open/draft/merged=false。01集成SHA的CI `47330795416`初次读回in_progress，后续唤醒时核实；交付版CI与已集成23的CI均已success。
+- Sol自建01浏览器tab已关闭，合成服务进程已exit=0并关闭自有两监听，不触碰受管实例。现在完成本次账本push后按Orca next结束回合等待自动唤醒；不是目标结束，不等待用户下一批授权。

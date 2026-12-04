@@ -127,6 +127,36 @@ class Messenger:
         return copy.deepcopy(self.inspection)
 
 
+class VerifiedMembershipBackend(Backend):
+    def __init__(self, scope, clock, route):
+        super().__init__()
+        self.scope, self.clock, self.route = scope, clock, route
+
+    def resolve_member(self, wechat_id, group_id):
+        member = super().resolve_member(wechat_id, group_id)
+        if self.membership and member.get("approved") is True:
+            member["membership_evidence"] = {
+                "target": {"scope": self.scope, "account_id": self.route.get("account_id", ""),
+                    "binding_id": self.route.get("binding_id", ""), "group_id": group_id,
+                    "sender_id": wechat_id, "merchant_id": member["merchant_id"]},
+                "state": self.membership, "current": True, "permission_checked": True, "sync_allowed": True,
+                "source": {"id": "synthetic-member-compatibility", "domain": "synthetic", "dataset_id": self.scope,
+                           "version": "fixture-membership-v1", "observed_at": self.clock()},
+                "source_change": {"id": "fixture-verified-membership", "revision": 1}}
+        return member
+
+    def execute(self, operation, payload, idempotency_key):
+        result = super().execute(operation, payload, idempotency_key)
+        if operation != "sync_membership":
+            return result
+        evidence = payload["membership_evidence"]
+        return {"state": "confirmed", "action_key": idempotency_key, "operation": operation,
+            "target": evidence["target"], "source_change": evidence["source_change"], "source": evidence["source"],
+            "membership_state": payload["membership_state"], "remove_group_display_only": True,
+            "attempt": sum(execution[2] == idempotency_key for execution in self.executions),
+            "receipt_id": "synthetic-member-confirmation", "permission_checked": True, "effect_verified": True}
+
+
 def product(identifier="p1", *, model="iPhone 14", group="g1", stock=None, quantity=3, price=2000, seller="seller"):
     return {"id": identifier, "stock_id": stock or identifier, "model": model, "capacity": "256G", "condition": "95新",
             "color": "黑色", "group_id": group, "seller_id": seller, "quantity": quantity, "price": price,
@@ -410,6 +440,8 @@ class TradeBusinessTests(unittest.TestCase):
         self.assertFalse(evidence[0]["data"]["platform_order"])
 
     def test_membership_requires_verified_platform_state_and_never_marks_sold(self):
+        self.backend = VerifiedMembershipBackend(self.settings.scope, self.clock, {})
+        self.service.backend = self.backend
         self.service.ingest(self.event("退群", sender="seller", event_type="membership.changed"))
         self.service.run({})
         self.assertFalse(self.backend.executions)

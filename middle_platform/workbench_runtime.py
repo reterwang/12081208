@@ -843,6 +843,11 @@ class WorkbenchRuntime:
                 raise TradeConflict("动作版本已变化，请刷新")
             if action["kind"] not in {"message", "backend"} or action["state"] not in {"submitted", "unknown", "blocked"}:
                 raise ValueError("此动作当前无需核对")
+            if action["kind"] == "backend" and action["payload"].get("operation") == "sync_membership":
+                result = self.service.inspect_membership_action(action)
+                self._audit("action_inspected", actor, {"reason": reason, "outcome": result["outcome"]},
+                            subject=identifier, group=action["group_id"])
+                return result
             adapter = self.service.messenger if action["kind"] == "message" else self.service.backend
             outcome = adapter.inspect(action)
             if outcome.get("state") == "confirmed":

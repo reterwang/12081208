@@ -64,6 +64,7 @@ function formatTime(timestamp, full = false) {
 }
 
 function identifier(entity) { return entity?.id || entity?.action_key || ''; }
+function isMembershipAction(action) { return action.kind === 'backend' && action.payload?.operation === 'sync_membership'; }
 function shortId(value) { return String(value || '—').length > 22 ? `${String(value).slice(0, 18)}…` : String(value || '—'); }
 function groupName(groupId) { return state.directory.groups.find(group => group.id === groupId)?.name || groupId || '私聊'; }
 function merchantName(merchantId) { return state.directory.merchants.find(merchant => merchant.id === merchantId)?.name || merchantId || '—'; }
@@ -570,7 +571,7 @@ function records() {
   const messages = state.messages.map(item => ({ type: 'message', typeName: ['out', 'outbound'].includes(item.direction) ? currentEnvironment.synthetic ? '出站合成消息' : '出站消息' : '入站消息', title: item.text, meta: item.id, at: item.at, group_id: item.group_id, state: '已记录', kind: 'message', id: item.id, raw: item }));
   const batches = state.batches.map(item => ({ type: 'batch', typeName: '识别批次', title: isPurchasePreview() ? '企微求购识别预览' : item.human_paused ? '条件缺少参照，转人工确认' : currentEnvironment.connected ? '原中台业务识别' : '有限场景规则处理', meta: `${item.id} · ${item.events?.length || 0} 条原文`, at: item.updated_at, group_id: item.group_id, state: statusOf(item, 'batch')[0], kind: 'batch', id: item.id, raw: item }));
   const actionTitles = { message: '求购结果 / 状态通知', backend: '货源变更动作', posting_check: '检查群规发言', posting_reminder: '群规违规提醒' };
-  const actions = state.actions.map(item => ({ type: 'action', typeName: '动作与回执', title: actionTitles[item.kind] || '业务处理', meta: `${item.action_key} · ${item.kind}`, at: item.updated_at, group_id: item.group_id, state: statusOf(item, 'action')[0], kind: 'action', id: item.action_key, raw: item }));
+  const actions = state.actions.map(item => ({ type: 'action', typeName: '动作与回执', title: isMembershipAction(item) ? '会员状态同步' : actionTitles[item.kind] || '业务处理', meta: `${item.action_key} · ${item.kind}`, at: item.updated_at, group_id: item.group_id, state: statusOf(item, 'action')[0], kind: 'action', id: item.action_key, raw: item }));
   const labels = { human_decision: '人工决定', human_decision_required: '转人工确认', demand_created: '求购已记录', demand_revised: '求购条件更新', match_changed: '匹配结果已更新', supply_published: '货源已关联', seller_report_sale: '卖家报告售出', result_opened: '买家打开了结果入口' };
   const evidence = state.evidence.map(item => ({ type: item.source === 'operator' || /policy|control|directory/.test(item.name) ? 'audit' : 'evidence', typeName: item.source === 'operator' ? '人工审计' : '业务依据', title: labels[item.name] || item.name, meta: `${item.subject || ''} · ${item.source || (currentEnvironment.connected ? '原中台记录' : '本地规则')}`, at: item.created_at, group_id: item.group_id, state: '已记录', kind: 'evidence', id: item.event_key, raw: item }));
   return [...messages, ...batches, ...actions, ...evidence].sort((first, second) => (second.at || 0) - (first.at || 0));
@@ -1098,9 +1099,114 @@ function conflict(error, retry) {
   openModal({ title: '事项已变化，请重新核对', subtitle: '本次决定未提交。原因草稿已保留。', body: `<div class="notice warning"><p>${escape(error.message)}</p></div><p class="muted">刷新后请核对当前条件、数量和版本，再提交新的决定。不会自动覆盖其他人的处理。</p>`, footer: '<button class="button secondary" data-modal-close>保留草稿</button><button class="button primary" data-modal-submit>刷新当前事项</button>', onSubmit: async () => { closeModal(); await retry(); } });
 }
 
+function membershipStateLabel(value) { return { joined: '已加入', left: '已离开' }[value] || '状态未核实'; }
+
+function membershipResultLabel(value) {
+  return { queued: '等待同步提交', executing: '同步提交中', submitted: '已提交，效果待核实',
+    unknown: '同步结果待核实', blocked: '同步已阻塞', confirmed: '同动作效果已核实',
+    cancelled: '同步已取消', failed: '同步失败' }[value] || '同步结果待核实';
+}
+
+function membershipReason(value) {
+  const reasons = { membership_effect_verified: '已核实本动作的会员同步效果', membership_not_executed: '已核实本动作未执行',
+    membership_effect_unknown: '同步效果仍待核实', membership_receipt_unverified: '回执或同动作关联尚未核实',
+    membership_authority_changed: '当前权威状态或权限已变化，原回执不作为效果核实依据',
+    membership_changed_before_execution: '提交前状态或权限已变化，原动作未提交',
+    membership_preflight_unverified: '提交前的当前状态或权限未核实', membership_submitted: '已提交，尚未核实同步效果' };
+  return `${reasons[value] || '按保留的原因继续核对'}${value ? ` · ${value}` : ''}`;
+}
+
+function membershipRetryAllowed(action) {
+  const proof = action.outcome || {};
+  return action.state === 'blocked' && proof.definitely_not_executed === true && proof.same_key_retry_allowed === true &&
+    proof.association_verified === true && proof.proof_basis === 'same_action_inspection';
+}
+
+function renderMembershipFields(fields) {
+  return `<dl class="key-values">${fields.map(([label, value]) => `<div class="key-value"><dt>${escape(label)}</dt><dd class="source-quote">${escape(value ?? '未提供')}</dd></div>`).join('')}</dl>`;
+}
+
+function renderMembershipAuthority(evidence = {}) {
+  const target = evidence.target || {};
+  const source = evidence.source || {};
+  return renderMembershipFields([['范围', target.scope], ['账号', target.account_id], ['绑定', target.binding_id],
+    ['群', target.group_id], ['稳定发送人', target.sender_id], ['稳定商户', target.merchant_id],
+    ['权威会员状态', membershipStateLabel(evidence.state)], ['来源', source.id],
+    ['来源类型', { synthetic: '合成来源', provider: '提供方来源' }[source.domain] || '来源未核实'],
+    ['来源数据集', source.dataset_id], ['不透明来源版本', source.version],
+    ['源观测时间', source.observed_at == null ? '未提供' : formatTime(source.observed_at, true)],
+    ['源变更', evidence.source_change?.id], ['源变更修订', evidence.source_change?.revision],
+    ['当前来源判断', evidence.current === true ? '源观测时声明当前有效' : '源观测时的当前性未核实'],
+    ['权限核对', evidence.permission_checked === true ? '已核对' : '未核实'],
+    ['同步权限', evidence.sync_allowed === true ? '本次允许同步' : '不允许或未核实']]);
+}
+
+function renderMembershipActionDrawer(action) {
+  const proof = action.outcome || {};
+  const entries = action.evidence || [];
+  const preflight = entries.filter(item => item.name === 'membership_preflight').at(-1)?.data;
+  const receipts = entries.filter(item => item.name === 'membership_receipt');
+  const inspectAllowed = ['submitted', 'unknown', 'blocked'].includes(action.state) && Number.isInteger(action._version);
+  const retryAllowed = membershipRetryAllowed(action);
+  drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">动作与回执</p><h1>会员状态同步</h1><p class="caption source-quote">${escape(action.action_key)} · 当前动作 v${escape(action._version ?? '未提供')}</p></div><button class="text-button" data-action="close-drawer">关闭</button></header>
+    <section class="detail-block"><h2>原权威状态判断</h2>${renderMembershipAuthority(action.payload.membership_evidence)}<p class="caption muted">以下为原判断与提交前复核时保留的来源快照，查看或刷新不重新读取权威来源。</p><p class="caption muted">${action.payload.remove_group_display_only === true ? '仅移除本群展示；加入或离开均不改变商品库存、售出状态或商户权限。' : '群展示变更范围未核实。'}</p></section>
+    <section class="detail-block"><h2>提交前复核</h2>${preflight?.state === 'verified' ? renderMembershipAuthority(preflight.evidence) : `<p>${escape(preflight ? membershipReason(preflight.reason) : '尚无提交前复核记录')}</p>`}</section>
+    <section class="detail-block warning"><h2>同动作核实结果</h2>${badge(membershipResultLabel(action.state), action.state === 'confirmed' ? 'success' : 'warning')}
+      ${renderMembershipFields([['最近阶段', proof.phase === 'inspect' ? '同动作只读核对' : proof.phase === 'execute' ? '执行提交' : '尚未提交'],
+        ['关联校验', proof.association_verified === true ? '本动作与目标关联已核实' : '关联未核实'],
+        ['原因', membershipReason(proof.reason)], ['更新时间', formatTime(action.updated_at, true)]])}
+      <p class="caption muted">来源状态判断、执行提交与同动作效果核实分别记录。受理、超时或未知结果不证明未执行。</p></section>
+    <section class="detail-block"><h2>回执历史 · ${receipts.length} 条</h2>${receipts.length ? receipts.map(item => {
+      const entry = item.data || {};
+      const receipt = entry.receipt || {};
+      const judgment = entry.judgment || {};
+      return `<article class="detail-block"><h3>${entry.phase === 'inspect' ? '同动作只读核对' : '执行提交'} · 尝试 ${escape(entry.attempt ?? '未提供')}</h3>
+        ${renderMembershipFields([['回执编号', receipt.receipt_id], ['原回执状态', receipt.state], ['动作键', receipt.action_key],
+          ['判定结果', membershipResultLabel(judgment.state)], ['原因', membershipReason(judgment.reason)],
+          ['关联校验', judgment.association_verified === true ? '本动作与目标关联已核实' : '关联未核实'],
+          ['记录时间', formatTime(item.created_at, true)]])}<details><summary>安全原回执</summary><pre>${escape(JSON.stringify(receipt, null, 2))}</pre></details></article>`;
+    }).join('') : '<p class="muted">尚无执行或核对回执。</p>'}</section>
+    <div class="notice"><p>核对仅查询这个动作的执行效果，不重新提交同步。合成来源与合成回执不表示正式提供方已验收。</p></div>
+    ${session.role === 'reply_admin' ? '' : `<div class="actions desktop-only"><button class="button primary" data-action="inspect-action" ${inspectAllowed ? '' : 'disabled'}>核对同一会员同步动作</button>${retryAllowed ? '<button class="button secondary" data-action="retry-action">确认未执行，使用原动作键重新办理</button>' : '<button class="button secondary" disabled>尚不满足同键重试条件</button>'}</div>`}
+    <details class="technical-details"><summary>展开技术详情</summary><pre>${escape(JSON.stringify(action, null, 2))}</pre></details>`, '会员状态同步与回执');
+}
+
+function askMembershipInspection() {
+  const reviewed = selected;
+  const action = reviewed.subject;
+  if (!['submitted', 'unknown', 'blocked'].includes(action.state) || !Number.isInteger(action._version)) throw new Error('当前动作不满足核对条件，请刷新后再核对');
+  const requestSession = session;
+  const isCurrent = () => requestSession === session && session?.authenticated && selected === reviewed;
+  const draft = (ui.drafts[action.action_key] ||= {});
+  openModal({ title: '核对同一会员同步动作', subtitle: `${action.action_key} · 当前动作 v${action._version}`,
+    body: `<p class="muted">只读核对原动作的执行效果，不重新提交会员同步。结果不明时继续保持待核实。</p><label class="field">核对原因（必填）<textarea name="reason" required>${escape(draft.membershipInspectionReason || '')}</textarea></label>`,
+    onSubmit: async data => {
+      const reason = String(data.reason || '').trim();
+      if (!reason) throw new Error('请填写核对原因');
+      if (!isCurrent()) throw new Error('当前动作已变化，请重新打开并核对');
+      draft.membershipInspectionReason = reason;
+      try {
+        await api(`${detailUrl('action', action.action_key)}/inspect`, { method: 'POST', body: { expected_version: action._version, reason } });
+      } catch (error) {
+        if (!isCurrent()) return;
+        if (error.status !== 409) throw error;
+        closeModal();
+        await refresh();
+        if (isCurrent() && await showMatter(reviewed.kind, reviewed.id)) toast('动作版本已变化，请核对最新状态后重新提交；原因草稿已保留');
+        return;
+      }
+      if (!isCurrent()) return;
+      delete draft.membershipInspectionReason;
+      closeModal();
+      await refresh();
+      if (isCurrent() && await showMatter(reviewed.kind, reviewed.id)) toast('同一会员同步动作已核对，请以当前结果为准');
+    } });
+}
+
 function renderActionDrawer() {
   const ledger = environment().synthetic ? '合成账本' : '执行账本';
   const action = selected.subject;
+  if (isMembershipAction(action)) { renderMembershipActionDrawer(action); return; }
   const proof = action.outcome || {};
   const retryAllowed = ['message', 'backend'].includes(action.kind) && action.state === 'blocked' && (proof.definitely_not_sent === true || proof.definitely_not_executed === true);
   const inspectAllowed = ['message', 'backend'].includes(action.kind) && ['submitted', 'unknown', 'blocked'].includes(action.state);
@@ -1232,15 +1338,26 @@ function scopeControl(resume = false) {
 
 function askMatterDecision(decision) {
   const subject = selected.subject;
+  const reviewed = selected;
+  const requestSession = session;
+  const membershipRetry = decision === 'retry' && isMembershipAction(subject);
+  const isCurrent = () => selected === reviewed && session === requestSession && session?.authenticated;
+  const retryMessage = membershipRetry ? '已核实原动作未执行且允许同键重试；重新办理仍使用原动作键，提交前再次核对当前身份、权限和权威会员状态。' : '仅在账本已证明未执行时允许重新排队，仍受额度与时段限制。';
   const title = { pause: '暂停这个事项', resume: '按最新状态重新判断', complete: '结束这条求购', retry: '确认未执行，重新办理' }[decision];
-  openModal({ title, subtitle: `${shortId(identifier(subject))} · 当前版本已载入`, body: `<div class="notice ${decision === 'resume' ? '' : 'warning'}"><p>${decision === 'resume' ? '恢复后按最新条件、库存、权限和策略重新判断。上层暂停仍然生效，不集中补发旧消息。' : decision === 'complete' ? '结束后停止继续匹配和跟进，保留历史和旧结果入口。' : decision === 'retry' ? '仅在账本已证明未执行时允许重新排队，仍受额度与时段限制。' : '仅暂停当前事项的自动动作，入站消息仍然保留。'}</p></div><label class="field">决定原因（必填）<textarea name="reason" required></textarea></label>`, onSubmit: async data => {
+  openModal({ title, subtitle: `${shortId(identifier(subject))} · 当前版本已载入`, body: `<div class="notice ${decision === 'resume' ? '' : 'warning'}"><p>${decision === 'resume' ? '恢复后按最新条件、库存、权限和策略重新判断。上层暂停仍然生效，不集中补发旧消息。' : decision === 'complete' ? '结束后停止继续匹配和跟进，保留历史和旧结果入口。' : decision === 'retry' ? retryMessage : '仅暂停当前事项的自动动作，入站消息仍然保留。'}</p></div><label class="field">决定原因（必填）<textarea name="reason" required></textarea></label>`, onSubmit: async data => {
+    const reason = membershipRetry ? String(data.reason || '').trim() : data.reason;
+    if (membershipRetry && !reason) throw new Error('请填写决定原因');
+    if (membershipRetry && (!isCurrent() || !membershipRetryAllowed(subject))) throw new Error('当前动作或重试证明已变化，请重新打开并核对');
     try {
-      await submitDecision(decision, { reason: data.reason });
+      await submitDecision(decision, { reason });
+      if (membershipRetry && !isCurrent()) return;
       closeModal();
       await refresh();
+      if (membershipRetry && !isCurrent()) return;
       await showMatter(selected.kind, selected.id);
       toast('决定已保存，当前状态已重新核对');
     } catch (error) {
+      if (membershipRetry && !isCurrent()) return;
       if (error.status === 409) conflict(error, async () => { await refresh(); await showMatter(selected.kind, selected.id); });
       else throw error;
     }
@@ -1414,8 +1531,12 @@ async function handleAction(action, element, event) {
   else if (action === 'matter-pause') { askMatterDecision(selected.subject.human_paused ? 'resume' : 'pause'); }
   else if (action === 'posting-decision') { askPostingDecision(element.dataset.decision); }
   else if (action === 'complete') { askMatterDecision('complete'); }
-  else if (action === 'retry-action') { askMatterDecision('retry'); }
+  else if (action === 'retry-action') {
+    if (isMembershipAction(selected.subject) && !membershipRetryAllowed(selected.subject)) throw new Error('尚无本动作明确未执行且允许同键重试的核对证明');
+    askMatterDecision('retry');
+  }
   else if (action === 'inspect-action') {
+    if (isMembershipAction(selected.subject)) { askMembershipInspection(); return true; }
     openModal({ title: environment().synthetic ? '核对合成账本' : '核对执行账本', subtitle: '读取这个动作保留的执行效果与回执。', body: '<p class="muted">核对结果仍不明确时，动作继续保持待核实。</p><label class="field">核对原因（必填）<textarea name="reason" required></textarea></label>', onSubmit: async data => { await api(`${detailUrl('action', selected.subject.action_key)}/inspect`, { method: 'POST', body: { expected_version: selected.subject._version, reason: data.reason } }); closeModal(); await refresh(); await showMatter(selected.kind, selected.id); toast('账本已重新核对，请以当前结果为准'); } });
   }
   else if (action === 'split' || action === 'merge') { startOperation(action); }
@@ -1429,7 +1550,7 @@ async function handleAction(action, element, event) {
   else if (action === 'notification-issue') { await openNotificationIssue(element.dataset.id, element.dataset.version ? Number(element.dataset.version) : null); }
   else if (action === 'record-detail') {
     if (['action', 'batch', 'demand', 'publication'].includes(element.dataset.kind)) {
-      if (await showMatter(element.dataset.kind, element.dataset.id)) { selected.mode = 'trace'; renderDrawer(); }
+      if (await showMatter(element.dataset.kind, element.dataset.id) && !isMembershipAction(selected.subject)) { selected.mode = 'trace'; renderDrawer(); }
     }
     else {
       const record = records().find(item => item.id === element.dataset.id);

@@ -129,7 +129,9 @@ class SemanticTradeBackend:
         return self._call("execute", {"operation": operation, "payload": payload, "idempotency_key": idempotency_key})
 
     def inspect(self, action):
-        return self._call("inspect", {"action_key": action["action_key"], "operation": action.get("kind")})
+        payload = action.get("payload") or {}
+        return self._call("inspect", {"action_key": action["action_key"], "operation": payload.get("operation", action.get("kind")),
+                                      "payload": copy.deepcopy(payload), "attempt": action.get("attempts")})
 
     def authenticate_viewer(self, credential):
         result = self._call("authenticate-viewer", {"credential": credential})
@@ -462,6 +464,89 @@ def _safe_source(source):
     if result["domain"] in {"sample", "synthetic"} and not result.get("dataset_id"):
         return None
     return result
+
+
+def membership_snapshot(member, target, *, observed_after, now):
+    evidence = member.get("membership_evidence")
+    if not isinstance(evidence, dict):
+        raise IntegrationUnavailable("authoritative membership evidence is unavailable")
+    declared_source = evidence.get("source")
+    source = (_safe_source(declared_source) if isinstance(declared_source, dict)
+              and isinstance(declared_source.get("domain"), str) else None)
+    change = evidence.get("source_change")
+    if (member.get("membership_verified") is not True or member.get("membership_state") not in {"joined", "left"}
+            or evidence.get("state") != member["membership_state"] or evidence.get("target") != target
+            or member.get("merchant_id") != target["merchant_id"]
+            or any(evidence.get(field) is not True for field in ("current", "permission_checked", "sync_allowed"))
+            or source is None or source["domain"] not in {"synthetic", "provider"}
+            or type(source["observed_at"]) not in {int, float}
+            or type(observed_after) not in {int, float} or not math.isfinite(observed_after)
+            or not 0 < observed_after <= source["observed_at"] <= now
+            or not isinstance(change, dict) or type(change.get("revision")) is not int or change["revision"] < 0
+            or not isinstance(change.get("id"), str) or not 1 <= len(change["id"]) <= 200
+            or not change["id"].isprintable()):
+        raise IntegrationUnavailable("current membership source, target, ordering or write permission is unverified")
+    return {"target": dict(target), "state": evidence["state"], "source": source,
+            "source_change": {"id": change["id"], "revision": change["revision"]},
+            "current": True, "permission_checked": True, "sync_allowed": True}
+
+
+def membership_receipt(raw, action, *, phase, now):
+    receipt = {}
+    if isinstance(raw, dict):
+        for field, choices in (("state", {"unknown", "submitted", "confirmed", "blocked", "failed"}),
+                               ("operation", {"sync_membership", "mark_sold"}), ("membership_state", {"joined", "left"})):
+            if isinstance(raw.get(field), str) and raw[field] in choices:
+                receipt[field] = raw[field]
+        for field in ("action_key", "receipt_id"):
+            if isinstance(raw.get(field), str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", raw[field]):
+                receipt[field] = raw[field]
+        for field in ("remove_group_display_only", "permission_checked", "effect_verified",
+                      "definitely_not_executed", "same_key_retry_allowed"):
+            if type(raw.get(field)) is bool:
+                receipt[field] = raw[field]
+        if type(raw.get("attempt")) is int and raw["attempt"] >= 0:
+            receipt["attempt"] = raw["attempt"]
+        target = raw.get("target")
+        target_fields = ("scope", "account_id", "binding_id", "group_id", "sender_id", "merchant_id")
+        if isinstance(target, dict) and all(isinstance(target.get(field), str) and len(target[field]) <= 200
+                                            and (not target[field] or target[field].isprintable()) for field in target_fields):
+            receipt["target"] = {field: target[field] for field in target_fields}
+        change = raw.get("source_change")
+        if (isinstance(change, dict) and isinstance(change.get("id"), str) and 1 <= len(change["id"]) <= 200
+                and change["id"].isprintable() and type(change.get("revision")) is int and change["revision"] >= 0):
+            receipt["source_change"] = {"id": change["id"], "revision": change["revision"]}
+        declared_source = raw.get("source")
+        source = (_safe_source(declared_source) if isinstance(declared_source, dict)
+                  and isinstance(declared_source.get("domain"), str) else None)
+        if source is not None:
+            receipt["source"] = source
+    payload = action["payload"]
+    evidence = payload.get("membership_evidence") or {}
+    source = receipt.get("source") or {}
+    original_source = evidence.get("source") or {}
+    associated = bool(evidence and receipt.get("action_key") == action["action_key"]
+        and receipt.get("operation") == "sync_membership" and receipt.get("target") == evidence.get("target")
+        and receipt.get("membership_state") == payload.get("membership_state")
+        and receipt.get("remove_group_display_only") is True and receipt.get("source_change") == evidence.get("source_change")
+        and receipt.get("attempt") == action["attempts"] and receipt.get("receipt_id")
+        and receipt.get("permission_checked") is True
+        and all(source.get(field) == original_source.get(field) for field in ("id", "domain", "dataset_id"))
+        and type(source.get("observed_at")) in {int, float}
+        and original_source["observed_at"] <= source["observed_at"] <= now)
+    outcome = {"state": "unknown", "reason": "membership_receipt_unverified", "phase": phase,
+               "association_verified": associated, "receipt": receipt}
+    if associated:
+        if receipt.get("state") == "confirmed" and receipt.get("effect_verified") is True:
+            outcome.update(state="confirmed", reason="membership_effect_verified")
+        elif (phase == "inspect" and receipt.get("state") == "blocked"
+              and receipt.get("definitely_not_executed") is True):
+            outcome.update(state="blocked", reason="membership_not_executed", definitely_not_executed=True,
+                           same_key_retry_allowed=receipt.get("same_key_retry_allowed") is True,
+                           proof_basis="same_action_inspection")
+        elif receipt.get("state") in {"unknown", "submitted"}:
+            outcome.update(state=receipt["state"], reason="membership_effect_unknown")
+    return outcome
 
 
 def _query_receipt(snapshot, filters, context):

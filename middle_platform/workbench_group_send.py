@@ -351,7 +351,8 @@ class ConnectedGroupNotices:
         address = {field: command[field] for field in ADDRESS}
         target = self._wire(address, operator)
         action = {**target, **command}
-        with self.store.transaction():
+        whitelist = self.whitelist()
+        with whitelist.store.transaction(), self.store.transaction():
             existing = self.store.get(ENTITY, request_id)
             if existing is not None:
                 if existing["operator"] != actor:
@@ -371,7 +372,7 @@ class ConnectedGroupNotices:
         adapter_error = None
         status = None
         result = None
-        with self.store.transaction():
+        with whitelist.store.transaction():
             try:
                 if self._epoch(address) != epoch:
                     failure = "manual_notice_route_not_allowed"

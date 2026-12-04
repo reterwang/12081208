@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from threading import Event, Thread
 from urllib.parse import urlsplit
 
@@ -207,10 +208,8 @@ def test_route_revocation_and_notice_submission_have_a_single_order(link, catego
         return original(payload, submit=submit)
 
     def revoke():
-        client = link.app.test_client()
-        headers = login(client, "admin")
         revoking.set()
-        result = client.put(whitelist_path, headers=headers, json=selections)
+        result = link.whitelist.save(selections, "fixture-admin")
         revoked.set()
         return result
 
@@ -226,7 +225,7 @@ def test_route_revocation_and_notice_submission_have_a_single_order(link, catego
         finally:
             resume.set()
         assert sending.result(10).json["status"] == "submitted"
-        assert revocation.result(10).status_code == 200
+        assert revocation.result(10)["mode"] == "production"
     assert not link.whitelist.permit(link.fixture.target, sending=True)
     assert link.client.get(PATH).json["targets"] == []
     assert link.send(request_for(target)).status_code == 403
@@ -268,10 +267,11 @@ def test_interruptions_are_reconciled_by_read_only_get_without_new_submission(li
 @pytest.mark.skipif(os.environ.get("SCRM_ORCA_BROWSER_TEST") != "1", reason="requires the local Orca browser")
 def test_orca_connected_notice_normal_entry_and_durable_receipt(link):
     environment = {key: value for key, value in os.environ.items() if key not in {"ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE"}}
+    worktree = os.environ.get("ORCA_BROWSER_WORKTREE", "path:" + str(Path(__file__).resolve().parents[1]))
     page = None
 
     def browser(*arguments, stdin=None):
-        command = ["orca", *arguments, "--json"]
+        command = ["orca", *arguments, "--environment", "local", "--worktree", worktree, "--json"]
         if page and arguments[0] != "tab":
             command.extend(["--page", page])
         result = subprocess.run(command, input=stdin, text=True, encoding="utf-8", capture_output=True,
@@ -288,7 +288,8 @@ def test_orca_connected_notice_normal_entry_and_durable_receipt(link):
         browser("click", "--element", selector)
 
     try:
-        page = browser("tab", "create", "--url", link.web_origin + "/ui")["browserPageId"]
+        page = browser("tab", "create", "--url", "about:blank")["browserPageId"]
+        browser("goto", "--url", link.web_origin + "/ui")
         browser("wait", "--selector", "input[name=password]")
         browser("fill", "--element", "input[name=username]", "--value", "admin")
         browser("fill", "--element", "input[name=password]", "--value-stdin", stdin=USERS["admin"]["password"])

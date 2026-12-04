@@ -11,7 +11,7 @@ Updated: 2026-12-05 03:37 Asia/Shanghai
 - 11029正式响应、机器权限及路由证据仍缺；隔离开发通过与正式就绪分别记录，不能据合成回执关闭真实能力验收项。CI继续按用户决定豁免；25、main合并、受管部署及真实操作边界不变。
 - 04独立验收发现的旧batch重排和CSV共享数量问题已在`cd31a1ae7fac4244b46bdedf5804843a4f9c9028`修复。最终核心135、业务/群规则221、获准controls及暂停恢复26、同版实际Orca浏览器1通过；独立公开入口反例和最终交付范围校验通过。主控串行集成5093696后核对产品/测试树完全一致，持久SCRM→full→connected恢复、issue递归拒重排及控制恢复不补发3项接缝通过，push精确读回后04完整锁释放；见[evidence/04-sol-acceptance.md](evidence/04-sol-acceptance.md)。
 - 当前实施05完整派单`dispatch/05-seller-intake.md`，已授7产品及本票测试完整锁，正常full上接sell逐帖证据、多件候选与本人报售关联保护，不迁旧专用识别器或10执行。07/20/06完整准备派单与只读笔记保留；08同步只读准备不授产品写锁。05验收集成后立即重算完整frontier接力，不等用户下一批指令。
-- 08只读准备已完成，主控已独立复现仅认领被标为首台成交的反例，见`evidence/08-claim-semantics-probe.md`。完整准备合同`dispatch/08-group-product-evidence.md`补正常货盘受控复核、认领/订单事实区分及消息/catalog/member静态机器来源授权；尚未授锁，等07已验收代码接力。下游隔离开发可消费的前置代码合同与整票外部阻塞分别登记，见`decision-code-dependencies-2026-12-05.md`；当前6/24不因该方法决定增加。
+- 08只读准备已完成，主控已独立复现仅认领被标为首台成交的反例，见`evidence/08-claim-semantics-probe.md`。完整准备合同`dispatch/08-group-product-evidence.md`补正常货盘受控复核、认领/订单事实区分及消息/catalog/member静态机器来源授权；尚未授锁，等07已验收代码接力。09准备合同`dispatch/09-membership-sync.md`已列实际operation、当前成员事实、同动作核对及重试边界，未授锁。11只读准备已完成，确认普通页面不交接买家Bearer、生成链接被本地重建以及转发按实际查看人权限重查的既有合同；只读笔记在忽略的`runtime/11-local-preparation.md`，正式认证交接和链接时效契约缺项不自行补造。下游隔离开发可消费的前置代码合同与整票外部阻塞分别登记，见`decision-code-dependencies-2026-12-05.md`；当前6/24不因准备工作或该方法决定增加。
 - 当前对话接管后的后续实施均可在本机独立票工作树推进；下表中未启动票的旧机器分配为历史记录，不再等待laptop32恢复，也不要求用户手动批准下一批。整票依赖、独立验收、精确版本与锁继续有效。
 
 ## 恢复入口与授权

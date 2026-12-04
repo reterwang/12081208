@@ -16,4 +16,18 @@
 - 14：同一旧脚手架把任何原生引用（即便`availability_verified=False`）视为抑制；与可信有效货源回复的批准语义不符，应在正式入口用行为测试修正。
 - 原测试结果仅是历史资料；本次未运行旧专项测试，不据此标记任何工单已验收。
 
-更细的只读成果地图在主控审阅后补充；未确认部分保留原处，不阻塞01/23干净基线首派。
+## 18:45主线变化的后续裁定（覆盖前述时点事实）
+
+远端main在首派前通过PR#9前进至`ecaabd2dd9bb18712d1f2544b09989631227795d`，包含`cf2c239`的本机工作台/SCRM适配保存及`ab8546f`的CI分片。Sol只把已在正式远端存在的最新main合入本程序开发集成分支，合并提交`55710404d19940e6af5390014a8b94527ae7d49b`；没有操作main、没有执行部署或真实业务。
+
+- `.scratch/workbench-main-switch/`、SCRM本机只读模式、11035直返兼容和相应测试现在已是正式main的已提交源码，Worker可以在固定基线只读审阅。前述“未跟踪/不可跨机访问”仅描述18:45以前的快照，不再用于本次新基线。
+- 新主线的本机只读模式仍是显式部署选项，不能被23冒充正式人工/恢复验收。保留用户已有模式及默认值，标准正式inbox路径必须独立通过图文和recovery契约。
+- 原卖货/多机型产品改动仍不能整包当main成果；04/05择hunk审查、共享文件整票串行，先验证再提交。
+- 旧脚手架的样本限定/历史hold是受限模式，01须显式区分而不能直接删除安全守卫；03/14的文案和可信货源语义仍待正式消费者验证。
+
+### 后续最小候选地图
+
+- 05：新`seller.py`、recognition的seller/CatalogTradeRecognizer、business卖货待办/来源、app.js卖货展示、seller文档和`test_catalog_seller_trade.py`/`test_workbench_seller_ui.py`；品牌规则共用phone_catalog/purchase/recognition，不能漏导入依赖。缺完整报售/错误分流/回调贯穿，不算整票完成。
+- 04：contracts过滤/分支查询、purchase schema、recognition、business修正条件、wecom_group_rules匹配、app.js任选表单和`test_purchase_model_options.py`/`test_workbench_model_options_ui.py`；仅机型任选不等完整事项生命周期。
+- 08：`tests/test_wecom_workbench_group_tray.py`是合成SCRM→connected货盘的良好候选，但脚本化sell intent不证明05模型接线。
+- 所有旧通过数仅历史声明；本次只读审阅未复跑，不作为任何票验收。

@@ -2,12 +2,13 @@ param(
     [ValidateSet('laptop32', 'asus16')][string]$Target,
     [string]$BaseSha,
     [string]$Branch = 'codex/workbench-feature-connectivity',
+    [string]$ExpectedMain,
     [switch]$SkipFetch
 )
 
 $USER_CONFIG = @{
     RemoteUrl = 'https://github.com/reterwang/automated-group-operations.git'
-    ExpectedMain = '0abb8671d355bef731d2a7fbc6d7c6c9beddefb5'
+    ExpectedMain = 'ecaabd2dd9bb18712d1f2544b09989631227795d'
     RunId = 'run_9a35a14b3d78'
     Repositories = @{
         laptop32 = 'C:/Users/admin/OrcaWorkspaces/automated-group-operations'
@@ -18,6 +19,7 @@ $USER_CONFIG = @{
 }
 
 $ErrorActionPreference = 'Stop'
+if ($ExpectedMain) { $USER_CONFIG.ExpectedMain = $ExpectedMain }
 $env:GIT_TERMINAL_PROMPT = '0'
 $env:GCM_INTERACTIVE = 'Never'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()

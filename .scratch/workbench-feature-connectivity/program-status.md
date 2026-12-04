@@ -10,6 +10,7 @@ Updated: 2026-12-04 Asia/Shanghai
 - 唯一集成分支: `codex/workbench-feature-connectivity`；总 PR 尚未创建，首个实际功能集成后建立唯一 draft PR。
 - 唯一正式远端: `https://github.com/reterwang/automated-group-operations.git`。
 - 初始 HEAD / origin/main / 实际远端 main: `0abb8671d355bef731d2a7fbc6d7c6c9beddefb5`，已用 `git ls-remote origin refs/heads/main` 核对。
+- 首派前远端main变化：PR#9已于18:45合入`ecaabd2dd9bb18712d1f2544b09989631227795d`；Sol fetch核实并仅合入本开发集成分支，合并提交`55710404d19940e6af5390014a8b94527ae7d49b`，正重锁首派共享SHA。main未由本程序修改。
 - 原工作树保持只读：`C:/Users/admin/Desktop/AI项目/自动化群运营系统`；禁止 reset/clean/switch、覆盖、批量 stage 或复制脏目录。
 - 已授权：01–24 全部实施、整票派发/返工、离线合成数据验收、开发分支提交推送及唯一总 PR。
 - 未授权：25、main 合并、受管部署、真实模型/通知/平台写入/真实群外发、真实收件人验收。新增能力不自动开启。
@@ -21,7 +22,7 @@ Updated: 2026-12-04 Asia/Shanghai
 | 交接 brief | 已完整读取；完整任务图和自动唤醒推进合同生效 |
 | 项目规则与 skills | 已完整读取本机/原目录根AGENTS、tracker、triage、domain、接入边界、GLOSSARY、implement-spec、to-tickets、tdd及当前Orca指引 |
 | 正式工单 | 已完整审阅父规格、评审及25张草案；已发布issues/01–25，01–24 ready-for-agent、25 needs-info；历史草案原样保留 |
-| 可共享基线 | 文档和预检脚本准备完毕，正要提交/推送；首批不迁混合脏产品源码，裁定见local-reuse-review.md |
+| 可共享基线 | 首次文档提交43de100055d73f34becb6fa303411b67b731d5e2已推送并读回；发现main前进后已合入正式main，正提交预检/来源更正后重锁首派SHA |
 | laptop32 / asus16 | 实时environment配对可达，各自setup=ready/kind=git/hostId=local/repoId已核实，Codex已安装；后台身份/登录/精确SHA及Git权限待预检 |
 | 01 / 23 | 尚未派发；无 Task / Dispatch，尚无实际写锁 |
 | 验收结果 | 通过 0，失败 0，跳过 0，取消 0；尚无票完成 |
@@ -88,3 +89,10 @@ Updated: 2026-12-04 Asia/Shanghai
 - 两机`host list`/`project setups`/`agent installed`成功，均选environment而非SSH；现有历史Worker会话仅done，未复用或触碰历史批次。
 - 原脏改动只读审阅已识别卖货/多机型共享文件混改、旧专项脚手架隐藏依赖及SCRM本机只读模式风险。首批只提交授权文档和干净正式基线，不把任何旧实现或历史测试声明冒充已验收。
 - 本机`gh`不在PATH，后续创建唯一PR时使用已授权可用的GitHub能力/已安装CLI；不影响当前Git基线推送和Worker派发。
+
+### 2026-12-04 18:48 预检与主线漂移处理
+
+- 两机均已从正式远端fetch精确文档基线43de100…并验证read/dry-run push；`git ls-remote origin refs/heads/codex/connectivity-preflight-*`为空，未实际创建预检分支。
+- 原登记main检出较旧，不能在不checkout的预检中用工作树requirements路径；未切换/覆盖它。两机隔离开发venv缺cryptography，正按已提交依赖版本补齐cryptography==46.0.3、PyMySQL==1.1.1、openpyxl==3.1.5，不改真实SCRM环境。
+- 实际main在首派前前进至ecaabd2…，已fetch审阅完整diff文件和docs/integrations、SCRM README的新增边界。与本程序文档无冲突，Sol决定纳入最新正式main；原脏目录不动，seller/model-options仍留待后续单票审阅复用。
+- 首派前重新执行完整后台身份/Codex登录/依赖/精确SHA/权限预检，不用旧PREFLIGHT_OK冒充新证据。

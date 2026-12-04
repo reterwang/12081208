@@ -206,7 +206,7 @@ class DemandContinuationTests(unittest.TestCase):
                 demand = self.demand(model=model, text="新增" + model)
                 receipt = self.queue("人工前旧消息" + model, {"intent": "buy", "demand_id": demand["id"], **change})
                 corrected = self.service.decide("demand", demand["id"], {"decision": "correct",
-                    "expected_version": demand["_version"], "filters": {**demand["filters"], "price_max": 2800}}, "operator")
+                    "expected_version": demand["_version"], "filters": {**demand["filters"], "price_max": 2800}, "reason": "人工确认当前预算"}, "operator")
                 self.assertIn(receipt["batch_id"], corrected["manual_protected_batches"])
                 before = self.store.get("demand", demand["id"])
                 queries, sends = len(self.backend.queries), len(self.messenger.sends)

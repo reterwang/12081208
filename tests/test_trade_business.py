@@ -367,7 +367,7 @@ class TradeBusinessTests(unittest.TestCase):
         self.assertIn("collected_update", paused)
         self.assertFalse(self.store.get("demand", other["id"]).get("human_paused"))
         corrected = self.service.decide("demand", demand["id"], {"decision": "correct", "expected_version": paused["_version"],
-            "filters": {"model": "iPhone 14", "color": "黑色"}}, "operator")
+            "filters": {"model": "iPhone 14", "color": "黑色"}, "reason": "核对本人补充原文"}, "operator")
         self.assertEqual(2, corrected["condition_version"])
         with self.assertRaises(TradeConflict):
             self.service.decide("demand", demand["id"], {"decision": "resume", "expected_version": paused["_version"]}, "operator")
@@ -535,7 +535,7 @@ class TradeBusinessTests(unittest.TestCase):
         self.service.ingest(self.event("旧补充"))
         demand = self.store.get("demand", demand["id"])
         self.service.decide("demand", demand["id"], {"decision": "correct", "expected_version": demand["_version"],
-            "filters": {"model": "iPhone 14", "color": "黑色"}}, "operator")
+            "filters": {"model": "iPhone 14", "color": "黑色"}, "reason": "人工确认黑色"}, "operator")
         self.clock.advance(30)
         self.service.run({})
         self.assertEqual("黑色", self.store.get("demand", demand["id"])["filters"]["color"])
@@ -546,7 +546,7 @@ class TradeBusinessTests(unittest.TestCase):
         self.backend.permission_checked = False
         demand = self.store.get("demand", demand["id"])
         result = self.service.decide("demand", demand["id"], {"decision": "correct", "expected_version": demand["_version"],
-            "filters": {"model": "iPhone 15"}}, "operator")
+            "filters": {"model": "iPhone 15"}, "reason": "核对原文机型"}, "operator")
         self.assertEqual("iPhone 15", result["filters"]["model"])
         persisted = self.store.get("demand", demand["id"])
         self.assertEqual("iPhone 15", persisted["filters"]["model"])
@@ -633,7 +633,7 @@ class TradeBusinessTests(unittest.TestCase):
         children = [self.store.get("demand", identifier) for identifier in parent["split_children"]]
         merged = self.service.decide("demand", children[0]["id"], {"decision": "merge", "expected_version": children[0]["_version"],
             "demand_ids": [children[1]["id"]], "expected_versions": {children[1]["id"]: children[1]["_version"]},
-            "filters": {"model": "iPhone 14"}, "reason": "业务确认颜色不限，合并跟进"}, "operator")
+            "filters": {"model": "iPhone 14"}, "quantity": 3, "reason": "业务确认颜色不限，合并跟进"}, "operator")
         self.assertEqual("active", merged["state"])
         self.assertEqual(3, merged["quantity"])
         self.assertEqual(1, merged["quota"]["2026-11-13"])

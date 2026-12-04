@@ -544,7 +544,9 @@ def exercise_ingress(case, patch, directory):
     detail = response.get_json()
     assert detail["filters"] == {"model": "15 Pro", "capacity": "256G"}
     assert detail["quantity"] == 1
-    assert detail["source_batches"] == [{"batch_id": batch["id"], "events": [envelope]}]
+    recognition = case.trade.store.get("batch", batch["id"])["recognition"]
+    assert detail["source_batches"] == [{"batch_id": batch["id"], "events": [envelope],
+                                        "original_recognition": recognition, "effective_recognition": recognition}]
     return detail
 
 

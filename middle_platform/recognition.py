@@ -8,10 +8,11 @@ import re
 import unicodedata
 from typing import Callable
 
-from .contracts import IntegrationUnavailable, JsonEndpoint, validate_filters, validate_snapshot
+from .contracts import (STRUCTURED_CONDITION_KEYS, IntegrationUnavailable, JsonEndpoint,
+                        query_goods_options, validate_filters, validate_snapshot)
 from .inbound import extract_source_links
-from .phone_catalog import normalize_name
-from .purchase import (PURCHASE_PROMPT, PURCHASE_RESULT_SCHEMA, PurchaseValidationError,
+from .phone_catalog import TRADE_BRAND_PROMPT, normalize_name, trade_catalog_lookup
+from .purchase import (PURCHASE_INTENT_SCHEMA, PURCHASE_PROMPT, PURCHASE_RESULT_SCHEMA, REQUIREMENT_SCHEMA, PurchaseValidationError,
                        explicit_brand_in_text, validate_catalog_evidence)
 
 
@@ -53,6 +54,12 @@ FILTER_SCHEMA = {"type": "object", "properties": {
     **{key: {"type": "string"} for key in ("brand", "model", "memory", "capacity", "color")},
     "condition": {"type": "string", "description": "原文明确肯定要求的成色，逐字保留；未说明则省略，否定、无需、不限或引述不能改成肯定条件。"},
     "price_min": {"type": "number", "minimum": 0}, "price_max": {"type": "number", "minimum": 0},
+    "model_options": {"type": "array", "minItems": 2, "maxItems": 10, "items": {
+        "type": "object", "properties": {key: {"type": "string"} for key in ("brand", "model")},
+        "required": ["brand", "model"], "additionalProperties": False}},
+    "options": PURCHASE_INTENT_SCHEMA["properties"]["options"],
+    "unrestricted": PURCHASE_INTENT_SCHEMA["properties"]["unrestricted"],
+    **REQUIREMENT_SCHEMA["properties"],
 }, "additionalProperties": False}
 
 
@@ -76,6 +83,8 @@ TOOLS = [
             "source_message_ids": {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": 100},
             "text": {"type": "string", "maxLength": 1000}, "reason": {"type": "string", "maxLength": 1000},
             "all_sold": {"type": "boolean"},
+            **{key: value for key, value in PURCHASE_INTENT_SCHEMA["properties"].items()
+               if key not in {"intent", "filters", "quantity", "reason"}},
         }, "required": ["intent"], "additionalProperties": False}},
     }, ["intents"]),
 ]
@@ -96,16 +105,92 @@ GROUP_PURCHASE_PROMPT = PURCHASE_PROMPT + """
 GROUP_PURCHASE_TOOLS = [PURCHASE_TOOLS[0], _tool(
     "finish", "明确的一项新求购须先查目录；否则提交空 intents。不执行任何业务。",
     {"intents": {**PURCHASE_RESULT_SCHEMA["properties"]["intents"], "minItems": 0}}, ["intents"])]
+TOOLS.insert(0, PURCHASE_TOOLS[0])
+CATALOG_TRADE_PROMPT = """
+新求购使用lookup_phone_models读取机型目录，先取得工具返回再finish。该工具只确认机型，不代表库存。
+query逐字选自原文机型片段，保留4G/5G等后缀；brand只能来自当前片段明示品牌或下述有界品牌规则。目录候选是给定目录范围，不能凭首项、流行度或库存猜选；未完整返回候选不能确定。
+每项新求购在通用finish中附brand_source=explicit/catalog/unresolved、model_name原词；选定时给catalog_model_id及filters.brand/model标准名，证据必须来自已收到的当前片段查表结果。未消歧保留候选与原词，转人工核对。
+已核验错字/谐音/混入颜色用model_confirmation(source_text,kind,reason)记录依据，不能增删代际及版本限定。明确的版本独立放version，仍保留完整filters.model。不能补Pro、Max、s/e或4G/5G。
+容量、颜色、成色任选用options集合；明确不限用unrestricted，未提及省略。原机、电池阈值、保修天数、地区、渠道、排除词用requirements，不能丢条件以扩大匹配。16+512分别memory与capacity。表达不下的不同机型不同条件保留原文reason并needs_review=true。
+多种可接受机型属于同一求购时，用model_options保存2至10份各自的brand_source/model_name/catalog_model_id/filters(brand,model)/version/确认依据；共同条件仍在顶层，只给一份quantity，总量不能按机型倍增。多项独立求购分别提交。
+旧事项补充、修改、取消、完成继续走通用意图，用demand_id或唯一target_filters关联；不能把旧补充另建新求购。新求购不填demand_id。客服、澄清、卖货、聊天等通用分支继续按主规则处理。目录规则只校验新求购，不能替代通用意图判断。
+""" + TRADE_BRAND_PROMPT
+
+
+def _purchase_trade_intent(raw_intent):
+    if raw_intent.get("needs_review"):
+        raise ValueError("unsupported_conditions")
+    filters = dict(raw_intent.get("filters", {}))
+    identities = raw_intent.get("model_options", [raw_intent])
+    accepted = []
+    for identity in identities:
+        chosen = identity.get("filters", {})
+        selected = identity.get("catalog_model_id")
+        if (not selected or not chosen.get("brand") or not chosen.get("model")
+                or any(candidate["model_id"] != selected for candidate in identity.get("model_candidates", []))):
+            raise ValueError("model_unresolved")
+        if "version" in identity and not CatalogPurchaseTradeRecognizer._has_version(chosen["model"], identity["version"]):
+            raise ValueError("version_not_in_model")
+        accepted.append({"brand": chosen["brand"], "model": chosen["model"]})
+    if "model_options" in raw_intent:
+        filters["model_options"] = accepted
+    for field in ("memory", "options", "unrestricted"):
+        if field in raw_intent:
+            filters[field] = raw_intent[field]
+    filters.update(raw_intent.get("requirements", {}))
+    intent = {"intent": "buy", "filters": validate_filters(filters)}
+    if "quantity" in raw_intent:
+        intent["quantity"] = raw_intent["quantity"]
+    return intent
+
+
+def _catalog_trade_result(value, lookups, messages, context):
+    if not context.get("catalog_required"):
+        return value
+    source_text = "\n".join(str(message.get("text", "")) for message in messages)
+    source_models = [identity.get("model_name", "") for intent in value["intents"]
+                     for identity in intent.get("model_options", [intent])]
+    effective, purchases, failures = [], [], []
+    for index, intent in enumerate(value["intents"]):
+        if intent.get("intent") != "buy" or intent.get("demand_id"):
+            effective.append(intent)
+            continue
+        purchase = {key: item for key, item in intent.items() if key in PURCHASE_INTENT_SCHEMA["properties"]}
+        purchases.append(purchase)
+        try:
+            source_ids = intent.get("source_message_ids", [])
+            selected_text = "\n".join(str(message.get("text", "")) for message in messages if message.get("message_id") in source_ids) if source_ids else source_text
+            if source_ids and not selected_text:
+                raise ValueError("purchase_source_unverified")
+            validate_catalog_evidence({"intents": [purchase]}, lookups, selected_text, other_models=source_models)
+            converted = _purchase_trade_intent(purchase)
+            effective.append({**converted, **{key: intent[key] for key in ("source_message_ids", "source_links") if key in intent}})
+        except (ValueError, KeyError, TypeError):
+            failures.append({"intent_index": index, "reason": "purchase_catalog_or_conditions_unverified", "intent": purchase})
+    if not purchases:
+        return value
+    intake = {"status": "needs_review" if failures else "recognized", "model": context.get("recognition_model", ""),
+              "catalog_sha256": context.get("catalog_sha256", ""), "intents": purchases,
+              "catalog_status": context.get("catalog_status", {}),
+              "lookups": [{key: lookup[key] for key in ("query", "match_type", "total", "truncated", "brand_policy") if key in lookup}
+                          for lookup in lookups], "original_intents": value["intents"]}
+    if len(purchases) == 1:
+        intake["intent"] = purchases[0]
+    if failures:
+        intake["failures"] = failures
+    return {"intents": effective, "purchase_intake": intake}
 
 
 def validate_intents(value: dict) -> dict:
     """Reject malformed model arguments before they reach business mutations."""
     if not isinstance(value, dict) or set(value) != {"intents"} or not isinstance(value["intents"], list) or len(value["intents"]) > 20:
         raise ValueError("invalid recognition result")
-    allowed = {"intent", "demand_id", "publication_id", "filters", "target_filters", "quoted_price", "quantity", "product_ids", "text", "reason", "all_sold", "source_links", "source_message_ids"}
+    allowed = {"intent", "demand_id", "publication_id", "filters", "target_filters", "quoted_price", "quantity", "product_ids", "text", "reason", "all_sold", "source_links", "source_message_ids"} | set(PURCHASE_INTENT_SCHEMA["properties"])
     for intent in value["intents"]:
         if not isinstance(intent, dict) or set(intent) - allowed or intent.get("intent") not in INTENTS:
             raise ValueError("unknown trade intent")
+        if intent["intent"] != "buy" and set(intent) & (set(PURCHASE_INTENT_SCHEMA["properties"]) - {"intent", "filters", "quantity", "reason"}):
+            raise ValueError("catalog purchase fields require a buy intent")
         for key in ("filters", "target_filters"):
             if key in intent:
                 validate_filters(intent[key])
@@ -174,6 +259,8 @@ class ControlledRecognizer:
             content = [{"type": "text", "text": content}, *image_parts]
         prompt, tool_spec = (GROUP_PURCHASE_PROMPT, GROUP_PURCHASE_TOOLS) if self.allow_no_purchase else (
             (PURCHASE_PROMPT, PURCHASE_TOOLS) if self.mode == "purchase" else (SYSTEM_PROMPT, TOOLS))
+        if self.mode == "trade" and context.get("catalog_required"):
+            prompt += CATALOG_TRADE_PROMPT
         conversation = [
             {"role": "system", "content": prompt},
             {"role": "user", "content": content},
@@ -224,7 +311,7 @@ class ControlledRecognizer:
                                 return arguments
                             return validate_catalog_evidence(arguments, received_lookups,
                                                              "\n".join(str(message.get("text", "")) for message in messages))
-                        return validate_intents(arguments)
+                        return _catalog_trade_result(validate_intents(arguments), received_lookups, messages, context)
                     if self.mode == "purchase":
                         if name != "lookup_phone_models" or not {"query"} <= set(arguments) <= {"query", "brand", "limit"}:
                             raise ValueError("only catalog lookups and finish are available in purchase mode")
@@ -242,6 +329,11 @@ class ControlledRecognizer:
                         value = permitted[name](**arguments)
                         if not isinstance(value, dict) or not isinstance(value.get("candidates"), list):
                             raise ValueError("invalid phone catalog response")
+                        self.last_catalog_lookups.append(value)
+                    elif name == "lookup_phone_models":
+                        if name not in permitted:
+                            raise IntegrationUnavailable("phone catalog is not configured")
+                        value = trade_catalog_lookup(permitted[name], arguments, [str(message.get("text", "")) for message in messages])
                         self.last_catalog_lookups.append(value)
                     elif name == "list_demands" and not arguments:
                         value = permitted[name]() if name in permitted else context.get("demands", [])
@@ -317,24 +409,11 @@ class CatalogPurchaseTradeRecognizer:
         if not purchase["intents"]:
             return result("no_draft")
         raw_intent = evidence["intent"] = purchase["intents"][0]
-        if raw_intent.get("options") or raw_intent.get("requirements"):
-            return result("needs_review", reason="unsupported_conditions")
-        filters = dict(raw_intent.get("filters", {}))
-        selected = raw_intent.get("catalog_model_id")
-        if (not selected or not filters.get("brand") or not filters.get("model")
-                or any(candidate["model_id"] != selected for candidate in raw_intent.get("model_candidates", []))):
-            return result("needs_review", reason="model_unresolved")
-        if "memory" in raw_intent:
-            filters["memory"] = raw_intent["memory"]
         try:
-            filters = validate_filters(filters)
-        except (ValueError, OverflowError):
-            return result("needs_review", reason="unsupported_conditions")
-        if "version" in raw_intent and not self._has_version(filters["model"], raw_intent["version"]):
-            return result("needs_review", reason="version_not_in_model")
-        intent = {"intent": "buy", "filters": filters}
-        if "quantity" in raw_intent:
-            intent["quantity"] = raw_intent["quantity"]
+            intent = _purchase_trade_intent(raw_intent)
+        except (ValueError, OverflowError) as error:
+            reason = str(error) if str(error) in {"model_unresolved", "version_not_in_model"} else "unsupported_conditions"
+            return result("needs_review", reason=reason)
         return result("recognized", intents=[intent])
 
 
@@ -360,9 +439,11 @@ class CloudCustomerService:
 class TradeRecognizer:
     """Bind read-only business tools using authoritative merchant scope."""
 
-    def __init__(self, controlled: ControlledRecognizer, backend, store, customer_service: CloudCustomerService, *, catalog=None):
+    def __init__(self, controlled: ControlledRecognizer, backend, store, customer_service: CloudCustomerService, *, catalog=None, require_catalog=False, catalog_status=None):
         self.controlled, self.backend, self.store, self.customer_service = controlled, backend, store, customer_service
         self.catalog = catalog
+        self.require_catalog = require_catalog
+        self.catalog_status = dict(catalog_status or {"state": "ready" if catalog is not None else "not_configured"})
 
     def recognize(self, messages, context, tools=None):
         merchant_id = context.get("merchant_id") or (context.get("member") or {}).get("merchant_id")
@@ -381,11 +462,19 @@ class TradeRecognizer:
 
         bound = {
             "list_demands": lambda: demands,
-            "query_goods": lambda filters: validate_snapshot(self.backend.query_goods(merchant_id, filters), filters,
+            "query_goods": lambda filters: validate_snapshot(
+                query_goods_options(self.backend, merchant_id, filters) if STRUCTURED_CONDITION_KEYS & filters.keys()
+                else self.backend.query_goods(merchant_id, filters), filters,
                                                             preferred_group_id=context.get("group_id", "")),
             "resolve_product_reference": resolve_reference,
         }
-        return self.controlled.recognize(messages, {**context, "demands": demands}, bound)
+        if self.catalog is not None:
+            bound["lookup_phone_models"] = self.catalog.lookup
+        return self.controlled.recognize(messages, {**context, "demands": demands,
+            "catalog_required": self.require_catalog or self.catalog is not None,
+            "catalog_sha256": self.catalog.sha256 if self.catalog is not None else "",
+            "catalog_status": self.catalog_status,
+            "recognition_model": self.controlled.model}, bound)
 
     def answer(self, messages, context):
         return self.customer_service.answer(messages, scope=self.store.scope,

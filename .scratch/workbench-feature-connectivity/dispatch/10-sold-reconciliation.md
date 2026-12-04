@@ -1,0 +1,45 @@
+# 10 卖家报售、状态操作与核对：完整接力准备合同
+
+主控准备，尚未授锁、建树或指定开工SHA。沿用Run `run_9a35a14b3d78`、唯一集成分支及总PR #10。05已验收，08须先形成已独立验收集成的严格原帖/商品证据；09若先交付共享operation/同动作回执保护，直接消费其最终代码，不再造另一套合同。正式读写/版本/权限外缺继续传递，不据隔离成功关闭整票。
+
+读取AGENTS、GLOSSARY、tracker、父spec、issues/10、05/08及适用09验收、CI决定、docs/integrations.md和主控忽略 `runtime/10-local-preparation.md`。只接既有 `mark_sold`，不新增商品、改价、订单后台、权限体系或动作队列。
+
+## 正常原帖到报售锚点的方法
+
+05受管sell只收录群原帖，保持 `publication=[]` 与零平台写阳性。不能改sell让它自动创建平台商品或为了10提前生成旧publication。
+
+只有当前卖家的合法报售到达时，才从同一四维route/当前epoch的持久原帖及08严格当前证据中确定唯一商品关联。可明确指定原帖原生引用、原文字面短链或已有本人的发布记录；模型自报product/publication不能产生权限。多原帖同短链、错作者、多个候选或seller待核且没有唯一可靠商品时，保留原文待核，不用相似机型/全库存猜锚点。
+
+对已经唯一核实的原帖，可在现有本地publication/报告中物化一个仅供这次卖家报售的关联锚点，保留原帖event/message、批次、卖家/群/epoch、原链接、严格商品集合及关联版本，复用原有报售记录和动作；不得把它说成新建平台货源或平台订单。稳定身份由真实原帖推导，重投/重启不生成第二锚点。原始群帖和claim/shipment证据不改写，后续页面可回看来源。若现有模型schema不能明确引用原帖，应先用已存在原文字面链接与唯一关联路径验证，具体必要schema扩围交主控，不以私有seed锚点代替主成功。
+
+报售准备与派发前沿用07实际限定卖家/群的查询和08原帖当前性，复核权限、商品集合、数量可靠/正整数、不超库存、all_sold与显式数量、预期版本及已保存reservation。缺源/关联/版本或排队后变化零execute；保留原受管来源时效、recovery不补写、暂停只收集、full起点和共享stock保护。认领始终只是claim，收录/认领/卖货提取均不直接mark_sold；卖家报售记录明确 `source=seller_report, platform_order=false`。
+
+## 完整产品锁预准
+
+```text
+middle_platform/business.py
+middle_platform/contracts.py
+middle_platform/workbench_bridge.py
+middle_platform/workbench_runtime.py
+middle_platform/web/workbench/app.js
+```
+
+09已修共享部分时仅作必要兼容，不重复重构。新增测试 `tests/test_workbench_connectivity_sold_reconciliation.py`、`tests/test_workbench_sold_reconciliation_ui.py`；精确相邻修改限 `tests/test_trade_inbound_references.py`、`tests/test_trade_reply_routing.py`、`tests/test_workbench_bridge.py`。说明仅 `docs/integrations.md` 和本票 `evidence/10-sold-reconciliation.md`。其它测试只读选必要回归，具体旧fixture冲突/公共证据缺口交主控最小扩锁，不能批量填verified/complete。
+
+默认不锁store/server/config/API/remote、08原帖产品或SCRM运输。09的同动作合同若需要本票合成backend补关联，先报具体失败和精确sandbox文件；不放宽正式校验，不把所有旧confirmed当可信。
+
+## 状态回执、核对和重试
+
+execute及自动/人工inspect统一核对实际 `payload.operation=mark_sold`、scope、原action_key、卖家/群、精确商品/数量/all_sold与预期版本。回包坏结构、错动作/目标、仅accepted/submitted、权限错误、超时/中断不能确认效果。原始execute与每次inspect的有限安全依据按现有不可变audit保留，不能后续核对覆盖最初未知回执。
+
+unknown/submitted/中断不重复execute，GET不隐式inspect或写平台。人工核对沿用正常operator/CSRF/expected_version/原因；只有严格同动作明确未执行且provider明确允许仍用原键重试，才开放受控retry并再次核当前权限/数量/版本。消息 `definitely_not_sent` 不能授权平台写重试；换key、重启、改目标或重新启用均不能绕过。应用投影一次，部分/冲突保留其有限真实状态，不把整个范围写成功。
+
+正常事项/动作页面按operation区分会员同步与报售，读原帖/原发布、卖家、商品、报售量/剩余量、提交与同动作核实、来源和回执历史。报售不冒充订单成交，不新增任意卖家/商品/数量平台写面板。
+
+## 公开验证与交付
+
+先主成功红绿：合成SCRM卖货callback→持久原文/outbox→标准full→08正常受控复核唯一原帖商品→本人带明确原帖关联的报售callback→既有业务生成mark_sold→可信合成平台实际应用但回unknown→connected正常动作inspect→严格同动作confirmed→重启/重复核对效果一次。不能预建publication、调私有_sold/_dispatch或构造后替换service作为主链。
+
+配对覆盖部分及全部报售、错作者/群/原帖、显式publication/product冲突、多件/歧义、单claim零execute、排队后库存/数量/版本/归属变化、共享stock、坏回执/错目标和消息未发证明拒重试；合法未执行同键retry阳性保留。只跑专项及必要旧报售/桥接/09共享回执、05原帖零写接缝，不机械重跑全仓或12全矩阵。最终同产品实际Orca浏览器使用 `ORCA_CONNECTIVITY_SOLD_BROWSER=1` 和核实的 `ORCA_BROWSER_WORKTREE`，正常页面核原帖关联、未知/核实与安全历史；随机回环、临时库、密码stdin，finally关自建页/服务，不focus、不碰受管端口。
+
+交独立票分支commit/push、完整基线/产品/交付SHA、精确远端读回、全范围、首次红例/修正、真实测试分列和正式外缺。CI豁免不查/触发/重跑/等待，提交带 `[skip ci]`；不合main、不部署、不启真实规则、不读正式凭据/库、不真实写平台或外发。正式provider报售含义、原子版本/权限、部分操作、幂等/inspect/重试合同及真实效果另留缺项。主控独立验收、串行集成、必要接缝/push读回后解锁。

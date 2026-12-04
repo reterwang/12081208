@@ -1,0 +1,44 @@
+# 13 人工单商户原生@：完整接力准备合同
+
+主控准备，尚未授锁、建树或指定开工SHA。沿用Run `run_9a35a14b3d78`、唯一集成分支及总PR #10。07、12隔离代码已经独立验收集成，正式提供方和11029缺项继续保留；开工须再取得主控指定的已push精确基线、完整文件锁和本票方法。
+
+## 必须阅读及方法
+
+读取AGENTS、GLOSSARY、tracker、父spec、issues/13、07/12最终验收、CI决定、docs/integrations.md及主控忽略 `runtime/13-local-preparation.md`。复用12已有人工运输、当前白名单、业务库→管理库锁顺序、双端持久占位和只读回执；保留12纯公告端点严格拒绝定向载荷，不给它补merchant字段来扩大公告权限。
+
+在现有人工运输模块增加具名定向operation和SCRM机器路径，默认关闭。定向两端使用独立enable、operator/完整route授权和机器凭据文件；与公告、入站、操作员、测试引用及其它通道凭据区分。共享实现代码不等于共享授权，不新增通用执行器、权限后台或发送队列。
+
+## 完整产品锁预准
+
+```text
+middle_platform/workbench_group_send.py
+middle_platform/workbench_bridge.py
+middle_platform/config.py
+middle_platform/web/workbench/admin.js
+integrations/scrm106/scrm_manual_group_send.py
+integrations/scrm106/wecom_customer_service_demo.py
+```
+
+新增测试 `tests/test_scrm_manual_targeted_send.py`、`tests/test_workbench_connectivity_manual_targeted.py`、`tests/test_workbench_manual_targeted_ui.py`；必要精确相邻允许 `tests/test_workbench_group_send.py`。说明仅 `docs/integrations.md`、`integrations/scrm106/README.md` 和本票 `evidence/13-manual-targeted-message.md`。其它文件只读，具体标准装配断点或旧fixture失败交主控最小扩锁，不能机械扩business/server或修改巡检名单授权。
+
+## 目标依据和并发决定
+
+正常connected空业务账本即可读取当前获准群和有限稳定商户列表。限定在该群可信完整技术成员范围内，经07既有获准业务映射逐一核实稳定商户；当前成员/入群代次、业务批准和可@必须各有可信依据，不从聊天directory、昵称、employee确认或默认true构造。当前SCRM缓存没有的完整性/可@证明不能补默认；通过具名受控只读来源提供，正式来源/权限不明时保持不可用，允许明确合成的同合同provider验证我方运输。
+
+预览返回服务端不透明 `target_revision`，覆盖完整route、当前epoch、唯一商户→成员/入群代次及所核来源/权限版本。定向提交只接受稳定merchant和这一预览版本，不接受native成员ID/at_list、quote、私聊目标或客户端权限。初次GET未核明不发版本。映射、成员、epoch或可@变化必须拒绝旧预览并要求重新核对，不能静默换成新成员；提交前及可能读源期间变化后再核。版本复用现有hash/存储手段，不建立新版本服务。
+
+12已有请求编号只能代表同一动作。定向记录绑定原商户、唯一技术目标/入群代次、目标版本、正文、operator和四维route。相同request_id重投先检查已有记录，不能重选当前成员后执行；任一关键字段变化为冲突。GET回执只核原动作，不按当前名录重新构造发送；unknown、已提交和中断保留一次占位，不换目标/换键补发。
+
+SCRM对其独立授权、当前绑定/客户端、同一完整route和当前唯一可@技术成员再核，最外部请求仅本地资料已确认的 `11069 {conversation_id, content, at_list:[唯一成员]}`。原生@无需求购/引用；自动开关/静默不是人工授权，沿用12人工范围及控制边界。不能为凑共用native_action虚构quote，不能拆条或私聊兜底。
+
+11069受理判据与11029分别配置，正式verifier默认None。没有当前版本接受/拒绝/不明合同就准确阻塞，不借HTTP200、通用code=0或本地request_id宣称已提交。只有明确合成provider边界可返回测试受理；双端保存有限脱敏原始回执与实际单成员关联，`receiver_visible=false`，不把API受理写作送达。
+
+## 正常页面、测试和交付
+
+保持同一个人工群消息页面，按真实operation分别显示公告/定向配置、可用性和缺项。定向正常选稳定商户、显示目标核实依据与正文预览、提交及只读回执；缺定向不妨碍独立可用公告。重名仍按稳定ID区分，读页/保存不发送；operator身份仍来自认证会话和CSRF。
+
+先用公开主成功红绿：标准full正常装配→空账本connected→独立定向配置/群授权→当前可信合成名录及07业务映射→正常预览/版本→一次具名SCRM机器提交→捕获一次11069单成员及原正文→双端持久回执→刷新/重启零补发。不能构造后替换manager为离线GroupSendService或手工塞成员列表假装标准装配。
+
+成对覆盖离群/重入、映射改变/重复、可@撤销/缺覆盖、wrong route/operator/key、客户端注入目标、预览后撤权、占位后中断、调用后坏结构/错目标回执、重复及并发。保留12空账本公告、撤权串行性和双库锁顺序阳性，不重跑无关整仓。最终同产品实际Orca浏览器使用独立 `ORCA_CONNECTIVITY_TARGETED_BROWSER=1` 和核实的 `ORCA_BROWSER_WORKTREE`，随机回环/临时库、密码stdin、finally关自建页及服务，不focus、不碰受管端口。
+
+票树独立commit/push，交完整基线/产品/交付SHA、远端精确读回、全范围、首次红例及修正、真实测试分列。CI豁免不查/触发/重跑/等待，提交带 `[skip ci]`。不合main、不部署、不读取正式凭据/库、不访问真实名录/平台或外发；正式唯一映射、可@权限、11069回执与独立收件人效果仍分别待核。主控独立验收、串行集成、必要接缝/push读回后才释放完整锁。

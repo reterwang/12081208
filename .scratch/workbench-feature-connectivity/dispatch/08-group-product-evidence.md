@@ -1,6 +1,8 @@
 # 08 本群原帖、证据复核和认领语义：完整本机接力合同
 
-本文件为主控准备合同，尚未授锁或创建票树。沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10。07的本方查询/短链代码契约必须先独立验收集成；具体树、分支和完整基线SHA由主控指定。正式平台合同不足继续保留外部阻塞，不把下游隔离开发或替身成功计为正式接通。
+本文件为主控正式本机接力派单。沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10，不伪造新的Orca Task/Dispatch。07的本方查询/短链代码已独立验收、串行集成并push精确读回；本票基线固定为 `9cebdd67d680f449c099e0dccd130fbbdae9e206`。正式平台合同不足继续保留外部阻塞，不把下游隔离开发或替身成功计为正式接通。
+
+执行者 `/root/review_04_final`，独立树 `C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-08`，分支 `codex/connectivity-local-08`。开工前再次核对 HEAD 等于上述SHA且干净。本文件全部10产品及明确测试/说明文件的完整排他锁现已授予；除主控协调文件外，其它票不得写入这些文件。主控最终独立验收、集成接缝和push读回前不释放。
 
 ## 必读和方法
 
@@ -8,7 +10,7 @@
 
 复用现有TradeStore、原帖、规则读源和connected链路，不新增库存、订单、权限系统或调度器。标准 `create_app(settings, trade_adapters=...)` 已有显式注入，不以预构造service或构造后赋值替代正常装配。
 
-## 完整写锁预准
+## 完整写锁
 
 ```text
 middle_platform/group_product_evidence.py
@@ -24,6 +26,10 @@ middle_platform/web/workbench/app.js
 ```
 
 `wecom_new_seller.py`仅为认领投影改变后的安全兼容，不能提前做19的窗口/模板/执行改造。允许新增 `tests/test_workbench_connectivity_group_product_evidence.py`、`tests/test_workbench_group_product_evidence_ui.py`；必要精确相邻修改限 `test_workbench_group_product_evidence.py`、`test_workbench_group_product_posts.py`、`test_workbench_wecom_new_seller.py`、`test_middle_platform_api.py`、`test_wecom_whitelist_enforcement.py`、`test_workbench_connectivity_runtime.py`。说明仅 `docs/integrations.md` 与本票 `evidence/08-group-product-evidence.md`。其他具体兼容失败先交主控决定最小扩锁，不批量改断言。
+
+主控后续批准 `tests/test_workbench_wecom_group_rules.py` 仅一个具体送前晚到claim用例的精确兼容：公共recheck现应持久claimed/transaction_claimed且仍零发送，不能再要求零03投影。连同既有锁内unknown claim覆盖、stale_observation及新卖家缺口优先原因共五处旧断言可精确更新；保留零quota/零发送和后续完整阳性，不修改fixture填覆盖或扩大其它规则重构。读源TypeError/KeyError也须经公开红绿落安全unknown，不能500保旧recommendable。
+
+新卖家原 `test_ineligible_target_does_not_consume_quota` 含quote_status缺失的独立1时，后续同卖家新帖仍受历史认领缺口阻断；主控批准完整保留这个危险输入并断言后续仍unknown/零外发，另增明确可信quote_status=none的配对场景证明不可推荐首帖不耗quota、下一合法帖可submitted。不得改原反例输入凑阳性。
 
 ## 必须贯通的行为
 

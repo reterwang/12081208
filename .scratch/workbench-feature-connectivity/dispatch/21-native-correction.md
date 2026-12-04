@@ -1,0 +1,44 @@
+# 21 商品帖原生整改提醒：完整接力准备合同
+
+主控核对准备，未授锁、建树或指定开工 SHA；沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10。15/20代码须先独立验收、集成、push精确读回。读取根AGENTS、GLOSSARY、tracker、父spec、issues/21、CI决定、15/20最终证据，以及主控忽略 `runtime/15-18-21-local-preparation.md`。不拆半票或消费可变前票树。
+
+## 已确定的方法
+
+消费20逐群巡检/独立提醒、部署上限、epoch、员工确认和进程起点，默认关闭。固定正文逐字为「老板，这条商品帖不满足我们的要求，请重新发送。」；正常页可预览、不可编辑。读页/保存/启用/重启不发送或回放旧违规；关巡检使提醒关闭，再开不自动恢复。
+
+`member_only=True`仅@同一四维route中quote原作者的唯一当前、已核可@技术成员及入群身份。原作者不需要业务merchant映射或交易权限；不能由巡查身份授予查货、交易或入盘权限。违规帖也不必先满足08可推荐，引用依据是双端已持久接受的精确原消息/作者/全文。
+
+仅对当前确定的publication_link_missing/publication_unrelated_promotion提交；未知链接、陈旧名单、机况不全或识别失败仍待核。复用15同条组合和具名SCRM机器边界，新增独立“商品帖整改”用途；一条动作包含固定正文、单一原作者@与原帖引用，不拆条、不私聊、不跨群、不用普通群文字/客服/澄清兜底。
+
+提醒按自身部署/逐群授权，不强制开启TRADE_SEND_ENABLED，不套求购等待或到货静默补发。先消费20已验收双守卫，在native capability/roster读取后、submit前再核当前巡检/提醒代次、epoch、暂停、确定违规未被误报撤销、原作者当前成员/入群身份和当前绑定/client。读期间关闭、误报、离群/重入或换client均阻断，不重复改20已闭合逻辑。
+
+保持posting-check:event_id、posting-reminder:event_id与原outbound持久占位，重复/多规则/并发/重启最多一次；unknown/failed/中断不重试，outer恢复不能绕过inner预留。提醒结果不增减次数，误报按20人工处置扣除并留痕，不撤回已提交消息。正常页显示固定实发正文、原帖/作者、四维route/动作关联与有限回执/来源；submitted不写送达、不硬编码synthetic。
+
+## 完整产品锁预准
+
+```text
+middle_platform/posting_compliance.py
+middle_platform/wecom_group_outbound.py
+middle_platform/wecom_group_channel.py
+middle_platform/config.py
+middle_platform/server.py
+middle_platform/runtime_readiness.py
+middle_platform/web/workbench/admin.js
+middle_platform/web/workbench/app.js
+integrations/scrm106/scrm_wecom_group_native.py
+integrations/scrm106/wecom_customer_service_demo.py
+```
+
+按15/20最终代码删去无须写的项。posting_roster、business、API/remote/bridge/runtime及08/13其它产品默认只读；20专项先只读跑必要接缝，确需兼容fixture或其它文件先交具体最小断点。与18/19等共享native/admin/server锁时整票串行，不新造通道/权限/runner。
+
+新增 `tests/test_workbench_connectivity_native_correction.py`、`tests/test_workbench_native_correction_ui.py`；精确相邻可改 `tests/test_trade_group_patrol.py`、`tests/test_wecom_patrol_native_contract.py`、`tests/test_workbench_posting_counts_ui.py`、`tests/test_scrm_wecom_group_native.py`。说明限 `docs/integrations.md`、`integrations/scrm106/README.md`、本票 `evidence/21-native-correction.md`。
+
+## 公开验收与交付
+
+先红后绿：正常connected确认员工→分别开巡检/提醒并看固定预览→新合成违规商品帖回调→持久SCRM原文/outbox→标准full真实classifier/链接判据→确定违规及计数→既有posting_outbound→15具名双端组合机器链→合成provider一条精确组合→持久回执/页面。主阳性刻意无业务merchant且帖不可推荐，send_enabled=False/普通messenger禁用仍可独立整改；次数恰1，正文准确含“我们的”。
+
+配对核不开提醒只计数、缺组合/仅quote/仅@/错用途或route拒绝而计数继续，员工/待核新成员/未知链接不作确定违规；native读中关闭/误报/撤route/离群重入/名册或client变化零provider提交。核同源多规则/并发防重、错作者/原帖/正文回显、超时/中断后只读核对不重提，混合批次保留合法求购。保留member-only与普通merchant模式隔离，不以原有普通11029或任意测试正文代替本票主成功。
+
+只跑专项和必要20开关/计数、原生合同及01/02起点/暂停接缝。最终同产品实际Orca浏览器用 `ORCA_CONNECTIVITY_CORRECTION_BROWSER=1` 和核实的 `ORCA_BROWSER_WORKTREE`，正常固定预览/独立启停/作者/次数/回执；随机回环/临时库、密码stdin，finally关自建页和服务、不focus、不碰受管端口。
+
+只票分支commit/push，提交带 `[skip ci]`；CI不查询/触发/重跑/等待，不计通过。交完整基线/产品/交付SHA、精确远端读回、范围、首次红绿及真实测试分列。正式组合协议/消息命名空间/受理verifier、当前原作者/可@、20名册/判据、机器route及整改用途权限缺项时只登记并准确未就绪；缺业务merchant不能阻断合法member-only作者。25独立原生效果另验。不合main、不部署、不启真实规则、不读真库/凭据、不调真实模型/平台/通知/群。主控独立验收、串行集成、必要接缝/push读回后解锁。

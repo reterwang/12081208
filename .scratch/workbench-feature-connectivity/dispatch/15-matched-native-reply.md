@@ -1,0 +1,46 @@
+# 15 有匹配同条原生引用与 @：完整接力准备合同
+
+主控方法决定，尚未授锁、建树或指定开工 SHA。沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10。13/14所需代码须先独立验收、集成并 push 精确读回；正式成员映射、组合契约及08覆盖外缺继续传递，不能据准备合同开工。
+
+读取根 AGENTS、GLOSSARY、tracker、父 spec、issues/15、CI决定、08/13/14最终验收，以及主控忽略笔记 `runtime/15-18-21-local-preparation.md`。只消费开工时指定的已验收代码，不从其它票可变树取实现。
+
+## 已确定的方法
+
+复用14具名中台客户端与 SCRM 机器边界、13当前买家寻址、08严格本群原帖及认领/订单证据、03有效文案。仅为首次查货 matched 开放独立用途的 `native_mention_and_quote`，每条动作单一买家 @ 与一件卖家原帖引用同在一条消息。empty沿14单独引用，unknown不套任一已知结果模板；不借单独 @、单独 quote 或人工公告推断组合能力。
+
+“最新最多三件”在**首次持久计划之前**按当前可信本群 matched 结果排序、按商品去重，选择最多三件并冻结原帖/商品/顺序。判定后计划前的新帖必须参与这次选择；首次持久计划后不重新选帖、换键或补足整批。逐条提交仍核对被冻结目标当前可推荐、条件/剩余量/原帖/认领/订单、当前成员/route/epoch/暂停/晚到有效回复；失效的原目标不提交，也不拿新帖替代。
+
+买家与卖家可以不同，保留普通 merchant 模式的本人业务映射与唯一当前可 @ 技术成员；不能改用 member-only 绕过业务权限。引用保持卖家完整原文与原短链，平台全局库存不变成本群原帖，claim虽非成交仍排除推荐。双端分别核对当前绑定/client、用途、operation、原帖和目标。
+
+同一有效 renderer 用于预览/计划/实际正文，保存并比较03实际来源及适用版本。prepare 在 capability/roster/源读取前后都检查当前业务授权，读期间撤权、换成员、晚到回复或文案变化阻断原动作。保留14独立持久 unknown 占位、原业务键、同入站事务与中断恢复防重，不创建另一队列/runner/权限后台。
+
+正常页面按每件读回源求购、商品/卖家帖、买家/原生成员、实际正文/版本、用途/运输来源和有限原始回执；区分 submitted、failed、unknown、not_sent 与 plan_not_completed。读页只读，submitted仅表示受理，未知或部分失败不重发整批。原动作只读核对消费14已有边界。
+
+## 完整产品锁预准
+
+```text
+middle_platform/wecom_group_rules.py
+middle_platform/wecom_group_replies.py
+middle_platform/wecom_group_outbound.py
+middle_platform/wecom_group_channel.py
+middle_platform/config.py
+middle_platform/server.py
+middle_platform/runtime_readiness.py
+middle_platform/web/workbench/admin.js
+integrations/scrm106/scrm_wecom_group_native.py
+integrations/scrm106/wecom_customer_service_demo.py
+```
+
+开工按13/14最终代码删除无须写的项；共享文件仅补本用途/组合与当前读回，不提前开放18/21。business、API/remote/bridge/runtime、app、08/13其它产品默认只读；确有公开断点先向主控申请精确扩锁。
+
+新增 `tests/test_workbench_connectivity_matched_native_reply.py`、`tests/test_workbench_matched_native_reply_ui.py`；精确相邻修改限 `tests/test_workbench_wecom_group_replies.py`、`tests/test_scrm_wecom_group_native.py`、`tests/test_workbench_connectivity_reply_text.py`。其它旧测试先只读运行，不批量放宽 fixture。说明仅 `docs/integrations.md`、`integrations/scrm106/README.md`、本票 `evidence/15-matched-native-reply.md`。
+
+## 公开验收与交付
+
+先红后绿：connected保存等待/窗口/有效文案并启用→合成持久SCRM卖家原帖/outbox→标准full识别与08复核→买家新求购及等待→当前 matched 首次计划→具名双端组合机器链→合成 provider 捕获→持久逐件回执及正常页面。主成功分别覆盖1/2/3件、第四件/同商品新帖和完整原文/短链；零普通消息替代、平台 execute 与真实网络。
+
+配对覆盖计划前新帖重排与计划后不换目标、逐件中晚到回复/条件/剩余量/认领/订单变化、文案继承/覆盖版本、错route/成员/绑定、独立用途拒绝、部分 submitted/failed/unknown、并发/重启/中断。保留既有首查静默不补发、最新三件、普通merchant模式、其它消费者用途隔离阳性。只跑专项和必要规则/文案/恢复/native接缝，不机械重跑全仓。
+
+最终同产品实际Orca浏览器使用 `ORCA_CONNECTIVITY_MATCHED_REPLY_BROWSER=1` 及核实的 `ORCA_BROWSER_WORKTREE`，正常配置和逐件回执；随机回环/临时库、密码stdin、finally关自建页与服务，不focus、不碰受管端口。只票分支commit/push，提交带 `[skip ci]`；CI不查/触发/重跑/等待，未执行不计通过。
+
+交完整基线/产品/交付SHA、精确远端读回、范围、首次红例/修正和真实测试分列。正式同条组合请求/原帖命名空间/受理verifier缺失则默认拒绝，不能猜opcode/code=0；成员/route机器权限、08完整覆盖和25独立收件效果分别未就绪。不合main、不部署、不启真实规则、不读真库/凭据、不调用真实模型/平台/群。主控独立验收、串行集成、必要接缝及push读回后解锁。

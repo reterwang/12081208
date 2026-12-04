@@ -639,10 +639,6 @@ class WeComGroupRules:
             if row["state"] in ("matched", "empty") and (row.get("condition_version") != demand["condition_version"]
                     or row.get("filters") != filters or row.get("quantity") != remaining):
                 return {"allowed": False, "state": "unknown", "reason": "purchase_conditions_changed"}
-            gate = row.get("first_reply_gate")
-            if gate and row["state"] in ("matched", "empty") and gate.get("reply_text") != self.effective_reply_text(
-                    _coordinates(row), row["state"]):
-                return {"allowed": False, "state": "unknown", "reason": "first_reply_text_changed"}
             window = self.automatic_window(_coordinates(row), "purchase_lookup")
             return {"allowed": row["state"] in ("matched", "empty") and window["allowed"],
                     "state": row["state"], "reason": row["reason"], "record": row, "window": window}

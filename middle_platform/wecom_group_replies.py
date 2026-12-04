@@ -117,6 +117,8 @@ class WeComGroupReplies:
             return "decision_changed"
         if self.trade.settings.send_enabled is not True or not self._workbench_allowed(expected):
             return "automatic_paused_or_disabled"
+        if expected["first_reply_gate"].get("reply_text") != self.rules.effective_reply_text(_coordinates(expected), expected["state"]):
+            return "first_reply_text_changed"
         return None
 
     def _prepare(self, row, key, product_id, target):

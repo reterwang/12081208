@@ -2,10 +2,15 @@
 
 import pytest
 
+from middle_platform.wecom_group_arrivals import WeComGroupArrivals
+from middle_platform.wecom_group_outbound import outbound_key
 from middle_platform.wecom_group_rules import SETTINGS, route_key
 from middle_platform.wecom_inventory_reply import DEFAULT_REPLY_TEMPLATES, render_reply_text
 from middle_platform.workbench_bridge import PREFIX
-from tests.test_workbench_wecom_group_rules import case, settings, write
+from tests.test_workbench_wecom_group_arrival_push import setup
+from tests.test_workbench_wecom_group_arrivals import admit, suggestions
+from tests.test_workbench_wecom_group_replies import adjudicate, replies
+from tests.test_workbench_wecom_group_rules import case, enable, offline, purchase, records, run, settings, write
 
 
 GLOBAL_PATH = PREFIX + "/settings/wecom-reply-templates"
@@ -81,3 +86,93 @@ def test_group_rejects_blank_long_unsafe_or_placeholder_copy(case, invalid):
     first = settings(case)[0]
     assert write(case, "/settings", group_edit(first, "override", matched_text=invalid)).status_code == 400
     assert settings(case)[0] == first and not case.messenger.sends
+
+
+def edit_global(case, **changes):
+    payload = case.client.get(GLOBAL_PATH).json
+    saved = case.client.put(GLOBAL_PATH, headers=case.csrf, json={
+        **{branch: payload[branch] for branch in DEFAULT_REPLY_TEMPLATES},
+        **changes, "expected_version": payload["_version"]})
+    assert saved.status_code == 200, saved.text
+
+
+@pytest.mark.parametrize("cross_day", [False, True], ids=["same_day", "cross_day"])
+@pytest.mark.parametrize("edit", ["none", "seller_override", "followup_hours", "seller_global"])
+def test_new_arrival_keeps_empty_facts_after_unrelated_reply_version_changes(replies, cross_day, edit):
+    case = replies
+    mode = "inherit" if edit == "seller_global" else "override"
+    assert write(case, "/settings", group_edit(settings(case)[0], mode)).status_code == 200
+    buy, = setup(case, hour=12, minute=30)
+    before = records(case)[buy["event_id"]]
+    first_action, = before["first_reply"]["actions"]
+    assert first_action["status"] == "submitted" and first_action["quoted_message_id"] == buy["message_id"]
+    initial = settings(case)[0]
+    if edit == "seller_override":
+        assert write(case, "/settings", group_edit(initial, mode, new_seller_text="新的卖家文案。")).status_code == 200
+    elif edit == "followup_hours":
+        assert write(case, "/settings", group_edit(initial, mode, followup_hours=13)).status_code == 200
+    elif edit == "seller_global":
+        edit_global(case, new_seller="新的全局卖家文案。")
+    assert settings(case)[0]["reply_text"]["empty"]["text"] == initial["reply_text"]["empty"]["text"]
+    assert not case.channel.calls
+
+    post = admit(case, advance=4 * 3600 if cross_day else 10)
+    transition, = case.store.list(WeComGroupArrivals.transition_kind)
+    assert transition["route"] == case.route and transition["match"]["event_id"] == post["event_id"]
+    assert transition["purchase"]["event_id"] == buy["event_id"] and transition["empty"]["state"] == "empty"
+    current = records(case)[buy["event_id"]]
+    assert current["first_reply"] == before["first_reply"]
+    if cross_day:
+        item, = suggestions(case)
+        assert item["route"] == case.route and item["match"]["message_id"] == post["message_id"]
+        assert item["purchase"]["event_id"] == buy["event_id"] and item["state"] == "pending"
+        assert not case.channel.calls
+    else:
+        action, = case.channel.calls
+        key = outbound_key(case.service.group_arrival_push.kind, route_key(case.route), post["event_id"],
+                           before["merchant_id"], "fixture-product")
+        assert action["action_key"] == key and action["route"] == case.route
+        assert action["quote"]["message_id"] == post["message_id"] and action["mention_member_ids"] == [buy["sender_id"]]
+        assert current["arrival_push"]["status"] == "submitted"
+    assert case.ingest(post)["status"] == "duplicate"
+    run(case, 31)
+    assert case.store.list(WeComGroupArrivals.transition_kind) == [transition]
+    assert len(case.channel.calls) == (0 if cross_day else 1) and not case.messenger.sends
+
+
+@pytest.mark.parametrize("mode", ["override", "inherit"])
+@pytest.mark.parametrize("result", ["not_sent", "unknown"])
+def test_first_reply_configuration_change_never_replaces_reserved_action(replies, mode, result):
+    case = replies
+    assert write(case, "/settings", group_edit(settings(case)[0], mode)).status_code == 200
+    enable(case)
+    buy = purchase(case)
+    run(case, 31)
+    adjudicate(case, buy)
+    assert not case.channel.calls
+
+    def change_effective_copy():
+        if mode == "inherit":
+            edit_global(case, empty="新全局文案：{group_result}{other_result}。")
+        else:
+            assert write(case, "/settings", group_edit(settings(case)[0], mode, empty_text="新的无匹配正文。")).status_code == 200
+
+    if result == "not_sent":
+        change_effective_copy()
+    else:
+        def no_receipt(action):
+            raise TimeoutError("isolated receipt uncertainty")
+
+        case.channel.respond = no_receipt
+    case.service.group_replies.run()
+    key = outbound_key(case.service.group_replies.kind, route_key(case.route), buy["event_id"], None, buy["event_id"])
+    first = records(case)[buy["event_id"]]["first_reply"]
+    entry, = first["actions"]
+    assert entry["id"] == key and entry["status"] == result
+    assert entry["reason"] == ("first_reply_text_changed" if result == "not_sent" else "offline_receipt_unverified")
+    if result == "unknown":
+        change_effective_copy()
+    case.start(reminders=False)
+    run(case, 31)
+    assert records(case)[buy["event_id"]]["first_reply"] == first
+    assert len(case.channel.calls) == (0 if result == "not_sent" else 1)

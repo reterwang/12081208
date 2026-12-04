@@ -19,6 +19,7 @@ from itsdangerous import BadData, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
 
 from .contracts import IntegrationUnavailable
+from .runtime_readiness import workbench_asset_fingerprint
 from .store import TradeConflict
 from .workbench_group_send import authorize_operator, simulation_group_sends
 
@@ -100,6 +101,7 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
 
             runtime = WorkbenchRuntime(data_dir, initial_scenario=initial_scenario)
     runtime_mode = getattr(runtime, "mode", "simulation")
+    asset_fingerprint = workbench_asset_fingerprint() if runtime_mode == "connected" else None
     offline_group_sends = (simulation_group_sends(data_dir, (name for name, account in accounts.items()
                                                            if account["role"] in {"admin", "operator"}))
                            if runtime_mode == mode == "simulation" else None)
@@ -377,14 +379,24 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
     @application.get("/api/state")
     @require()
     def state():
-        return call_runtime("snapshot", current_operator())
+        with runtime.lock:
+            return jsonify(with_asset_version(runtime.snapshot(current_operator())))
+
+    def with_asset_version(snapshot):
+        readiness = snapshot.get("readiness", {})
+        report = readiness.get("runtime")
+        if asset_fingerprint is None or not isinstance(report, dict):
+            return snapshot
+        expected = report.get("expected_asset_fingerprint")
+        return {**snapshot, "readiness": {**readiness, "runtime": {**report,
+            "frontend_asset_fingerprint": asset_fingerprint, "assets_match": asset_fingerprint == expected if expected else None}}}
 
     if runtime_mode == "connected":
         @application.get("/api/workbench/connection")
         @require()
         def connection():
             with runtime.lock:
-                snapshot = runtime.snapshot(current_operator())
+                snapshot = with_asset_version(runtime.snapshot(current_operator()))
                 return jsonify(mode=runtime_mode, connection=snapshot.get("connection", {}), readiness=snapshot.get("readiness", {}))
 
     @application.get("/api/matters/<kind>/<identifier>")

@@ -94,6 +94,10 @@ class Settings:
     autoloop_source_key_file: str = ""
     autoloop_owner_key_file: str = ""
     background_enabled: bool = True
+    runtime_mode: str = "legacy"
+    runtime_version: str = ""
+    runtime_source: str = "deployment_unverified"
+    runtime_poll_seconds: float = 1.0
     sandbox_enabled: bool = False
     sandbox_model_allowed_url: str = ""
     sandbox_model_max_requests: int = USER_CONFIG["sandbox_model_max_requests"]
@@ -101,6 +105,12 @@ class Settings:
     sandbox_source_url: str = ""
 
     def __post_init__(self):
+        if (self.runtime_mode not in {"legacy", "full"} or self.runtime_source not in {"deployment_unverified", "synthetic"}
+                or not re.fullmatch(r"[A-Za-z0-9_.+-]{0,100}", self.runtime_version)
+                or not 0 < self.runtime_poll_seconds <= 60):
+            raise ValueError("invalid business runtime configuration")
+        if self.runtime_mode == "full" and (self.sandbox_enabled or self.group_test_inventory_file or self.wecom_test_quote_enabled):
+            raise ValueError("sample runtimes cannot be started in full business mode")
         if type(self.publication_links_required) is not bool:
             raise ValueError("publication_links_required must be a boolean")
         if type(self.reply_planning_enabled) is not bool:
@@ -175,7 +185,7 @@ class Settings:
                 value = value.lower() in {"true", "1"}
             elif field in integer_fields:
                 value = int(value)
-            elif field in {"batch_seconds", "aggregate_seconds"}:
+            elif field in {"batch_seconds", "aggregate_seconds", "runtime_poll_seconds"}:
                 value = float(value)
             values[field] = value
         if not values.get("wecom_group_mode") and not values.get("sandbox_enabled"):

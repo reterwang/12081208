@@ -57,6 +57,8 @@ class TradeService:
         self.settings = settings
         self.clock = clock
         self.workbench_control = None
+        self.runtime_readiness = None
+        self.runtime_send_after = None
         if group_route_reader is None and settings.wecom_group_routes_file:
             group_route_reader = wecom_group_route_file_reader(settings.wecom_group_routes_file)
         self.group_whitelist = WeComGroupWhitelist(store, clock, mode=settings.wecom_group_mode, reader=group_route_reader)
@@ -150,10 +152,59 @@ class TradeService:
             self._wecom_recovery_batch(self._source_batch(self.store.get("demand", entry["demand_id"])))
             for entry in action["payload"].get("entries", ()))
 
+    def _runtime_fresh_event(self, event_id, route=None):
+        source = self.store.event_record(event_id)
+        if not source or source["result"].get("accepted") is not True or source["result"].get("ignored"):
+            return False
+        event = source["payload"]
+        occurred = event.get("occurred_at")
+        return (not is_wecom_recovery(event) and source["created_at"] > self.runtime_send_after
+                and event.get("direction", "in") == "in" and type(occurred) in (int, float)
+                and self.runtime_send_after < occurred <= self.clock() + 5
+                and (route is None or _coordinates(event) == route and event.get("type") == "wechat.message"))
+
+    def _runtime_fresh_batch(self, batch):
+        return bool(batch and batch.get("events") and all(
+            self._runtime_fresh_event(event["event_id"]) for event in batch["events"]))
+
+    def _runtime_native_allowed(self, identity):
+        sources = {field for field in ("purchase_event_id", "arrival_event_id", "source_event_id", "trigger") if field in identity}
+        if sources == {"purchase_event_id", "arrival_event_id"}:
+            trigger = identity["arrival_event_id"]
+        elif sources == {"purchase_event_id"}:
+            trigger = identity["purchase_event_id"]
+        elif sources == {"source_event_id"}:
+            trigger = identity["source_event_id"]
+        elif sources == {"trigger"}:
+            trigger = identity["trigger"]["event_id"]
+        else:
+            return False
+        return self._runtime_fresh_event(trigger, identity["route"])
+
+    def _runtime_notification_allowed(self, action):
+        if action["created_at"] <= self.runtime_send_after:
+            return False
+        issue = self.store.get("issue", action["subject"])
+        if not issue or issue["created_at"] <= self.runtime_send_after:
+            return False
+        evidence = issue.get("evidence_ids", [])
+        if evidence:
+            return all(self._runtime_fresh_event(event_id) for event_id in evidence)
+        subject = self.store.get(issue["kind"], issue["subject_id"])
+        if issue["kind"] == "action":
+            action_source = self.store.action(issue["subject_id"])
+            subject = self.store.get("batch", action_source["payload"].get("batch_id", "")) if action_source else None
+        return bool(subject and self._runtime_fresh_batch(self._source_batch(subject)))
+
     def group_action_current(self, action, *, sending=True):
         payload = action["payload"]
         batch = self.store.get("batch", payload.get("batch_id", ""))
         if sending and self._recovered_action_source(action, batch):
+            return False
+        if sending and self.runtime_send_after is not None and (
+                action["created_at"] <= self.runtime_send_after or not self._runtime_fresh_batch(batch)
+                or any(not self._runtime_fresh_batch(self._source_batch(self.store.get("demand", entry["demand_id"])))
+                       for entry in payload.get("entries", ()))):
             return False
         if not self.group_whitelist.managed:
             return True
@@ -206,6 +257,9 @@ class TradeService:
                 return result
             subject = "trade:" + stable_id(self.store.scope, event.get("conversation_id", ""), event.get("sender_id", ""))
             isolated = self.group_rules.isolate_purchase_source(event)
+            occurred = event.get("occurred_at")
+            fresh = (self.runtime_send_after is not None and not recovered and type(occurred) in (int, float)
+                     and self.runtime_send_after < occurred <= self.clock() + 5)
             pending = [item for item in self.store.list("batch") if item["subject"] == subject
                        and item["state"] == "waiting" and item["type"] == event["type"]
                        and self._wecom_recovery_batch(item) == recovered
@@ -213,6 +267,7 @@ class TradeService:
                        and all(item["events"][0].get(field, "") == event.get(field, "")
                                for field in ("group_id", "account_id", "binding_id"))
                        and not item.get("closed_by_outbound") and not item.get("group_rule_isolated")
+                       and (self.runtime_send_after is None or self._runtime_fresh_batch(item) == fresh)
                        and item["quiet_at"] >= self.clock()]
             batch = pending[-1] if pending and not isolated and event["type"] == "wechat.message" else None
             if batch is None:
@@ -245,8 +300,40 @@ class TradeService:
 
     def run(self, context: dict) -> dict:
         """Consume ready batches and due work using the Autoloop Result schema."""
-        requested = set()
+        later = []
         maintenance = context.get("_rule") == "trade-maintenance"
+        stage = self.runtime_readiness.stage if self.runtime_readiness else lambda _name, operation: operation()
+        completed = (stage("batches", lambda: self._run_batches(context, later, maintenance)) or {}).get("completed", 0)
+        stage("maintenance", self._maintain_publications)
+        stage("refresh", self._refresh_due)
+        stage("followups", self._followups)
+        stage("coalesce", self._coalesce_seller_links)
+        stage("dispatch", self._dispatch)
+        if stage("patrol", lambda: self.posting.run(maintenance=maintenance)):
+            later.append(self._later("posting-compliance", self.clock() + 1, "继续核查授权贸易群发言"))
+        group_rule_due = stage("first_lookup", self.group_rules.run)
+        stage("first_reply", self.group_replies.run)
+        if self.runtime_readiness is None:
+            self.test_purchase_quotes.run()
+        arrival_due = stage("arrivals", self.group_arrival_push.run)
+        stage("new_seller", self.new_seller.run)
+        if arrival_due:
+            later.insert(0, self._later("wecom-group-arrival-push", min(arrival_due), "复核企微同日到货"))
+        if group_rule_due:
+            later.insert(0, self._later("wecom-group-purchase-rules", min(group_rule_due), "等待企微求购查货判定"))
+        for demand in self.store.list("demand"):
+            if (demand.get("pending_since") is not None and demand["state"] == "active" and not demand.get("pending_notification")
+                    and self._entity_group_current(demand, sending=True)):
+                at = max(demand["pending_since"] + self.settings.aggregate_seconds, self._next_window())
+                if at > self.clock():
+                    later.append(self._later("demand:" + demand["id"], at, "聚合新增匹配并遵守需求触达时段"))
+        result = {"outcome": "done" if completed else "nothing", "summary": f"已处理 {completed} 个贸易批次；业务与送达状态见工作台"}
+        if later:
+            result["later"] = list({item["key"]: item for item in later}.values())[:10]
+        return result
+
+    def _run_batches(self, context, later, maintenance):
+        requested = set()
         for event in context.get("events", []):
             try:
                 detail = json.loads(event.get("detail", "{}"))
@@ -257,9 +344,11 @@ class TradeService:
         for action in self.store.actions(("executing",)):
             if action["kind"] in {"batch_work", "refresh", "message", "backend"}:
                 self.store.recover_expired(action["action_key"])
-        self._reconcile_outbounds()
+        if self.runtime_readiness:
+            self.runtime_readiness.stage("reconciliation", self._reconcile_outbounds)
+        else:
+            self._reconcile_outbounds()
         completed = 0
-        later = []
         for batch in self.store.list("batch"):
             if batch["state"] not in {"waiting", "processing"}:
                 continue
@@ -296,32 +385,7 @@ class TradeService:
                 else:
                     self.store.settle(key, "confirmed", {"processed": True}, token=claimed["lease_token"])
                 completed += 1
-        self._maintain_publications()
-        self._refresh_due()
-        self._followups()
-        self._coalesce_seller_links()
-        self._dispatch()
-        if self.posting.run(maintenance=maintenance):
-            later.append(self._later("posting-compliance", self.clock() + 1, "继续核查授权贸易群发言"))
-        group_rule_due = self.group_rules.run()
-        self.group_replies.run()
-        self.test_purchase_quotes.run()
-        arrival_due = self.group_arrival_push.run()
-        self.new_seller.run()
-        if arrival_due:
-            later.insert(0, self._later("wecom-group-arrival-push", min(arrival_due), "复核企微同日到货"))
-        if group_rule_due:
-            later.insert(0, self._later("wecom-group-purchase-rules", min(group_rule_due), "等待企微求购查货判定"))
-        for demand in self.store.list("demand"):
-            if (demand.get("pending_since") is not None and demand["state"] == "active" and not demand.get("pending_notification")
-                    and self._entity_group_current(demand, sending=True)):
-                at = max(demand["pending_since"] + self.settings.aggregate_seconds, self._next_window())
-                if at > self.clock():
-                    later.append(self._later("demand:" + demand["id"], at, "聚合新增匹配并遵守需求触达时段"))
-        result = {"outcome": "done" if completed else "nothing", "summary": f"已处理 {completed} 个贸易批次；业务与送达状态见工作台"}
-        if later:
-            result["later"] = list({item["key"]: item for item in later}.values())[:10]
-        return result
+        return {"completed": completed}
 
     def _validate_event(self, event: dict) -> None:
         if not isinstance(event, dict) or event.get("scope") != self.store.scope:

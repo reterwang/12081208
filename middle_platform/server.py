@@ -24,6 +24,8 @@ from .notifications import FeishuIssueNotifier, IssueNotificationDispatcher
 from .phone_catalog import PhoneCatalog
 from .posting_compliance import ISSUE_REASON, PostingTextClassifier
 from .recognition import CloudCustomerService, ControlledRecognizer, TradeRecognizer
+from .runtime_readiness import RuntimeReadiness
+from .scoped_inventory import ScopedInventoryBackend
 from .store import TradeConflict, TradeStore
 
 
@@ -31,9 +33,15 @@ LOGGER = logging.getLogger(__name__)
 KINDS = frozenset({"demand", "publication", "batch", "issue", "action"})
 
 
-def create_app(settings: Settings | None = None, *, service=None, autoloop=None, dispatcher=None, notifications=None) -> Flask:
+def create_app(settings: Settings | None = None, *, service=None, autoloop=None, dispatcher=None, notifications=None,
+               trade_adapters=None, runtime_profile=None) -> Flask:
     """Dependency injection keeps acceptance independent of customer systems."""
     settings = settings or Settings.from_env()
+    full = settings.runtime_mode == "full"
+    if full and runtime_profile is not None:
+        raise ValueError("full mode cannot be mixed with a restricted runtime profile")
+    if trade_adapters and (service is not None or settings.sandbox_enabled):
+        raise ValueError("trade adapters require the standard business service")
     api_key = read_secret(settings.api_key_file)
     internal_key = read_secret(settings.internal_key_file)
     operator_key = read_secret(settings.operator_key_file)
@@ -72,7 +80,13 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
                                           vision_model=settings.vision_model_name, max_tokens=settings.model_max_tokens)
         recognizer = TradeRecognizer(controlled, backend, store, customer)
         posting_classifier = PostingTextClassifier(endpoint(settings.model_url, settings.model_key_file), settings.model_name)
-        service = TradeService(store, backend, messenger, recognizer, settings, posting_classifier=posting_classifier)
+        adapters = {"backend": backend, "messenger": messenger, "recognizer": recognizer,
+                    "posting_classifier": posting_classifier, **(trade_adapters or {})}
+        service = TradeService(store, settings=settings, **adapters)
+    if full:
+        if (not isinstance(service, TradeService) or service.settings.runtime_mode != "full"
+                or isinstance(service.backend, ScopedInventoryBackend) or service.group_rules.test_inventory is not None):
+            raise ValueError("full mode requires the standard business service and non-sample dependencies")
     if autoloop is None and settings.autoloop_url:
         autoloop = AutoloopClient(settings.autoloop_url, settings.autoloop_source_key_file,
                                   settings.autoloop_owner_key_file, timeout_seconds=settings.request_timeout_seconds)
@@ -90,12 +104,30 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
     failures = {}
     login_lock = threading.Lock()
     run_lock = threading.RLock()
+    runtime = RuntimeReadiness(settings, mode=runtime_profile or ("sandbox" if sandbox is not None else None),
+                               source="synthetic" if sandbox is not None else None)
+    application.extensions["runtime_readiness"] = runtime
+    if full:
+        service.runtime_readiness = runtime
+        service.runtime_send_after = service.clock()
+        for outbound in (service.posting.outbound, service.group_replies.outbound):
+            outbound.submission_guard = service._runtime_native_allowed
+            outbound.source_current = service.wecom_source_current
 
     def queue_notifications():
         try:
             notifications.flush(limit=0)
         except Exception:
             LOGGER.error("issue notification queuing failed; persisted issues retained")
+
+    def run_business(context, runner):
+        def execute():
+            result = service.run(context)
+            queue_notifications()
+            return result
+
+        with run_lock:
+            return runtime.observe(runner, execute)
 
     def require(role):
         def decorator(function):
@@ -248,10 +280,7 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
     @application.post("/internal/run")
     @require("internal")
     def run():
-        with run_lock:
-            result = service.run(body())
-            queue_notifications()
-        return jsonify(result)
+        return jsonify(run_business(body(), "internal_run"))
 
     @application.get("/api/state")
     @require("operator")
@@ -312,38 +341,52 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
 
     from .workbench_bridge import register_workbench_bridge
     register_workbench_bridge(application, service, settings, require, body, run_lock, queue_notifications)
+    application.extensions["workbench_bridge"].runtime_readiness = runtime
 
     if sandbox is not None:
         from .sandbox_runtime import register_sandbox
         register_sandbox(application, sandbox, require, run_lock, body)
         application.extensions["sandbox"] = sandbox
 
-    if settings.background_enabled and dispatcher is not None:
+    def start_worker(name, operation, interval, stop_key):
         stop = threading.Event()
-        def forward():
+
+        def work():
             while not stop.is_set():
                 try:
-                    with sandbox.lock if sandbox is not None else nullcontext():
-                        dispatcher.flush()
-                except Exception:
-                    LOGGER.error("orchestrator forwarding failed; persisted outbox retained")
-                stop.wait(1)
-        thread = threading.Thread(target=forward, name="trade-outbox", daemon=True)
+                    operation()
+                except Exception as error:
+                    LOGGER.error("trade runtime worker %s failed (%s)", name, type(error).__name__)
+                stop.wait(interval)
+
+        thread = threading.Thread(target=work, name="trade-" + name.replace("_", "-"), daemon=True)
+        runtime.track_thread(name, thread, interval)
         thread.start()
-        application.extensions["outbox_stop"] = stop
+        application.extensions[stop_key] = stop
+        application.extensions[name + "_thread"] = thread
+
+    def background(name, operation):
+        with sandbox.lock if sandbox is not None else nullcontext():
+            return runtime.observe(name, lambda: runtime.execute(runtime.modules, name, operation, retain_counts=True))
+
+    def flush_notifications():
+        if full:
+            notifications.flush(limit=0)
+            with service.store.transaction():
+                for action in service.store.actions(("queued",)):
+                    if action["kind"] == "notification" and not service._runtime_notification_allowed(action):
+                        service.store.settle(action["action_key"], "cancelled", {"reason": "runtime_trigger_not_current",
+                            "definitely_not_sent": action["attempts"] == 0})
+        return notifications.flush(limit=1)
+
+    if settings.background_enabled and dispatcher is not None:
+        start_worker("orchestrator_outbox", lambda: background("orchestrator_outbox", dispatcher.flush), 1, "outbox_stop")
     if settings.background_enabled:
-        notification_stop = threading.Event()
-        def notify():
-            while not notification_stop.is_set():
-                try:
-                    with sandbox.lock if sandbox is not None else nullcontext():
-                        notifications.flush(limit=1)
-                except Exception:
-                    LOGGER.error("issue notification forwarding failed; persisted issues retained")
-                notification_stop.wait(1)
-        notification_thread = threading.Thread(target=notify, name="trade-notifications", daemon=True)
-        notification_thread.start()
-        application.extensions["notification_stop"] = notification_stop
+        start_worker("notifications", lambda: background("notifications", flush_notifications),
+                     1, "notification_stop")
+        if full and autoloop is None:
+            start_worker("business_poll", lambda: run_business({"events": []}, "business_poll"),
+                         settings.runtime_poll_seconds, "business_poll_stop")
     return application
 
 

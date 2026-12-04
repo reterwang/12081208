@@ -533,13 +533,25 @@ class TradeService:
                     return
                 batch = self.store.put("batch", batch["id"], {**batch, "recognition": recognition})
         intake = batch["recognition"].get("purchase_intake") or {}
+        seller = batch["recognition"].get("seller_intake") or {}
         if intake.get("status") == "needs_review":
             with self.store.transaction():
                 self._issue("batch", batch["id"], "purchase_conditions_need_review", "求购条件未能完整用于查货，请核对原文和识别依据", batch)
-                if not batch["recognition"]["intents"]:
-                    self.store.put("batch", batch["id"], {**batch, "state": "blocked"})
-                    return
-        self.group_product_posts.collect(batch, member)
+        collection_failures = self.group_product_posts.collect(batch, member)
+        if seller:
+            if collection_failures:
+                seller = {**seller, "status": "needs_review", "collection_failures": collection_failures,
+                          "reasons": list(dict.fromkeys([*seller.get("reasons", []),
+                                                         *(item["reason"] for item in collection_failures)]))}
+            with self.store.transaction():
+                batch = self.store.put("batch", batch["id"], {**batch, "seller_intake": seller})
+                if seller.get("status") == "needs_review":
+                    self._issue("batch", batch["id"], "seller_conditions_need_review", "卖货提取或原帖关联待核，请逐件核对原文、报价、数量和来源", batch)
+                self.store.audit("seller-intake:" + batch["id"] + ":" + str(batch.get("recognition_revision", 0)),
+                                 "seller_intake_recorded", batch["group_id"], batch["id"], "seller_report",
+                                 {"status": seller.get("status"), "catalog_sha256": seller.get("catalog_sha256"),
+                                  "items": seller.get("items", []), "reasons": seller.get("reasons", []),
+                                  "collection_failures": seller.get("collection_failures", [])})
         reply_intents = ("clarify", "customer_service")
         patrol_violation = any(isinstance(intent, dict) and intent.get("intent") in reply_intents
                                for intent in batch["recognition"]["intents"]) and any(
@@ -563,7 +575,7 @@ class TradeService:
                 else:
                     self.store.finish_event(key, intent, {"processed": True})
         self.store.put("batch", batch["id"], {**self.store.get("batch", batch["id"]),
-            "state": "blocked" if intake.get("status") == "needs_review" else "processed"})
+            "state": "blocked" if any(item.get("status") == "needs_review" for item in (intake, seller)) else "processed"})
 
     def _intent(self, intent: dict, batch: dict, key: str) -> None:
         if not isinstance(intent, dict):
@@ -1247,6 +1259,8 @@ class TradeService:
         if len(publications) != 1:
             raise ValueError("sale scope is ambiguous or does not belong to seller")
         publication = publications[0]
+        if product_ids and not set(product_ids).issubset(publication["product_ids"]):
+            raise ValueError("sale products do not belong to the selected publication")
         if publication.get("human_paused"):
             self.store.put("publication", publication["id"], {**publication, "collected_sale": intent})
             return
@@ -1988,10 +2002,12 @@ class TradeService:
                 continue
             recognition = batch.get("original_recognition") or batch.get("recognition") or {}
             intake = recognition.get("purchase_intake") or batch.get("purchase_intake")
+            seller = batch.get("seller_intake") or recognition.get("seller_intake")
             sources.append({"batch_id": batch["id"], "events": batch["events"],
                             "original_recognition": recognition,
                             "effective_recognition": batch.get("recognition", {}),
-                            **({"purchase_intake": intake} if intake else {})})
+                            **({"purchase_intake": intake} if intake else {}),
+                            **({"seller_intake": seller} if seller else {})})
         return sources
 
     def detail(self, kind: str, identifier: str) -> dict | None:

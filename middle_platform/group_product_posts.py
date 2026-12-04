@@ -116,10 +116,12 @@ class GroupProductPosts:
     def collect(self, batch, member):
         coordinates = self.batch_coordinates(batch)
         merchant = member["merchant_id"]
+        intake = batch["recognition"].get("seller_intake") or {}
+        items = intake.get("items", [])
         if (not coordinates or batch["group_id"] != coordinates["group_id"] or batch.get("corrected_by")
                 or member.get("member_role") != "merchant" or member.get("membership_state") == "left"
                 or not valid_id(merchant)):
-            return
+            return [{"reason": "seller_original_unverified"}] if items and self.handles(batch) else []
         events = {event["event_id"]: event for event in batch["events"]}
         sources = source_message_evidence([{"message_id": event_id, "text": event["content"].get("text", "")}
                                            for event_id, event in events.items()])
@@ -136,33 +138,59 @@ class GroupProductPosts:
 
         verified = []
         admitted = []
+        failures = []
         for event_id, event in events.items():
             mappings = mapped.get(event_id, [])
-            if len(mappings) != 1 or self.get(event_id) is not None:
+            seller_items = [item for item in items if item.get("source_message_ids") == [event_id]]
+            existing = self.get(event_id)
+            if existing is not None:
+                failures.extend({"reason": reason, "source_message_ids": [event_id]}
+                                for reason in existing.get("seller_reasons", []))
                 continue
-            links, message_ids, products = mappings[0]
             text = event["content"].get("text", "")
-            if (len(message_ids) != 1 or len(links) != 1 or extract_source_links(text) != links
-                    or not isinstance(products, list) or len(products) > 1):
-                continue
+            if seller_items:
+                links = extract_source_links(text)
+                if len(links) != 1 or any(item.get("source_links") != links for item in seller_items):
+                    failures.append({"reason": "seller_original_unverified", "source_message_ids": [event_id]})
+                    continue
+            else:
+                if len(mappings) != 1:
+                    continue
+                links, message_ids, products = mappings[0]
+                if (len(message_ids) != 1 or len(links) != 1 or extract_source_links(text) != links
+                        or not isinstance(products, list) or len(products) > 1):
+                    continue
             posting = self._original(event, batch["id"], coordinates)
             if posting is None:
+                if seller_items:
+                    failures.append({"reason": "seller_original_unverified", "source_message_ids": [event_id]})
                 continue
             decision = self.trade.posting.check_for_intake(event)
             if decision is None or (decision.get("state"), decision.get("category")) == ("allowed", "publication"):
-                verified.append((event, posting, text, links[0]))
+                verified.append((event, posting, text, links[0], seller_items))
+            elif seller_items:
+                failures.append({"reason": "seller_original_unverified", "source_message_ids": [event_id]})
 
         with self.store.transaction():
-            for event, posting, text, link in sorted(verified, key=lambda item: item[0]["occurred_at"]):
+            for event, posting, text, link, seller_items in sorted(verified, key=lambda item: item[0]["occurred_at"]):
                 event_id = event["event_id"]
                 if self.get(event_id) is not None:
                     continue
                 original = {key: event[key] for key in ("event_id", "message_id", "sender_id", "occurred_at", *coordinates)}
                 original.update(merchant_id=merchant, text=text, short_link=link, state="candidate")
+                if seller_items:
+                    reasons = list(dict.fromkeys(reason for item in seller_items for reason in item.get("reasons", [])))
+                    if len(seller_items) > 1:
+                        reasons.append("multiple_products_need_review")
+                    original.update(batch_id=batch["id"], seller_items=seller_items,
+                                    seller_status="needs_review" if reasons else "recognized", seller_reasons=reasons,
+                                    seller_catalog={key: intake[key] for key in ("model", "catalog_sha256", "catalog_status") if key in intake})
+                    failures.extend({"reason": reason, "source_message_ids": [event_id]} for reason in reasons)
                 if not self._withhold_repeat(original, posting):
                     admitted.extend(self._admit(original))
             if admitted and (rules := getattr(self.trade, "group_rules", None)) and rules.routes:
                 WeComGroupArrivals(self.trade).observe_batch(admitted)
+        return failures
 
     def get(self, event_id):
         if self.trade.group_whitelist.managed and not self.test_route:
@@ -183,13 +211,25 @@ class GroupProductPosts:
             for event in batch["events"]))
 
     def recheck(self, event_id, *, reader=None):
+        original = self.get(event_id)
+        if original is not None and original.get("seller_status") == "needs_review":
+            return self._view(original)
         return self.evidence.recheck(event_id, reader=reader)
+
+    def _view(self, original):
+        view = self.evidence.view(original)
+        if original.get("seller_status") == "needs_review":
+            state = "excluded" if view["recommendation"]["state"] == "excluded" else "unknown"
+            view["recommendation"] = {**view["recommendation"], "state": state, "product_id": None,
+                                      "reasons": list(dict.fromkeys([*original.get("seller_reasons", []),
+                                                                    *view["recommendation"].get("reasons", [])]))}
+        return view
 
     def list(self):
         if self.trade.group_whitelist.managed:
             with self.store.transaction():
                 coordinates = self._coordinates() if self.test_route else None
-                return sorted(({**post, **self.evidence.view(post), "wecom_group_current": self.current(post)}
+                return sorted(({**post, **self._view(post), "wecom_group_current": self.current(post)}
                                for post in self.store.list(self.kind)
                                if not self.test_route or coordinates and all(post.get(field) == value
                                                                            for field, value in coordinates.items())),
@@ -198,6 +238,6 @@ class GroupProductPosts:
         if coordinates is None:
             return []
         with self.store.transaction():
-            return sorted(({**post, **self.evidence.view(post)} for post in self.store.list(self.kind)
+            return sorted(({**post, **self._view(post)} for post in self.store.list(self.kind)
                            if all(post.get(key) == value for key, value in coordinates.items())),
                           key=lambda post: (post["occurred_at"], post["event_id"]), reverse=True)

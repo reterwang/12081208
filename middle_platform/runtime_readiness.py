@@ -12,7 +12,7 @@ from .contracts import JsonEndpoint, MissingTradeBackend
 
 LOGGER = logging.getLogger(__name__)
 MODULES = {
-    "batches": ("platform", "recognizer"),
+    "batches": ("platform", "recognizer", "phone_catalog"),
     "maintenance": ("platform",),
     "refresh": ("platform",),
     "followups": ("platform", "message_channel"),
@@ -147,6 +147,7 @@ class RuntimeReadiness:
         dependencies = {
             "platform": (legacy["platform_configured"], _loaded(service.backend)),
             "recognizer": (legacy["recognizer_configured"], _loaded(service.recognizer, model=True)),
+            "phone_catalog": (bool(settings.phone_catalog_file), getattr(service.recognizer, "catalog", None) is not None),
             "message_channel": (legacy["messenger_configured"], _loaded(service.messenger)),
             "route_catalog": (service.group_whitelist.reader is not None, whitelist["available"]),
             "posting_classifier": (legacy["recognizer_configured"], _loaded(service.posting.classifier, model=True)),
@@ -190,6 +191,8 @@ class RuntimeReadiness:
                         for action in service.store.list(service.group_replies.outbound.kind))
         result["verification"]["latest_ledger_result"] = max(receipts, key=lambda item: item["recorded_at"], default=None)
         return {**result, "modules": modules, "scope": service.store.scope, "group_mode": whitelist["mode"],
+                "phone_catalog": {key: value for key, value in getattr(service.recognizer, "catalog_status", {}).items()
+                                  if key in {"state", "reason", "sha256"}},
                 "active_groups": group_ids, "blocked_groups": paused, "controls": controls, "policy": policy,
                 "business_started_at": service.runtime_send_after,
                 "business_trigger": "orchestrator" if manager.autoloop is not None else

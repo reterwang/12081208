@@ -365,6 +365,40 @@ def test_multiple_messages_require_explicit_disjoint_link_mapping(tmp_path):
     harness.assert_no_execution()
 
 
+@pytest.mark.parametrize("paused", [False, True])
+def test_explicit_sale_publication_cannot_select_another_same_seller_product(tmp_path, paused):
+    harness = Harness(tmp_path, products=[product(), product("P02", stock="S02")])
+    for identifier in ("P01", "P02"):
+        harness.publish(text="出15 Pro 2900 " + harness.link(identifier),
+                        intent={"intent": "sell", "quoted_price": 2900})
+    first = next(item for item in harness.store.list("publication") if item["product_ids"] == ["P01"])
+    if paused:
+        first = harness.store.put("publication", first["id"], {**first, "human_paused": True})
+    before = copy.deepcopy(harness.state.snapshot()["products"])
+    harness.message("第一条商品售出一台", [{"intent": "sold", "publication_id": first["id"],
+                    "product_ids": ["P02"], "quantity": 1}])
+    harness.flush()
+    current = harness.store.get("publication", first["id"])
+    assert harness.state.snapshot()["products"] == before
+    assert current["state"] == "linked" and "collected_sale" not in current
+    assert any("publication" in issue["summary"] for issue in harness.store.list("issue"))
+    harness.assert_no_execution()
+
+
+def test_explicit_sale_publication_retains_its_valid_partial_sale_path(tmp_path):
+    harness = Harness(tmp_path, products=[product(), product("P02", stock="S02")])
+    for identifier in ("P01", "P02"):
+        harness.publish(text="出15 Pro 2900 " + harness.link(identifier),
+                        intent={"intent": "sell", "quoted_price": 2900})
+    first = next(item for item in harness.store.list("publication") if item["product_ids"] == ["P01"])
+    harness.message("第一条商品售出一台", [{"intent": "sold", "publication_id": first["id"],
+                    "product_ids": ["P01"], "quantity": 1}])
+    harness.flush()
+    assert {item["id"]: item["quantity"] for item in harness.state.snapshot()["products"]} == {"P01": 2, "P02": 3}
+    assert harness.store.get("publication", first["id"])["state"] == "partially_sold"
+    assert not harness.store.list("issue")
+
+
 def test_one_collection_can_map_distinct_products_and_different_quotes_to_two_intents(tmp_path):
     harness = Harness(tmp_path, products=[product(), {**product("P02", stock="S02", price=2800), "model": "iPhone 16 Pro"}])
     reference = harness.link("P01", "P02")

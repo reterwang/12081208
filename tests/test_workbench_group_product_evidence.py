@@ -115,7 +115,7 @@ def test_pending_then_shipped_then_refunded_never_reopens(case):
 
 
 @pytest.mark.parametrize("text", ["1", "１", "一"])
-def test_verified_exact_quote_is_independent_sale_evidence(case, text):
+def test_verified_exact_quote_is_independent_claim_evidence(case, text):
     case.recognizer.plans[text] = [{"intent": "sold", "all_sold": True}]
     event = claim(case, text)
     case.ingest(event)
@@ -123,7 +123,7 @@ def test_verified_exact_quote_is_independent_sale_evidence(case, text):
     case.run()
     assert all(message["text"] != text for messages, _ in case.recognizer.calls for message in messages)
     recommendation, sale = view(case)
-    assert recommendation["state"] == "excluded" and sale["state"] == "confirmed"
+    assert recommendation["state"] == "excluded" and sale["state"] == "claimed"
     evidence, = sale["evidence"]
     assert (evidence["kind"], evidence["event_id"], evidence["occurred_at"]) == ("claim", event["event_id"], event["occurred_at"])
     revoked = claim(case, "撤销认领")
@@ -149,7 +149,9 @@ def test_unverified_claims_do_not_bind(case):
     case.ingest(claim(case, "1 请留给我"))
     case.run()
     assert view(case)[1]["state"] == "unknown"
-    assert recheck(case)[1]["state"] == "no_evidence"
+    recommendation, sale = recheck(case)
+    assert recommendation["state"] == sale["state"] == "unknown"
+    assert "accepted_claim_pending" in sale["reasons"]
 
 
 def test_bad_association_and_old_status_cannot_supply_a_new_post(case):
@@ -163,7 +165,9 @@ def test_bad_association_and_old_status_cannot_supply_a_new_post(case):
     assert "association_unverified" in sale["reasons"]
     case.snapshot.clear()
     case.snapshot["observed_at"] = current_time - 1
-    assert recheck(case) == (recommendation, sale)
+    recommendation, sale = recheck(case)
+    assert recommendation["state"] == sale["state"] == "unknown"
+    assert "stale_observation" in sale["reasons"]
     start(case, posting_binding_id="other-binding")
     assert posts(case) == []
     with pytest.raises(KeyError):
@@ -222,7 +226,7 @@ def test_verified_claim_before_original_is_applied_only_when_that_post_is_collec
     rows = {item["event_id"]: item for item in posts(case)}
     post = rows[original["event_id"]]
     assert post["recommendation"]["state"] == "excluded"
-    assert post["first_sale"]["state"] == "confirmed"
+    assert post["first_sale"]["state"] == "claimed"
     assert post["first_sale"]["first"]["event_id"] == evidence["event_id"]
     assert post["first_sale"]["first"]["occurred_at"] == evidence["occurred_at"]
     assert post["first_sale"]["coverage"]["claims_complete"] is True

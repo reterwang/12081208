@@ -139,9 +139,12 @@ def test_connected_full_runtime_runs_scrm_batch_maintenance_and_notification_onc
     route = {"scope": trade.settings.scope, "account_id": ACCOUNT, "binding_id": BINDING, "group_id": GROUP}
     secret_file = tmp_path / "feishu.key"
     secret_file.write_text("synthetic-notifier-secret", encoding="utf-8")
+    membership_file = tmp_path / "membership.key"
+    membership_key = "synthetic-membership-source-" * 3
+    membership_file.write_text(membership_key, encoding="utf-8")
     settings = replace(trade.settings, runtime_mode="full", runtime_source="synthetic", runtime_version="fixture-01",
         runtime_poll_seconds=0.04, background_enabled=True, wecom_group_mode="production", posting_compliance_enabled=True,
-        feishu_enabled=True, batch_seconds=10)
+        feishu_enabled=True, batch_seconds=10, membership_key_file=str(membership_file))
     backend = Backend()
     backend.permissions[BUYER] = {GROUP}
     backend.products = [product(model="15 Pro", group=GROUP)]
@@ -269,8 +272,9 @@ def test_connected_full_runtime_runs_scrm_batch_maintenance_and_notification_onc
         maintenance = {"type": "membership.changed", "event_id": "fixture-membership", "sender_id": BUYER,
                        "group_id": GROUP, "occurred_at": trade.clock(), **route}
         client = trade.application.test_client()
-        assert client.post("/api/events", json=maintenance, headers=trade.token("api")).json["status"] == "accepted"
-        assert client.post("/api/events", json=maintenance, headers=trade.token("api")).json["status"] == "duplicate"
+        membership_headers = {"Authorization": "Bearer " + membership_key}
+        assert client.post("/api/events", json=maintenance, headers=membership_headers).json["status"] == "accepted"
+        assert client.post("/api/events", json=maintenance, headers=membership_headers).json["status"] == "duplicate"
         wait_for(lambda state: any(action["kind"] == "backend" and action["state"] == "confirmed" for action in state["actions"]))
         executed, = backend.executions
         assert executed[0] == "sync_membership" and executed[1]["membership_state"] == "joined"
@@ -340,7 +344,7 @@ def test_connected_full_runtime_runs_scrm_batch_maintenance_and_notification_onc
         stop(stopped)
         assert wait_for(lambda state: state["readiness"]["runtime"]["runners"]["business_poll"]["status"] == "stopped")
         start()
-        assert trade.application.test_client().post("/api/events", json=maintenance, headers=trade.token("api")).json["status"] == "duplicate"
+        assert trade.application.test_client().post("/api/events", json=maintenance, headers=membership_headers).json["status"] == "duplicate"
         after = wait_for(lambda state: state["readiness"]["runtime"]["runners"]["notifications"].get("last_finished_at"))
         assert after["policies"]["values"]["batch_seconds"] == 4
         assert after["readiness"]["runtime"]["active_groups"] == [GROUP]

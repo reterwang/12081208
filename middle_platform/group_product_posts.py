@@ -1,8 +1,11 @@
 """Source-bound WeCom product candidates, independent of inventory and delivery."""
 
+import hashlib
+
 from .group_product_evidence import GroupProductEvidence
 from .inbound import extract_source_links, select_source_references, source_message_evidence
 from .posting_compliance import valid_id, wecom_event_id
+from .store import encode
 from .wecom_group_arrivals import WeComGroupArrivals
 
 
@@ -211,13 +214,28 @@ class GroupProductPosts:
             for event in batch["events"]))
 
     def recheck(self, event_id, *, reader=None):
-        original = self.get(event_id)
-        if original is not None and original.get("seller_status") == "needs_review":
-            return self._view(original)
-        return self.evidence.recheck(event_id, reader=reader)
+        self.evidence.recheck(event_id, reader=reader)
+        return self._view(self.get(event_id))
+
+    def revision(self, original):
+        route = {"scope": self.store.scope, **{field: original[field]
+                 for field in ("group_id", "account_id", "binding_id")}}
+        versions = [(self.store.get(kind, original["event_id"]) or {}).get("_version", 0)
+                    for kind in (self.evidence.read_kind, self.evidence.claim_kind,
+                                 self.evidence.recommendation_kind, self.evidence.sale_kind)]
+        return hashlib.sha256(encode([original["_version"], versions,
+            self.trade.group_whitelist.epoch(route)]).encode("utf-8")).hexdigest()
+
+    def public(self, original):
+        return {**original, **self._view(original), "wecom_group_current": self.current(original)}
 
     def _view(self, original):
         view = self.evidence.view(original)
+        read = self.store.get(self.evidence.read_kind, original["event_id"]) or {}
+        snapshot = read.get("snapshot") or {}
+        view.update(recheck_revision=self.revision(original), evidence_check={
+            "read_at": read.get("read_at"), "source": snapshot.get("source"),
+            "observed_at": snapshot.get("observed_at"), "error": read.get("error", "not_checked")})
         if original.get("seller_status") == "needs_review":
             state = "excluded" if view["recommendation"]["state"] == "excluded" else "unknown"
             view["recommendation"] = {**view["recommendation"], "state": state, "product_id": None,
@@ -229,7 +247,7 @@ class GroupProductPosts:
         if self.trade.group_whitelist.managed:
             with self.store.transaction():
                 coordinates = self._coordinates() if self.test_route else None
-                return sorted(({**post, **self._view(post), "wecom_group_current": self.current(post)}
+                return sorted((self.public(post)
                                for post in self.store.list(self.kind)
                                if not self.test_route or coordinates and all(post.get(field) == value
                                                                            for field, value in coordinates.items())),

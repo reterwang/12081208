@@ -112,7 +112,7 @@ def test_one_original_with_two_extracted_items_is_retained_for_visible_review(tr
     reads = []
     proof = lambda key: reads.append(key)
     assert service.group_product_posts.recheck(event["event_id"], reader=proof)["recommendation"]["state"] == "unknown"
-    assert reads == []
+    assert len(reads) == 1 and reads[0]["event_id"] == event["event_id"]
     current = tray.store.get("batch", batch["id"])
     assert current["state"] == "blocked" and current["seller_intake"]["status"] == "needs_review"
     assert any(issue["subject_id"] == batch["id"] and issue["reason"] == "seller_conditions_need_review"

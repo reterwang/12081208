@@ -152,6 +152,27 @@ class TradeService:
             return True
         return bool(first.get("wecom_epoch") and first["wecom_epoch"] == second.get("wecom_epoch"))
 
+    def recheck_group_product_post(self, identifier, payload, operator):
+        if (not isinstance(operator, dict) or not valid_id(operator.get("id"))
+                or operator.get("role") not in {"admin", "operator"}):
+            raise PermissionError("当前角色无权复核群货盘")
+        if (not isinstance(payload, dict) or set(payload) != {"expected_revision"}
+                or not isinstance(payload["expected_revision"], str)):
+            raise ValueError("复核仅接受当前原帖的证据版本")
+        posts = self.group_product_posts
+        with self.store.transaction():
+            original = posts.get(identifier)
+            if original is None:
+                raise KeyError(identifier)
+            if payload["expected_revision"] != posts.revision(original) or not posts.current(original):
+                raise TradeConflict("原帖、证据或群白名单已变化，请刷新后重新复核")
+        posts.recheck(identifier)
+        with self.store.transaction():
+            original = posts.get(identifier)
+            if original is None:
+                raise KeyError(identifier)
+            return posts.public(original)
+
     def _recovered_action_source(self, action, batch):
         return self._wecom_recovery_batch(batch) or any(
             self._wecom_recovery_batch(self._source_batch(self.store.get("demand", entry["demand_id"])))

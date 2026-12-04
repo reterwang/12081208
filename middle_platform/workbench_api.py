@@ -452,6 +452,15 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
         authorize_operator(operator)
         return call_runtime("wecom_group_arrivals", operator)
 
+    @application.post("/api/workbench/group-product-posts/<identifier>/recheck")
+    @require()
+    def recheck_group_product_post(identifier):
+        operator = current_operator()
+        authorize_operator(operator)
+        if runtime_mode != "connected":
+            raise IntegrationUnavailable("群货盘受控复核在 connected 接入模式提供")
+        return call_runtime("recheck_group_product_post", identifier, body(), operator)
+
     @application.post("/api/workbench/wecom-group-arrivals/<identifier>/followed")
     @require()
     def follow_wecom_group_arrival(identifier):

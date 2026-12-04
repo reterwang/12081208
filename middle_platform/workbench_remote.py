@@ -245,6 +245,10 @@ class WorkbenchRemoteRuntime:
         _operator(operator)
         return self._request("GET", "/wecom-group-arrivals")
 
+    def recheck_group_product_post(self, identifier, payload, operator):
+        return self._request("POST", "/group-product-posts/" + _segment(identifier) + "/recheck",
+                             _payload(payload, operator), object_path=True)
+
     def follow_wecom_group_arrival(self, identifier, payload, operator):
         return self._request("POST", "/wecom-group-arrivals/" + _segment(identifier) + "/followed",
                              _payload(payload, operator), object_path=True)

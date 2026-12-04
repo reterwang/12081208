@@ -66,13 +66,27 @@ function shortId(value) { return String(value || '—').length > 22 ? `${String(
 function groupName(groupId) { return state.directory.groups.find(group => group.id === groupId)?.name || groupId || '私聊'; }
 function merchantName(merchantId) { return state.directory.merchants.find(merchant => merchant.id === merchantId)?.name || merchantId || '—'; }
 function accountId(entity) { return entity.account_id || state.directory.groups.find(group => group.id === entity.group_id)?.account_id || ''; }
+function specificationText(filters, name) {
+  return filters.unrestricted?.includes(name) ? '不限' : filters.options?.[name]?.join(' / ') || filters[name];
+}
+function conditionDetails(filters, quantity) {
+  return [['品牌', filters.brand], ['机型', filters.model],
+    ['可接受机型（共享总量）', filters.model_options?.map(option => `${option.brand} · ${option.model}`).join(' / ')],
+    ['运行内存', filters.memory], ['容量', specificationText(filters, 'capacity')],
+    ['需求数量', quantity == null ? null : `${quantity} 台`], ['成色', specificationText(filters, 'condition')],
+    ['颜色', specificationText(filters, 'color')], ['单价下限', filters.price_min == null ? null : `¥ ${filters.price_min} / 台`],
+    ['单价上限', filters.price_max == null ? null : `¥ ${filters.price_max} / 台`],
+    ['原机', filters.original == null ? null : filters.original ? '是' : '否'], ['地区', filters.location], ['购买渠道', filters.purchase_channel],
+    ['电池下限', filters.battery_min == null ? null : `${filters.battery_min}%`], ['电池上限', filters.battery_max == null ? null : `${filters.battery_max}%`],
+    ['保修期下限', filters.warranty_days_min == null ? null : `${filters.warranty_days_min} 天`], ['排除项', filters.excluded?.join('、')]];
+}
 function conditionTitle(entity) {
   const filters = entity.filters || {};
-  return [filters.brand, filters.model, filters.memory, filters.capacity, filters.condition].filter(Boolean).join(' · ') || entity.title || '条件待确认';
+  return [filters.model_options?.map(option => `${option.brand} ${option.model}`).join(' / ') || [filters.brand, filters.model].filter(Boolean).join(' '), filters.memory, specificationText(filters, 'capacity'), specificationText(filters, 'condition')].filter(Boolean).join(' · ') || entity.title || '条件待确认';
 }
 function conditionSummary(entity) {
   const filters = entity.filters || {};
-  return [entity.quantity == null ? '数量未指定' : `${entity.quantity} 台`, filters.color, filters.price_max != null ? `预算 ≤ ${filters.price_max}` : ''].filter(Boolean).join(' / ');
+  return [entity.quantity == null ? '数量未指定' : `${entity.quantity} 台${filters.model_options ? '（多机型共享）' : ''}`, specificationText(filters, 'color'), filters.price_max != null ? `预算 ≤ ${filters.price_max}` : ''].filter(Boolean).join(' / ');
 }
 function isPaused(entity) {
   if (typeof entity.effective_paused === 'boolean') return entity.effective_paused;
@@ -754,20 +768,25 @@ function renderPurchaseIntakeFields(intent) {
     ['数量', intent.quantity == null ? null : `${intent.quantity} 台`],
     ['单价下限', filters.price_min == null ? null : `¥ ${filters.price_min} / 台`], ['单价上限', filters.price_max == null ? null : `¥ ${filters.price_max} / 台`],
     ['容量任选', options.capacity?.join(' / ')], ['颜色任选', options.color?.join(' / ')],
+    ['成色任选', options.condition?.join(' / ')],
     ['不限条件', intent.unrestricted?.map(key => ({ capacity: '容量', color: '颜色', condition: '成色' }[key])).join('、')],
     ['原机', requirements.original == null ? null : requirements.original ? '是' : '否'], ['地区', requirements.location], ['购买渠道', requirements.purchase_channel],
     ['电池下限', requirements.battery_min == null ? null : `${requirements.battery_min}%`], ['电池上限', requirements.battery_max == null ? null : `${requirements.battery_max}%`],
     ['保修期下限', requirements.warranty_days_min == null ? null : `${requirements.warranty_days_min} 天`], ['排除项', requirements.excluded?.join('、')],
     ['偏好', [preferences.price === 'lower' && '价格较低', preferences.battery === 'higher' && '电池较好', preferences.condition === 'newer' && '成色较新'].filter(Boolean).join('、')],
   ].filter(([, value]) => value != null && value !== '');
-  return `<section class="detail-block"><h2>系统识别结果</h2><dl class="key-values">${fields.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd class="source-quote">${escape(value)}</dd></div>`).join('')}</dl><p class="caption muted">这是原消息的识别记录，不等同于当前生效条件。未提及或无法确认的条件不作默认补全。</p>${intent.reason ? `<p class="source-quote">${escape(intent.reason)}</p>` : ''}</section>`;
+  return `<section class="detail-block"><h2>系统识别结果</h2>${intent.model_options?.length ? `<p>可接受机型共享总需求数量，不分别累加。</p>${intent.model_options.map(option => `<div class="notice"><p class="source-quote">${escape(option.filters?.brand || '品牌待核')} · ${escape(option.filters?.model || option.model_name)} · 版本 ${escape(option.version || '未指定')} · 目录编号 ${escape(option.catalog_model_id || '未确定')}</p><p class="caption source-quote">原词：${escape(option.model_name)}${option.model_confirmation ? `；核对依据：${escape(option.model_confirmation.reason)}` : ''}</p></div>`).join('')}` : ''}<dl class="key-values">${fields.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd class="source-quote">${escape(value)}</dd></div>`).join('')}</dl><p class="caption muted">这是原消息的识别记录，不等同于当前生效条件。未提及或无法确认的条件不作默认补全。</p>${intent.reason ? `<p class="source-quote">${escape(intent.reason)}</p>` : ''}</section>`;
 }
 
 function renderSourceRecognition(subject) {
   const sources = subject.source_batches || [];
-  const intake = sources.find(batch => batch.batch_id === subject.last_batch_id)?.purchase_intake || sources.find(batch => batch.purchase_intake)?.purchase_intake;
-  if (!intake) return '';
-  return `${intake.intent ? renderPurchaseIntakeFields(intake.intent) : ''}${renderPurchaseIntakeEvidence(intake)}`;
+  const original = sources.map(batch => {
+    const intake = batch.purchase_intake;
+    const intents = intake?.intents || (intake?.intent ? [intake.intent] : []);
+    return `<section class="detail-block"><h2>原始识别 · ${escape(shortId(batch.batch_id))}</h2>${intake ? `${intents.map(renderPurchaseIntakeFields).join('')}${renderPurchaseIntakeEvidence(intake)}` : `<pre class="source-quote">${escape(JSON.stringify(batch.original_recognition || {}, null, 2))}</pre>`}</section>`;
+  }).join('');
+  const latest = [...(subject.evidence || [])].reverse().find(item => item.name === 'human_decision');
+  return `${original}${latest ? `<section class="detail-block"><h2>最新人工决定</h2><p>${escape(latest.data?.operator || '')} · ${formatTime(latest.created_at)}</p><p class="source-quote">${escape(latest.data?.decision?.reason || '')}</p><p class="caption muted">当前生效条件与原始识别分别保留。</p></section>` : ''}`;
 }
 
 function renderPurchaseIntakeEvidence(intake) {
@@ -832,9 +851,7 @@ function renderDrawer() {
   const historical = kind === 'batch' && Boolean(subject.purchase_intake);
   const canDecide = session.role !== 'reply_admin';
   const filters = subject.filters || {};
-  const fields = [['品牌', filters.brand], ['机型', filters.model], ['运行内存', filters.memory], ['容量', filters.capacity],
-    ['需求数量', subject.quantity == null ? null : `${subject.quantity} 台`], ['成色', filters.condition], ['颜色', filters.color],
-    ['单价下限', filters.price_min == null ? null : `¥ ${filters.price_min} / 台`], ['单价上限', filters.price_max == null ? null : `¥ ${filters.price_max} / 台`]];
+  const fields = conditionDetails(filters, subject.quantity);
   const productIds = subject.product_ids || [];
   const products = state.products.filter(product => productIds.includes(product.id));
   drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">${kindName}${selected.kind === 'issue' ? ` · ${escape(shortId(detail.id))}` : ''}</p><h1>${escape(kind === 'batch' ? '核对消息中的业务条件' : conditionTitle(subject))}</h1><p class="caption muted">${escape(shortId(identifier(subject)))} · ${escape(merchantName(subject.merchant_id))} ${escape(subject.merchant_id || '')} · ${escape(groupName(subject.group_id))}</p></div><button class="text-button" data-action="close-drawer">关闭</button></header>
@@ -850,10 +867,11 @@ function renderDrawer() {
     ${canDecide && !historical && (kind === 'batch' || selected.kind === 'issue' && detail.state === 'open') ? '<button class="button primary desktop-only" data-action="correct">核对并纠正条件</button>' : ''}${canDecide ? '<div class="mobile-only notice"><p>请在电脑端完成纠正、拆分与合并。</p></div>' : ''}`, kindName);
 }
 
-function decisionFields(subject, prefix = '') {
+function decisionFields(subject, prefix = '', draft = ui.drafts[identifier(subject)] || {}) {
   const filters = subject.filters || {};
-  const draft = ui.drafts[identifier(subject)] || {};
-  return `<div class="field-grid">${[['brand', '品牌', 'text'], ['model', '机型', 'text'], ['memory', '运行内存', 'text'], ['capacity', '容量', 'text'], ['quantity', '数量', 'number'], ['condition', '成色', 'text'], ['color', '颜色', 'text'], ['price_min', '单价下限', 'number'], ['price_max', '单价上限', 'number']].map(([name, label, type]) => `<label class="field">${label}<input name="${prefix}${name}" data-draft="${name}" type="${type}" ${name === 'quantity' ? 'min="1" max="1000000" step="1"' : type === 'number' ? 'min="0" step="0.01"' : ''} value="${escape(draft[name] ?? (name === 'quantity' ? subject.quantity : filters[name]) ?? '')}"></label>`).join('')}</div>`;
+  const numeric = [['quantity', '数量'], ['price_min', '单价下限'], ['price_max', '单价上限'], ['battery_min', '电池下限（%）'], ['battery_max', '电池上限（%）'], ['warranty_days_min', '保修期下限（天）']];
+  const fields = [['brand', '品牌', 'text'], ['model', '单一机型', 'text'], ['memory', '运行内存', 'text'], ['capacity', '容量', 'text'], ['condition', '成色', 'text'], ['color', '颜色', 'text'], ['location', '地区', 'text'], ['purchase_channel', '购买渠道', 'text'], ...numeric.map(([name, label]) => [name, label, 'number'])];
+  return `<div class="field-grid">${fields.map(([name, label, type]) => `<label class="field">${label}<input name="${prefix}${name}" data-draft="${name}" type="${type}" ${name === 'quantity' ? 'min="1" max="1000000" step="1"' : type === 'number' ? `min="0" step="${name === 'warranty_days_min' ? '1' : '0.01'}"` : ''} value="${escape(draft[name] ?? (name === 'quantity' ? subject.quantity : specificationText(filters, name)) ?? '')}"></label>`).join('')}<label class="field">原机<select name="${prefix}original" data-draft="original">${[['', '未指定'], ['true', '是'], ['false', '否']].map(([value, label]) => `<option value="${value}" ${String(draft.original ?? filters.original ?? '') === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label></div><label class="field">可接受机型（每行“品牌 | 完整机型”）<textarea name="${prefix}model_options" data-draft="model_options" rows="3">${escape(draft.model_options ?? filters.model_options?.map(option => `${option.brand} | ${option.model}`).join('\n') ?? '')}</textarea></label><p class="caption muted">单一机型与可接受机型择一填写；多机型共用一份总数量。容量、颜色、成色可用“ / ”分隔任选值，明确不限请填写“不限”。</p><label class="field">排除项（每行一项）<textarea name="${prefix}excluded" data-draft="excluded">${escape(draft.excluded ?? filters.excluded?.join('\n') ?? '')}</textarea></label><p class="caption muted">库存缺少所需属性或排除项证据时，查询保留为待核实。</p>`;
 }
 
 function renderCorrection() {
@@ -870,9 +888,45 @@ function renderCorrection() {
 
 function formConditions(data, existing = {}) {
   const filters = { ...existing };
-  for (const key of ['brand', 'model', 'memory', 'capacity', 'condition', 'color', 'price_min', 'price_max']) {
-    if (data[key] === '') delete filters[key];
-    else if (data[key] != null) filters[key] = key.startsWith('price_') ? Number(data[key]) : data[key].trim();
+  const options = { ...existing.options };
+  const unrestricted = new Set(existing.unrestricted || []);
+  for (const key of ['brand', 'model', 'memory', 'capacity', 'condition', 'color', 'price_min', 'price_max', 'battery_min', 'battery_max', 'warranty_days_min', 'location', 'purchase_channel']) {
+    if (data[key] == null) continue;
+    const value = String(data[key]).trim();
+    delete filters[key];
+    if (['capacity', 'color', 'condition'].includes(key)) {
+      delete options[key];
+      unrestricted.delete(key);
+      if (value === '不限') unrestricted.add(key);
+      else if (value) {
+        const choices = [...new Set(value.split(/\s*(?:\/|或|、|，|,)\s*/).filter(Boolean))];
+        if (choices.length > 1) options[key] = choices;
+        else filters[key] = choices[0];
+      }
+    } else if (value) filters[key] = ['price_min', 'price_max', 'battery_min', 'battery_max', 'warranty_days_min'].includes(key) ? Number(value) : value;
+  }
+  if (Object.keys(options).length) filters.options = options;
+  else delete filters.options;
+  if (unrestricted.size) filters.unrestricted = [...unrestricted];
+  else delete filters.unrestricted;
+  if (data.model_options != null) {
+    delete filters.model_options;
+    const rows = String(data.model_options).split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+    if (rows.length) {
+      if (filters.brand || filters.model) throw new Error('单一机型与可接受机型请选择一种');
+      const choices = rows.map(row => row.split('|').map(value => value.trim()));
+      if (choices.length < 2 || choices.length > 10 || choices.some(pair => pair.length !== 2 || pair.some(value => !value))) throw new Error('可接受机型须填写2至10行品牌与完整机型');
+      filters.model_options = choices.map(([brand, model]) => ({brand, model}));
+    }
+  } else if ((data.brand || data.model) && !existing.model_options?.length) delete filters.model_options;
+  if (data.original != null) {
+    if (data.original === '') delete filters.original;
+    else filters.original = data.original === 'true';
+  }
+  if (data.excluded != null) {
+    const values = String(data.excluded).split(/\r?\n|、|，|,/).map(value => value.trim()).filter(Boolean);
+    if (values.length) filters.excluded = [...new Set(values)];
+    else delete filters.excluded;
   }
   return filters;
 }
@@ -940,10 +994,12 @@ function renderOperation() {
   const operation = ui.operation;
   const subject = operation.subject;
   const isSplit = operation.type === 'split';
-  const candidates = state.demands.filter(item => item.id !== subject.id && item.merchant_id === subject.merchant_id && !terminal.has(item.state));
+  const draft = operation.draft || {};
+  const partDraft = index => Object.fromEntries(Object.entries(draft).filter(([key]) => key.startsWith(`part${index}_`)).map(([key, value]) => [key.slice(6), value]));
+  const candidates = state.demands.filter(item => item.id !== subject.id && item.merchant_id === subject.merchant_id && item.group_id === subject.group_id && !terminal.has(item.state));
   const source = `<section class="card stack"><div class="card-header"><h2>原事项 ${escape(shortId(subject.id))} · 条件 v${subject.condition_version}</h2>${badge('当前版本已载入')}</div><p class="caption muted">${escape(merchantName(subject.merchant_id))} ${escape(subject.merchant_id)} · ${escape(groupName(subject.group_id))}</p>${sourceContent(subject)}<p class="caption muted">当前剩余数量 ${subject.quantity == null ? '未指定' : `${subject.quantity - (subject.completed_quantity || 0)} 台`}，全部原文与数量关系保留。</p></section>`;
   return `${heading(isSplit ? '将复合求购拆成明确事项' : '合并重复事项，保留每一条来源', isSplit ? '拆分前核对原文、数量和条件；历史记录保留关联。' : '先核对主体、条件与数量关系；数量依据需明确。', '<button class="button secondary" data-action="cancel-operation">返回事项</button>')}
-    <form data-form="operation" class="operation-layout">${source}${isSplit ? `<div class="split-grid">${operation.parts.map((part, index) => `<section class="card"><h2>子事项 ${index === 0 ? 'A' : 'B'}</h2>${decisionFields({ id: `${subject.id}-part-${index}`, filters: part.filters, quantity: part.quantity }, `part${index}_`)}<p class="caption muted">各子事项数量合计必须等于原事项剩余数量。</p></section>`).join('')}</div>` : `<section class="card stack"><h2>选择同一买家的相关事项</h2><div class="merge-candidate">${badge('主事项')}<div class="primary-cell"><strong>${escape(conditionTitle(subject))}</strong><small>${escape(shortId(subject.id))} · 条件 v${subject.condition_version}</small></div><span>需求 ${subject.quantity ?? '未指定'} 台</span></div>${candidates.map(item => `<label class="merge-candidate"><input type="checkbox" name="demand_ids" value="${escape(item.id)}" ${operation.selectedIds.includes(item.id) ? 'checked' : ''}><div class="primary-cell"><strong>${escape(conditionTitle(item))}</strong><small>${escape(shortId(item.id))} · 条件 v${item.condition_version} · ${escape(conditionSummary(item))}</small></div><span>剩余 ${item.quantity == null ? '未指定' : item.quantity - (item.completed_quantity || 0)} 台</span></label>`).join('') || '<p class="muted">没有可合并的同买家事项。请返回并核对来源。</p>'}</section><section class="card stack warning"><h2>确认最终条件与数量关系</h2><p>同一需求的重复表达不累加数量。请核对原文，在下方填写合并后的总需求数量。</p><p class="caption muted">不同买家、已结束、在途或结果未核实的事项不能合并。最终数量不能超过来源的剩余数量合计；全部来源与数量解释保留。</p>${decisionFields(subject)}<label class="choice"><input type="checkbox" name="quantity_confirmed" required>我已核对原文，确认最终条件和总需求数量</label></section>`}
+    <form data-form="operation" class="operation-layout">${source}${isSplit ? `<div class="split-grid">${operation.parts.map((part, index) => `<section class="card"><h2>子事项 ${index === 0 ? 'A' : 'B'}</h2>${decisionFields({ id: `${subject.id}-part-${index}`, filters: part.filters, quantity: part.quantity }, `part${index}_`, partDraft(index))}<p class="caption muted">各子事项数量合计必须等于原事项剩余数量。</p></section>`).join('')}</div>` : `<section class="card stack"><h2>选择同一买家的相关事项</h2><div class="merge-candidate">${badge('主事项')}<div class="primary-cell"><strong>${escape(conditionTitle(subject))}</strong><small>${escape(shortId(subject.id))} · 条件 v${subject.condition_version}</small></div><span>需求 ${subject.quantity ?? '未指定'} 台</span></div>${candidates.map(item => `<label class="merge-candidate"><input type="checkbox" name="demand_ids" value="${escape(item.id)}" ${operation.selectedIds.includes(item.id) ? 'checked' : ''}><div class="primary-cell"><strong>${escape(conditionTitle(item))}</strong><small>${escape(shortId(item.id))} · 条件 v${item.condition_version} · ${escape(conditionSummary(item))}</small></div><span>剩余 ${item.quantity == null ? '未指定' : item.quantity - (item.completed_quantity || 0)} 台</span></label>`).join('') || '<p class="muted">没有可合并的同买家事项。请返回并核对来源。</p>'}</section><section class="card stack warning"><h2>确认最终条件与数量关系</h2><p>同一需求的重复表达不累加数量。请核对原文，在下方填写合并后的总需求数量。</p><p class="caption muted">不同买家、已结束、在途或结果未核实的事项不能合并。最终数量不能超过来源的剩余数量合计；全部来源与数量解释保留。</p>${decisionFields(subject, '', draft)}<label class="choice"><input type="checkbox" name="quantity_confirmed" required ${draft.quantity_confirmed ? 'checked' : ''}>我已核对原文，确认最终条件和总需求数量</label></section>`}
     <section class="card stack"><label class="field">${isSplit ? '拆分' : '合并'}原因（必填）<textarea name="reason" required maxlength="1000" placeholder="填写原文依据和数量解释">${escape(operation.reason)}</textarea></label><p class="caption muted">确认后重新判断未提交的匹配和跟进；已提交与未知动作保留，全部来源与决定记录留存。</p></section><p class="form-error" role="alert" hidden></p><footer class="operation-footer"><span class="caption muted">提交前再次核验原事项与关联事项版本</span><button type="button" class="button secondary" data-action="cancel-operation">取消</button><button type="submit" class="button primary">${isSplit ? '预览并确认拆分' : '预览并确认合并'}</button></footer></form>`;
 }
 
@@ -951,6 +1007,7 @@ async function submitOperation(form) {
   const operation = ui.operation;
   const values = new FormData(form);
   const data = Object.fromEntries(values);
+  operation.draft = data;
   const reason = data.reason.trim();
   if (!reason) throw new Error('请填写决定原因');
   operation.reason = reason;

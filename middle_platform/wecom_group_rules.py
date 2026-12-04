@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from .contracts import IntegrationUnavailable, exact_match, validate_filters
+from .contracts import STRUCTURED_CONDITION_KEYS, IntegrationUnavailable, match_conditions, validate_filters
 from .group_product_csv import PREVIEW_NOTICE, SOURCE as TEST_INVENTORY_SOURCE
 from .inbound import extract_source_links, native_reply_text_matches
 from .posting_compliance import valid_id, wecom_event_id
@@ -367,7 +367,7 @@ class WeComGroupRules:
             filters = validate_filters(demand["filters"])
         except (KeyError, ValueError, TypeError):
             return None
-        return filters if filters.get("model") else None
+        return filters if filters.get("model") or filters.get("model_options") else None
 
     @staticmethod
     def _remaining(demand):
@@ -436,21 +436,15 @@ class WeComGroupRules:
     def _match(specs, filters, quantity):
         if not isinstance(specs, dict):
             return None
-        missing = False
-        for name, required in filters.items():
-            field = "price" if name.startswith("price_") else name
-            value = specs.get(field)
-            if (field == "price" and (type(value) not in (int, float) or not math.isfinite(value) or value < 0)
-                    or field != "price" and (not isinstance(value, str) or not value.strip())):
-                missing = True
-            elif not exact_match({field: value, "status": "available"}, {name: required}):
-                return False
+        verdict = match_conditions(specs, filters)
+        if verdict is False:
+            return False
         count = specs.get("quantity")
         if type(count) is not int or count < 0:
             return None
         if count < (quantity or 1):
             return False
-        return None if missing else specs.get("status") == "available"
+        return None if verdict is None else specs.get("status") == "available"
 
     def _lookup(self, row, filters, quantity, *, links=None):
         route = _coordinates(row)
@@ -477,6 +471,7 @@ class WeComGroupRules:
             return "unknown", "group_post_read_unverified", []
         uncertain = evidence.get("complete") is not True
         matches = []
+        matched_stocks = {}
         excluded_products = set()
         for post in posts:
             try:
@@ -493,7 +488,7 @@ class WeComGroupRules:
                     or specs.get("product_id") != recommendation["product_id"]):
                 uncertain = True
                 continue
-            match = self._match({**specs, "status": "available"}, filters, quantity)
+            match = self._match({**specs, "status": "available"}, filters, None if filters.get("model_options") else quantity)
             if match is False:
                 continue
             coverage = recommendation["coverage"]
@@ -501,6 +496,12 @@ class WeComGroupRules:
                     or type(coverage.get("observed_at")) is not int or coverage["observed_at"] < observed):
                 uncertain = True
                 continue
+            stock = specs.get("stock_id") or recommendation["product_id"]
+            if stock in matched_stocks:
+                if matched_stocks[stock] != specs:
+                    uncertain = True
+            else:
+                matched_stocks[stock] = specs
             matches.append({**{field: post[field] for field in ("event_id", "message_id", "occurred_at", "merchant_id", "text", "short_link")},
                             "product_id": recommendation["product_id"], "reason": "exact_conditions_and_recommendable",
                             "coverage": coverage, "specification_source": evidence["source"],
@@ -513,6 +514,10 @@ class WeComGroupRules:
             matches = list(latest.values())[:3]
             if not matches and originals.has_unprocessed_originals():
                 return "unknown", "group_product_intake_pending", []
+        if uncertain and STRUCTURED_CONDITION_KEYS & filters.keys():
+            return "unknown", "group_post_coverage_incomplete", []
+        if filters.get("model_options") and sum(specs["quantity"] for specs in matched_stocks.values()) < (quantity or 1):
+            matches = []
         if matches:
             return "matched", "confirmed_group_posts", matches
         return ("unknown", "group_post_coverage_incomplete", []) if uncertain else ("empty", "complete_group_post_check", [])

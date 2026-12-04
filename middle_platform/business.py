@@ -10,7 +10,8 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .contracts import FILTER_KEYS, IntegrationUnavailable, exact_match, normalize_filters, validate_snapshot
+from .contracts import (FILTER_KEYS, STRUCTURED_CONDITION_KEYS, IntegrationUnavailable, exact_match,
+                        normalize_filters, query_goods_options, validate_filters, validate_snapshot)
 from .group_product_csv import GroupTestInventory
 from .inbound import is_wecom_recovery, select_source_references, source_message_evidence
 from .group_product_posts import GroupProductPosts
@@ -144,6 +145,8 @@ class TradeService:
         return bool(batch and batch["group_id"] == entity.get("group_id") and self.group_work_current(batch, sending=sending))
 
     def _same_group_work(self, first, second):
+        if first.get("group_id") and second.get("group_id") and first["group_id"] != second["group_id"]:
+            return False
         if not self.group_whitelist.managed or not (self._group_related(first) or self._group_related(second)):
             return True
         return bool(first.get("wecom_epoch") and first["wecom_epoch"] == second.get("wecom_epoch"))
@@ -533,8 +536,9 @@ class TradeService:
         if intake.get("status") == "needs_review":
             with self.store.transaction():
                 self._issue("batch", batch["id"], "purchase_conditions_need_review", "求购条件未能完整用于查货，请核对原文和识别依据", batch)
-                self.store.put("batch", batch["id"], {**batch, "state": "blocked"})
-            return
+                if not batch["recognition"]["intents"]:
+                    self.store.put("batch", batch["id"], {**batch, "state": "blocked"})
+                    return
         self.group_product_posts.collect(batch, member)
         reply_intents = ("clarify", "customer_service")
         patrol_violation = any(isinstance(intent, dict) and intent.get("intent") in reply_intents
@@ -558,7 +562,8 @@ class TradeService:
                     self.store.finish_event(key, intent, {"review_required": True})
                 else:
                     self.store.finish_event(key, intent, {"processed": True})
-        self.store.put("batch", batch["id"], {**self.store.get("batch", batch["id"]), "state": "processed"})
+        self.store.put("batch", batch["id"], {**self.store.get("batch", batch["id"]),
+            "state": "blocked" if intake.get("status") == "needs_review" else "processed"})
 
     def _intent(self, intent: dict, batch: dict, key: str) -> None:
         if not isinstance(intent, dict):
@@ -630,6 +635,8 @@ class TradeService:
     def _filters(filters: Any) -> dict:
         if not isinstance(filters, dict) or set(filters) - FILTER_KEYS:
             raise ValueError("unsupported explicit filters")
+        if (STRUCTURED_CONDITION_KEYS | {"unrestricted"}) & filters.keys():
+            return validate_filters(filters)
         for key, value in filters.items():
             if key in {"price_min", "price_max"}:
                 if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
@@ -639,6 +646,38 @@ class TradeService:
         if filters.get("price_min", 0) > filters.get("price_max", math.inf):
             raise ValueError("price range is reversed")
         return normalize_filters(filters)
+
+    @classmethod
+    def _merge_filters(cls, previous: dict, changes: dict) -> dict:
+        merged = {**previous, **changes}
+        options = dict(previous.get("options", {}))
+        unrestricted = set(previous.get("unrestricted", []))
+        if "model_options" in changes:
+            merged.pop("brand", None)
+            merged.pop("model", None)
+        elif {"brand", "model"} & changes.keys():
+            merged.pop("model_options", None)
+        for field in ("capacity", "color", "condition"):
+            if field in changes:
+                options.pop(field, None)
+                unrestricted.discard(field)
+            elif field in changes.get("options", {}):
+                merged.pop(field, None)
+                options[field] = changes["options"][field]
+                unrestricted.discard(field)
+            elif field in changes.get("unrestricted", []):
+                merged.pop(field, None)
+                options.pop(field, None)
+                unrestricted.add(field)
+        if options:
+            merged["options"] = options
+        else:
+            merged.pop("options", None)
+        if unrestricted:
+            merged["unrestricted"] = sorted(unrestricted)
+        else:
+            merged.pop("unrestricted", None)
+        return cls._filters(merged)
 
     @staticmethod
     def _validate_buy_source_condition(filters: dict, batch: dict) -> None:
@@ -668,6 +707,10 @@ class TradeService:
         return list(dict.fromkeys(value))
 
     def _buy(self, intent: dict, filters: dict, batch: dict, key: str) -> None:
+        if any(batch["id"] in item.get("manual_protected_batches", []) and item["merchant_id"] == batch["merchant_id"]
+               and item.get("group_id", "") == batch.get("group_id", "") for item in self.store.list("demand")):
+            self._issue("batch", batch["id"], "stale_before_manual_correction", "人工纠正前的旧批次仅保留证据，须复核后续办", batch)
+            return
         source = self.group_rules.purchase_source(intent, batch)
         owned = self.group_rules.purchase_takeover(intent, batch)
         rule_fields = self.group_rules.purchase_fields(source, owned)
@@ -697,6 +740,7 @@ class TradeService:
             matches = [item for item in self.store.list("demand") if not rule_fields
                        and not (item.get("group_rule_source") or item.get("group_rule_routes"))
                        and self._same_group_work(batch, self._source_batch(item) or item)
+                       and item.get("group_id", "") == batch.get("group_id", "")
                        and item["merchant_id"] == batch["merchant_id"]
                        and item["state"] not in TERMINAL and normalize_filters(item["filters"]) == filters and item.get("quantity") == quantity]
             if len(matches) == 1:
@@ -743,6 +787,8 @@ class TradeService:
             candidates = [item for item in candidates if item["id"] == identifier]
         else:
             candidates = [item for item in candidates if item["state"] not in TERMINAL]
+            if not batch.get("group_id"):
+                candidates = [item for item in candidates if not item.get("group_id")]
             target = intent.get("target_filters", intent.get("filters", {}) if intent.get("intent") in {"cancel", "complete", "partial"} else {})
             if target:
                 target = self._filters(target)
@@ -780,7 +826,7 @@ class TradeService:
         else:
             if not filters and intent.get("quantity") is None:
                 raise ValueError("revision has no explicit changes")
-            merged = self._filters({**demand["filters"], **filters})
+            merged = self._merge_filters(demand["filters"], filters)
             changes.update(filters=merged, condition_version=demand["condition_version"] + 1,
                            state="active", current_matches={}, notified_tokens=[], pending_since=None)
             if intent.get("quantity") is not None:
@@ -811,7 +857,9 @@ class TradeService:
                        or self.store.scope != getattr(self.backend, "scope", None)
                        or not isinstance(dataset, str) or not dataset):
             raise PermissionError("sample inventory is outside the authorized scope or group")
-        snapshot = self.backend.query_goods(demand["buyer_id"], demand["filters"])
+        snapshot = (query_goods_options(self.backend, demand["buyer_id"], demand["filters"])
+                    if STRUCTURED_CONDITION_KEYS & demand["filters"].keys()
+                    else self.backend.query_goods(demand["buyer_id"], demand["filters"]))
         data_source = snapshot.get("data_source") if isinstance(snapshot, dict) else None
         if sample != (data_source == "sample") or sample and snapshot.get("dataset_id") != dataset:
             raise IntegrationUnavailable("sample inventory provenance could not be verified")
@@ -873,8 +921,10 @@ class TradeService:
             "count": len(snapshot["products"]), "quantity": snapshot["quantity"], "quantity_reliable": snapshot["quantity_reliable"],
             "preferred_group_id": preferred_group_id, "group_count": snapshot["group_match_count"],
             "group_quantity": snapshot["group_match_quantity"],
+            "model_queries": snapshot.get("model_queries", []),
             "products": [{key: row[key] for key in ("id", "stock_id", "model", "brand", "memory", "capacity", "color",
-                "condition", "price", "quantity", "seller_id", "group_id", "data_source", "dataset_id") if key in row} for row in snapshot["products"][:100]]})
+                "condition", "price", "quantity", "seller_id", "group_id", "data_source", "dataset_id", "original",
+                "battery_health", "warranty_days", "location", "purchase_channel") if key in row} for row in snapshot["products"][:100]]})
         current = {}
         for product in snapshot["tracking_products"]:
             stock = str(product.get("stock_id") or product["id"])
@@ -925,8 +975,23 @@ class TradeService:
 
     @staticmethod
     def _summary(demand: dict, result: dict, *, reply_group_id: str = "") -> str:
-        labels = {"brand": "品牌", "model": "机型", "memory": "运行内存", "capacity": "容量", "condition": "成色", "color": "颜色", "price_min": "最低价", "price_max": "最高价"}
-        conditions = "、".join(f"{labels[key]}{value}" for key, value in demand["filters"].items())
+        labels = {"brand": "品牌", "model": "机型", "memory": "运行内存", "capacity": "容量", "condition": "成色", "color": "颜色", "price_min": "最低价", "price_max": "最高价",
+                  "battery_min": "电池下限", "battery_max": "电池上限", "warranty_days_min": "保修天数下限", "location": "地区", "purchase_channel": "购买渠道"}
+        parts = []
+        for key, value in demand["filters"].items():
+            if key == "model_options":
+                parts.append("可接受机型" + " / ".join(f"{option['brand']} {option['model']}" for option in value) + "（共享总量）")
+            elif key == "options":
+                parts.extend(labels[field] + "任选" + " / ".join(choices) for field, choices in value.items())
+            elif key == "unrestricted":
+                parts.extend(labels[field] + "不限" for field in value)
+            elif key == "original":
+                parts.append("原机" + ("是" if value else "否"))
+            elif key == "excluded":
+                parts.append("排除" + " / ".join(value))
+            else:
+                parts.append(f"{labels[key]}{value}")
+        conditions = "、".join(parts)
         if demand.get("quantity") is not None:
             remaining = max(0, demand["quantity"] - demand.get("completed_quantity", 0))
             conditions += f"、还需{remaining}台"
@@ -957,7 +1022,10 @@ class TradeService:
         viewer = self.backend.authenticate_viewer(viewer_credential)
         if not isinstance(viewer, str) or not viewer:
             raise PermissionError("viewer authentication is required")
-        snapshot = validate_snapshot(self.backend.query_goods(viewer, result["filters"]), result["filters"],
+        inventory = (query_goods_options(self.backend, viewer, result["filters"])
+                     if STRUCTURED_CONDITION_KEYS & result["filters"].keys()
+                     else self.backend.query_goods(viewer, result["filters"]))
+        snapshot = validate_snapshot(inventory, result["filters"],
                                      preferred_group_id=result.get("preferred_group_id", ""))
         self.store.audit("click:" + stable_id(result_id, self.clock(), len(self.store.evidence())), "result_opened", "",
                          result["demand_id"], "platform_authenticated", {"result_id": result_id, "condition_version": result["condition_version"]})
@@ -1619,8 +1687,10 @@ class TradeService:
                 return self.posting.decide(entity, body, operator)
             if kind == "action" and entity["kind"] in {"posting_check", REMINDER_KIND}:
                 raise ValueError("posting actions do not support manual execution")
-            if decision in {"split", "merge", "associate"} and (not isinstance(body.get("reason"), str) or not body["reason"].strip()):
-                raise ValueError("structural corrections require an audit reason")
+            if (decision in {"split", "merge", "associate"} or kind == "demand" and decision in {"correct", "revise", "cancel", "complete"}
+                    or kind == "batch" and (decision == "correct" or "recognition" in body)) and (
+                    not isinstance(body.get("reason"), str) or not body["reason"].strip() or len(body["reason"]) > 2000):
+                raise ValueError("reviewed corrections require an audit reason")
             if kind == "action":
                 if decision in {"retry", "resume", "continue"}:
                     if not self.group_action_current(entity):
@@ -1722,6 +1792,7 @@ class TradeService:
                         changes.update(state="resolved", decision=body.get("resolution", "continued"))
                 elif decision in {"cancel", "complete"} and kind == "demand":
                     changes.update(state="cancelled" if decision == "cancel" else "completed")
+                    changes.update(self._manual_demand_protection(entity))
                 elif decision in {"revise", "correct"} and kind == "demand":
                     filters = self._filters(body.get("filters", entity["filters"]))
                     quantity = self._quantity(body.get("quantity", entity.get("quantity")))
@@ -1729,8 +1800,7 @@ class TradeService:
                         raise ValueError("corrected target is below completed quantity")
                     changes.update(filters=filters, quantity=quantity, condition_version=entity["condition_version"] + 1,
                                    state="active", human_paused=False, current_matches={}, notified_tokens=[], pending_since=None, unanswered=0)
-                    changes.update(manual_corrected_at=self.clock(), manual_protected_batches=[item["id"] for item in self.store.list("batch")
-                        if item["state"] in {"waiting", "processing", "blocked"}])
+                    changes.update(self._manual_demand_protection(entity))
                     if entity.get("collected_update"):
                         changes.update(resolved_collected_update=entity["collected_update"], collected_update=None)
                 else:
@@ -1789,10 +1859,19 @@ class TradeService:
                            "pending_notification": action["action_key"], "state": "paused" if unanswered >= self.settings.unanswered_limit else "active"})
             self.store.put("quota_reservation", reservation_id, {"day": day, "state": "held", "demand_id": demand["id"]})
 
+    def _manual_demand_protection(self, *sources: dict) -> dict:
+        pending = [item["id"] for item in self.store.list("batch") if item["state"] in {"waiting", "processing", "blocked"}]
+        return {"manual_corrected_at": self.clock(), "manual_protected_batches": list(dict.fromkeys(
+            [*(batch_id for source in sources for batch_id in source.get("manual_protected_batches", [])), *pending]))}
+
     def _prepare_reassociation(self, kind: str, entity: dict) -> None:
         subjects = {entity["id"]}
         if kind == "batch":
-            subjects.update(item["id"] for item in self.store.list("publication") if item.get("batch_id") == entity["id"])
+            matters = [item for name in ("demand", "publication") for item in self.store.list(name)
+                       if entity["id"] in {*item.get("source_batch_ids", []), item.get("batch_id"), item.get("last_batch_id")}]
+            if matters or entity.get("corrected_by") or any(
+                    item["name"] == "human_decision" and item["subject"] == entity["id"] for item in self.store.evidence()):
+                raise TradeConflict("registered matters and reviewed decisions must be corrected on their current object")
         actions = [item for item in self.store.actions() if item["kind"] in {"message", "backend"}
                    and (item["subject"] in subjects or item["payload"].get("batch_id") == entity["id"])]
         if any(item["state"] in {"executing", "submitted", "unknown"} and not self._technical_message(item, item["outcome"]) for item in actions):
@@ -1816,7 +1895,7 @@ class TradeService:
         for index, part in enumerate(parts):
             if not isinstance(part, dict):
                 raise ValueError("split part must be structured")
-            filters = self._filters({**entity["filters"], **self._filters(part.get("filters", {}))})
+            filters = self._merge_filters(entity["filters"], self._filters(part.get("filters", {})))
             quantity = self._quantity(part.get("quantity"))
             if not filters:
                 raise ValueError("split part requires conditions")
@@ -1829,8 +1908,9 @@ class TradeService:
             identifier = stable_id("split", entity["id"], entity["_version"], index)
             child = {**entity, "filters": filters, "quantity": quantity, "completed_quantity": 0, "condition_version": entity["condition_version"] + 1,
                      "state": "active", "human_paused": False, "current_matches": {}, "notified_tokens": [], "pending_since": None,
-                     "pending_notification": "", "result_id": "", "parent_demand_id": entity["id"], "corrected_by": operator}
-            for field in ("collected_update", "manual_protected_batches", "merged_into", "split_children"):
+                     "pending_notification": "", "result_id": "", "parent_demand_id": entity["id"], "corrected_by": operator,
+                     **self._manual_demand_protection(entity)}
+            for field in ("collected_update", "merged_into", "split_children"):
                 child.pop(field, None)
             self.store.put("demand", identifier, child)
             self.store.queue("refresh:" + identifier, "refresh", identifier, {"demand_id": identifier}, group_id=child["group_id"], merchant_id=child["merchant_id"])
@@ -1848,8 +1928,11 @@ class TradeService:
         for identifier in identifiers:
             source = self.store.get("demand", identifier)
             if (source is None or source["merchant_id"] != entity["merchant_id"] or source["state"] in TERMINAL
+                    or source.get("group_id", "") != entity.get("group_id", "")
+                    or source.get("conversation_id", "") != entity.get("conversation_id", "")
+                    or not self._same_group_work(self._source_batch(entity) or entity, self._source_batch(source) or source)
                     or source.get("pending_notification") or self._has_unresolved_message(identifier)):
-                raise TradeConflict("merge sources must belong to the same merchant and have no unresolved notification")
+                raise TradeConflict("merge sources must belong to the same merchant and group and have no unresolved notification")
             if identifier != entity["id"] and expected.get(identifier) != source["_version"]:
                 raise TradeConflict("every merge source version must be reviewed")
             sources.append(source)
@@ -1861,9 +1944,10 @@ class TradeService:
         quantities = [source["quantity"] for source in sources]
         if any(value is None for value in quantities) and any(value is not None for value in quantities):
             raise ValueError("mixed counted and uncounted demands require clarification before merge")
-        quantity = None if all(value is None for value in quantities) else sum(source["quantity"] - source["completed_quantity"] for source in sources)
-        if quantity == 0:
-            raise ValueError("merge has no remaining target")
+        remaining = None if all(value is None for value in quantities) else sum(source["quantity"] - source["completed_quantity"] for source in sources)
+        quantity = self._quantity(body.get("quantity"))
+        if remaining is None and quantity is not None or remaining is not None and (quantity is None or quantity > remaining):
+            raise ValueError("merged quantity requires an explicit reviewed target within the source remaining quantity")
         quota = {}
         for source in sources:
             for day, count in source["quota"].items():
@@ -1872,8 +1956,13 @@ class TradeService:
         merged = {**entity, "filters": filters, "quantity": quantity, "completed_quantity": 0,
                   "condition_version": max(source["condition_version"] for source in sources) + 1, "state": "active", "human_paused": False,
                   "quota": quota, "unanswered": max(source["unanswered"] for source in sources), "current_matches": {}, "notified_tokens": [],
-                  "pending_since": None, "pending_notification": "", "result_id": "", "merged_from": identifiers, "corrected_by": operator}
-        for field in ("collected_update", "manual_protected_batches", "split_children", "merged_into"):
+                  "pending_since": None, "pending_notification": "", "result_id": "", "merged_from": identifiers, "corrected_by": operator,
+                  "source_batch_ids": list(dict.fromkeys(batch_id for source in sources for batch_id in
+                      [*source.get("source_batch_ids", []), source.get("batch_id"), source.get("last_batch_id")] if batch_id)),
+                  "merge_source_versions": {source["id"]: source["_version"] for source in sources},
+                  "merge_source_remaining": {source["id"]: None if source["quantity"] is None else source["quantity"] - source["completed_quantity"] for source in sources},
+                  **self._manual_demand_protection(*sources)}
+        for field in ("collected_update", "split_children", "merged_into"):
             merged.pop(field, None)
         self.store.put("demand", identifier, merged)
         for source in sources:
@@ -1896,6 +1985,8 @@ class TradeService:
             recognition = batch.get("original_recognition") or batch.get("recognition") or {}
             intake = recognition.get("purchase_intake") or batch.get("purchase_intake")
             sources.append({"batch_id": batch["id"], "events": batch["events"],
+                            "original_recognition": recognition,
+                            "effective_recognition": batch.get("recognition", {}),
                             **({"purchase_intake": intake} if intake else {})})
         return sources
 

@@ -153,7 +153,7 @@ def test_operator_merge_compares_legacy_aliases_but_preserves_distinct_models(tm
     second = next(item for item in harness.store.list("demand") if item["id"] != first["id"])
     second = harness.store.put("demand", second["id"], {**second, "filters": {"model": other_model}})
     decision = {"decision": "merge", "expected_version": first["_version"], "demand_ids": [second["id"]],
-                "expected_versions": {second["id"]: second["_version"]}, "reason": "人工确认同项合并"}
+                "expected_versions": {second["id"]: second["_version"]}, "quantity": 5, "reason": "人工确认同项合并"}
     if merges:
         merged = harness.service.decide("demand", first["id"], decision, "operator")
         assert merged["filters"] == {"model": "15 Pro"} and merged["quantity"] == 5

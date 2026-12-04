@@ -78,7 +78,19 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
         controlled = ControlledRecognizer(endpoint(settings.model_url, settings.model_key_file), settings.model_name,
                                           max_calls=settings.model_max_calls, media_resolver=media,
                                           vision_model=settings.vision_model_name, max_tokens=settings.model_max_tokens)
-        recognizer = TradeRecognizer(controlled, backend, store, customer)
+        catalog = None
+        catalog_status = {"state": "not_configured"}
+        if settings.phone_catalog_file:
+            try:
+                catalog = PhoneCatalog.from_file(settings.phone_catalog_file)
+            except (OSError, ValueError, TypeError, AttributeError):
+                catalog_status = {"state": "unavailable", "reason": "phone_catalog_load_failed"}
+            else:
+                catalog_status = {"state": "ready", "sha256": catalog.sha256}
+                application.extensions["phone_catalog"] = catalog
+        application.extensions["phone_catalog_status"] = catalog_status
+        recognizer = TradeRecognizer(controlled, (trade_adapters or {}).get("backend", backend), store, customer,
+                                     catalog=catalog, require_catalog=full, catalog_status=catalog_status)
         posting_classifier = PostingTextClassifier(endpoint(settings.model_url, settings.model_key_file), settings.model_name)
         adapters = {"backend": backend, "messenger": messenger, "recognizer": recognizer,
                     "posting_classifier": posting_classifier, **(trade_adapters or {})}

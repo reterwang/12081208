@@ -1,19 +1,22 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-05 03:37 Asia/Shanghai
+Updated: 2026-12-05 05:06 Asia/Shanghai
 
 ## 当前接管点（覆盖下文历史调度状态）
 
 - 用户已要求“你直接接手过来吧”。当前Codex Desktop原对话接管01–24的主控、最终验收和唯一集成写入权；旧Sol已明确停止派工和写入，见[交接检查点](takeover-checkpoint.md)。不冒用旧sender，不创建重复Run或PR。
-- 沿用Run `run_9a35a14b3d78`、集成分支`codex/workbench-feature-connectivity`和总PR #10。完整仓库接线验收为01/02/03/04/22/23共6/24；12隔离代码已验收集成、正式11029响应契约阻塞，不计整票关闭。接管基线为d618，最新产品集成为`1c4f20ca7306828453c24e0961f3b6c48b614aaa`。
+- 沿用Run `run_9a35a14b3d78`、集成分支`codex/workbench-feature-connectivity`和总PR #10。完整仓库接线验收为01/02/03/04/05/22/23共7/24；12隔离代码已验收集成、正式11029响应契约阻塞，不计整票关闭。接管基线为d618，最新产品集成为`baf2e603de649a4ab74e261c1d9b1234ddfb8aa6`，后续纯证据更正`ad9c94359404de897cf554239e127ef509420cdc`已push精确读回。
 - 后续本机独立工单工作树实施，不等待laptop32恢复。22最终交付8526a1e、固定产品15954858已独立验收集成，核心43、四态实际浏览器4通过，主控关键接缝3及集成2通过、push精确读回后解锁。05已在`C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-05`、分支`codex/connectivity-local-05`从已push读回的1c4f20c开工；执行者`/root/review_04_final`，本机续办不伪造新的Orca Task/Dispatch。
 - 12原Worker交付e45的目录撤权竞态及本机修复审查发现的双库锁反转已修正。最终修复`488a98d`、本票合并后`c909c66749556ca1d0d0f46f772136a0aab306da`，串行集成daecad；独立审查核对最终产品hash一致，108专项/相邻通过、实际Orca公告浏览器通过；同集成版公告/独立SCRM浏览器及接缝5通过、0跳过。见[evidence/12-sol-acceptance.md](evidence/12-sol-acceptance.md)。本票代码锁已释放，正式阻塞保留。
 - 11029正式响应、机器权限及路由证据仍缺；隔离开发通过与正式就绪分别记录，不能据合成回执关闭真实能力验收项。CI继续按用户决定豁免；25、main合并、受管部署及真实操作边界不变。
 - 04独立验收发现的旧batch重排和CSV共享数量问题已在`cd31a1ae7fac4244b46bdedf5804843a4f9c9028`修复。最终核心135、业务/群规则221、获准controls及暂停恢复26、同版实际Orca浏览器1通过；独立公开入口反例和最终交付范围校验通过。主控串行集成5093696后核对产品/测试树完全一致，持久SCRM→full→connected恢复、issue递归拒重排及控制恢复不补发3项接缝通过，push精确读回后04完整锁释放；见[evidence/04-sol-acceptance.md](evidence/04-sol-acceptance.md)。
-- 当前实施05完整派单`dispatch/05-seller-intake.md`，已授7产品及本票测试完整锁，正常full上接sell逐帖证据、多件候选与本人报售关联保护，不迁旧专用识别器或10执行。07/20/06完整准备派单与只读笔记保留；08同步只读准备不授产品写锁。05验收集成后立即重算完整frontier接力，不等用户下一批指令。
-- 05首个固定产品`ea546550541c5d6486622be0e62b6befc190d0a7`范围/祖先通过；主控固定archive独立152项通过，随后以持久SCRM→标准full→connected公开复现总价/打包价被当单价的2个失败。已交原owner最小返工，尚不接纳、集成或解锁，见`evidence/05-sol-acceptance.md`；完成数量不增加，CI不阻塞。
-- 08只读准备已完成，主控已独立复现仅认领被标为首台成交的反例，见`evidence/08-claim-semantics-probe.md`。完整准备合同`dispatch/08-group-product-evidence.md`补正常货盘受控复核、认领/订单事实区分及消息/catalog/member静态机器来源授权；尚未授锁，等07已验收代码接力。09准备合同`dispatch/09-membership-sync.md`已列实际operation、当前成员事实、同动作核对及重试边界，未授锁。11只读准备已完成，确认普通页面不交接买家Bearer、生成链接被本地重建以及转发按实际查看人权限重查的既有合同；只读笔记在忽略的`runtime/11-local-preparation.md`，正式认证交接和链接时效契约缺项不自行补造。下游隔离开发可消费的前置代码合同与整票外部阻塞分别登记，见`decision-code-dependencies-2026-12-05.md`；当前6/24不因准备工作或该方法决定增加。
+- 05最终产品`32ee8a5a9bb8822370622ecbb1336654414c0e78`、交付`9a6ea352acd090e89eec9313291f3a3bb9c645d0`已核对范围/祖先/精确远端。主控最终固定archive独立104项、作者最终实际Orca浏览器1项及主控集成接缝3项通过，产品/测试树一致，push精确读回后完整锁释放。原NaN、总价/打包及后置总额反例、探针英文澄清文案纠正分别保留，见`evidence/05-sol-acceptance.md`；没有绕过产品失败。
+- 当前实施07，独立树`C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-07`、分支`codex/connectivity-local-07`，从已验收且push读回的ad9c943接力，执行者`/root/running_adapter_audit`。已授`dispatch/07-platform-queries.md`完整7产品及获准测试锁；保留普通业务/真实工具all_authorized、可信群优先，补实际范围和来源/覆盖安全证据。20/06完整准备派单保留，其它票不拆半票抢锁。
+- 08只读准备已完成，主控已独立复现仅认领被标为首台成交的反例，见`evidence/08-claim-semantics-probe.md`。完整准备合同`dispatch/08-group-product-evidence.md`补正常货盘受控复核、认领/订单事实区分及消息/catalog/member静态机器来源授权；尚未授锁，等07已验收代码接力。09准备合同`dispatch/09-membership-sync.md`已列实际operation、当前成员事实、同动作核对及重试边界，未授锁。11/13只读准备完成，笔记在忽略的`runtime/11-local-preparation.md`及`runtime/13-local-preparation.md`，未授产品锁；买家认证交接/链接时效、当前商户与可@映射/11069回执缺项不自行补造。下游代码合同与整票外部阻塞分别登记，见`decision-code-dependencies-2026-12-05.md`；准备工作本身不增加完成数量。
 - 当前对话接管后的后续实施均可在本机独立票工作树推进；下表中未启动票的旧机器分配为历史记录，不再等待laptop32恢复，也不要求用户手动批准下一批。整票依赖、独立验收、精确版本与锁继续有效。
+- 07首轮专项的五个旧跨群事项用例失败，主控在不含07代码的固定`9d45c2fae85441909462698ea6f5fc5581c94b0e`复现相同5 failed/14 deselected；属04已批准同群归属与旧夹具冲突，允许07精确修正原五例及Harness按群选项，不改产品归属、不删除跨授权查货/镜像/跟进阳性。具体方法写入`dispatch/07-platform-queries.md`，报告`runtime/connectivity-acceptance/07-baseline-group-priority.xml`；07仍未冻结产品或验收。
+- 08开工预检已完成，具名单帖POST、服务端复合复核版本、读后路由再核、seller待核负向读取及managed待批次认领检查已补入正式准备合同。10/14/16只读准备分别在忽略的`runtime/10-local-preparation.md`、`runtime/14-local-preparation.md`、`runtime/16-local-preparation.md`；未授产品锁、未改完成数量。10正常报售需消费08可信原帖，09共享核对修复可先复用；14完整准备合同已写`dispatch/14-first-lookup-quote.md`，按具体用途授权，不能因共享native_quote通道顺带开放新卖家或其它消费者。
+- 07新增专项曾29 passed，相邻候选401 passed/11 failed/1 skipped，尚未冻结。11个样本连锁失败已由主控在无07产品基线独立核对全文件43 passed，定位身份审定集与商品集被新代码跨域强制相等，交原owner修产品而不改夹具；另批准已复现的WorkbenchBackend原引用嵌套证据最窄兼容修正。历史审计键碰撞预审风险已交owner按公开连续纠正/重查/重启补红例与修复。具体授权和证据见07派单，完整锁未释放，当前完成数不变。
 
 ## 恢复入口与授权
 
@@ -37,13 +40,13 @@ Updated: 2026-12-05 03:37 Asia/Shanghai
 | 项目规则与 skills | 已完整读取本机/原目录根AGENTS、tracker、triage、domain、接入边界、GLOSSARY、implement-spec、to-tickets、tdd及当前Orca指引 |
 | 正式工单 | 已完整审阅父规格、评审及25张草案；已发布issues/01–25，01–24 ready-for-agent、25 needs-info；历史草案原样保留 |
 | 可共享基线 | 首派固定`582912bc620f471688fa1adbfbab32ab2487c848`，已push并ls-remote读回；含最新正式main ecaabd2…，无原脏目录源码复制 |
-| 最新已验收产品集成 | `1c4f20ca7306828453c24e0961f3b6c48b614aaa`，含01＋23＋02＋03＋04＋22及12隔离代码；产品/测试树与22最终8526交付一致，集成接缝2 passed，已push并精确读回。后续主控文档tip不改变该产品版本事实 |
+| 最新已验收产品集成 | `baf2e603de649a4ab74e261c1d9b1234ddfb8aa6`，含01＋23＋02＋03＋04＋05＋22及12隔离代码；05最终产品/测试树一致，集成接缝3 passed；纯证据更正ad9c943已push精确读回。后续主控文档tip不改变该产品版本事实 |
 | laptop32 / asus16 | 首派时两机预检通过；本轮重新核实：laptop32配对runtime不可达，asus16登记ready且后台精确a612预检通过，Python3.12.13/Node24.22.3/imports、Git读和dry-run写、干净检出及默认Magpie gateway均有实际证据；12启动turnStart=observed |
 | 01 / 23 / 02 | 01、23、02已验收集成且解锁；02返工6af5b2c独立两轴/反例、481项测试及同版四层浏览器通过，已集成为ed4289e并复验/push读回；CI本轮经用户豁免 |
 | 03 | 原Worker返工`0676fd32ffc2551e39a7f4eda9ba283fb5d1ab25`已独立验收、串行集成41f96bd、接缝复验及push精确读回，完整锁释放。同Task `task_e106bc71f832` / Dispatch `ctx_984395a55594`，原P2闭环，CI豁免 |
 | 当前机器重核 | asus16 project setup仍ready/kind=git/hostId=local；laptop32本轮再次project setups返回remote_runtime_unavailable，04不换机不盲派。asus16默认schannel两次精确fetch握手失败，已用一次性OpenSSL且保持sslVerify=true完成a612精确fetch及全部预检；不改持久配置、不关闭TLS验证 |
-| 下一票准备与启动 | 05已在本机独立票树从1c4f20c开工，执行者/root/review_04_final；完整方法、逐帖来源/目录/自报证据及公开报售矛盾红测见dispatch/05。07/20/06准备完成，等05共享完整锁释放；08只读准备中 |
-| 验收结果 | 01–24中已验收集成6票（01、02、03、04、22、23），未完成18票；12隔离代码集成不计整票关闭。整票失败0/跳过0/取消0，测试早期失败/重跑单列，不与票数混算 |
+| 下一票准备与启动 | 07已从ad9c943在本机独立树接力，执行者/root/running_adapter_audit，完整7产品锁已授；20/06/08/09准备合同及11/13只读资料保留，等待依赖和完整锁 |
+| 验收结果 | 01–24中已验收集成7票（01、02、03、04、05、22、23），未完成17票；12隔离代码集成不计整票关闭。整票失败0/跳过0/取消0，候选拒收及测试早期失败/重跑单列，不与票数混算 |
 
 ## 完整任务图与执行账本
 
@@ -55,9 +58,9 @@ Updated: 2026-12-05 03:37 Asia/Shanghai
 | 02 | pause-resume | 无 | asus16 | 已验收集成，整票锁释放；CI本轮经用户豁免 | `task_16b5b8564b55` / `ctx_d6a50445b603`，原`ctx_3434badd8a4c` / 返工`6af5b2c…` / 集成`ed4289e…` |
 | 03 | effective-reply-text | 无 | asus16 | 已验收集成，整票锁释放；CI豁免 | `task_e106bc71f832` / `ctx_984395a55594`，原`ctx_21fa2e95e77a` / 返工`0676fd3…` / 集成`41f96bd…` |
 | 04 | demand-lifecycle | 无 | local | 已独立验收集成，push精确读回，整票锁释放；CI豁免 | 交付1485d915…，产品cd31a1ae…，集成50936960…；最终证据见04-sol-acceptance |
-| 05 | seller-intake | 无 | local | 已从已验收1c4f20c授全票锁实施，标准full逐帖卖货及本人报售关联保护 | codex/connectivity-local-05，执行者/root/review_04_final；本机续办无新远程Task/Dispatch |
+| 05 | seller-intake | 无 | local | 已独立验收集成、push精确读回，完整锁释放 | 最终交付9a6ea352…，产品32ee8a5a…，集成baf2e603…，证据更正ad9c9435…；见05-sol-acceptance |
 | 06 | image-recognition | 04,05 | laptop32 | 未开始，等前置验收 | — |
-| 07 | platform-queries | 无 | local | 未开始，待前序整票锁释放；正式提供方契约缺项另记 | — |
+| 07 | platform-queries | 无 | local | 已授完整7产品锁实施，正式提供方缺项保留 | codex/connectivity-local-07，从ad9c9435…接力，执行者/root/running_adapter_audit；无新远程Task/Dispatch |
 | 08 | group-product-evidence | 07 | laptop32 | 未开始，等前置验收 | — |
 | 09 | membership-sync | 07 | laptop32 | 未开始，等前置验收 | — |
 | 10 | sold-reconciliation | 05,08 | laptop32 | 未开始，等前置验收 | — |
@@ -79,13 +82,13 @@ Updated: 2026-12-05 03:37 Asia/Shanghai
 
 ## 整票锁与调度合同
 
-- 当前锁：01、02、03、04、22、23均已独立验收、集成复验和push精确读回，全部写锁释放；12隔离代码验收后也已释放产品锁，正式缺项保持。05持有dispatch/05列明的seller/recognition/business/group_product_posts/runtime_readiness/app/admin共7产品全锁及获准测试/证据；其它票不得拆半票绕锁。只有Sol可修改本账本/正式票/dispatch。
+- 当前锁：01、02、03、04、05、22、23均已独立验收、集成复验和push精确读回，全部写锁释放；12隔离代码验收后也已释放产品锁，正式缺项保持。07持有dispatch/07列明的原7产品全锁及新增workbench_runtime具名方法窄锁、获准测试/证据；其它票不得拆半票绕锁。只有Sol可修改本账本/正式票/dispatch。
 - 01：工作台/中台运行、启动、状态及测试；不得改 SCRM 或交接结构/来源身份/recovery/原时间语义。
 - 23已交付：SCRM组件及交接专项测试；后续若新问题返工交原Dispatch并重新授全票锁，不允许迟到变更自动集成。
 - 每票一次性取得完整 UI/API/bridge/执行/测试文件锁；新增文件先交 Sol 决定。
 - Worker 完成仍保留锁，Sol 独立审查、集成、复验、推送之后才释放；正常返工交原 Worker。
 - 每次回执/验收/集成/恢复先读本账本、处理整批回执、重算 01–24 全图 frontier 与锁，立即接力。
-- 当前未完成且无业务前置候选：05/07/12/20；05实施中，12保留正式能力阻塞；其余按资源与整票锁接力，不能把已完成6票当整体完成。
+- 当前未完成且无业务前置候选：07/12/20；07实施中，12保留正式能力阻塞，06依04/05代码已就绪但共享整票锁等待；其余按资源与完整锁接力，不能把已完成7票当整体完成。
 - 当前对话接管后采用本机独立票树，旧laptop32/asus16分配只作历史。07/20因完整共享锁等待05；06另等05业务前置，不新增业务依赖，不拆半票；其它票仍按原业务前置等待。CI豁免不阻塞接力，用户不必逐批发命令。
 - 本机子代理交付后由Sol立即处理验收、串行集成和下一票；原Orca Run和历史回执保留，不冒用旧sender、不创建重复Run/PR，也不创建poll/watch脚本。
 

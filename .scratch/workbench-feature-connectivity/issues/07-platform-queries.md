@@ -8,7 +8,7 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 未开始；用户已授权实施，派发、正式外部缺项及整票锁以 ../program-status.md 为准。
+Execution: 已从独立验收集成并push精确读回的ad9c94359404de897cf554239e127ef509420cdc接力，独立树connectivity-local-07、分支codex/connectivity-local-07，执行者/root/running_adapter_audit。本机直接续办、无新远程Task/Dispatch；完整7产品及获准专项锁见../dispatch/07-platform-queries.md。保留all_authorized与原群优先旧契约，严格归一化实际来源/范围/覆盖；尚未验收，正式提供方依赖保留。
 
 **规格覆盖：** US10、US20–21、US38、US43、US49；T03、T08。
 

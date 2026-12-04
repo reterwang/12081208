@@ -10,7 +10,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .contracts import (FILTER_KEYS, STRUCTURED_CONDITION_KEYS, IntegrationUnavailable, exact_match,
+from .contracts import (FILTER_KEYS, STRUCTURED_CONDITION_KEYS, IntegrationUnavailable, exact_match, membership_receipt, membership_snapshot,
                         normalize_filters, query_goods_snapshot, query_unavailable, resolve_product_reference_snapshot,
                         validate_filters, validate_snapshot)
 from .group_product_csv import GroupTestInventory
@@ -541,15 +541,45 @@ class TradeService:
             self.store.put("batch", batch["id"], {**batch, "state": "processed"})
             return
         if batch["type"] == "membership.changed":
-            member = self._resolve(batch["sender_id"], batch["group_id"])
-            if member.get("membership_verified") is not True or member.get("membership_state") not in {"joined", "left"}:
-                raise IntegrationUnavailable("verified actual membership state is unavailable")
-            payload = {"operation": "sync_membership", "merchant_id": member["merchant_id"], "group_id": batch["group_id"],
-                       "membership_state": member["membership_state"], "remove_group_display_only": True,
-                       "source": "verified_membership", "batch_id": batch["id"]}
-            self.store.queue("membership:" + batch["id"], "backend", batch["id"], payload,
-                             group_id=batch["group_id"], merchant_id=member["merchant_id"])
-            self.store.put("batch", batch["id"], {**batch, "state": "processed"})
+            try:
+                member = self._resolve(batch["sender_id"], batch["group_id"])
+            except (IntegrationUnavailable, PermissionError, OSError, ValueError, TypeError, KeyError):
+                raise IntegrationUnavailable("authoritative membership identity is unavailable") from None
+            event = batch["events"][0]
+            target = {"scope": self.store.scope, "account_id": event.get("account_id", ""),
+                      "binding_id": event.get("binding_id", ""), "group_id": batch["group_id"],
+                      "sender_id": batch["sender_id"], "merchant_id": member["merchant_id"]}
+            evidence = membership_snapshot(member, target, observed_after=event.get("occurred_at"), now=self.clock())
+            if "source_change" in event and event["source_change"] != evidence["source_change"]:
+                raise IntegrationUnavailable("membership change hint conflicts with the authoritative source")
+            payload = {"operation": "sync_membership", **target, "membership_state": evidence["state"],
+                       "remove_group_display_only": True, "source": "verified_membership", "batch_id": batch["id"],
+                       "membership_evidence": evidence}
+            with self.store.transaction():
+                if not self.group_work_current(batch):
+                    self._cancel_group_batch(batch)
+                    return
+                slot = stable_id({field: target[field] for field in ("scope", "account_id", "binding_id", "group_id", "sender_id")})
+                previous = self.store.get("membership_sync", slot)
+                same_change = previous and self._same_membership_change(previous["evidence"], evidence)
+                if previous:
+                    prior = previous["evidence"]
+                    if (prior["target"] != evidence["target"]
+                            or any(prior["source"].get(field) != evidence["source"].get(field)
+                                   for field in ("id", "domain", "dataset_id"))
+                            or evidence["source"]["observed_at"] < prior["source"]["observed_at"]
+                            or evidence["source_change"]["revision"] < prior["source_change"]["revision"]
+                            or evidence["source_change"]["revision"] == prior["source_change"]["revision"] and not same_change):
+                        raise IntegrationUnavailable("membership source ordering or stable target is unverified")
+                action_key = previous["action_key"] if same_change else "membership:" + batch["id"]
+                if not same_change:
+                    self.store.queue(action_key, "backend", batch["id"], payload,
+                                     group_id=batch["group_id"], merchant_id=member["merchant_id"])
+                self.store.put("membership_sync", slot, {"evidence": evidence, "action_key": action_key})
+                self.store.put("batch", batch["id"], {**batch, "state": "processed", "membership_evidence": evidence,
+                    "identity_mapping": member["identity_mapping"], "membership_action_key": action_key})
+                self.store.audit("membership-source:" + stable_id(batch["id"], evidence), "membership_source_verified",
+                                 batch["group_id"], batch["id"], evidence["source"]["id"], evidence)
             return
         member = self._resolve(batch["sender_id"], batch["group_id"])
         merchant = member["merchant_id"]
@@ -618,6 +648,55 @@ class TradeService:
                     self.store.finish_event(key, intent, {"processed": True})
         self.store.put("batch", batch["id"], {**self.store.get("batch", batch["id"]),
             "state": "blocked" if any(item.get("status") == "needs_review" for item in (intake, seller)) else "processed"})
+
+    @staticmethod
+    def _same_membership_change(first, second):
+        return (all(first[field] == second[field] for field in ("target", "state", "source_change"))
+                and all(first["source"].get(field) == second["source"].get(field)
+                        for field in ("id", "domain", "dataset_id")))
+
+    def _membership_preflight(self, action, *, sending=True):
+        payload = action["payload"]
+        previous = payload["membership_evidence"]
+        target = previous["target"]
+        member = self._resolve(target["sender_id"], target["group_id"])
+        evidence = membership_snapshot(member, target, observed_after=previous["source"]["observed_at"], now=self.clock())
+        slot = stable_id({field: target[field] for field in ("scope", "account_id", "binding_id", "group_id", "sender_id")})
+        latest = (self.store.get("membership_sync", slot) or {}).get("evidence")
+        if (not latest or not self._same_membership_change(previous, latest)
+                or evidence["source"]["observed_at"] < latest["source"]["observed_at"]
+                or not self._same_membership_change(previous, evidence) or not self.group_action_current(action, sending=sending)):
+            raise IntegrationUnavailable("membership changed after the original decision")
+        return evidence
+
+    def _settle_membership_receipt(self, action, raw, phase, *, token=None, authority_current=True):
+        outcome = membership_receipt(raw, action, phase=phase, now=self.clock())
+        if not authority_current:
+            outcome = {"state": "unknown", "reason": "membership_authority_changed", "phase": phase,
+                       "association_verified": False, "receipt": outcome["receipt"]}
+        judgment = {field: outcome[field] for field in ("state", "reason", "association_verified")}
+        with self.store.transaction():
+            self.store.audit("membership-receipt:" + stable_id(action["action_key"], action["_version"], phase, outcome),
+                "membership_receipt", action["group_id"], action["action_key"], "membership_adapter",
+                {"phase": phase, "attempt": action["attempts"], "receipt": outcome["receipt"], "judgment": judgment})
+            current = self.store.action(action["action_key"])
+            if current["_version"] == action["_version"]:
+                self.store.settle(action["action_key"], outcome["state"], outcome, token=token)
+                current = self.store.action(action["action_key"])
+                if current["state"] == "confirmed":
+                    self._apply_action(current)
+        return current
+
+    def inspect_membership_action(self, action):
+        raw, authority_current = None, False
+        try:
+            self._membership_preflight(action, sending=False)
+            raw = self.backend.inspect(action)
+            self._membership_preflight(action, sending=False)
+            authority_current = True
+        except (IntegrationUnavailable, PermissionError, OSError, ValueError, TypeError, KeyError):
+            pass
+        return self._settle_membership_receipt(action, raw, "inspect", authority_current=authority_current)
 
     def _intent(self, intent: dict, batch: dict, key: str) -> None:
         if not isinstance(intent, dict):
@@ -1481,6 +1560,9 @@ class TradeService:
         for action in self.store.actions(("unknown", "submitted")):
             if action["kind"] not in {"message", "backend"}:
                 continue
+            if action["kind"] == "backend" and action["payload"].get("operation") == "sync_membership":
+                self.inspect_membership_action(action)
+                continue
             dependency = self.messenger if action["kind"] == "message" else self.backend
             try:
                 outcome = dependency.inspect(action)
@@ -1543,14 +1625,30 @@ class TradeService:
                             self.store.settle(key, "blocked", {"reason": "control_changed_before_send"}, token=claimed["lease_token"])
                             self._release_quota(live)
                             continue
+                    if payload.get("operation") == "sync_membership":
+                        try:
+                            evidence = self._membership_preflight(claimed)
+                        except (IntegrationUnavailable, PermissionError, OSError, ValueError, TypeError, KeyError):
+                            outcome = {"state": "blocked", "reason": "membership_changed_before_execution"}
+                            self.store.settle(key, "blocked", outcome, token=claimed["lease_token"])
+                            self.store.audit("membership-preflight:" + stable_id(key, claimed["attempts"]),
+                                "membership_preflight", action["group_id"], key, "membership_authority", outcome)
+                            self._issue("action", key, "membership_changed_before_execution", "会员当前状态或同步权限已变化，原动作未提交", action)
+                            continue
+                        self.store.audit("membership-preflight:" + stable_id(key, claimed["attempts"]),
+                            "membership_preflight", action["group_id"], key, evidence["source"]["id"], {"state": "verified", "evidence": evidence})
                     outcome = self.messenger.send(payload, key) if action["kind"] == "message" else self.backend.execute(payload["operation"], payload, key)
-                if not isinstance(outcome, dict) or outcome.get("state") not in {"submitted", "confirmed", "unknown", "blocked", "failed"}:
+                if (payload.get("operation") != "sync_membership" and (not isinstance(outcome, dict)
+                        or outcome.get("state") not in {"submitted", "confirmed", "unknown", "blocked", "failed"})):
                     outcome = {"state": "unknown", "reason": "adapter returned no verifiable execution state"}
-            except (IntegrationUnavailable, PermissionError, ValueError) as exc:
+            except (IntegrationUnavailable, PermissionError, ValueError, TypeError, KeyError) as exc:
                 outcome = {"state": "unknown", "reason": str(exc)}
             except (TimeoutError, ConnectionError):
                 outcome = {"state": "unknown", "reason": "transport outcome requires reconciliation"}
-            self.store.settle(key, outcome["state"], outcome, token=claimed["lease_token"])
+            if payload.get("operation") == "sync_membership":
+                outcome = self._settle_membership_receipt(claimed, outcome, "execute", token=claimed["lease_token"])["outcome"]
+            else:
+                self.store.settle(key, outcome["state"], outcome, token=claimed["lease_token"])
             if action["kind"] == "message" and outcome["state"] in {"submitted", "confirmed", "unknown"} and outcome.get("message_id"):
                 if self.store.get("message_submission", key) is None:
                     self.store.put("message_submission", key, {field: outcome.get(field) for field in
@@ -1770,6 +1868,18 @@ class TradeService:
                     self.store.settle(identifier, "queued", {"operator": operator, "manual_hold_resolved": True})
                 elif decision == "retry":
                     proof = entity["outcome"]
+                    if entity["kind"] == "backend" and entity["payload"].get("operation") == "sync_membership":
+                        if (entity["state"] != "blocked" or proof.get("definitely_not_executed") is not True
+                                or proof.get("same_key_retry_allowed") is not True or proof.get("association_verified") is not True
+                                or proof.get("proof_basis") != "same_action_inspection"
+                                or (proof.get("receipt") or {}).get("attempt") != entity["attempts"]):
+                            raise TradeConflict("membership retry requires same-action nonexecution and same-key permission")
+                        if not isinstance(body.get("reason"), str) or not body["reason"].strip() or len(body["reason"]) > 2000:
+                            raise ValueError("membership retry requires a review reason")
+                        try:
+                            self._membership_preflight(entity)
+                        except (IntegrationUnavailable, PermissionError, OSError, ValueError, TypeError, KeyError):
+                            raise TradeConflict("current membership or synchronization permission changed") from None
                     if not (proof.get("definitely_not_sent") is True or proof.get("definitely_not_executed") is True):
                         raise TradeConflict("uncertain action must be inspected before retry")
                     self._reserve_retry(entity)

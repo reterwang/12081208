@@ -145,7 +145,9 @@ def test_connected_full_runtime_runs_scrm_batch_maintenance_and_notification_onc
     settings = replace(trade.settings, runtime_mode="full", runtime_source="synthetic", runtime_version="fixture-01",
         runtime_poll_seconds=0.04, background_enabled=True, wecom_group_mode="production", posting_compliance_enabled=True,
         feishu_enabled=True, batch_seconds=10, membership_key_file=str(membership_file))
-    backend = Backend()
+    from tests.test_trade_business import VerifiedMembershipBackend
+
+    backend = VerifiedMembershipBackend(settings.scope, trade.clock, route)
     backend.permissions[BUYER] = {GROUP}
     backend.products = [product(model="15 Pro", group=GROUP)]
     messenger = Messenger()

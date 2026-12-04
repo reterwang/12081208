@@ -1,6 +1,6 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-04 19:09 Asia/Shanghai
+Updated: 2026-12-04 19:19 Asia/Shanghai
 
 ## 恢复入口与授权
 
@@ -55,7 +55,7 @@ Updated: 2026-12-04 19:09 Asia/Shanghai
 | 20 | patrol-counts | 无 | asus16 | 未开始 | — |
 | 21 | native-correction | 15,20 | asus16 | 未开始，等前置验收 | — |
 | 22 | issue-notifications | 无 | asus16 | 未开始 | — |
-| 23 | scrm-inbox-recovery | 无 | asus16 | 执行中，整票锁保留 | `task_6967578bb7ad` / `ctx_48dfd84a3a07` / 待交付 |
+| 23 | scrm-inbox-recovery | 无 | asus16 | 准备交付；一次性Git作者身份已批准，待提交推送及Sol验收，锁保留 | `task_6967578bb7ad` / `ctx_48dfd84a3a07` / 待交付 |
 | 24 | full-regression-release | 01–23 | laptop32 唯一可写 Owner；asus16 只读证据协助 | 未开始，等全部前置验收 | — |
 | 25 | managed-live-acceptance | 24 及独立授权 | local Sol | needs-info，未授权不执行 | — |
 
@@ -123,3 +123,11 @@ Updated: 2026-12-04 19:09 Asia/Shanghai
 - 回复正文见`dispatch/01-scope-reply-outbound.md`；`orca orchestration reply`成功，回复消息`msg_d73a9e50e354`，继续原Task/Dispatch/Worker。这不是运输协议/适配器或后续运输票的接管。
 - 只读复核确认两份派单自足、路径存在且写锁互不相交；补充回归门禁：01修改专项入口需跑main-switch两份backend测试，23修改主handler/bridge需跑`tests/test_scrm_local_test_quote.py`，均仅运行，不扩大写锁。脱敏摘要及dispatch可按现有授权提交，原始回执忽略不提交。
 - 下一步：推送本次脱敏账本与派单文档后，按Orca的next结束当前回合等待唤醒。收到问题/worker_done后自动处理整批回执、独立验收、串行集成复验推送，再按完整01–24图接力；25保持待另授权。
+
+### 2026-12-04 23提交身份问题恢复
+
+- 原问题`msg_d83df1c3cee8`来自`ctx_48dfd84a3a07`：本票实现已暂存，Worker报告Orca浏览器与传输失败专项3 passed；提交因缺Git user.name/email被拒。尚无交付SHA，不能视为整票完成或释放锁。
+- Sol实时核对本机已配置提交身份及最新本程序提交作者一致，批准本次23仅用命令级`git -c`沿用该身份，不写全局/系统配置，不触碰认证信息。具体回复见`dispatch/23-git-author-reply.md`。
+- `orca orchestration reply`已成功，回复消息`msg_f03ce5bad7a0`，没有新建Task或重派Worker。
+- Worker继续原Task/Dispatch/分支，以已经核实的集成tip `7b966275e951391075f541aed812a1f01e550a13`完成提交前同步、复验和push；仅后续账本文档不构成无限追赶，新产品集成SHA再核对。
+- 当前01仍持锁实施，23待交付和Sol独立验收；全图frontier仍为02/03/04/05/07/12/20/22，待资源及完整文件锁释放后按批准顺序接力。没有用户待答事项，不需要下一批授权。

@@ -1,0 +1,34 @@
+# 17 跨日建议与人工跟进：完整接力准备合同
+
+主控准备，尚未授锁、建树或指定实施 SHA。沿用 Run `run_9a35a14b3d78`、唯一集成分支及总 PR #10。04已验收；必须在08所需代码独立验收、集成、push精确读回后消费其公共原帖复核与持久投影，正式平台/订单外缺继续传递。准备笔记 `runtime/17-19-local-preparation.md` 的静态风险不算已复现失败。
+
+## 方法与最小范围
+
+复用现有 WeComGroupArrivals、原帖转折、规则设置、建议公开 API 及 connected 页面，不新建调度器、库存、证据库或发送入口。保留首次可信 empty→matched、本群新原帖归因和最新有效求购原消息起算的期限，默认12小时；保存不重置已保存值，不改变求购完成量。
+
+GET/展开/刷新只消费已持久的触发快照及08最新核实投影，不调用外部 reader、不写审计或动作。不以读取页面时间假装源观测时间，不发明 TTL，也不将旧触发匹配称为当前仍有货。清晰显示触发时事实、最近一次核实的候选/来源/观测、覆盖缺项和失效原因；从未核实或最新读取失败为待核。若需重新核实，沿用08具名单原帖受控 POST 与 recheck_revision；只给出服务器原帖的链接或在本页调用同一已授权入口，不新造自由商品查询或改 GET 为读取源。
+
+记录人工跟进前仍通过已有权威再核，核对当前求购条件/剩余量、期限、路由/epoch与认领/订单/可推荐事实；途中变化应拒绝并读回原因。已跟进的操作者和时间保持历史，不能因后续失效消失。人工建议本身不依赖消息通道、自动发送总开关或自动工作窗口。运行状态应在现有到货观测下区分人工建议与同日自动到货的依赖，不新建执行阶段或伪造心跳。
+
+期限显示使用当前有效配置和已有创建期限的较早值；不能保存更长值就延长既有建议、重新启用补历史建议或改变求购生命周期。若实际08投影不足以只读表达候选状态，先将具体公开反例和最小必要字段交主控决定，不读取未验收树或为抢锁拆票。
+
+## 完整产品锁预准
+
+```text
+middle_platform/wecom_group_arrivals.py
+middle_platform/runtime_readiness.py
+middle_platform/web/workbench/group-arrivals.js
+middle_platform/web/workbench/admin.js
+```
+
+允许新增 `tests/test_workbench_connectivity_cross_day_suggestions.py`、`tests/test_workbench_cross_day_suggestions_ui.py`，精确相邻修改仅 `tests/test_workbench_wecom_group_arrivals.py`。现有库存变化后follow拒绝、权限、到期、跨午夜、重复和恢复阳性保留。其它测试先只读运行，具体兼容失败交主控；不批量放宽 fixture。
+
+说明仅 `docs/wecom-group-arrivals.md` 与本票 `evidence/17-cross-day-suggestions.md`，不占用并行09的 `docs/integrations.md`。规则、business、API/remote/bridge/runtime/app、08产品及18推送文件默认只读；具体现有公开接缝不足时先最小扩锁。主控确认所有文件含说明和测试均不重叠后，才可与09整票并行。
+
+## 验证和交付
+
+按已获准公共边界逐项红绿：connected保存自定义期限/启用→合成持久SCRM求购→标准full完整empty→北京时间跨日合规新原帖经05/08首次促成matched→正常建议读回→人工记录→重启。全链零群发送、零平台写，求购进度不变；发送禁用、无native通道和自动窗口外仍可产生建议。
+
+覆盖准确期限/午夜、最新人工条件及剩余量、普通库存变动不触发、unknown不归因、已认领/订单/下架后的显式复核与正常GET只读、撤群和暂停、follow竞态、已跟进/过期/失效各自历史。先专项及必要旧arrival、03有效文案/02恢复接缝，不机械重跑已验收票全矩阵。最终同产品实际Orca浏览器使用独立 `ORCA_CONNECTIVITY_CROSS_DAY_BROWSER=1` 和主控核实的 `ORCA_BROWSER_WORKTREE`；随机回环、临时库、密码stdin，finally关自建页和服务，不focus、不碰受管端口。
+
+仅独立票树/分支commit和push，交完整基线/产品/交付SHA、精确远端读回、实际范围、首次红例/修正及真实passed/failed/skipped。产品变化才按影响追加验证。CI豁免，不查询/触发/重跑/等待，提交带 `[skip ci]`。不合main、不部署、不启真实规则、不读正式库/凭据、不调真实模型/平台/飞书/群。主控独立验收、串行集成、必要接缝/push读回后解锁。

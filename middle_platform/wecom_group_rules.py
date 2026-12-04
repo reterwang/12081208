@@ -180,6 +180,9 @@ class WeComGroupRules:
             if row is None or row["settings"] != values or row.get("reply_modes") != modes:
                 self.store.put(self.settings_kind, key, {"settings": values, "operator": operator,
                     **({"reply_modes": modes} if modes is not None else {})}, expected_version=version)
+                if values["followup_hours"] < (row["settings"] if row else SETTINGS)["followup_hours"]:
+                    from .wecom_group_arrivals import WeComGroupArrivals
+                    WeComGroupArrivals(self.trade).shorten_deadlines(payload["route"], values["followup_hours"])
                 self.store.audit("group-rule-settings:" + uuid4().hex, "wecom_group_rule_settings_changed",
                     payload["route"]["group_id"], key, "authenticated_operator", {"operator": operator,
                     "before": row, "after": self._settings_view(key, defaults)})

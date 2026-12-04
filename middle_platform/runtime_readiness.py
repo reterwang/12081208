@@ -184,6 +184,16 @@ class RuntimeReadiness:
                 "dependencies": {dependency: {"deployment_configured": dependencies[dependency][0],
                                                "adapter_loaded": dependencies[dependency][1],
                                                "contract_verified": False} for dependency in required}}
+        arrival = modules["arrivals"]
+        manual_required = ("route_catalog", "group_catalog", "product_evidence")
+        manual_missing = [dependency for dependency in manual_required if not dependencies[dependency][1]]
+        if not arrival["groups"]:
+            manual_missing.append("no_enabled_group")
+        arrival["functions"] = {"manual_suggestions": {"switch_on": bool(arrival["groups"]),
+            "groups": list(arrival["groups"]), "missing": manual_missing,
+            "dependencies": {dependency: {"deployment_configured": dependencies[dependency][0],
+                "adapter_loaded": dependencies[dependency][1], "contract_verified": False} for dependency in manual_required}},
+            "same_day_push": {field: arrival[field] for field in ("switch_on", "groups", "missing", "dependencies")}}
         receipts = [{"kind": action["kind"], "state": action["state"], "recorded_at": action["updated_at"]}
                     for action in service.store.actions() if action["kind"] in {"backend", "message", "notification"}
                     and action["state"] in {"submitted", "confirmed", "unknown", "blocked", "failed"}]

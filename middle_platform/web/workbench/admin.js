@@ -50,7 +50,7 @@ const GROUP_WHITELIST_PATH = "/api/workbench/wecom-group-whitelist";
 const GROUP_WHITELIST_LABELS = {off: "不参与", test: "测试群", production: "正式群"};
 const GROUP_WHITELIST_MODES = {test: "测试模式", production: "正式模式"};
 const WECOM_RULE_PATH = "/api/workbench/wecom-group-rules";
-const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_followup: "同日到货推送与跨日跟进建议（离线）", new_seller: "新卖家首台未成交提醒（离线）"};
+const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_followup: "同日到货推送与跨日人工建议", new_seller: "新卖家首台未成交提醒（离线）"};
 const WECOM_RULE_FIELDS = {purchase_wait_minutes: "求购等待（分钟）", followup_hours: "跟进建议时限（小时）",
   new_seller_gap_days: "新卖家间隔（自然日）", new_seller_last_day: "新卖家最晚日（含）",
   work_start: "北京时间开始（HH:MM）", work_end: "北京时间结束（HH:MM）"};
@@ -365,6 +365,7 @@ function renderWecomRules(ctx) {
     ${entry ? `${select(ctx, "授权路由", "rule_route", options, store.route, `data-action="admin-input" data-draft="wecom-rules"${busy ? " disabled" : ""}`)}
       <form class="admin-wecom-rule-form">
         <div class="admin-field-grid">${Object.entries(WECOM_RULE_FIELDS).map(([name, label]) => field(ctx, label, name, store.draft[name], {type: name.startsWith("work_") ? "text" : "number", required: true, min: name.startsWith("work_") ? undefined : 1, disabled, draft: "wecom-rules"})).join("")}</div>
+        <p class="admin-help">跟进建议时限默认 12 小时，从最新有效求购原消息起算；缩短立即生效，延长不会延寿已有建议。它不改变求购生命周期。跨日人工建议不依赖发送开关、原生通道或自动工作窗口。</p>
         ${entry.reply_text ? `<p class="admin-help">群参数 v${escape(ctx, entry.settings_version)}。分群覆盖使用普通正文，不用占位符；每份新文案最多 ${WECOM_REPLY_LIMIT} 字。切换来源只更新草稿，保存后生效。</p>` : ""}
         <div class="admin-field-grid">${renderRuleCopy(ctx, entry, store, disabled)}</div>
         ${editable ? button(ctx, "保存参数（不启用）", "admin-wecom-rules-save", {className: "primary", disabled: busy || store.conflicted, disabledReason: store.conflicted ? "请载入最新版本" : "正在处理请求"}) : ""}
@@ -1181,19 +1182,24 @@ function renderRuntime(ctx, runtime) {
   const failure = (row) => row.last_error ? `${display(row.last_error)} · ${date(row.last_error_at)}` : "—";
   const runners = Object.entries(runtime.runners || {}).map(([name, row]) => [display(RUNTIME_RUNNERS[name] || name),
     display(RUNTIME_STATUS[row.status] || row.status), date(row.last_finished_at), failure(row)]);
-  const moduleRows = Object.entries(runtime.modules || {}).map(([name, row]) => {
+  const functionLabels = {manual_suggestions: "跨日人工建议", same_day_push: "同日自动到货"};
+  const entries = Object.entries(runtime.modules || {}).flatMap(([name, row]) => [[name, row],
+    ...Object.entries(row.functions || {}).map(([key, value]) => [key, {...value, shared_observation: true}])]);
+  const moduleRows = entries.map(([name, row]) => {
     const dependencies = Object.entries(row.dependencies || {}).map(([key, info]) => `${RUNTIME_DEPS[key] || key}：${info.deployment_configured ? "已声明" : "无部署声明"} / ${info.adapter_loaded ? "已载入，待核验" : "缺项"}`);
     const groups = (row.groups || []).map((group) => `${group}${runtime.blocked_groups?.[group]?.length ? "（暂停）" : ""}`);
-    return [display(RUNTIME_MODULES[name] || name), row.switch_on === undefined ? "—" : row.switch_on ? "开" : "关",
+    return [display(functionLabels[name] || RUNTIME_MODULES[name] || name), row.switch_on === undefined ? "—" : row.switch_on ? "开" : "关",
       display(groups.join("、") || "—"), display(dependencies.join("；") || "—"),
       display((row.missing || []).map((key) => RUNTIME_DEPS[key] || key).join("、") || "—"),
-      date(row.last_finished_at), failure(row)];
+      row.shared_observation ? "沿用到货模块观测" : date(row.last_finished_at), failure(row)];
   });
   const latest = runtime.verification?.latest_ledger_result;
+  const arrivalHelp = runtime.modules?.arrivals?.functions
+    ? '<p class="admin-help">跨日人工建议不依赖发送开关、原生通道或自动工作窗口；同日自动到货仍需独立外发能力。两者沿用到货模块观测，不代表各自已有独立心跳或完成验收。</p>' : '';
   const evidence = latest ? `最近账本结果：${display(latest.kind)} / ${display(latest.state)} · ${date(latest.recorded_at)}。` : "没有可展示的账本动作结果。";
   const assets = runtime.assets_match === true ? "前端资产与后端发布快照匹配" : runtime.assets_match === false ? "前端资产与后端发布快照不匹配" : "前端资产版本未核对";
   const paused = runtime.policy?.values?.automation_enabled === false || runtime.controls?.some((row) => row.scope_type === "global" && row.paused);
-  return `<section class="card admin-directory-card"><div class="admin-table-heading"><h2>实际执行状态</h2><p>${display(RUNTIME_MODES[runtime.mode] || runtime.mode)} · ${display(RUNTIME_SOURCES[runtime.source] || runtime.source)}</p></div><p>版本 ${display(runtime.version || "未声明")} · 启动 ${date(runtime.started_at)} · 观测 ${date(runtime.observed_at)}（北京时间）</p><p class="admin-help">后端源码指纹 ${display(runtime.source_fingerprint)} · ${assets}</p>${paused ? '<p class="admin-help">全局自动化已暂停</p>' : ""}${table(ctx, ["执行入口 / 线程", "观测状态", "最近完成", "最近错误"], runners)}${moduleRows.length ? table(ctx, ["模块", "配置开关", "启用群范围", "部署声明 / 适配器", "缺项", "最近检查", "最近错误"], moduleRows) : ""}<p class="admin-help">${evidence}实际通道尚未独立验收。线程心跳、模块检查或账本受理均不代表收件端送达；历史结果不证明当前版本。部署地址及凭据不在此编辑。</p></section>`;
+  return `<section class="card admin-directory-card"><div class="admin-table-heading"><h2>实际执行状态</h2><p>${display(RUNTIME_MODES[runtime.mode] || runtime.mode)} · ${display(RUNTIME_SOURCES[runtime.source] || runtime.source)}</p></div><p>版本 ${display(runtime.version || "未声明")} · 启动 ${date(runtime.started_at)} · 观测 ${date(runtime.observed_at)}（北京时间）</p><p class="admin-help">后端源码指纹 ${display(runtime.source_fingerprint)} · ${assets}</p>${paused ? '<p class="admin-help">全局自动化已暂停</p>' : ""}${table(ctx, ["执行入口 / 线程", "观测状态", "最近完成", "最近错误"], runners)}${arrivalHelp}${moduleRows.length ? table(ctx, ["模块", "配置开关", "启用群范围", "部署声明 / 适配器", "缺项", "最近检查", "最近错误"], moduleRows) : ""}<p class="admin-help">${evidence}实际通道尚未独立验收。线程心跳、模块检查或账本受理均不代表收件端送达；历史结果不证明当前版本。部署地址及凭据不在此编辑。</p></section>`;
 }
 
 function renderSettings(ctx) {

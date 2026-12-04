@@ -8,7 +8,7 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 未开始，完整派单及原成果惰性复用资料已准备；指定laptop32配对runtime当前不可达，未授实际执行锁、不换机。候选固定基线a612d989ebcd786315b69a352ff78c676e125db9，机器恢复后须重新精确预检；派发及整票锁以 ../program-status.md 为准。
+Execution: 用户要求直接本机接管，已授原完整范围，在codex/connectivity-local-04独立工作树从d618ba022e093f6e0a867f163e2cb14b49533684实施；执行者/root/backend_coverage_audit。原完整dispatch及选择性复用资料继续适用，旧机器分配由本次用户决定覆盖；最新状态与完整锁见 ../program-status.md 顶部。未验收、未集成。
 
 **规格覆盖：** US09–11、US15–16、US48–49；T06、T18。
 

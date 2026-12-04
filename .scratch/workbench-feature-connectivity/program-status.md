@@ -1,10 +1,18 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-05 00:07 Asia/Shanghai
+Updated: 2026-12-05 01:05 Asia/Shanghai
+
+## 当前接管点（覆盖下文历史调度状态）
+
+- 用户已要求“你直接接手过来吧”。当前Codex Desktop原对话接管01–24的主控、最终验收和唯一集成写入权；旧Sol已明确停止派工和写入，见[交接检查点](takeover-checkpoint.md)。不冒用旧sender，不创建重复Run或PR。
+- 沿用Run `run_9a35a14b3d78`、集成分支`codex/workbench-feature-connectivity`和总PR #10。已验收产品仍为01/02/03/23共4/24；接管基线为`d618ba022e093f6e0a867f163e2cb14b49533684`。
+- 后续本机独立工单工作树实施，不等待laptop32恢复。04已授完整原派单范围，在`C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-04`、分支`codex/connectivity-local-04`从d618开工；执行者`/root/backend_coverage_audit`，不是新的Orca派单。
+- 12原Worker交付`e45aa33f3a51f803138c4722aaee7b6c61ef9506`尚未验收集成。新主控在`C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-12`、分支`codex/connectivity-local-12`修复已复现的目录撤权竞态，保留原Task/Dispatch及证据。12整票锁保留；04完整锁与其不重叠，其余票暂未授锁。
+- 11029正式响应、机器权限及路由证据仍缺；隔离开发通过与正式就绪分别记录，不能据合成回执关闭真实能力验收项。CI继续按用户决定豁免；25、main合并、受管部署及真实操作边界不变。
 
 ## 恢复入口与授权
 
-- Sol caller: `orca_session_id:95f6226c-4953-4c48-ac08-5455275d463a`，`caller.live=true`，Orca `1.4.287`。
+- 原Sol caller: `orca_session_id:95f6226c-4953-4c48-ac08-5455275d463a`，已停止写入；当前主控为Codex Desktop原对话，不能冒用原sender。
 - 本目标唯一 Run: `run_9a35a14b3d78`。从本 Run / 原 Dispatch / 原 Worker 继续；不复用历史发送 Run，不重复派发。
 - 唯一协调/集成工作树: `C:/Users/admin/orca/workspaces/自动化群运营系统/workbench-connectivity-sol`。
 - 唯一集成分支: `codex/workbench-feature-connectivity`；唯一总 PR [#10](https://github.com/reterwang/automated-group-operations/pull/10)，open/draft、未合并。首次建立时head为`9209516203de019dd4c0819e92e19aafcb017c58`；后续仅维护此PR。

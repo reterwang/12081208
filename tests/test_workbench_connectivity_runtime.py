@@ -150,6 +150,8 @@ def test_connected_full_runtime_runs_scrm_batch_maintenance_and_notification_onc
     recognizer.plans[TEXT] = [{"intent": "buy", "filters": {"model": "15 Pro", "capacity": "256G"}, "quantity": 1}]
     malformed = "求购缺条件的合成手机"
     recognizer.plans[malformed] = [{"intent": "buy", "filters": {}}]
+    recovery_text = "合成断线待核对"
+    recognizer.plans[recovery_text] = [{"intent": "clarify", "text": "请确认具体是哪款？"}, {"intent": "buy", "filters": {}}]
     backend.membership = "joined"
     notifications = []
 
@@ -209,6 +211,7 @@ def test_connected_full_runtime_runs_scrm_batch_maintenance_and_notification_onc
     patch.setattr(urllib.request.OpenerDirector, "open", loopback)
     source.scrm.CONFIG.update(MIDDLE_PLATFORM_WECOM_INGRESS_MODE="continuous", MIDDLE_PLATFORM_WECOM_SENDER="",
                               MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT="")
+    patch.setenv("SCRM_TRADE_INBOX_ENABLED", "1")
     try:
         start()
         frontend = create_workbench(tmp_path / "connected-ui", mode="connected", remote_url=ORIGIN,
@@ -226,8 +229,19 @@ def test_connected_full_runtime_runs_scrm_batch_maintenance_and_notification_onc
         saved = frontend.post("/api/workbench/policies", headers=csrf, json={"expected_version": policy["version"],
             "values": {"batch_seconds": 4, "followup_start_hour": 8}, "reason": "synthetic saved runtime policy"})
         assert saved.status_code == 200, saved.text
-        handoff = source.scrm.MiddlePlatformBridge(source.scrm.db_connect, lambda: source.scrm.CONFIG, clock=trade.clock,
-            transport=lambda request, timeout=None: loopback(None, request, timeout), trade_inbox_active=lambda: True)
+        handoff = source.scrm.middle_platform_bridge()
+        available = True
+
+        def transport(request, timeout=None):
+            if not available:
+                raise ConnectionRefusedError("synthetic handoff outage")
+            return loopback(None, request, timeout)
+
+        patch.setattr(handoff, "transport", transport)
+        patch.setenv("SCRM_TRADE_INBOX_LOCAL_READ_ONLY", "1")
+        assert handoff.trade_inbox_active() is False
+        patch.delenv("SCRM_TRADE_INBOX_LOCAL_READ_ONLY")
+        assert handoff.trade_inbox_active() is True
         assert handoff.deliver_once() is False
 
         trade.clock.advance(1)
@@ -274,6 +288,44 @@ def test_connected_full_runtime_runs_scrm_batch_maintenance_and_notification_onc
         assert runtime["runners"]["notifications"]["last_finished_at"]
         assert runtime["modules"]["patrol"]["missing"] == ["roster"]
         assert runtime["modules"]["batches"]["last_counts"]["completed"] >= 0
+
+        available = False
+        trade.clock.advance(11)
+        assert handoff.deliver_once() is False
+        assert handoff.trade_inbox_status()["state"] == "offline"
+        trade.clock.advance(1)
+        original_time = int(trade.clock())
+        queued = callback("950003", original_time, text=recovery_text)
+        assert source.submit(queued) == (200, b"ok")
+        assert handoff.trade_inbox_status()["queued"] == 1
+        available = True
+        trade.clock.advance(11)
+        assert handoff.deliver_once() is True
+        assert handoff.trade_inbox_status()["state"] == "online"
+        covered = source.receipts[-1]
+
+        trade.clock.advance(1)
+        delayed = callback("950004", original_time + 1, text=recovery_text)
+        too_old = callback("950005", source.start + 1, text=recovery_text)
+        assert source.submit(delayed) == source.submit(too_old) == (200, b"ok")
+        assert handoff.deliver_once() and handoff.deliver_once()
+        accepted = {result["event_id"]: result for result in source.receipts[-2:]}
+        ignored, = [key for key, result in accepted.items() if result.get("ignored") == "wecom_group_not_active"]
+        recovered_ids = {covered["event_id"], *(key for key, result in accepted.items() if not result.get("ignored"))}
+        outbox = {row["event_id"]: json.loads(row["payload_json"]) for row in source.rows("middle_platform_source_outbox")}
+        assert {outbox[key]["occurred_at"] for key in recovered_ids} == {original_time, original_time + 1}
+        assert {outbox[key]["delivery_mode"] for key in recovered_ids} == {"recovery"}
+        recovered_batches = {covered["batch_id"], *(result["batch_id"] for result in accepted.values() if not result.get("ignored"))}
+        trade.clock.advance(5)
+        state = wait_for(lambda snapshot: sum(row["id"] in recovered_batches and row["state"] == "processed"
+                                              for row in snapshot["batches"]) == len(recovered_batches))
+        assert {row["at"] for row in state["messages"] if row["id"] in recovered_ids} == {original_time, original_time + 1}
+        assert ignored not in {row["id"] for row in state["messages"]}
+        assert any(action["kind"] == "message" and action["outcome"].get("reason") == "wecom_recovery_no_send"
+                   for action in state["actions"])
+        wait_for(lambda snapshot: any(row["outcome"].get("reason") == "runtime_trigger_not_current"
+                                      for row in snapshot["notification_delivery"]))
+        assert messenger.sends == [sent] and len(notifications) == 1 and not source.rows("middle_platform_outbound")
 
         rules_path = "/api/workbench/wecom-group-rules"
         rule_config = frontend.get(rules_path).json["routes"][0]["settings"]

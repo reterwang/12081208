@@ -9,7 +9,8 @@ Updated: 2026-12-05 01:36 Asia/Shanghai
 - 后续本机独立工单工作树实施，不等待laptop32恢复。04已授完整原派单范围，在`C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-04`、分支`codex/connectivity-local-04`从d618开工；执行者`/root/backend_coverage_audit`，不是新的Orca派单。
 - 12原Worker交付e45的目录撤权竞态及本机修复审查发现的双库锁反转已修正。最终修复`488a98d`、本票合并后`c909c66749556ca1d0d0f46f772136a0aab306da`，串行集成daecad；独立审查核对最终产品hash一致，108专项/相邻通过、实际Orca公告浏览器通过；同集成版公告/独立SCRM浏览器及接缝5通过、0跳过。见[evidence/12-sol-acceptance.md](evidence/12-sol-acceptance.md)。本票代码锁在开发分支push精确读回后释放，正式阻塞保留；04完整锁继续由本机执行者持有。
 - 11029正式响应、机器权限及路由证据仍缺；隔离开发通过与正式就绪分别记录，不能据合成回执关闭真实能力验收项。CI继续按用户决定豁免；25、main合并、受管部署及真实操作边界不变。
-- 当前并行准备：05只读核对旧卖货成果及正常full接缝，20只读收敛逐群持久启停、员工名册及旧白名单epoch失效。准备不授产品写锁。22完整最小派单已写`dispatch/22-issue-notifications.md`，候选仅改正常app通知入口及本票验证；须04独立验收集成、push读回并释放完整锁后开工，不重复实现01已接通的通知后台。
+- 04初次固定产品`c02cbd4e9fbdd897999c68f8339b5334033fe19d`已完成作者完整矩阵和实际Orca浏览器，但独立验收复现旧已处理batch无替换识别重排可重建已结束事项、CSV已认领商品残留共享数量两项P2，已返原本机作者修复，未集成、不释放锁。最终结果以修复后的精确产品版和必要回归为准；见[evidence/04-sol-acceptance.md](evidence/04-sol-acceptance.md)。
+- 当前并行准备：05已形成完整派单及正常full接缝笔记，20已收敛逐群持久启停、员工名册及旧白名单epoch失效；06仅做媒体接缝只读准备。准备不授产品写锁。22完整最小派单已写`dispatch/22-issue-notifications.md`，候选仅改正常app通知入口及本票验证；须04独立验收集成、push读回并释放完整锁后开工，不重复实现01已接通的通知后台。
 - 当前对话接管后的后续实施均可在本机独立票工作树推进；下表中未启动票的旧机器分配为历史记录，不再等待laptop32恢复，也不要求用户手动批准下一批。整票依赖、独立验收、精确版本与锁继续有效。
 
 ## 恢复入口与授权
@@ -51,7 +52,7 @@ Updated: 2026-12-05 01:36 Asia/Shanghai
 | 01 | runtime-readiness | 无 | laptop32 | 已验收集成，整票锁释放；25真实验证不计入 | `task_65d1f932e136` / `ctx_0887d0f6282d` / 交付`741356a…` / 集成`1f8d9d0a…` |
 | 02 | pause-resume | 无 | asus16 | 已验收集成，整票锁释放；CI本轮经用户豁免 | `task_16b5b8564b55` / `ctx_d6a50445b603`，原`ctx_3434badd8a4c` / 返工`6af5b2c…` / 集成`ed4289e…` |
 | 03 | effective-reply-text | 无 | asus16 | 已验收集成，整票锁释放；CI豁免 | `task_e106bc71f832` / `ctx_984395a55594`，原`ctx_21fa2e95e77a` / 返工`0676fd3…` / 集成`41f96bd…` |
-| 04 | demand-lifecycle | 无 | local | 已接管，本机独立工作树实施；已取得合并数量/异群取消/人工原因红测并修复，未验收集成 | codex/connectivity-local-04，基线d618 |
+| 04 | demand-lifecycle | 无 | local | c02完整矩阵及浏览器后独立验收发现两项P2，原作者最小修复中；未验收集成 | codex/connectivity-local-04，基线d618；最终证据见04-sol-acceptance |
 | 05 | seller-intake | 无 | local | 只读准备，核对旧卖货成果及标准full接缝；未授产品锁 | — |
 | 06 | image-recognition | 04,05 | laptop32 | 未开始，等前置验收 | — |
 | 07 | platform-queries | 无 | local | 未开始，待前序整票锁释放；正式提供方契约缺项另记 | — |

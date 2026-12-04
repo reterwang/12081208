@@ -27,6 +27,8 @@ API/remote/bridge/server/config/store默认不扩锁。08已做两类独立机�
 6. 人工重试只在同动作明确未执行且提供方合同明确允许同键重试时开放，再核最新版本、原因、身份/权限和当前状态。消息的definitely_not_sent不能授权平台写入；unknown、重启或换key都不是重试许可。保留消息既有核对/重试旧契约，不顺带重做10报售语义。
 7. 正常动作列表/抽屉按payload.operation区分会员同步和货源变更，显示稳定目标、当前来源判断、提交/核实状态、原因及回执。GET只读，不核对或写入；现有核对按钮保持同动作和版本，不新增自由member/state写面板。
 
+主控开工方法收口：仅sync_membership采用具名membership_evidence及严格同动作execute/inspect合同，消息和mark_sold保留原合同交各票处理。源target、当前状态/权限、稳定source_change与同来源单调revision来自权威resolve；现有可信事件只作提示，不新增全入口必填字段，显式提示若存在则逐字段核对。仅同一明确source/target范围内比较revision，不把任意provider版本猜作数字、不以我方read_at造源时效。不同event包装同一权威变更只指向首批次原动作键。01full及test_trade_business的membership阳性可局部具名增强合成权威proof，保留原事件/流程与阳性目的，不给所有Backend默认补可信。
+
 ## 验证和交付
 
 先公开红例再最小修复。主阳性是标准`create_app(settings, trade_adapters=...)` full经可信member入口排队→执行已应用但回包不明→connected正常页面inspect→严格同动作confirmed。证明同event重复/冲突、并发、轮询、重启、重复核对不增加execute，不改商品库存/售出、不发群消息；保留原full合法member阳性。失败覆盖旧源/乱序、排队后重入/撤权、缺证据、错关联/坏核对及错误重试证明；正确未执行证明和仍同key的受控重试成对验证。

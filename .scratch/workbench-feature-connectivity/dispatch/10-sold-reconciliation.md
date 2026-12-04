@@ -24,7 +24,7 @@ middle_platform/workbench_runtime.py
 middle_platform/web/workbench/app.js
 ```
 
-09已修共享部分时仅作必要兼容，不重复重构。新增测试 `tests/test_workbench_connectivity_sold_reconciliation.py`、`tests/test_workbench_sold_reconciliation_ui.py`；精确相邻修改限 `tests/test_trade_inbound_references.py`、`tests/test_trade_reply_routing.py`、`tests/test_workbench_bridge.py`。说明仅 `docs/integrations.md` 和本票 `evidence/10-sold-reconciliation.md`。其它测试只读选必要回归，具体旧fixture冲突/公共证据缺口交主控最小扩锁，不能批量填verified/complete。
+09已修共享部分时仅作必要兼容，不重复重构。新增测试 `tests/test_workbench_connectivity_sold_reconciliation.py`、`tests/test_workbench_sold_reconciliation_ui.py`；精确相邻修改限 `tests/test_trade_inbound_references.py`、`tests/test_trade_reply_routing.py`、`tests/test_workbench_bridge.py`。说明仅现有 `docs/seller-intake.md` 的本人报售/原帖锚点及状态核对段和本票 `evidence/10-sold-reconciliation.md`；不写并行14的docs/integrations.md。其它测试只读选必要回归，具体旧fixture冲突/公共证据缺口交主控最小扩锁，不能批量填verified/complete。
 
 默认不锁store/server/config/API/remote、08原帖产品或SCRM运输。09的同动作合同若需要本票合成backend补关联，先报具体失败和精确sandbox文件；不放宽正式校验，不把所有旧confirmed当可信。
 

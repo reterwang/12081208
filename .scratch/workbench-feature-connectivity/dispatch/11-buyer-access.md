@@ -33,7 +33,7 @@ middle_platform/web/workbench/app.js
 
 `goods.html`仅在现有节点无法表达认证状态的具体必要性下窄扩，不新建自填身份登录表单。remote现有Bearer转发、server直接API、contracts默认只读；具体字段/同次身份检查确需扩锁先交主控。已有standard full工厂不新增任意provider导入。
 
-新增测试 `tests/test_workbench_connectivity_buyer_access.py`、`tests/test_workbench_buyer_access_ui.py`；必要精确相邻修改限 `tests/test_workbench_bridge.py`、`tests/test_workbench_connected_api.py`、`tests/test_workbench_remote.py`、`tests/test_trade_group_priority.py` 和 `tests/test_trade_business.py` 的买家范围。其它测试先只读选回归，不批量改夹具。说明仅 `docs/integrations.md` 和本票 `evidence/11-buyer-access.md`。
+新增测试 `tests/test_workbench_connectivity_buyer_access.py`、`tests/test_workbench_buyer_access_ui.py`；必要精确相邻修改限 `tests/test_workbench_bridge.py`、`tests/test_workbench_connected_api.py`、`tests/test_workbench_remote.py`、`tests/test_trade_group_priority.py` 和 `tests/test_trade_business.py` 的买家范围。其它测试先只读选回归，不批量改夹具。说明仅具名 `docs/buyer-access.md`（本人认证交接、实际生成链接及按查看者重查的部署/使用边界）和本票 `evidence/11-buyer-access.md`；不写其它并行票的docs/integrations.md，由主控串行集成时补该文档的索引链接。
 
 ## 公开验证与交付
 

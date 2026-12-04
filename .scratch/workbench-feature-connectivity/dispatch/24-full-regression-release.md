@@ -24,6 +24,13 @@
 
 各组按最终diff选必要代表，不无理由重跑全部旧大矩阵；每种业务的正常公开成功和其关键故障必须有证据。跨运输入口、不同native语义或不同权威来源不能因共享helper就省掉独立目标/来源保护。
 
+09相邻矩阵发现以下4项旧测试在固定开工d9bf611与09候选均同错，尚未修正，不计通过。24须按04已验收合同精确兼容，不能删除用例、恢复跨群共事项或去掉显式合并数量：
+
+- `tests/test_trade_reply_routing.py::ReplyRoutingTests::test_current_batch_routes_cross_group_and_private_replies_without_changing_origin`：旧预期跨群共1项，当前按群2项。
+- `tests/test_trade_reply_routing.py::ReplyRoutingTests::test_group_revision_routes_to_current_batch_and_preserves_original_group`：旧跨群修原项数量预期7，原项正确仍5。
+- `tests/test_workbench_runtime.py::WorkbenchRuntimeTests::test_group_pause_does_not_block_shared_demand_in_another_authorized_group`：旧helper预期共享单需求，当前按群2项。
+- `tests/test_workbench_runtime.py::WorkbenchRuntimeTests::test_split_merge_preserves_quantity_sources_and_checks_every_source_version`：旧合并缺显式quantity，当前应拒绝。依据见09作者证据及 `09-sol-acceptance.md`；只授权上述具名测试的准确合同兼容，不扩到其它产品/测试。
+
 ## 同版实际浏览器
 
 工作台集中验证正常登录、设置/真实状态、参数/冲突、四层控制及自动暂停直接恢复、原帖/事项/规则/动作/通知；买家使用独立本人认证上下文与实际生成链接，SCRM另用其原会话图文界面。可共享同一拟交付字节与合成场景，不能用Node假DOM替代实际浏览器，也不机械重复创建19套服务。

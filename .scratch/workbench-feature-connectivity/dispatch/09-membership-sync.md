@@ -1,5 +1,7 @@
 # 09 会员状态同步及同动作核对：完整接力合同
 
+当前结果：产品6fbbfbf、最终交付1b581a77已独立验收，串行集成3d7746a48109f6445f0cf8d23f04103ea12be5e1后3项接缝通过并push精确读回，完整代码锁释放。正式缺项保留，见 `../evidence/09-sol-acceptance.md`；下文为开工与验收合同历史。
+
 主控已授本票完整写锁。沿用原Run、唯一集成分支和总PR #10；07/08所需代码已独立验收集成，完整接力基线 `d9bf61143202bdcf365aaaae39c37e1800a2fa7b` 已push精确远端读回（产品8f17ca65）。主控已创建并核对干净票树 `C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-09`、分支`codex/connectivity-local-09`，owner `/root/review_04_final`。本机续办，无新远程Task/Dispatch；原业务前置及正式依赖保留，见`decision-code-dependencies-2026-12-05.md`。开工再核HEAD与干净状态。
 
 读取根AGENTS、GLOSSARY、tracker、父spec、issues/09、CI决定、07/08最终验收和主控ignored `runtime/09-local-preparation.md`。现有动作核对已贯通正常API/remote/bridge/runtime，复用其权限、CSRF、expected_version、必填原因与公开页面；不新增会员任意改状态的入口、权限体系、动作队列或提供方加载器。

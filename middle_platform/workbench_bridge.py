@@ -20,7 +20,7 @@ from .posting_compliance import ISSUE_REASON, REMINDER_KIND
 from .sandbox_state import MERCHANTS
 from .scoped_inventory import ScopedInventoryBackend
 from .store import TradeConflict, TradeStore, encode
-from .workbench_group_send import UNAVAILABLE
+from .workbench_group_send import ConnectedGroupNotices, ENTITY as GROUP_SEND_ENTITY, UNAVAILABLE
 from .workbench_runtime import DEFAULT_POLICIES, WorkbenchBackend, WorkbenchRuntime, WorkbenchTradeService, require_object, require_operator, require_reason
 from .workbench_simulation import DEFAULT_PRODUCTS, DIRECTORY, SCENARIOS
 
@@ -46,6 +46,8 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         directory = Path(settings.data_dir)
         directory.mkdir(parents=True, exist_ok=True)
         self.management = TradeStore(directory / "workbench-management.sqlite3", settings.scope + ":workbench")
+        if settings.manual_group_notice_enabled or self.management.list(GROUP_SEND_ENTITY):
+            self.group_sends = self.manual_notices()
         current = self.management.get("policy", "current")
         if current is None or settings.runtime_mode == "legacy" and not current["history"]:
             values = {key: getattr(self.service.settings, key) for key in DEFAULT_POLICIES if key != "automation_enabled"}
@@ -55,6 +57,10 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         if self.synthetic:
             source.workbench_manager = self
         self.bind(self.service)
+
+    def manual_notices(self):
+        return ConnectedGroupNotices(self.management, self.settings.scope, lambda: self.settings,
+                                     lambda: self.service.group_whitelist, clock=lambda: self.clock())
 
     @property
     def service(self):

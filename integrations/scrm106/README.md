@@ -59,3 +59,10 @@
 在 Orca 工作树中显式设置 `SCRM_ORCA_BROWSER_TEST=1` 后运行 `python -m pytest -q tests/test_workbench_connectivity_scrm_recovery.py`，可在临时回环实例验证正式登录页面、同群原文/图片、草稿、人工分项回执及断连恢复。该用例不启动受管实例、不发送真实群；真实图片提交、原生媒体及独立收件人读回须另行验收。
 
 单独跑组件回归时，从本目录运行 `python -m pytest -q`。先清除当前进程的真实接入配置，使用独立的临时 `SCRM_BASE_DIR`、`SCRM_DB_PATH`、`SCRM_ENV_FILE`，并在断网环境运行，不加载在用实例配置。
+## 人工群公告机器入口
+
+`/v1/channel/wecom-manual-group-notice` 是独立的回环机器入口。`POST` 只接受一个 `group_notice` 普通文字动作，不接受任何成员、引用、私聊、命令号、客户端或 URL 字段；`GET` 读取授权状态或同一请求编号的既有原始结果，不提交新动作。本机只读收件箱继续拒绝该路径，即使启用了本机样本报价例外。
+
+默认关闭。正式部署须另获授权并显式配置 `MIDDLE_PLATFORM_MANUAL_GROUP_NOTICE_ENABLED=true`、`MIDDLE_PLATFORM_MANUAL_GROUP_NOTICE_KEY_FILE`（绝对私有文件，32–256 个 ASCII 可见非空白字符）、`MIDDLE_PLATFORM_MANUAL_GROUP_NOTICE_GROUP`（精确 `R:…` 群）、`MIDDLE_PLATFORM_MANUAL_GROUP_NOTICE_OPERATORS`（逗号分隔、精确匹配中台认证命名空间下的操作员 ID，如 `<bridge-account>/<workbench-user>`）。独立机器凭据不同于入站、自动整改及样本报价凭据。需正常受管 WeCom 四维路由、实时绑定账号、有效的设备租约和 SCRM `send_mode=live`；无需启用自动回复或整改专用执行器。
+
+普通群文字复用 `11029` 的 `conversation_id` 与 `content`，使用当前绑定客户端，不调用 `11082` 修改群属性。仓内未验证 `11029` 回包可证明接受或失败，默认不提供可用能力。测试只在代码注入合成回执判定器，其契约标记不是生产配置。真实成功必须另核实提供方权限、响应契约、真实机器身份/路由和独立收件方；HTTP 200、空结果或本地请求编号均不是提供方接受证明。

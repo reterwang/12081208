@@ -53,12 +53,13 @@ from scrm_personal_inbox import personal_event_key
 from scrm_middle_platform import (
     MIDDLE_PLATFORM_DEFAULTS, WECOM_UNOWNED_MESSAGE_SQL, ChannelExecutionError, MiddlePlatformBridge, MiddlePlatformExecutor,
     WECOM_CONTINUOUS, WECOM_INGRESS_FLAG, WECOM_INGRESS_MODE, apply_middle_platform_environment,
-    ensure_middle_platform_schema, middle_platform_url,
+    ensure_middle_platform_schema, middle_platform_url, _wecom_positive_int,
 )
 from scrm_trade_inbox import (
     TradeInbox, TradeInboxError, TradeInboxRoute, ensure_trade_inbox_schema, trade_inbox_callback_allowed,
     trade_inbox_enabled, wecom_message_time,
 )
+from scrm_manual_group_send import ManualGroupNotice, PATH as MANUAL_NOTICE_PATH, PREFIX as MANUAL_NOTICE_PREFIX
 from scrm_weling_clients import WelingDirectoryError, probe_client
 from scrm_wecom_test_quote import (ENABLED as WECOM_TEST_QUOTE_ENABLED, GROUP as WECOM_TEST_QUOTE_GROUP,
                                    KEY_FILE as WECOM_TEST_QUOTE_KEY_FILE, PATH as WECOM_TEST_QUOTE_PATH,
@@ -915,6 +916,8 @@ STATE = load_json(STATE_PATH, DEFAULT_STATE)
 STATE_LOCK = threading.RLock()
 CONFIG_LOCK = threading.RLock()
 WECOM_QUOTE_SESSION = WeComQuoteSession()
+MANUAL_NOTICE_SESSION = WeComQuoteSession()
+MANUAL_NOTICE_RECEIPT_VERIFIER = None
 REVIEW_SEND_LOCK = threading.RLock()
 WELING_START_LOCK = threading.Lock()
 _WELING_SEND_START_ATTEMPTED = False
@@ -7157,6 +7160,48 @@ def wecom_test_quote_executor():
                                   lease_authorized=lambda: (trade_inbox_local_quote_authorized() if trade_inbox_local_read_only()
                                                            else AUTH_CONTROLLER.enabled and AUTH_CONTROLLER.device_lease_authorized()),
                                   cutoff=lambda: WECOM_QUOTE_SESSION.live_since, command=command, clock=now_ts)
+
+
+def manual_notice_executor():
+    def identity():
+        if trade_inbox_local_read_only():
+            raise ChannelExecutionError("local_inbox_read_only", 403)
+        if CONFIG.get("messaging_channel") != "wecom" or CONFIG.get("send_mode") != "live":
+            raise ChannelExecutionError("manual_notice_transport_disabled", 403)
+        if not AUTH_CONTROLLER.enabled or not AUTH_CONTROLLER.device_lease_authorized():
+            raise ChannelExecutionError("manual_notice_lease_expired", 403)
+        route = managed_trade_inbox_route()
+        cutoff = MANUAL_NOTICE_SESSION.live_since
+        if route is None:
+            raise ChannelExecutionError("manual_notice_managed_route_unverified", 403)
+        try:
+            bridge = middle_platform_bridge()
+            state = bridge._wecom_client_state(route.binding, route.account)
+            client = _wecom_positive_int(state.get("client_id"), "client")
+            updated_at = _wecom_positive_int(state.get("updated_at"), "updated_at")
+            endpoint = CONFIG.get("wecom_api")
+            vendor = urlparse(endpoint) if isinstance(endpoint, str) else None
+            if (cutoff is None or cutoff > now_ts() or updated_at > now_ts() or route.start_at > now_ts()
+                    or vendor is None or vendor.scheme != "http" or vendor.hostname != "127.0.0.1"
+                    or not 0 < (vendor.port or 0) <= 65535 or vendor.path.lower() != "/api/client/execcommand"
+                    or vendor.username is not None or vendor.password is not None or vendor.query or vendor.fragment):
+                raise ValueError
+        except (OSError, ValueError, TypeError, KeyError):
+            raise ChannelExecutionError("manual_notice_binding_unverified", 403) from None
+        return (route.scope, route.account, route.binding, route.group), (client, updated_at, cutoff, endpoint, route.start_at)
+
+    def probe(active, account):
+        try:
+            state = probe_client(active[3], active[0], timeout=1.5)
+            return isinstance(state, dict) and state.get("user_id") == account
+        except (WelingDirectoryError, OSError, ValueError, TypeError):
+            return False
+
+    def command(active, group, text):
+        return weiling_exec_command(11029, {"conversation_id": group, "content": text}, client_id=active[0], bound_only=True)
+
+    return ManualGroupNotice(db_connect, lambda: db_connect(mode="ro"), identity, probe, command, CONFIG_LOCK,
+                             verifier=MANUAL_NOTICE_RECEIPT_VERIFIER, clock=now_ts)
 
 
 def personal_directory_scope() -> tuple[str, str]:
@@ -23310,10 +23355,47 @@ class CallbackHandler(BaseHTTPRequestHandler):
         operator, _role = self.current_operator(cookie_header)
         return operator
 
+    def manual_notice_request(self, parsed):
+        if self.client_address[0] not in {"127.0.0.1", "::1"} or any(
+                name.lower() in {"origin", "referer", "cookie", "transfer-encoding"} or name.lower().startswith("sec-fetch-")
+                for name in self.headers):
+            self.write_json({"error": "manual_notice_requires_machine_loopback"}, status=403)
+            return
+        try:
+            executor = manual_notice_executor()
+            headers = self.headers.get_all("Authorization", [])
+            authorization = headers[0] if len(headers) == 1 else None
+            executor.authorize(authorization)
+            if self.command == "GET":
+                fields = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=8)
+                if any(len(value) != 1 for value in fields.values()):
+                    raise ValueError
+                result = executor.get({name: value[0] for name, value in fields.items()}, authorization)
+            else:
+                lengths = self.headers.get_all("Content-Length", [])
+                if self.path != MANUAL_NOTICE_PATH or len(lengths) != 1 or not 0 < int(lengths[0]) <= 32768:
+                    raise ValueError
+                payload = json.loads(self.rfile.read(int(lengths[0])).decode("utf-8"))
+                result = executor.send(payload, authorization)
+            self.write_json(result)
+        except ChannelExecutionError as error:
+            self.write_json({"error": error.code}, status=error.status)
+        except (ValueError, TypeError, RecursionError):
+            self.write_json({"error": "manual_notice_invalid_request"}, status=400)
+        except Exception as error:
+            log_event("manual_notice_endpoint_error", {"error_type": type(error).__name__})
+            self.write_json({"error": "manual_notice_endpoint_outcome_unknown"}, status=503)
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        if path == MANUAL_NOTICE_PATH:
+            if trade_inbox_local_read_only():
+                self.write_json({"error": "local_inbox_read_only"}, status=403)
+            else:
+                self.manual_notice_request(parsed)
+            return
         if trade_inbox_local_read_only():
             self.trade_inbox_local_get(path, query)
             return
@@ -24071,6 +24153,10 @@ class CallbackHandler(BaseHTTPRequestHandler):
                             or len(self.headers.get_all("Content-Length", [])) != 1
                             or self.headers.get_all("Transfer-Encoding")):
             self.write_json({"error": "invalid_wecom_test_quote_headers"}, status=403)
+            return
+
+        if path == MANUAL_NOTICE_PATH:
+            self.manual_notice_request(parsed)
             return
 
         if trade_inbox_enabled(CONFIG):
@@ -24882,6 +24968,8 @@ class CallbackHandler(BaseHTTPRequestHandler):
                     if (path == "/wecom" and local_callback and os.environ.get(WECOM_TEST_QUOTE_ENABLED) == "true"
                             and event.get("type") in (11024, 11026, 11027, 11179)):
                         WECOM_QUOTE_SESSION.observe(event)
+                    if path == "/wecom" and local_callback and os.environ.get(MANUAL_NOTICE_PREFIX + "ENABLED") == "true":
+                        MANUAL_NOTICE_SESSION.observe(event)
                     owned, source_payload = middle_platform_bridge().wecom_source_event(event, recordable=recordable_message)
                     result = (record_message(event, wecom_handoff=source_payload)
                               if local_callback and source_payload is not None else None)

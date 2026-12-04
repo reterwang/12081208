@@ -1,6 +1,6 @@
 # 17 跨日建议与人工跟进：完整接力准备合同
 
-主控准备，尚未授锁、建树或指定实施 SHA。沿用 Run `run_9a35a14b3d78`、唯一集成分支及总 PR #10。04已验收；必须在08所需代码独立验收、集成、push精确读回后消费其公共原帖复核与持久投影，正式平台/订单外缺继续传递。准备笔记 `runtime/17-19-local-preparation.md` 的静态风险不算已复现失败。
+主控已授本票完整写锁。沿用 Run `run_9a35a14b3d78`、唯一集成分支及总 PR #10；04/08所需代码已独立验收集成，完整接力基线 `d9bf61143202bdcf365aaaae39c37e1800a2fa7b` 已push精确远端读回（产品8f17ca65）。主控已创建并核对干净票树 `C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-17`、分支`codex/connectivity-local-17`，owner `/root/implement_17`。本机续办，无新远程Task/Dispatch；正式平台/订单外缺继续传递。准备笔记 `runtime/17-19-local-preparation.md` 的静态风险不算已复现失败。开工再核HEAD与干净状态。
 
 ## 方法与最小范围
 

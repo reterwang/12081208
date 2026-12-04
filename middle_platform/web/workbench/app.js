@@ -25,6 +25,8 @@ let modalSubmit = null;
 let previousFocus = null;
 let toastTimer;
 let refreshTask = null;
+let matterRequest = 0;
+let notificationModal = false;
 
 function environment() { return environmentFor(state, session); }
 function isPurchasePreview() { return state?.wecom_acceptance === 'purchase_preview'; }
@@ -180,11 +182,16 @@ function route() {
   }
   if (currentPage === 'business' && ['demand', 'publication', 'group-product-posts', 'group-arrivals', 'matching'].includes(tab)) ui.businessTab = tab;
   selected = null;
+  matterRequest += 1;
   drawerRoot.replaceChildren();
   document.body.style.overflow = '';
   if (state) renderShell();
   if (currentPage === 'policies' && session?.authenticated) void loadWecomReplyTemplates(policyContext());
   if (isGroupArrivalsPage() && session?.authenticated) void loadGroupArrivals(groupArrivalsContext());
+  if (state && session?.authenticated && location.hash.startsWith('#issue=')) {
+    const issueId = new URLSearchParams(location.hash.slice(1)).get('issue');
+    void openNotificationIssue(issueId, null, location.hash);
+  }
 }
 
 function isGroupArrivalsPage() { return currentPage === 'business' && ui.businessTab === 'group-arrivals'; }
@@ -264,6 +271,10 @@ function notificationTitle(item) {
   return issue ? issueTitle(issue) : /[\u3400-\u9fff]/.test(item.title || '') ? item.title : '业务状态已更新';
 }
 
+function newestNotifications() {
+  return [...state.notifications].sort((first, second) => (second.at || second.created_at || 0) - (first.at || first.created_at || 0));
+}
+
 function pendingItem(issue) {
   return `<article class="pending-item"><div class="pending-item-copy"><h3>${escape(issueTitle(issue))}</h3><p class="pending-description">${escape(issueSummary(issue))}</p><p class="pending-meta">${escape(shortId(issue.subject_id))} · ${escape(groupName(issue.group_id))} · ${formatTime(issue.updated_at || issue.created_at)}</p></div><button class="text-button" data-action="matter" data-kind="issue" data-id="${escape(issue.id)}">${issue.state === 'open' ? '去处理' : '查看决定'}</button></article>`;
 }
@@ -282,7 +293,7 @@ function renderOverview() {
     ['待人工判断', pending.length, `${pending.filter(item => item.kind !== 'action').length} 条件确认 · ${unknown} 结果待核实`],
     ['当前匹配', matches, '严格满足买家条件的货源'], ['当前暂停', pauses, pauses ? '仍记录入站 · 其他范围正常' : '获准范围正常运行'],
   ];
-  const notifications = [...state.notifications].reverse().slice(0, 3);
+  const notifications = newestNotifications().slice(0, 3);
   const steps = [['01  消息接入', `${state.messages.length} 条已记录`], ['02  业务识别', `${state.batches.length} 批 · ${state.batches.filter(item => item.state !== 'processed').length} 批待确认`], ['03  持续事项', `${demands.length + publications.length} 项活跃`], ['04  严格匹配', `${matches} 条当前匹配`], ['05  动作执行', `${unknown} 条结果待核实`]];
   const globalPause = state.controls.find(control => control.scope_type === 'global' && control.scope_id === 'all' && control.paused);
   const adminOnly = session.role !== 'admin' ? 'disabled title="需要管理员权限"' : '';
@@ -583,6 +594,7 @@ async function refresh(options = {}) {
 }
 
 function openModal({ title, subtitle = '', body, footer = '', onSubmit }) {
+  notificationModal = false;
   if (!modal.open) previousFocus = document.activeElement;
   modalSubmit = onSubmit;
   modal.innerHTML = `<form class="modal-form"><header class="modal-header"><div><h1 id="modal-title">${escape(title)}</h1>${subtitle ? `<p class="muted">${escape(subtitle)}</p>` : ''}</div><button type="button" class="text-button" data-modal-close aria-label="关闭对话框">关闭</button></header><div class="modal-body">${body}</div><p class="form-error" role="alert" hidden></p><footer class="modal-footer">${footer || '<button type="button" class="button secondary" data-modal-close>取消</button><button type="submit" class="button primary" data-modal-submit>确认</button>'}</footer></form>`;
@@ -592,19 +604,30 @@ function openModal({ title, subtitle = '', body, footer = '', onSubmit }) {
 }
 
 function closeModal() {
+  notificationModal = false;
   modal.close();
   modalSubmit = null;
   previousFocus?.focus?.({ preventScroll: true });
 }
 
 function closeDrawer() {
+  matterRequest += 1;
   selected = null;
   drawerRoot.replaceChildren();
   document.body.style.overflow = '';
   previousFocus?.focus?.({ preventScroll: true });
+  if (location.hash.startsWith('#issue=')) { history.replaceState(null, '', '#pending'); route(); }
 }
 
 function drawerFrame(content, label = '事项详情') {
+  if (selected?.kind === 'issue' && selected.fromNotification) {
+    const issue = selected.detail;
+    const version = selected.notificationVersion;
+    const historical = Number.isInteger(version) && version !== issue._version;
+    const notice = `<section class="detail-block" aria-label="通知待办来源"><p>待办 ${escape(issue.id)} · 当前待办 v${escape(issue._version)} · ${issue.state === 'open' ? '待处理' : '已处理'}</p>
+      ${Number.isInteger(version) ? `<p>通知对应待办版本 v${version}${historical ? ' · 历史版本；下方为当前事项，历史投递结果保留在通知列表。' : ' · 与当前待办版本一致。'}</p>` : ''}</section>`;
+    content = content.replace('</header>', `</header>${notice}`);
+  }
   drawerRoot.innerHTML = `<div class="drawer-scrim" data-action="close-drawer"></div><section class="drawer" role="dialog" aria-modal="true" aria-label="${escape(label)}" tabindex="-1">${content}</section>`;
   document.body.style.overflow = 'hidden';
   drawerRoot.querySelector('.drawer').focus({ preventScroll: true });
@@ -612,12 +635,23 @@ function drawerFrame(content, label = '事项详情') {
 
 function detailUrl(kind, id) { return `/api/matters/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`; }
 
-async function showMatter(kind, id) {
+async function showMatter(kind, id, options = {}) {
+  const requestSession = session;
+  const requestId = ++matterRequest;
+  const isCurrent = () => requestSession === session && session?.authenticated && requestId === matterRequest;
   previousFocus = document.activeElement;
-  const detail = await api(detailUrl(kind, id));
-  const subject = kind === 'issue' ? await api(detailUrl(detail.kind, detail.subject_id)) : detail;
-  selected = { kind, id, detail, subject, subjectKind: kind === 'issue' ? detail.kind : kind, mode: 'detail' };
-  renderDrawer();
+  try {
+    const detail = await api(detailUrl(kind, id));
+    if (!isCurrent()) return false;
+    const subject = kind === 'issue' ? await api(detailUrl(detail.kind, detail.subject_id)) : detail;
+    if (!isCurrent()) return false;
+    selected = { kind, id, detail, subject, subjectKind: kind === 'issue' ? detail.kind : kind, mode: 'detail', ...options };
+    renderDrawer();
+    return true;
+  } catch (error) {
+    if (!isCurrent()) return false;
+    throw error;
+  }
 }
 
 function sourceEvents(entity) {
@@ -1106,7 +1140,7 @@ function askPostingDecision(decision, draft = '') {
         if (error.status !== 409) throw error;
         closeModal();
         await refresh();
-        await showMatter(kind, id);
+        if (!await showMatter(kind, id)) return;
         if (selected.detail.state === 'open') askPostingDecision(decision, reason);
         else toast('此待办已处理，本次决定未提交。');
         return;
@@ -1130,8 +1164,102 @@ function newMatter() {
   } });
 }
 
+const NOTIFICATION_REASONS = {
+  feishu_api_accepted: '飞书接口已受理，未核实收件人可见或已读。',
+  feishu_not_configured: '飞书通知缺少部署配置或尚未启用。',
+  feishu_credentials_unavailable: '部署凭据不可读取，请由部署管理员核对私有凭据文件。',
+  feishu_auth_rejected: '飞书令牌申请被拒绝，请核对应用权限与部署配置。',
+  feishu_auth_incomplete: '飞书令牌响应不完整，未提交消息。',
+  feishu_send_rejected: '飞书拒绝本次消息，请核对应用和目的地权限。',
+  feishu_rate_limited: '飞书明确限流且未提交消息，等待既有受控重试。',
+  feishu_transport_unconfirmed: '请求未取得确定回执；是否允许重试以本条安全回执为准。',
+  feishu_send_unconfirmed: '消息提交结果不明，不自动重发。',
+  feishu_retry_limit: '已达到有限自动重试上限，不再自动尝试。',
+  notification_lease_expired: '执行占位到期，无法确认是否提交，不自动重发。',
+  notification_issue_stale: '对应待办已处理或版本变化，本次投递已取消。',
+  notification_issue_invalid: '待办来源或状态无法核实，未提交消息。',
+  runtime_trigger_not_current: '原触发已不适用于当前运行，本次投递已取消。',
+};
+
+function notificationIssueButton(id, version) {
+  if (!id) return '<span class="caption muted">未提供可追溯的待办编号</span>';
+  return `<button type="button" class="text-button" data-action="notification-issue" data-id="${escape(id)}"${Number.isInteger(version) ? ` data-version="${version}"` : ''}>打开对应事项</button>`;
+}
+
+async function openNotificationIssue(id, version, hash) {
+  const requestSession = session;
+  if (modal.open) closeModal();
+  try {
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(id)) throw new Error('通知待办编号无法核实');
+    await showMatter('issue', id, {fromNotification: true, notificationVersion: version});
+  } catch (error) {
+    if (requestSession !== session || !session?.authenticated || hash && location.hash !== hash) return;
+    openModal({title: '通知事项暂不可用', body: `<p>${escape(error.status === 404 ? '对应待办不存在或已不在当前可见范围，请刷新站内通知核对。' : '无法读取对应事项，请恢复连接后重新核对。')}</p>`,
+      footer: '<button type="button" class="button primary" data-modal-close>关闭</button>'});
+  }
+}
+
+function renderNotificationDelivery(action) {
+  const outcome = action.outcome || {};
+  const labels = { queued: ['排队等待', 'neutral'], executing: ['投递中 · 等待回执', 'warning'],
+    submitted: ['飞书 API 已受理', 'brand'], confirmed: ['飞书 API 已受理', 'brand'],
+    failed: ['投递失败', 'error'], blocked: ['投递受阻', 'warning'], unknown: ['投递结果待核实', 'warning'], cancelled: ['已取消', 'neutral'] };
+  const [label, tone] = labels[action.state] || ['投递状态待核实', 'warning'];
+  const issueId = action.payload?.issue_id;
+  const version = action.payload?.issue_version;
+  const current = state.issues.find(issue => issue.id === issueId);
+  const provenance = Number.isInteger(version) ? `通知对应待办版本 v${version} · ${current ? current._version === version ? '当前版本' : `历史版本，当前 v${current._version}` : '当前待办未在快照中，打开后核对'}` : '通知对应待办版本未提供';
+  const reason = NOTIFICATION_REASONS[outcome.reason] || (outcome.reason ? '保留的投递原因请查看安全回执。' : '尚无投递回执。');
+  const safeReceipt = Object.fromEntries(['state', 'reason', 'definitely_not_sent', 'retryable', 'api_accepted',
+    'receiver_visible', 'read', 'http_status', 'api_code', 'message_id', 'retry_at'].filter(key => key in outcome).map(key => [key, outcome[key]]));
+  const retry = action.state === 'queued' && outcome.retryable === true && outcome.definitely_not_sent === true && outcome.retry_at;
+  return `<article class="notification-row" data-notification-action="${escape(action.action_key)}"><h3>${badge(label, tone)}${outcome.definitely_not_sent === true ? ' · 明确未提交消息' : ''}</h3>
+    <p>${escape(reason)}</p><p class="caption source-quote">待办 ${escape(issueId || '未提供')} · ${escape(provenance)}</p>
+    <p class="caption muted">尝试 ${escape(action.attempts ?? '未提供')} 次 · 更新 ${formatTime(action.updated_at, true)}${retry ? ` · 下次受控重试 ${formatTime(outcome.retry_at, true)}` : ''}</p>
+    ${['submitted', 'confirmed'].includes(action.state) ? '<p class="caption muted">未核实收件人可见或已读。</p>' : ''}
+    ${['unknown', 'executing'].includes(action.state) ? '<p class="caption muted">保持原动作，不手工重发；不明结果不自动重试。</p>' : ''}
+    <details class="technical-details"><summary>展开安全回执</summary><pre>${escape(JSON.stringify(safeReceipt, null, 2))}</pre></details>
+    ${notificationIssueButton(issueId, version)}</article>`;
+}
+
+function renderNotificationReadiness() {
+  const readiness = state.readiness || {};
+  const runtime = readiness.runtime || {};
+  const module = runtime.modules?.notifications;
+  const enabled = module?.switch_on ?? readiness.feishu_enabled;
+  const loaded = module?.dependencies?.notification_destination?.adapter_loaded;
+  const runner = runtime.runners?.notifications;
+  const runnerLabels = { heartbeat: '通知后台近期有心跳', executing: '通知后台正在执行检查',
+    stopped: '通知后台已停止', error: '通知后台执行异常', stale: '通知后台心跳过期',
+    starting: '通知后台启动中', not_observed: '尚未观测到通知后台执行', observed_invocation: '仅观测到一次通知执行' };
+  const running = readiness.background_enabled === false ? '通知后台未启用'
+    : runner?.thread_alive === false ? runnerLabels.stopped : runnerLabels[runner?.status] || '未提供通知后台运行观测';
+  const destination = loaded === true ? '目的地与凭据已装载，权限仍以投递回执核对'
+    : loaded === false || module?.missing?.includes('notification_destination') || readiness.feishu_configured === false ? '目的地与凭据未就绪'
+      : readiness.feishu_configured === true ? '部署声明已有目的地与凭据，实际装载待核对' : '未提供目的地与凭据状态';
+  return `<section class="detail-block" aria-label="通知投递条件"><h2>通知投递条件</h2>
+    <p>${enabled === true ? '部署开关已启用' : enabled === false ? '部署开关已关闭' : '部署开关状态未提供'} · ${escape(destination)}</p>
+    <p>${ui.connectionError ? '上次观测：' : ''}${escape(running)}${runner?.last_finished_at ? ` · 最近完成 ${formatTime(runner.last_finished_at, true)}` : ''}${runner?.last_error ? ` · 最近异常 ${escape(runner.last_error)}` : ''}</p>
+    <p class="caption muted">站内待办保留；外部通知需开关、依赖与后台同时满足。缺项或异常请由部署管理员核对启用配置、私有凭据、目的地权限及后台进程。本页不编辑凭据或启用通知。</p></section>`;
+}
+
 function showNotifications() {
-  openModal({ title: '站内通知', subtitle: `${environment().runLabel}的重要业务变化`, body: `<div class="notifications">${[...state.notifications].reverse().slice(0, 30).map(item => `<article class="notification-row"><h3>${escape(notificationTitle(item))}</h3><p>${escape(item.description || item.summary || '')}</p><small>${formatTime(item.at || item.created_at, true)} · ${escape(shortId(item.subject_id || item.subject))}</small></article>`).join('') || '<p class="muted">当前没有新的站内通知。</p>'}</div>`, footer: '<button class="button primary" data-modal-close>知道了</button>' });
+  const limit = ui.notificationLimit || 30;
+  const notices = newestNotifications();
+  const deliveries = [...(state.notification_delivery || [])].sort((first, second) => second.updated_at - first.updated_at);
+  openModal({ title: '站内通知', subtitle: `${environment().runLabel}的重要业务变化`,
+    body: `<div class="notice ${ui.connectionError ? 'warning' : ''}" role="status"><p>${ui.connectionError ? '连接异常 · 上次成功快照；当前后台状态待恢复连接后核对。' : '快照读取时间'} · ${formatTime(ui.lastUpdated, true)}</p><button type="button" class="text-button" data-action="notifications-refresh">只读刷新通知</button></div>
+      ${renderNotificationReadiness()}<section class="notifications"><h2>站内待办与业务变化</h2>${notices.slice(0, limit).map(item => `<article class="notification-row"><h3>${escape(notificationTitle(item))}</h3><p>${escape(item.description || item.summary || '')}</p><p class="caption muted">${formatTime(item.at || item.created_at, true)} · ${escape(item.subject_id || item.subject)}</p>${item.kind === 'issue' ? notificationIssueButton(item.subject_id) : ''}</article>`).join('') || '<p class="muted">当前没有新的站内通知。</p>'}</section>
+      <section class="notifications"><h2>飞书通知投递</h2><p class="caption muted">仅对已证明未提交且既有契约允许的失败进行有限自动重试；本页只读，不提供重发。</p>${deliveries.slice(0, limit).map(renderNotificationDelivery).join('') || '<p class="muted">当前没有飞书投递记录；站内待办仍可查看。</p>'}</section>`,
+    footer: `${Math.max(notices.length, deliveries.length) > limit ? '<button type="button" class="button secondary" data-action="notifications-more">查看更多历史</button>' : ''}<button class="button primary" data-modal-close>知道了</button>` });
+  notificationModal = true;
+}
+
+async function refreshNotifications() {
+  const requestSession = session;
+  try { await refresh(); }
+  catch { }
+  if (requestSession === session && session?.authenticated && state && modal.open && notificationModal) showNotifications();
 }
 
 async function handleAction(action, element, event) {
@@ -1173,8 +1301,13 @@ async function handleAction(action, element, event) {
   else if (action === 'global-resume') { scopeControl(true); }
   else if (action === 'new-matter') { newMatter(); }
   else if (action === 'notifications') { showNotifications(); }
+  else if (action === 'notifications-more') { ui.notificationLimit = (ui.notificationLimit || 30) + 30; showNotifications(); }
+  else if (action === 'notifications-refresh') { await refreshNotifications(); }
+  else if (action === 'notification-issue') { await openNotificationIssue(element.dataset.id, element.dataset.version ? Number(element.dataset.version) : null); }
   else if (action === 'record-detail') {
-    if (['action', 'batch', 'demand', 'publication'].includes(element.dataset.kind)) { await showMatter(element.dataset.kind, element.dataset.id); selected.mode = 'trace'; renderDrawer(); }
+    if (['action', 'batch', 'demand', 'publication'].includes(element.dataset.kind)) {
+      if (await showMatter(element.dataset.kind, element.dataset.id)) { selected.mode = 'trace'; renderDrawer(); }
+    }
     else {
       const record = records().find(item => item.id === element.dataset.id);
       openModal({ title: record.typeName, subtitle: record.id, body: `<p class="source-quote">${escape(record.title)}</p><p class="caption muted">${formatTime(record.at, true)} · ${escape(groupName(record.group_id))}</p><details><summary>展开保留的原始记录</summary><pre>${escape(JSON.stringify(record.raw, null, 2))}</pre></details>`, footer: '<button class="button primary" data-modal-close>关闭</button>' });
@@ -1211,7 +1344,7 @@ async function handleCorrection(form) {
     await showMatter(selected.kind, selected.id);
     toast('人工决定已保存，业务已重新判断');
   } catch (error) {
-    if (error.status === 409) conflict(error, async () => { const { kind, id } = selected; await refresh(); await showMatter(kind, id); selected.mode = 'correct'; renderDrawer(); });
+    if (error.status === 409) conflict(error, async () => { const { kind, id } = selected; await refresh(); if (await showMatter(kind, id)) { selected.mode = 'correct'; renderDrawer(); } });
     else throw error;
   }
 }
@@ -1219,6 +1352,7 @@ async function handleCorrection(form) {
 function showLogin(message = '', checkRemembered = true) {
   if (session) session = { ...session, authenticated: false, csrf: null };
   refreshTask = null;
+  matterRequest += 1;
   ui.groupArrivals = [];
   ui.groupArrivalsError = '';
   state = null;

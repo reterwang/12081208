@@ -111,7 +111,8 @@ def test_legal_numeric_fields_cannot_borrow_a_different_value_or_semantic(tmp_pa
 
 
 @pytest.mark.parametrize("price_text", ["总价3000元", "打包价3000元", "总计3000元", "合计3000元",
-                                       "共计3000元", "整批报价3000元", "总报价3000元", "3000元打包"])
+                                       "共计3000元", "整批报价3000元", "总报价3000元", "3000元打包",
+                                       "3000元打包 单价1500元", "共3000元"])
 @pytest.mark.parametrize("bare_evidence", [False, True])
 def test_total_seller_amount_is_not_a_unit_price_even_with_a_bare_amount_fragment(
         tmp_path, catalog, price_text, bare_evidence):
@@ -128,7 +129,7 @@ def test_total_seller_amount_is_not_a_unit_price_even_with_a_bare_amount_fragmen
 
 @pytest.mark.parametrize("price_text,evidence,price", [("单价3000元", "单价3000元", 3000), ("每台3000元", "每台3000元", 3000),
     ("单价3000元，总价6000元", "单价3000元", 3000), ("总计6000元，单价3000元", "单价3000元", 3000),
-    ("单价1500元 总价3000元", "单价1500元", 1500)])
+    ("单价1500元 总价3000元", "单价1500元", 1500), ("3000元打包 单价1500元", "单价1500元", 1500)])
 def test_explicit_seller_unit_price_stays_independent_from_a_separate_total(tmp_path, catalog, price_text, evidence, price):
     item_text = ITEM_15.replace("报价3000", price_text)
     intent = seller_intent(item_text=item_text, price_evidence=evidence, quoted_price=price)

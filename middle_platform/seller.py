@@ -75,8 +75,10 @@ _SELLER_VALIDATOR = validators.extend(Draft202012Validator, type_checker=(
 _AMOUNT = r"(?:0|[1-9]\d*)(?:\.\d{1,2})?"
 _PRICE = re.compile(r"(?:报价|单价|售价|卖价|标价|价格|价钱|够卖|💰|￥|¥)\s*[:：为是]?\s*(?P<prefix>" + _AMOUNT + r")"
                     r"|(?<![\d.])(?P<suffix>" + _AMOUNT + r")\s*(?:元|块钱?|💰|￥|¥)")
-_TOTAL_PRICE = re.compile(r"总(?:价格?|报价|售价|金额|计|共|额)|合(?:计|共)|共计|一共|打包|整批|整包|一起(?:价|卖|出售)|全部(?:价|报价)")
-_CLAUSE_BOUNDARY = re.compile(r"[，,；;。！？!?\n]")
+_TOTAL_PRICE = re.compile(r"总(?:价格?|报价|售价|金额|计|共|额)|合(?:计|共)|共计|一共|打包|整批|整包|一起(?:价|卖|出售)|全部(?:价|报价)"
+                         r"|共\s*(?:报价|价格|价)?\s*[:：为是]?\s*(?:￥|¥|💰)?\s*" + _AMOUNT + r"\s*(?:元|块)")
+_UNIT_PRICE = re.compile(r"(?:单价|每(?:台|部|个)(?:的)?(?:报价|售价|价格|卖价|价)?|单(?:台|部|个)(?:报价|售价|价格|卖价|价)?)"
+                        r"\s*[:：为是]?\s*(?:￥|¥|💰)?\s*$")
 _QUANTITY = re.compile(r"(?<![\d.])(?P<amount>\d+|[零一二两三四五六七八九十百千万]+)\s*(?:台|部|个)")
 _BATTERY = re.compile(r"(?:电池(?:健康度?|寿命|效率)?|🔋)\s*[:：为是]?\s*(?P<amount>" + _AMOUNT + r")\s*%?")
 _WARRANTY = re.compile(r"(?:剩余保修|保修剩余|保修|在保|余保)\s*[:：为是]?\s*(?P<amount>\d+)\s*天")
@@ -122,17 +124,11 @@ def _chinese_count(value):
 def _amounts(pattern, text, *, count=False):
     values = []
     normalized = _text(text)
-    matches = list(pattern.finditer(normalized))
-    for index, match in enumerate(matches):
+    for match in pattern.finditer(normalized):
         prefix, suffix = normalized[:match.start()], normalized[match.end():]
-        if pattern is _PRICE:
-            prior_end = matches[index - 1].end() if index else 0
-            next_start = matches[index + 1].start() if index + 1 < len(matches) else len(normalized)
-            before = _CLAUSE_BOUNDARY.split(normalized[prior_end:match.start()])[-1]
-            after = normalized[match.end():next_start]
-            if (_TOTAL_PRICE.search(before + match[0])
-                    or (index + 1 == len(matches) or _CLAUSE_BOUNDARY.search(after))
-                    and _TOTAL_PRICE.search(_CLAUSE_BOUNDARY.split(after)[0])):
+        if pattern is _PRICE and _TOTAL_PRICE.search(normalized):
+            amount_start = match.start("prefix" if match["prefix"] is not None else "suffix")
+            if not _UNIT_PRICE.search(normalized[:amount_start]):
                 continue
         if (_NEGATION.search(prefix) or _AMBIGUOUS_NUMBER.search(suffix)
                 or count and re.search(r"每(?:一)?\s*$", prefix)

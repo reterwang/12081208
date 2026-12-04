@@ -1,6 +1,6 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-04 21:49 Asia/Shanghai
+Updated: 2026-12-04 21:51 Asia/Shanghai
 
 ## 恢复入口与授权
 
@@ -208,3 +208,5 @@ Updated: 2026-12-04 21:49 Asia/Shanghai
 - 全图仍仅01/23已验收集成。02/03/04/05/07/12/20/22业务frontier不变；02保留共享整票锁。独立只读准备确认03与04仍争app.js/规则文件，不拆半票伪造并行。02修复收到后继续验收和重算接力；CI缺项如仍阻止必需门禁，准确列为外部缺项，不能放宽总程序完成标准。25仍不执行。
 - 21:47一次向原Dispatch发送返工handoff成功：Orca返回`delivery=reopened`、`followUpOf=ctx_3434badd8a4c`，当前Task `task_16b5b8564b55` / Dispatch `ctx_d6a50445b603`，原asus16工作树`connectivity-02-pause-resume`复用，state=ready、agent=codex。无重复Run/机器/工作树或模型覆盖。后续回执核对此返工attempt，旧0184999迟到消息不能自动集成。
 - 当前回合余事仅持久化/推送主控文档并更新唯一draft PR #10的真实进度；随后按Orca next结束回合，等待原Worker返工结果自动唤醒，不进行poll/check消费。不是程序结束，也不要求用户逐批批准；Actions账户计费缺项会准确保留。
+- 上述返工范围、独立验收证据及主控账本已提交推送并精确读回`fb519ab5c9d75ffa68750a089880e93b340e4bdb`，无产品集成。唯一总PR #10已更新并读回为open/draft/merged=false，head=该文档提交，正文明确02未接纳、当前返工及CI外部计费缺项。
+- PR更新初次REST PATCH返回500，先GET确认未应用而未盲重写；随后使用已连接GitHub的精确PR更新工具成功，返回正文及生命周期已核对。不改base/main、不创建第二PR，不把网页未登录等同后台Git无权限。现在依Orca next等待原Worker返工唤醒。

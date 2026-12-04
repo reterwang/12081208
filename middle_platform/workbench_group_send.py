@@ -368,22 +368,29 @@ class ConnectedGroupNotices:
                 "receipt": {"channel": NOTICE_CHANNEL, "status": "unknown", "reason": "manual_notice_submission_uncertain"}},
                 expected_version=0)
         failure = None
-        try:
-            if self._epoch(address) != epoch:
-                failure = "manual_notice_route_not_allowed"
-            else:
-                failure = self.channel.availability(target)
-            if self._epoch(address) != epoch:
-                failure = "manual_notice_route_not_allowed"
-        except NoticeUnavailable as error:
-            failure = str(error)
+        adapter_error = None
+        status = None
+        result = None
+        with self.store.transaction():
+            try:
+                if self._epoch(address) != epoch:
+                    failure = "manual_notice_route_not_allowed"
+                else:
+                    failure = self.channel.availability(target)
+                if self._epoch(address) != epoch:
+                    failure = "manual_notice_route_not_allowed"
+            except NoticeUnavailable as error:
+                failure = str(error)
+            if not failure:
+                try:
+                    status, result = self.channel.request({**action, "expires_at": expires}, submit=True)
+                except NoticeUnavailable as error:
+                    adapter_error = str(error)
         if failure:
             return self._finish(record, {"status": "not_submitted", "receipt": {"channel": NOTICE_CHANNEL,
                                          "status": "not_submitted", "reason": failure}})
-        try:
-            status, result = self.channel.request({**action, "expires_at": expires}, submit=True)
-        except NoticeUnavailable as error:
-            return self._finish(record, {"receipt": {**record["receipt"], "reason": str(error)}})
+        if adapter_error:
+            return self._finish(record, {"receipt": {**record["receipt"], "reason": adapter_error}})
         replacement = self._accepted_record(result, {**action, "expires_at": expires}) if status == 200 else None
         reason = result.get("error")
         if status in (401, 403) and isinstance(reason, str) and reason in NOTICE_PRECHECK_ERRORS:

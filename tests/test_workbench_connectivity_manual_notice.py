@@ -8,7 +8,7 @@ from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Thread
 from urllib.parse import urlsplit
 
 import pytest
@@ -188,6 +188,50 @@ def test_revoked_catalog_never_reaches_scrm_post(link, category, phase):
         link.fixture.patch.setattr(channel, "availability", revoke)
         assert link.send(action).json["status"] == "not_submitted"
     assert all(method != "POST" for method, _path in link.endpoints) and not link.fixture.calls
+
+
+@pytest.mark.parametrize("category", ["test", "off"])
+def test_route_revocation_and_notice_submission_have_a_single_order(link, category):
+    target = link.client.get(PATH).json["targets"][0]
+    action = request_for(target)
+    whitelist_path = "/api/workbench/wecom-group-whitelist"
+    selections = submission(link.client.get(whitelist_path).json, {GROUP: category})
+    channel = link.manager.group_sends.channel
+    original = channel.request
+    handoff, resume, revoking, revoked = Event(), Event(), Event(), Event()
+
+    def delayed(payload, *, submit=False):
+        if submit:
+            handoff.set()
+            assert resume.wait(10)
+        return original(payload, submit=submit)
+
+    def revoke():
+        client = link.app.test_client()
+        headers = login(client, "admin")
+        revoking.set()
+        result = client.put(whitelist_path, headers=headers, json=selections)
+        revoked.set()
+        return result
+
+    link.fixture.patch.setattr(channel, "request", delayed)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sending = pool.submit(link.send, action)
+        assert handoff.wait(10)
+        revocation = pool.submit(revoke)
+        try:
+            assert revoking.wait(10)
+            assert not revoked.wait(0.5), "revocation returned before an authorized in-flight notice was handed off"
+            assert not link.fixture.calls
+        finally:
+            resume.set()
+        assert sending.result(10).json["status"] == "submitted"
+        assert revocation.result(10).status_code == 200
+    assert not link.whitelist.permit(link.fixture.target, sending=True)
+    assert link.client.get(PATH).json["targets"] == []
+    assert link.send(request_for(target)).status_code == 403
+    assert link.send(action).json["status"] == "submitted"
+    assert len(link.fixture.calls) == sum(method == "POST" for method, _path in link.endpoints) == 1
 
 
 @pytest.mark.parametrize("phase", ["before_post", "after_post", "middle_writeback"])

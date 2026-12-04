@@ -1,6 +1,6 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-05 04:44 Asia/Shanghai
+Updated: 2026-12-05 05:06 Asia/Shanghai
 
 ## 当前接管点（覆盖下文历史调度状态）
 
@@ -16,6 +16,7 @@ Updated: 2026-12-05 04:44 Asia/Shanghai
 - 当前对话接管后的后续实施均可在本机独立票工作树推进；下表中未启动票的旧机器分配为历史记录，不再等待laptop32恢复，也不要求用户手动批准下一批。整票依赖、独立验收、精确版本与锁继续有效。
 - 07首轮专项的五个旧跨群事项用例失败，主控在不含07代码的固定`9d45c2fae85441909462698ea6f5fc5581c94b0e`复现相同5 failed/14 deselected；属04已批准同群归属与旧夹具冲突，允许07精确修正原五例及Harness按群选项，不改产品归属、不删除跨授权查货/镜像/跟进阳性。具体方法写入`dispatch/07-platform-queries.md`，报告`runtime/connectivity-acceptance/07-baseline-group-priority.xml`；07仍未冻结产品或验收。
 - 08开工预检已完成，具名单帖POST、服务端复合复核版本、读后路由再核、seller待核负向读取及managed待批次认领检查已补入正式准备合同。10/14/16只读准备分别在忽略的`runtime/10-local-preparation.md`、`runtime/14-local-preparation.md`、`runtime/16-local-preparation.md`；未授产品锁、未改完成数量。10正常报售需消费08可信原帖，09共享核对修复可先复用；14完整准备合同已写`dispatch/14-first-lookup-quote.md`，按具体用途授权，不能因共享native_quote通道顺带开放新卖家或其它消费者。
+- 07新增专项曾29 passed，相邻候选401 passed/11 failed/1 skipped，尚未冻结。11个样本连锁失败已由主控在无07产品基线独立核对全文件43 passed，定位身份审定集与商品集被新代码跨域强制相等，交原owner修产品而不改夹具；另批准已复现的WorkbenchBackend原引用嵌套证据最窄兼容修正。历史审计键碰撞预审风险已交owner按公开连续纠正/重查/重启补红例与修复。具体授权和证据见07派单，完整锁未释放，当前完成数不变。
 
 ## 恢复入口与授权
 
@@ -81,7 +82,7 @@ Updated: 2026-12-05 04:44 Asia/Shanghai
 
 ## 整票锁与调度合同
 
-- 当前锁：01、02、03、04、05、22、23均已独立验收、集成复验和push精确读回，全部写锁释放；12隔离代码验收后也已释放产品锁，正式缺项保持。07持有dispatch/07列明的contracts/business/recognition/scoped_inventory/sandbox_state/app及本地sample_inventory共7产品全锁和获准测试/证据；其它票不得拆半票绕锁。只有Sol可修改本账本/正式票/dispatch。
+- 当前锁：01、02、03、04、05、22、23均已独立验收、集成复验和push精确读回，全部写锁释放；12隔离代码验收后也已释放产品锁，正式缺项保持。07持有dispatch/07列明的原7产品全锁及新增workbench_runtime具名方法窄锁、获准测试/证据；其它票不得拆半票绕锁。只有Sol可修改本账本/正式票/dispatch。
 - 01：工作台/中台运行、启动、状态及测试；不得改 SCRM 或交接结构/来源身份/recovery/原时间语义。
 - 23已交付：SCRM组件及交接专项测试；后续若新问题返工交原Dispatch并重新授全票锁，不允许迟到变更自动集成。
 - 每票一次性取得完整 UI/API/bridge/执行/测试文件锁；新增文件先交 Sol 决定。

@@ -13,13 +13,21 @@
 - managed本群原帖由精确路由已收录原帖及其独立证据判定，平台库存的group字段不能替代本群原帖货盘。模型工具继承可信发言人和查询范围，不能让模型自填身份、群或卖家扩权。
 - `SemanticTradeBackend`是我方协议，不是正式提供方的已发布接口。未找到实际提供方身份、权限、分页、时效或短链契约时，继续本方归一化、隔离成功接线和失败保护；正式依赖保留阻塞，不能猜URL/字段或把本票整票关掉。
 - 不发明业务TTL，不把我方查询时间当提供方观测时间，不以`permission_checked=true`代替完整覆盖；失败只保留当前范围和脱敏原因，不强求伪造成功证据。
-- 本票尚未实施；下游只可消费后续经主控实际验收集成的明确代码合同，不能凭本派单解除依赖。隔离接力与正式整票关闭分别登记，见`decision-code-dependencies-2026-12-05.md`；正式外缺原样传递，不计本票完成。
+- 本票已授锁实施；下游只可消费后续经主控实际验收集成的明确代码合同，不能凭本派单解除依赖。隔离接力与正式整票关闭分别登记，见`decision-code-dependencies-2026-12-05.md`；正式外缺原样传递，不计本票完成。
 
 ## 已核实的旧跨群事项测试兼容
 
 07相邻回归发现`test_trade_group_priority.py`的五例仍预设“跨群及私聊的同条件新求购自动合成一项需求”。主控在未含07改动的固定`9d45c2fae85441909462698ea6f5fc5581c94b0e`独立复现同样**5 failed、14 deselected、5.65秒**，报告在忽略的`runtime/connectivity-acceptance/07-baseline-group-priority.xml`。这不是07来源保护导致的失败。04已批准并实现同本人、同群/四维来源、唯一事项关联；不能为兼容旧夹具放松产品归属。
 
 允许在已授锁的该测试文件精确更新这五例及必要Harness选择器，保留其真实跨授权群查货、preferred仅排序、转发、原条件、库存镜像冲突、无伪跟进及数量阳性：按实际群选择独立需求，不能继续强求全库只有一项；跨群/私聊新求购验证各自独立且不改原需求。原跟进用例如需只观察原群需求，可通过已有公开decide暂停新增私聊需求，再保留原群/可选私聊实际通知目标和额度断言。镜像冲突用例应逐项核对所有独立需求零错误跟进/额度，并保留原需求fingerprint/token不变。不能删除这五例、跳过、改成unknown，或修改业务代码恢复跨群隐式合并。首次候选失败和基线复现须在本票证据分别记载。
+
+## 冻结前已核实的兼容与历史接缝
+
+主控在不含07产品的干净`ee07ec0ee518ac8313a505821e9bd509d25cb803`运行`.scratch/workbench-main-switch/test_sample_inventory.py`，**43 passed、8.19秒**，报告`runtime/connectivity-acceptance/07-baseline-local-sample-all.xml`；相同最小规则阳性在07可变树已复现失败。不能把本次11个连锁失败当作旧夹具问题。`LocalSampleInventoryBackend.resolve_member().dataset_id`是身份审定集，`backend.dataset_id`是商品集，两域不要求相同。保留真实sender/group/scope及来源冲突保护，去掉跨域强制相等假设，不更改身份授权或样本fixture。
+
+owner已用既有`test_workbench_runtime.py::WorkbenchRuntimeTests::test_supplier_reference_partial_and_all_sales_refresh_the_live_catalog`复现合法example.local商品引用在严格解析后失效（1 failed、25 deselected、1.56秒）。批准窄扩锁`middle_platform/workbench_runtime.py`，只改`WorkbenchBackend.resolve_product_reference`：已通过原有语法、集合及权限核验的别名返回时，将嵌套`query_evidence.reference`与外层同步为实际请求的原literal reference。不改其它方法，不伪造来源/覆盖或放松严格解析。该既有阳性测试允许必要补强，不能删除或改成unknown。
+
+不可变历史需经公开correct/associate重查询和重启验证：同一原帖、source_message_ids和商品先后三个可信来源版本，中间回执仍可读；同一受控时刻连续不同条件的完整空集均保留原condition_version和receipt。复用现有audit，以实际条件/关联/安全回执区分事实，重复同一事实仍幂等；普通publication的完整空集、价格冲突或unknown也不能只更新当前值而丢历史。不建新证据库，不以advance时钟或换原帖规避碰撞。预审是可变树静态报告，最终通过只据固定SHA。
 
 ## 完整写锁
 

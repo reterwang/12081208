@@ -42,11 +42,12 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         self.dispatcher = dispatcher
         self.notifications = notifications
         self.group_sends = None
+        self.runtime_readiness = None
         directory = Path(settings.data_dir)
         directory.mkdir(parents=True, exist_ok=True)
         self.management = TradeStore(directory / "workbench-management.sqlite3", settings.scope + ":workbench")
         current = self.management.get("policy", "current")
-        if current is None or not current["history"]:
+        if current is None or settings.runtime_mode == "legacy" and not current["history"]:
             values = {key: getattr(self.service.settings, key) for key in DEFAULT_POLICIES if key != "automation_enabled"}
             defaults = {"automation_enabled": True, **values}
             if current is None or current["values"] != defaults:
@@ -175,6 +176,8 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         return ""
 
     def action_allowed(self, action):
+        if action["kind"] == "notification" and self.service.runtime_send_after is not None:
+            return self.service._runtime_notification_allowed(action)
         if action["kind"] == "orchestrator":
             return True
         if action["kind"] == "refresh":
@@ -462,6 +465,8 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
                 readiness.update(model_requests=self.source.evidence.count(), model_request_budget=self.source.evidence.maximum,
                                  text_model=self.service.settings.model_name, vision_model=self.service.settings.vision_model_name,
                                  receiver_visible=False, real_platform_calls=0, real_wechat_calls=0, real_feishu_calls=0)
+            if self.runtime_readiness is not None:
+                readiness["runtime"] = self.runtime_readiness.snapshot(self)
             directory = self._directory()
             for group in directory["groups"]:
                 group.update(blocked_by=self._blocked(group["id"]), effective_paused=bool(self._blocked(group["id"])))

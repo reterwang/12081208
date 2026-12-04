@@ -1068,6 +1068,35 @@ function channelState(mode, configured) {
   return configuration(configured);
 }
 
+const RUNTIME_MODES = {full: "完整业务入口", sample_purchase: "本机样本求购专项", purchase_acceptance: "限定求购验收入口", historical_hold: "仅收件 / 历史运行保留", legacy: "既有执行入口（非完整业务模式）", sandbox: "隔离沙盒"};
+const RUNTIME_SOURCES = {synthetic: "合成", sample_inventory: "样本库存", restricted_input: "限定接入", deployment_unverified: "部署输入 · 未独立核验"};
+const RUNTIME_RUNNERS = {internal_run: "经认证的内部执行入口", business_poll: "本地业务轮询", sample_purchase_poll: "专项求购轮询", notifications: "通知投递线程", orchestrator_outbox: "编排转发线程"};
+const RUNTIME_STATUS = {stopped: "已停止", executing: "执行中", starting: "已启动，尚无心跳", not_observed: "尚无执行记录", stale: "心跳超期", error: "最近执行出错", heartbeat: "线程有近期心跳", observed_invocation: "观察到调用（不是线程心跳）"};
+const RUNTIME_MODULES = {batches: "批次识别", maintenance: "商品事项维护", refresh: "货源刷新", followups: "普通跟进", dispatch: "消息 / 平台动作派发", coalesce: "卖家链接合并", reconciliation: "回执核对", patrol: "巡检", first_lookup: "首查", first_reply: "首次结果回复", arrivals: "到货", new_seller: "新卖家", notifications: "站内待办 / 飞书投递", orchestrator_outbox: "编排交接"};
+const RUNTIME_DEPS = {platform: "平台与身份", recognizer: "业务识别器", message_channel: "普通消息通道", route_catalog: "授权群目录", posting_classifier: "巡检分类器", roster: "群成员名单来源", group_catalog: "群货盘覆盖", product_evidence: "原帖商品证据", native_quote_channel: "原生引用适配器", native_mention_quote_channel: "同条 @ 与引用适配器", seller_history: "卖家入群、原帖与发货证据", notification_destination: "飞书目的地及凭据", orchestrator: "编排交接适配器", no_enabled_group: "无生效群"};
+
+function renderRuntime(ctx, runtime) {
+  if (!runtime) return '<section class="card admin-directory-card"><h2>实际执行状态</h2><p class="muted">上游未提供运行观测；连接成功不代表已运行。</p></section>';
+  const display = (value) => escape(ctx, value ?? "—");
+  const date = (value) => typeof value !== "number" ? "—" : escape(ctx, new Date(value * 1000).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai", hour12: false}));
+  const failure = (row) => row.last_error ? `${display(row.last_error)} · ${date(row.last_error_at)}` : "—";
+  const runners = Object.entries(runtime.runners || {}).map(([name, row]) => [display(RUNTIME_RUNNERS[name] || name),
+    display(RUNTIME_STATUS[row.status] || row.status), date(row.last_finished_at), failure(row)]);
+  const moduleRows = Object.entries(runtime.modules || {}).map(([name, row]) => {
+    const dependencies = Object.entries(row.dependencies || {}).map(([key, info]) => `${RUNTIME_DEPS[key] || key}：${info.deployment_configured ? "已声明" : "无部署声明"} / ${info.adapter_loaded ? "已载入，待核验" : "缺项"}`);
+    const groups = (row.groups || []).map((group) => `${group}${runtime.blocked_groups?.[group]?.length ? "（暂停）" : ""}`);
+    return [display(RUNTIME_MODULES[name] || name), row.switch_on === undefined ? "—" : row.switch_on ? "开" : "关",
+      display(groups.join("、") || "—"), display(dependencies.join("；") || "—"),
+      display((row.missing || []).map((key) => RUNTIME_DEPS[key] || key).join("、") || "—"),
+      date(row.last_finished_at), failure(row)];
+  });
+  const latest = runtime.verification?.latest_ledger_result;
+  const evidence = latest ? `最近账本结果：${display(latest.kind)} / ${display(latest.state)} · ${date(latest.recorded_at)}。` : "没有可展示的账本动作结果。";
+  const assets = runtime.assets_match === true ? "前端资产与后端发布快照匹配" : runtime.assets_match === false ? "前端资产与后端发布快照不匹配" : "前端资产版本未核对";
+  const paused = runtime.policy?.values?.automation_enabled === false || runtime.controls?.some((row) => row.scope_type === "global" && row.paused);
+  return `<section class="card admin-directory-card"><div class="admin-table-heading"><h2>实际执行状态</h2><p>${display(RUNTIME_MODES[runtime.mode] || runtime.mode)} · ${display(RUNTIME_SOURCES[runtime.source] || runtime.source)}</p></div><p>版本 ${display(runtime.version || "未声明")} · 启动 ${date(runtime.started_at)} · 观测 ${date(runtime.observed_at)}（北京时间）</p><p class="admin-help">后端源码指纹 ${display(runtime.source_fingerprint)} · ${assets}</p>${paused ? '<p class="admin-help">全局自动化已暂停</p>' : ""}${table(ctx, ["执行入口 / 线程", "观测状态", "最近完成", "最近错误"], runners)}${moduleRows.length ? table(ctx, ["模块", "配置开关", "启用群范围", "部署声明 / 适配器", "缺项", "最近检查", "最近错误"], moduleRows) : ""}<p class="admin-help">${evidence}实际通道尚未独立验收。线程心跳、模块检查或账本受理均不代表收件端送达；历史结果不证明当前版本。部署地址及凭据不在此编辑。</p></section>`;
+}
+
 function renderSettings(ctx) {
   const env = environment(ctx);
   const readiness = ctx.state.readiness || {};
@@ -1080,7 +1109,9 @@ function renderSettings(ctx) {
     [`<strong>管理员</strong><span class="admin-cell-meta">admin · 本地工作台身份</span>`, "包含运营全部能力", "策略 / 档案 / 范围", ctx.badge("完整管理", "brand"), currentRole === "admin" ? "当前角色" : "需管理员凭据"],
   ];
   const recognition = env.connected ? `原中台识别 · ${configuration(readiness.recognizer_configured)}` : readiness.recognizer === "finite_local_rules" ? "有限规则模拟识别" : "未提供";
-  const worker = readiness.worker_path === "local_trade_runner" ? "本机业务处理" : orchestratorState(ctx);
+  const runtime = readiness.runtime;
+  const worker = runtime?.mode === "full" ? ({local_poll: "本地业务轮询", orchestrator: "由现有编排触发", authenticated_internal_run_only: "仅接受经认证的内部调用"}[runtime.business_trigger] || "待核对")
+    : readiness.worker_path === "local_trade_runner" ? "本机样本求购处理" : orchestratorState(ctx);
   const modelFields = env.connected ? `${field(ctx, "文本模型", "text_model", readiness.text_model || "未提供", {readonly: true, hint: `视觉模型：${readiness.vision_model || "未提供"}`})}${field(ctx, "模型请求 / 预算", "model_budget", `${readiness.model_requests ?? "未提供"} / ${readiness.model_request_budget ?? "未提供"}`, {readonly: true})}${field(ctx, "业务 Worker", "orchestrator", worker, {readonly: true, hint: `Autoloop：${orchestratorState(ctx)}`})}` : "";
   const channels = `平台：${channelState(readiness.platform_mode, readiness.platform_configured)} / 消息：${channelState(readiness.messenger_mode, readiness.messenger_configured)}`;
   const stock = readiness.inventory_data_source === "sample" ? field(ctx, "当前库存来源", "inventory_source", "样本库存", {readonly: true, hint: readiness.inventory_dataset_id}) : "";
@@ -1091,7 +1122,7 @@ function renderSettings(ctx) {
 }
 
 export function renderAdminPage(page, ctx) {
-  const renderers = {policies: (ctx) => renderPolicies(ctx) + renderWecomRules(ctx), accounts: (ctx) => renderAccounts(ctx) + renderGroupSends(ctx), simulation: renderSimulation, settings: renderSettings};
+  const renderers = {policies: (ctx) => renderPolicies(ctx) + renderWecomRules(ctx), accounts: (ctx) => renderAccounts(ctx) + renderGroupSends(ctx), simulation: renderSimulation, settings: (ctx) => renderSettings(ctx) + (environment(ctx).connected ? renderRuntime(ctx, ctx.state.readiness?.runtime) : "")};
   return renderers[page] ? `<div class="admin-page">${renderers[page](ctx)}</div>` : "";
 }
 

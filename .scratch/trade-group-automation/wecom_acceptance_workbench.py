@@ -538,7 +538,8 @@ def build_apps(arguments, directory, private):
                               start_at=start_at, purchase_catalog=purchase_catalog, inventory=inventory)
     if arguments.resume:
         service.restore_inventory_members()
-    backend = create_backend(settings, service=service)
+    backend = create_backend(settings, service=service, runtime_profile="purchase_acceptance")
+    backend.extensions["runtime_readiness"].source = "sample_inventory" if inventory is not None else "restricted_input"
     remote_url = "" if arguments.ui_only else f"http://{HOST}:{arguments.backend_port}"
     runtime = None
     if arguments.ui_only:
@@ -617,19 +618,22 @@ def serve(arguments, directory, private):
         if arguments.recognize_purchases:
             service = backend.extensions["trade_service"]
             bridge = backend.extensions["workbench_bridge"]
+            runtime = backend.extensions["runtime_readiness"]
+
+            def process_purchase():
+                with bridge.lock:
+                    return service.process_purchases() if service.inventory is None else service.run({})
 
             def purchase_worker():
                 while not worker_stop.wait(arguments.purchase_poll_seconds):
                     try:
-                        if service.inventory is None:
-                            service.process_purchases()
-                        else:
-                            with bridge.lock:
-                                service.run({})
+                        runtime.observe("sample_purchase_poll", process_purchase)
                     except sqlite3.Error:
                         logging.getLogger(__name__).warning("求购处理暂无法读写账本，保留原文")
 
-            Thread(target=purchase_worker, name="q13-purchases", daemon=True).start()
+            worker = Thread(target=purchase_worker, name="q13-purchases", daemon=True)
+            runtime.track_thread("sample_purchase_poll", worker, arguments.purchase_poll_seconds)
+            worker.start()
         try:
             print(f"验收工作台：http://{HOST}:{arguments.ui_port}/", flush=True)
             if arguments.wecom_ingress:

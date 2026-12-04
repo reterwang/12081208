@@ -151,7 +151,8 @@ def create_app(config_file=None, *, members_reader=None):
         from wecom_members import WeComMembers
 
         members_reader = WeComMembers(config["members_options"])
-    application = server.create_app(replace(settings, background_enabled=False))
+    application = server.create_app(replace(settings, background_enabled=False), runtime_profile="historical_hold")
+    application.extensions["runtime_readiness"].version = config["source_commit"]
     service = application.extensions["trade_service"]
     manager = application.extensions["workbench_bridge"]
     service.group_whitelist.reader = _route_reader(settings.wecom_group_routes_file, route)

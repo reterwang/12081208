@@ -1,0 +1,197 @@
+"""Process observations, separate from settings and integration acceptance."""
+
+from hashlib import sha256
+import logging
+from pathlib import Path
+from threading import Lock
+import time
+
+from .config import read_secret
+from .contracts import JsonEndpoint, MissingTradeBackend
+
+
+LOGGER = logging.getLogger(__name__)
+MODULES = {
+    "batches": ("platform", "recognizer"),
+    "maintenance": ("platform",),
+    "refresh": ("platform",),
+    "followups": ("platform", "message_channel"),
+    "dispatch": ("platform", "message_channel"),
+    "coalesce": (),
+    "reconciliation": ("platform", "message_channel"),
+    "patrol": ("route_catalog", "posting_classifier", "roster"),
+    "first_lookup": ("route_catalog", "group_catalog", "product_evidence"),
+    "first_reply": ("native_quote_channel",),
+    "arrivals": ("group_catalog", "product_evidence", "native_mention_quote_channel"),
+    "new_seller": ("seller_history", "native_quote_channel"),
+    "notifications": ("notification_destination",),
+    "orchestrator_outbox": ("orchestrator",),
+}
+
+
+def _fingerprint(files):
+    digest = sha256()
+    for path in sorted(files):
+        digest.update(path.name.encode() + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return digest.hexdigest()
+
+
+def workbench_asset_fingerprint():
+    return _fingerprint((Path(__file__).parent / "web" / "workbench").glob("*.*"))
+
+
+def _credential(filename):
+    try:
+        return bool(read_secret(filename))
+    except (ValueError, UnicodeError):
+        return False
+
+
+def _loaded(adapter, *, model=False):
+    if adapter is None or isinstance(adapter, MissingTradeBackend):
+        return False
+    adapter = getattr(adapter, "controlled", adapter)
+    if isinstance(endpoint := getattr(adapter, "endpoint", None), JsonEndpoint):
+        return bool(endpoint.url and _credential(endpoint.key_file) and (not model or getattr(adapter, "model", None)))
+    return True
+
+
+class RuntimeReadiness:
+    def __init__(self, settings, *, mode=None, source=None, version=None):
+        self.mode = mode or settings.runtime_mode
+        self.source = source or settings.runtime_source
+        self.version = version or settings.runtime_version or None
+        self.fingerprint = _fingerprint(Path(__file__).parent.glob("*.py"))
+        self.asset_fingerprint = workbench_asset_fingerprint()
+        self.started_at = time.time()
+        self.lock = Lock()
+        self.runners = {"internal_run": {}}
+        self.modules = {}
+
+    def execute(self, entries, name, operation, *, isolate=False, retain_counts=False):
+        with self.lock:
+            entry = entries.setdefault(name, {})
+            entry.update(last_started_at=time.time(), executing=True)
+        try:
+            result = operation()
+        except Exception as error:
+            with self.lock:
+                entry.update(last_error=type(error).__name__, last_error_at=time.time())
+            if not isolate:
+                raise
+            LOGGER.error("trade runtime stage %s failed (%s)", name, type(error).__name__)
+            return None
+        else:
+            with self.lock:
+                entry.update(last_success_at=time.time())
+                if retain_counts and isinstance(result, dict):
+                    entry["last_counts"] = {key: count for key, count in result.items() if type(count) is int}
+            return result
+        finally:
+            with self.lock:
+                entry.update(last_finished_at=time.time(), executing=False)
+
+    def stage(self, name, operation):
+        return self.execute(self.modules, name, operation, isolate=True, retain_counts=True)
+
+    def observe(self, name, operation):
+        return self.execute(self.runners, name, operation)
+
+    def track_thread(self, name, thread, interval):
+        with self.lock:
+            self.runners.setdefault(name, {}).update(thread=thread, interval=interval)
+
+    def _runner(self, record, now):
+        thread = record.get("thread")
+        last = record.get("last_finished_at")
+        if thread is not None and not thread.is_alive():
+            status = "stopped"
+        elif record.get("executing"):
+            status = "executing"
+        elif not last:
+            status = "starting" if thread is not None else "not_observed"
+        elif thread is not None and now - last > max(5, record["interval"] * 3):
+            status = "stale"
+        elif record.get("last_error_at", 0) > record.get("last_success_at", 0):
+            status = "error"
+        else:
+            status = "heartbeat" if thread is not None else "observed_invocation"
+        return {**{key: value for key, value in record.items() if key not in {"thread", "interval"}},
+                "status": status, "thread_alive": thread.is_alive() if thread is not None else None}
+
+    def snapshot(self, manager):
+        now = time.time()
+        with self.lock:
+            runners = {name: self._runner(entry, now) for name, entry in self.runners.items()}
+            observed = {name: dict(entry) for name, entry in self.modules.items()}
+        service, settings = manager.service, manager.service.settings
+        result = {"mode": self.mode, "source": self.source, "version": self.version, "source_fingerprint": self.fingerprint,
+                  "expected_asset_fingerprint": self.asset_fingerprint,
+                  "started_at": self.started_at, "observed_at": now, "runners": runners,
+                  "verification": {"live": "not_verified", "basis": "process_observations_not_acceptance"}}
+        if self.mode != "full":
+            return {**result, "modules": observed}
+
+        whitelist = service.group_whitelist.snapshot()
+        routes = [entry["route"] for entry in whitelist["routes"] if entry["active"]]
+        rules = service.group_rules
+        activation = {key: rules._activation(key) for key in rules.routes}
+        active = {name: [route["group_id"] for key, route in rules.routes.items()
+                         if activation.get(key, {}).get(name, {}).get("enabled") is True]
+                  for name in rules.available_rules}
+        controls = manager.management.list("control")
+        policy = manager.policy()
+        legacy = settings.readiness()
+        notifier = getattr(manager.notifications, "notifier", None)
+        native = service.group_replies.outbound.channel is not None
+        dependencies = {
+            "platform": (legacy["platform_configured"], _loaded(service.backend)),
+            "recognizer": (legacy["recognizer_configured"], _loaded(service.recognizer, model=True)),
+            "message_channel": (legacy["messenger_configured"], _loaded(service.messenger)),
+            "route_catalog": (service.group_whitelist.reader is not None, whitelist["available"]),
+            "posting_classifier": (legacy["recognizer_configured"], _loaded(service.posting.classifier, model=True)),
+            "roster": (False, service.posting.roster.reader is not None),
+            "group_catalog": (False, rules.catalog is not None),
+            "product_evidence": (False, service.group_product_posts.evidence.reader is not None),
+            "native_quote_channel": (False, native),
+            "native_mention_quote_channel": (False, native),
+            "seller_history": (False, service.new_seller.reader is not None),
+            "notification_destination": (legacy["feishu_configured"], bool(notifier and notifier.configured)),
+            "orchestrator": (legacy["orchestrator_configured"], manager.dispatcher is not None),
+        }
+        rule_modules = {"first_lookup": "purchase_lookup", "first_reply": "purchase_lookup",
+                        "arrivals": "purchase_followup", "new_seller": "new_seller"}
+        switches = {"patrol": settings.posting_compliance_enabled, "followups": settings.reply_planning_enabled,
+                    "first_reply": settings.send_enabled and bool(active.get("purchase_lookup")),
+                    "arrivals": settings.send_enabled and bool(active.get("purchase_followup")),
+                    "new_seller": settings.send_enabled and bool(active.get("new_seller")),
+                    "dispatch": settings.send_enabled, "notifications": settings.feishu_enabled,
+                    "orchestrator_outbox": manager.dispatcher is not None}
+        scoped = {name: active.get(rule, []) for name, rule in rule_modules.items()}
+        group_ids = [route["group_id"] for route in routes]
+        paused = {group_id: manager._blocked(group_id) for group_id in group_ids}
+        modules = {}
+        for name, required in MODULES.items():
+            module_groups = scoped.get(name, group_ids)
+            switch_on = switches.get(name, bool(module_groups) if name in scoped else True)
+            missing = [dependency for dependency in required if not dependencies[dependency][1]]
+            scoped_to_groups = name in scoped or name == "patrol"
+            if scoped_to_groups and not module_groups and not missing:
+                missing.append("no_enabled_group")
+            modules[name] = {**observed.get(name, {}), "switch_on": switch_on,
+                "groups": module_groups, "missing": missing,
+                "dependencies": {dependency: {"deployment_configured": dependencies[dependency][0],
+                                               "adapter_loaded": dependencies[dependency][1],
+                                               "contract_verified": False} for dependency in required}}
+        receipts = [{"kind": action["kind"], "state": action["state"], "recorded_at": action["updated_at"]}
+                    for action in service.store.actions() if action["kind"] in {"backend", "message", "notification"}
+                    and action["state"] in {"submitted", "confirmed", "unknown", "blocked", "failed"}]
+        receipts.extend({"kind": "native", "state": action["status"], "recorded_at": action["updated_at"]}
+                        for action in service.store.list(service.group_replies.outbound.kind))
+        result["verification"]["latest_ledger_result"] = max(receipts, key=lambda item: item["recorded_at"], default=None)
+        return {**result, "modules": modules, "scope": service.store.scope, "group_mode": whitelist["mode"],
+                "active_groups": group_ids, "blocked_groups": paused, "controls": controls, "policy": policy,
+                "business_started_at": service.runtime_send_after,
+                "business_trigger": "orchestrator" if manager.autoloop is not None else
+                    "local_poll" if settings.background_enabled else "authenticated_internal_run_only",
+                "sending_enabled": settings.send_enabled, "posting_reminders_enabled": settings.posting_reminders_enabled}

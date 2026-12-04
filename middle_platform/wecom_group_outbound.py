@@ -37,11 +37,12 @@ class OfflineWeComChannel:
 class WeComGroupOutbound:
     kind = "wecom_group_native_outbound"
 
-    def __init__(self, store, clock, channel=None, source_current=None):
+    def __init__(self, store, clock, channel=None, source_current=None, *, submission_guard=None):
         if channel is not None and type(channel) is not OfflineWeComChannel:
             raise ValueError("native outbound requires an explicit offline channel")
         self.store, self.clock, self.channel = store, clock, channel
         self.source_current = source_current
+        self.submission_guard = submission_guard
 
     def native_action(self, *, key, route, quote, text, merchant=None, sender=None, mention=False, member_only=False):
         """Validate native capability and (when targeted) the exact current group member."""
@@ -145,6 +146,13 @@ class WeComGroupOutbound:
                     sources_current = False
                 if not sources_current:
                     return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": "native_source_not_authorized"})
+            if self.submission_guard is not None:
+                try:
+                    eligible = self.submission_guard(identity) is True
+                except Exception:
+                    eligible = False
+                if not eligible:
+                    return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": "runtime_trigger_not_current"})
             entry = {**entry, "operation": action["operation"], "mention_member_ids": action["mention_member_ids"],
                      "quoted_message_id": action["quote"]["message_id"], "attempted_at": self.clock()}
             try:

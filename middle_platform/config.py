@@ -67,6 +67,8 @@ class Settings:
     manual_group_notice_url: str = ""
     manual_group_notice_key_file: str = ""
     api_key_file: str = ""
+    catalog_key_file: str = ""
+    membership_key_file: str = ""
     internal_key_file: str = ""
     operator_key_file: str = ""
     operator_id: str = "pilot-operator"

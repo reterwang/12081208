@@ -175,9 +175,9 @@ class WeComNewSeller:
             evidence = self.posts.recheck(original["event_id"])
             sale = evidence["first_sale"]
             facts["sale_coverage"][original["event_id"]] = sale["coverage"]
-            if sale["state"] == "confirmed":
+            if sale["state"] in ("confirmed", "claimed"):
                 facts["first_sale"] = {"post": post_reference(original), "evidence": sale["first"]}
-                return None, "first_sale_confirmed", facts
+                return None, "first_sale_confirmed" if sale["state"] == "confirmed" else "transaction_claimed", facts
             if not sale["coverage"].get("claims_complete"):
                 facts["gaps"].append("claims_uncovered")
             if not sale["coverage"].get("orders_complete"):

@@ -47,6 +47,25 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
     operator_key = read_secret(settings.operator_key_file)
     if min(map(len, (api_key, internal_key, operator_key))) < 32 or len({api_key, internal_key, operator_key}) != 3:
         raise ValueError("three distinct service and operator credentials of at least 32 characters are required")
+    message_types = ("wechat.message", SCRM_HANDOFF_PROBE)
+    if settings.sandbox_enabled:
+        message_types += ("catalog.changed", "membership.changed")
+    source_credentials = [(api_key, message_types)]
+    source_files = ((settings.catalog_key_file, "catalog.changed"), (settings.membership_key_file, "membership.changed"))
+    reserved_credentials = {api_key, internal_key, operator_key}
+    if any(filename for filename, _event_type in source_files):
+        reserved_credentials.update(read_secret(getattr(settings, field)) for field in settings.__dataclass_fields__
+            if (field.endswith("_key_file") or field == "feishu_secret_file") and field not in {
+                "api_key_file", "internal_key_file", "operator_key_file", "catalog_key_file", "membership_key_file"}
+            and getattr(settings, field))
+    for filename, event_type in source_files:
+        if filename:
+            credential = read_secret(filename)
+            if (not 32 <= len(credential) <= 256 or credential in reserved_credentials
+                    or any(not 33 <= ord(character) <= 126 for character in credential)):
+                raise ValueError("business event sources require distinct private machine credentials")
+            reserved_credentials.add(credential)
+            source_credentials.append((credential, (event_type,)))
     if settings.wecom_test_quote_enabled:
         quote_key = read_secret(settings.wecom_test_quote_key_file)
         if (quote_key in {api_key, internal_key, operator_key} or not 32 <= len(quote_key) <= 256
@@ -151,9 +170,16 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
                     if request.method not in {"GET", "HEAD"} and not hmac.compare_digest(
                             request.headers.get("X-CSRF-Token", ""), session.get("csrf", "missing")):
                         return jsonify(error="操作会话已失效，请重新登录"), 403
+                elif role == "source":
+                    authorization = request.headers.get("Authorization", "").encode("utf-8")
+                    allowed = next((event_types for credential, event_types in source_credentials if hmac.compare_digest(
+                        authorization, ("Bearer " + credential).encode("utf-8"))), None)
+                    if allowed is None:
+                        return jsonify(error="authenticated service identity required"), 401
+                    if body().get("type") not in allowed:
+                        raise PermissionError("event type is not authorized for this source")
                 else:
-                    expected = api_key if role == "source" else internal_key
-                    if not hmac.compare_digest(request.headers.get("Authorization", ""), "Bearer " + expected):
+                    if not hmac.compare_digest(request.headers.get("Authorization", ""), "Bearer " + internal_key):
                         return jsonify(error="authenticated service identity required"), 401
                 return function(*args, **kwargs)
             return guarded

@@ -104,8 +104,10 @@ class GroupProductEvidence:
         return handled
 
     def test_claim_gaps(self, originals):
+        return self.claim_gaps(originals, self.posts._coordinates())
+
+    def claim_gaps(self, originals, coordinates):
         """Check local accepted claims before their normal recognition batch is due."""
-        coordinates = self.posts._coordinates()
         if not originals or not coordinates:
             return set()
         targets = {post["message_id"]: post for post in originals}
@@ -138,8 +140,6 @@ class GroupProductEvidence:
                     continue
                 if not native_reply_text_matches(content.get("text", ""), reply_text, target["text"]):
                     gaps.add(target["event_id"])
-                    continue
-                if batch["state"] == "processed":
                     continue
                 try:
                     member = self.posts.trade._resolve(event["sender_id"], event["group_id"])
@@ -199,19 +199,32 @@ class GroupProductEvidence:
             raise KeyError(event_id)
         if not self.posts.current(original):
             return self.view(original)
+        coordinates = {field: original[field] for field in ("group_id", "account_id", "binding_id")}
+        route = {"scope": self.store.scope, **coordinates}
+        epoch = self.posts.trade.group_whitelist.epoch(route)
+        claim_gap = event_id in self.claim_gaps([original], coordinates)
         key = self.key(original)
         snapshot, error = None, "reader_unavailable"
         reader = self.reader if reader is None else reader
         if reader is not None:
             try:
                 raw = reader(dict(key))
-            except (IntegrationUnavailable, PermissionError, OSError, ValueError):
+            except (IntegrationUnavailable, PermissionError, OSError, ValueError, TypeError, KeyError):
                 pass
             else:
                 snapshot, error = self._snapshot(raw, key, original)
         with self.store.transaction():
-            if self.posts.get(event_id) is None:
+            current = self.posts.get(event_id)
+            if current is None:
                 raise KeyError(event_id)
+            if (current["_version"] != original["_version"] or self.key(current) != key
+                    or not self.posts.current(current) or self.posts.trade.group_whitelist.epoch(route) != epoch):
+                row = self.store.get(self.read_kind, event_id) or {}
+                self.store.put(self.read_kind, event_id, {**row, "read_at": self.posts.trade.clock(),
+                    "error": "wecom_group_not_active" if not self.posts.current(current) else "association_unverified"})
+                self.update(current)
+                return self.view(current)
+            claim_gap = event_id in self.claim_gaps([current], coordinates) or claim_gap
             row = self.store.get(self.read_kind, event_id) or {}
             prior = row.get("snapshot") or {}
             blocks = row.get("blocks", {})
@@ -220,7 +233,7 @@ class GroupProductEvidence:
                 if snapshot["product_id"] != prior["product_id"]:
                     snapshot, error = None, "association_unverified"
                 elif snapshot["observed_at"] < prior["observed_at"]:
-                    return self.view(original)
+                    snapshot, error = None, "stale_observation"
                 elif snapshot["observed_at"] == prior["observed_at"] and snapshot != prior:
                     snapshot, error = None, "conflicting_observation"
             if snapshot is not None:
@@ -234,7 +247,8 @@ class GroupProductEvidence:
                     if order["status"] == "shipped" and (shipment is None or (order["occurred_at"], order["order_id"])
                             < (shipment["occurred_at"], shipment["order_id"])):
                         shipment = {"kind": "shipment", **fact}
-            self._put(self.read_kind, event_id, {"snapshot": snapshot or prior, "error": error, "blocks": blocks, "shipment": shipment})
+            self.store.put(self.read_kind, event_id, {"snapshot": snapshot or prior, "error": error,
+                "blocks": blocks, "shipment": shipment, "read_at": self.posts.trade.clock(), "local_claim_gap": claim_gap})
             self.update(original)
             return self.view(original)
 
@@ -252,7 +266,7 @@ class GroupProductEvidence:
         has_refund_gap = any(order["status"] == "refunded" and (not shipment or order["order_id"] != shipment["order_id"])
                              for order in orders)
         orders_complete = snapshot.get("orders_complete", False) and not has_refund_gap
-        claims_complete = snapshot.get("claims_complete", False)
+        claims_complete = snapshot.get("claims_complete", False) and not row.get("local_claim_gap")
         coverage = {"orders_complete": orders_complete, "claims_complete": claims_complete,
                     "source": snapshot.get("source"), "observed_at": snapshot.get("observed_at")}
         if self.test_inventory:
@@ -264,6 +278,8 @@ class GroupProductEvidence:
             gaps.append("shipment_history_uncovered" if has_refund_gap else "orders_uncovered")
         if not claims_complete:
             gaps.append("claims_uncovered")
+        if row.get("local_claim_gap"):
+            gaps.append("accepted_claim_pending")
         claims = self.store.get(self.claim_kind, event_id) or {}
         candidates = (*claims.get("by_buyer", {}).values(), *claims.get("pending", {}).values())
         claim = min((fact for fact in candidates if self._claim_matches(original, fact)), key=self._claim_order, default=None)
@@ -282,8 +298,8 @@ class GroupProductEvidence:
         state = "excluded" if blocks or sales else "unknown" if reasons else "recommendable"
         recommendation = {"state": state, "reasons": reasons, "coverage": coverage, "evidence": [*blocks, *sales],
                           "product_id": snapshot.get("product_id")}
-        sale = {"state": "confirmed" if sales else "unknown" if gaps else "no_evidence",
-                "reasons": gaps, "coverage": coverage, "evidence": sales, "first": sales[0] if sales else None}
+        sale = {"state": "confirmed" if shipment else "claimed" if claim else "unknown" if gaps else "no_evidence",
+                "reasons": gaps, "coverage": coverage, "evidence": sales, "first": shipment or claim}
         return recommendation, sale
 
     def update(self, original):

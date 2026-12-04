@@ -62,6 +62,11 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         return ConnectedGroupNotices(self.management, self.settings.scope, lambda: self.settings,
                                      lambda: self.service.group_whitelist, clock=lambda: self.clock())
 
+    def recheck_group_product_post(self, identifier, payload, operator):
+        require_operator(operator)
+        with self.lock:
+            return self.service.recheck_group_product_post(identifier, payload, operator)
+
     @property
     def service(self):
         return self.source.active["service"] if self.synthetic else self.source
@@ -580,6 +585,14 @@ def register_workbench_bridge(application, service, settings, require, body, run
     @require("operator")
     def bridge_wecom_group_arrivals():
         return jsonify(manager.wecom_group_arrivals(actor()))
+
+    @application.post(PREFIX + "/group-product-posts/<identifier>/recheck")
+    @require("operator")
+    def bridge_recheck_group_product_post(identifier):
+        payload = body()
+        operator = actor(payload)
+        with run_lock:
+            return jsonify(manager.recheck_group_product_post(identifier, payload, operator))
 
     @application.post(PREFIX + "/wecom-group-arrivals/<identifier>/followed")
     @require("operator")

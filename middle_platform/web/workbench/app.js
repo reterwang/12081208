@@ -16,7 +16,7 @@ const navigation = [
   ['policies', '自动化策略', 'sliders'], ['accounts', '账号与群', 'users'],
   ['simulation', '模拟演练', 'flask'], ['settings', '基础设置', 'settings'],
 ];
-const ui = { businessTab: 'demand', pendingTab: 'open', recordTab: 'all', filters: {}, drafts: {} };
+const ui = { businessTab: 'demand', pendingTab: 'open', recordTab: 'all', filters: {}, drafts: {}, postReviews: {} };
 let state = null;
 let session = null;
 let selected = null;
@@ -353,11 +353,12 @@ function renderPurchaseDrafts() {
 }
 
 const postEvidenceReasons = {
-  claim: '核实的引用认领', shipment: '对应订单已发货', pending_shipment: '有效待发货订单',
+  claim: '交易认领', shipment: '对应订单已发货', pending_shipment: '有效待发货订单',
   withdrawn: '原帖已撤回', off_shelf: '商品已下架', unavailable: '商品已核实不可售',
   not_checked: '尚未核验', reader_unavailable: '证据来源不可用', association_unverified: '原短链与商品关联未核实',
   observation_time_unverified: '观察时间未核实', orders_unverified: '订单或商品归属未核实',
   conflicting_observation: '同一观察时间的证据冲突', orders_uncovered: '订单覆盖不足', claims_uncovered: '本群认领覆盖不足',
+  stale_observation: '源观测时间早于上次已核实的证据', accepted_claim_pending: '已接收的认领存在关联或身份缺口',
   shipment_history_uncovered: '缺少退款前的发货历史', original_status_unverified: '原帖是否撤回未核实',
   availability_unverified: '可售状态未核实', cancellation_not_rechecked: '取消订单不自动恢复推荐',
   wecom_group_not_active: '群未启用或该原帖来自上次启用，仅供回看',
@@ -366,7 +367,7 @@ const postEvidenceReasons = {
 
 function postEvidenceBadges(post) {
   const recommendation = ({ recommendable: ['核实可推荐', 'success'], excluded: ['排除推荐', 'warning'] })[post.recommendation?.state];
-  const sale = ({ confirmed: ['首台成交已核实', 'brand'], no_evidence: ['覆盖内无成交证据', 'neutral'] })[post.first_sale?.state];
+  const sale = ({ confirmed: ['首台成交已核实', 'brand'], claimed: ['已认领', 'warning'], no_evidence: ['覆盖内无认领或发货证据', 'neutral'] })[post.first_sale?.state];
   return badge(...(recommendation || ['推荐状态未知', 'neutral'])) + badge(...(sale || ['成交证据未知', 'neutral']));
 }
 
@@ -374,14 +375,48 @@ function renderPostEvidence(post) {
   const recommendation = post.recommendation || {};
   const sale = post.first_sale || {};
   const coverage = sale.coverage || {};
+  const check = post.evidence_check || {};
   const reasons = (item, fallback) => (item.reasons || []).map(reason => postEvidenceReasons[reason]).filter(Boolean).join('、') || fallback;
   return `<div class="detail-block">
     ${coverage.data_domain === 'sample' ? '<p class="caption muted">CSV 演练样本，不代表真实库存或订单覆盖。</p>' : ''}
     <p><strong>推荐依据：</strong>${escape(reasons(recommendation, recommendation.state === 'recommendable' ? '原帖有效、商品可售、订单和认领覆盖齐全' : '尚未核验'))}</p>
-    <p><strong>成交证据覆盖：</strong>${escape(reasons(sale, coverage.orders_complete && coverage.claims_complete ? '订单与认领覆盖齐全' : '尚未核验'))}</p>
-    ${coverage.source ? `<p class="caption muted source-quote">核验来源：${escape(coverage.source)} · ${formatTime(coverage.observed_at, true)}${recommendation.product_id ? ` · 对应商品 ${escape(recommendation.product_id)}` : ''}</p>` : ''}
-    ${(recommendation.evidence || []).map(fact => `<p class="caption source-quote">${sale.first?.kind === fact.kind ? '首台成交 · ' : ''}${escape(postEvidenceReasons[fact.kind] || fact.kind)} · ${formatTime(fact.occurred_at ?? fact.observed_at, true)} · ${escape(fact.source)}${fact.order_id || fact.message_id ? ` · ${escape(fact.order_id || fact.message_id)}` : ''}</p>`).join('')}
+    <p><strong>认领与发货证据：</strong>${escape(reasons(sale, coverage.orders_complete && coverage.claims_complete ? '订单与认领覆盖齐全' : '尚未核验'))}</p>
+    <p class="caption">订单历史覆盖：${coverage.orders_complete === true ? '完整' : '不足'} · 认领覆盖：${coverage.claims_complete === true ? '完整' : '不足'}</p>
+    <p class="caption muted">我方读取时间：${check.read_at == null ? '尚未读取' : formatTime(check.read_at, true)} · 源观测时间：${check.observed_at == null ? '未提供' : formatTime(check.observed_at, true)}</p>
+    ${check.source ? `<p class="caption muted source-quote">核验来源：${escape(check.source)}${recommendation.product_id ? ` · 对应商品 ${escape(recommendation.product_id)}` : ''}${check.error ? ` · ${escape(postEvidenceReasons[check.error] || check.error)}` : ''}</p>` : ''}
+    ${(recommendation.evidence || []).map(fact => `<p class="caption source-quote">${fact.kind === 'shipment' && sale.first?.kind === 'shipment' ? '首台成交 · ' : ''}${escape(postEvidenceReasons[fact.kind] || fact.kind)} · ${formatTime(fact.occurred_at ?? fact.observed_at, true)} · ${escape(fact.source)}${fact.order_id || fact.message_id ? ` · ${escape(fact.order_id || fact.message_id)}` : ''}</p>`).join('')}
   </div>`;
+}
+
+function renderPostReview(post) {
+  if (!environment().connected) return '<p class="caption muted">单帖证据受控复核在 connected 接入模式提供。</p>';
+  if (!['admin', 'operator'].includes(session?.role)) return '';
+  const review = ui.postReviews[post.event_id] || {};
+  const disabled = review.busy || ui.connectionError || post.wecom_group_current === false || !post.recheck_revision;
+  return `<div class="actions"><button type="button" class="button secondary" data-action="group-product-recheck" data-id="${escape(post.event_id)}" ${disabled ? 'disabled' : ''}>${review.busy ? '复核中…' : '复核当前原帖'}</button></div>
+    ${review.error ? `<p class="form-error" role="alert">${escape(review.error)}</p>` : ''}`;
+}
+
+async function recheckGroupProductPost(identifier) {
+  if (ui.postReviews[identifier]?.busy) return;
+  const post = (state.group_product_posts || []).find(item => item.event_id === identifier);
+  if (!environment().connected || !post?.recheck_revision || post.wecom_group_current === false) throw new Error('当前原帖不能复核，请先刷新并核对群白名单');
+  const requestSession = session;
+  ui.postReviews[identifier] = {busy: true};
+  render();
+  try {
+    const checked = await api(`/api/workbench/group-product-posts/${encodeURIComponent(identifier)}/recheck`, {
+      method: 'POST', body: {expected_revision: post.recheck_revision},
+    });
+    if (requestSession !== session) return;
+    state.group_product_posts = state.group_product_posts.map(item => item.event_id === identifier ? checked : item);
+    ui.postReviews[identifier] = {};
+  } catch (error) {
+    if (requestSession !== session) return;
+    ui.postReviews[identifier] = {error: error.status === 409 ? `版本已变化，请先刷新原帖再复核。${error.message}` : error.message};
+  } finally {
+    if (requestSession === session) { ui.postReviews[identifier].busy = false; render(); }
+  }
 }
 
 function renderGroupProductPosts(posts) {
@@ -392,7 +427,7 @@ function renderGroupProductPosts(posts) {
   const page = Math.min(ui.businessPage || 0, Math.max(0, Math.ceil(rows.length / 20) - 1));
   return `<section class="card stack" aria-labelledby="group-product-posts-heading">
     <div class="card-header"><h2 id="group-product-posts-heading">本群商品原帖</h2>${badge('本群候选')}</div>
-    <p class="muted">仅回看授权群内已收录的商户原帖，包括往日记录。推荐状态和首台成交证据分别核验。</p>
+    <p class="muted">回看授权群内已收录的商户原帖，包括往日记录。展开与刷新只读取已保存结果；点击复核后读取该原帖证据，认领与发货分别显示。</p>
     <div class="filters">${selectFilter('postGroup', '来源群', [['', '全部授权群'], ...groups.map(id => [id, `${groupName(id)} · ${id}`])])}</div>
     ${rows.length ? rows.slice(page * 20, page * 20 + 20).map(post => `<details data-group-product-post="${escape(post.event_id)}" ${expanded.has(post.event_id) ? 'open' : ''}>
       <summary>${formatTime(post.occurred_at, true)} · ${escape(groupName(post.group_id))} · ${escape(merchantName(post.merchant_id))} · ${escape(post.message_id)} ${postEvidenceBadges(post)}</summary>
@@ -400,6 +435,7 @@ function renderGroupProductPosts(posts) {
       <pre class="source-quote">${escape(post.text)}</pre>
       ${post.seller_items ? renderSellerIntake({ ...post.seller_catalog, status: post.seller_status, items: post.seller_items, reasons: post.seller_reasons }) : ''}
       ${renderPostEvidence(post)}
+      ${renderPostReview(post)}
     </details>`).join('') : empty('暂无已收录的商品原帖', '平台库存和其他群的消息不会出现在这里。')}
     ${rows.length > 20 ? `<div class="pagination"><span>每页 20 条 · 共 ${rows.length} 条</span><button data-action="business-page" data-page="${page - 1}" ${page === 0 ? 'disabled' : ''}>上一页</button><span class="current">${page + 1}</span><button data-action="business-page" data-page="${page + 1}" ${(page + 1) * 20 >= rows.length ? 'disabled' : ''}>下一页</button></div>` : ''}
   </section>`;
@@ -1349,7 +1385,7 @@ async function refreshNotifications() {
 }
 
 async function handleAction(action, element, event) {
-  const writeActions = ['scope-control', 'global-resume', 'new-matter', 'correct', 'matter-pause', 'complete', 'retry-action', 'inspect-action', 'split', 'merge', 'posting-decision'];
+  const writeActions = ['scope-control', 'global-resume', 'new-matter', 'correct', 'matter-pause', 'complete', 'retry-action', 'inspect-action', 'split', 'merge', 'posting-decision', 'group-product-recheck'];
   if (session?.role === 'reply_admin' && writeActions.includes(action)) throw new Error('文案配置账号不能提交其他业务变更');
   if (ui.connectionError && writeActions.includes(action)) throw new Error('当前为上次读取的数据，请先恢复连接再处理');
   if (window.matchMedia('(max-width:700px)').matches && writeActions.includes(action)) { toast('请在电脑端完成业务处理'); return true; }
@@ -1361,6 +1397,7 @@ async function handleAction(action, element, event) {
   else if (action === 'business-tab') { ui.businessTab = element.dataset.tab; ui.businessPage = 0; location.hash = `business/${ui.businessTab}`; }
   else if (action === 'group-arrivals-reload') await loadGroupArrivals(groupArrivalsContext());
   else if (action === 'group-arrivals-follow') await followGroupArrival(groupArrivalsContext(), element.dataset.id);
+  else if (action === 'group-product-recheck') await recheckGroupProductPost(element.dataset.id);
   else if (action === 'pending-tab') { ui.pendingTab = element.dataset.tab; render(); }
   else if (action === 'record-tab') { ui.recordTab = element.dataset.tab; ui.recordLimit = 20; render(); }
   else if (action === 'filter') { (ui.filters[currentPage] ||= {})[element.dataset.field] = element.value; ui.businessPage = 0; render(); }
@@ -1441,6 +1478,7 @@ function showLogin(message = '', checkRemembered = true) {
   matterRequest += 1;
   ui.groupArrivals = [];
   ui.groupArrivalsError = '';
+  ui.postReviews = {};
   state = null;
   selected = null;
   ui.operation = null;

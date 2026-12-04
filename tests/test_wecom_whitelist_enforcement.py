@@ -24,7 +24,7 @@ class WhitelistHarness(PatrolHarness):
         self.mode = mode
         self.routes = [{"route": route, "name": name} for route, name in
                        ((ROUTE, "合成巡查群"), (OTHER_GROUP, "另一合成群"))]
-        self.tokens = {role: f"synthetic-whitelist-{role}" * 3 for role in ("api", "internal", "operator")}
+        self.tokens = {role: f"synthetic-whitelist-{role}" * 3 for role in ("api", "internal", "operator", "catalog")}
         self.credentials = {}
         for role, token in self.tokens.items():
             path = directory / f"{role}.key"
@@ -58,8 +58,8 @@ class WhitelistHarness(PatrolHarness):
         self.clock.advance(1)
         return saved
 
-    def intake(self, event):
-        response = self.client.post("/api/events", headers={"Authorization": "Bearer " + self.tokens["api"]}, json=event)
+    def intake(self, event, *, source="api"):
+        response = self.client.post("/api/events", headers={"Authorization": "Bearer " + self.tokens[source]}, json=event)
         assert response.status_code == 202, response.text
         return response.json
 
@@ -262,7 +262,7 @@ def test_revocation_during_followup_planning_does_not_reserve_quota(tmp_path, mo
     assert len(harness.messenger.sends) == 1
     harness.backend.products = [product(group=GROUP)]
     catalog = {"event_id": "synthetic-catalog-change", "scope": ROUTE["scope"], "type": "catalog.changed"}
-    assert harness.intake(catalog)["batch_id"]
+    assert harness.intake(catalog, source="catalog")["batch_id"]
     harness.run()
     demand, = harness.store.list("demand")
     assert demand["pending_since"] is not None

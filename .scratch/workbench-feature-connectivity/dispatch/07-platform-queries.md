@@ -27,6 +27,8 @@
 
 owner已用既有`test_workbench_runtime.py::WorkbenchRuntimeTests::test_supplier_reference_partial_and_all_sales_refresh_the_live_catalog`复现合法example.local商品引用在严格解析后失效（1 failed、25 deselected、1.56秒）。批准窄扩锁`middle_platform/workbench_runtime.py`，只改`WorkbenchBackend.resolve_product_reference`：已通过原有语法、集合及权限核验的别名返回时，将嵌套`query_evidence.reference`与外层同步为实际请求的原literal reference。不改其它方法，不伪造来源/覆盖或放松严格解析。该既有阳性测试允许必要补强，不能删除或改成unknown。
 
+最后相邻接缝暴露共享测试适配器新增严格证据后的两处来源包装不一致，批准精确测试扩锁：`test_workbench_connectivity_demand_lifecycle.py`两处只覆盖flat source的多余wrapper移除，直接用已归一的shared Backend，保留标准持久SCRM及多机型共享数量/结构化缺项全部断言；`test_workbench_wecom_reply.py`仅`sample_goods`同步该样本fixture的嵌套sample domain/dataset并移除冲突synthetic标志，保留实际source/version/完整覆盖及vendor原消息ID、旧源/歧义/零发送阳性。不能以批量填verified/complete或产品放宽source_conflict代替兼容。
+
 不可变历史需经公开correct/associate重查询和重启验证：同一原帖、source_message_ids和商品先后三个可信来源版本，中间回执仍可读；同一受控时刻连续不同条件的完整空集均保留原condition_version和receipt。复用现有audit，以实际条件/关联/安全回执区分事实，重复同一事实仍幂等；普通publication的完整空集、价格冲突或unknown也不能只更新当前值而丢历史。不建新证据库，不以advance时钟或换原帖规避碰撞。预审是可变树静态报告，最终通过只据固定SHA。
 
 ## 完整写锁

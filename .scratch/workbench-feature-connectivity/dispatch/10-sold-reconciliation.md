@@ -34,6 +34,10 @@ middle_platform/web/workbench/app.js
 
 默认不锁store/server/config/API/remote、08原帖产品或SCRM运输。09的同动作合同若需要本票合成backend补关联，先报具体失败和精确sandbox文件；不放宽正式校验，不把所有旧confirmed当可信。
 
+2026-12-05必要旧报售实际13 failed、32 deselected（`10-existing-sale-first.xml`，主控已解析）后窄扩：允许 `middle_platform/sandbox_state.py` 仅SandboxBackend.query_goods/execute/inspect及mark_sold专用归一helper，另含 `_validate_execute` 的mark_sold预期版本核验。sale_permission来自该合成state实际scope、本人群权限和精确商品/版本；回执按实际同动作/payload/持久效果归一，已有entry核operation与payload关联。不改SandboxState通用_perform/_inspect/_receipt、member或messenger，不给其它Backend补默认可信，不发明正式provider。
+
+仅补 `tests/test_trade_business.py::TradeBusinessTests::test_seller_partial_sale_is_sourced_and_cannot_touch_others` 具名阳性的本票显式adapter，保留原越权与seller_report断言，不修改全局Backend默认。既授 `tests/test_trade_reply_routing.py::ReplyRoutingTests::test_backend_value_error_settles_unknown_until_inspected_and_manually_retried` 改为正常公开业务准备合法sale后注入execute的ValueError，保留unknown→原动作未执行核实→同键人工retry；不直接调私有_sold，不以手工无proofqueue绕门禁，原不可靠库存另保零execute拒绝。bridge具名旧预留缺batch_id只能安全读取，不伪造来源。此为精确兼容范围，不授权全沙盒或其它旧测试重构。
+
 ## 状态回执、核对和重试
 
 execute及自动/人工inspect统一核对实际 `payload.operation=mark_sold`、scope、原action_key、卖家/群、精确商品/数量/all_sold与预期版本。回包坏结构、错动作/目标、仅accepted/submitted、权限错误、超时/中断不能确认效果。原始execute与每次inspect的有限安全依据按现有不可变audit保留，不能后续核对覆盖最初未知回执。

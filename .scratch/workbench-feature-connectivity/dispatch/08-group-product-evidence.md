@@ -33,6 +33,16 @@ middle_platform/web/workbench/app.js
 4. 对正常群规则的送前复核，已接受且尚待批次处理的有效认领不能被遗漏。无法证明当前覆盖时unknown，不用直接调用私有observe或改库来造成功。订单/发货/退款的历史正证据不因读源失败或后续空列表消失；确无订单的完整覆盖与缺省orders必须成对测试。
 5. 通过现有受控复核承担08变化读取入口；合法catalog事件继续保留旧普通需求/待核publication刷新语义，不以单帖reader替代该业务。08不接membership读取及09的实际成员同步。
 
+## 开工前已明确的最小接缝
+
+主控已审阅`runtime/08-contract-preflight.md`。正常connected入口使用具名`recheck_group_product_post(identifier, payload, operator)`，工作台与bridge各在既有前缀下增加`POST group-product-posts/<identifier>/recheck`；客户端只提交`expected_revision`，完整路由、卖家、商品与操作者取服务端已收录原帖和认证会话。simulation不显示可执行按钮，明确说明该受控接入在connected模式提供，不为此扩大runtime产品锁。
+
+现有原帖`_version`不随证据读取变化，不能单独承担复核并发保护。返回由服务端现有原帖版本、证据读取/认领投影版本及当前白名单epoch组成的不透明`recheck_revision`；初次未读也有可比较版本。在现有运行锁/事务边界中校验，过期返回409且零读源。读源返回后再次核对原帖关联与当前路由/epoch；途中撤权或换代不能把旧结果持久为当前可推荐。复用已有记录，不建立新的版本服务。
+
+公共`GroupProductPosts.recheck()`承接两个已经确认的遗漏，正常规则和显式按钮共用：按该原帖完整四维路由及当前epoch检查已持久接受、尚待批次处理的原生引用认领；可信reader的完整声明不能抹去本地最新认领或未知缺口。seller待核不再提前返回而漏读严格关联的负向事实；认领/发货仍可排除，一帖多件或提取待核保持`product_id=None`且永不因复核提升推荐资格。现有`test_claim_gaps()`的无参单群坐标不能直接套用于managed多群。复核不run批次、不写平台、不外发。
+
+必要旧测试可精确修正两类预期：仅claim的成交断言改为认领并保留排除/抑制；seller待核的reader调用0改为允许受控负向读取且保持待核或排除。其余原文、多件、blocked/resume、无publication和零执行阳性全部保留。旧sandbox/ingress等未授修改的文件继续只读，新增兼容阳性写本票新测试；确需扩锁先交主控具体失败。
+
 ## Sol已决定的最小事件来源授权
 
 保留 `/api/events` 现有载荷和事件去重，不信客户端 `source`、`synthetic`或任何自报权限。普通 `api_key_file` 仅授权 `wechat.message` 与既有SCRM handoff probe。新增两种独立可选的catalog和membership机器凭据文件/部署配置，各自默认未配拒绝；必须与彼此及既有服务/操作员等凭据区分，错误类型、消息凭据或页面会话不能发布相应变化。08只做共享入口的静态授权接线，保留既有合法membership域内行为，09仍负责该来源时效、真实状态核验及执行/核对整票。不要修改内部已受控的 `TradeService.ingest` 域内事件契约，合法catalog/member在新具名可信凭据下仍可处理。

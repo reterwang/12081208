@@ -1,6 +1,8 @@
 # 08 本群原帖、证据复核和认领语义：完整本机接力合同
 
-本文件为主控准备合同，尚未授锁或创建票树。沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10。07的本方查询/短链代码契约必须先独立验收集成；具体树、分支和完整基线SHA由主控指定。正式平台合同不足继续保留外部阻塞，不把下游隔离开发或替身成功计为正式接通。
+本文件为主控正式本机接力派单。沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10，不伪造新的Orca Task/Dispatch。07的本方查询/短链代码已独立验收、串行集成并push精确读回；本票基线固定为 `9cebdd67d680f449c099e0dccd130fbbdae9e206`。正式平台合同不足继续保留外部阻塞，不把下游隔离开发或替身成功计为正式接通。
+
+执行者 `/root/review_04_final`，独立树 `C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-08`，分支 `codex/connectivity-local-08`。开工前再次核对 HEAD 等于上述SHA且干净。本文件全部10产品及明确测试/说明文件的完整排他锁现已授予；除主控协调文件外，其它票不得写入这些文件。主控最终独立验收、集成接缝和push读回前不释放。
 
 ## 必读和方法
 
@@ -8,7 +10,7 @@
 
 复用现有TradeStore、原帖、规则读源和connected链路，不新增库存、订单、权限系统或调度器。标准 `create_app(settings, trade_adapters=...)` 已有显式注入，不以预构造service或构造后赋值替代正常装配。
 
-## 完整写锁预准
+## 完整写锁
 
 ```text
 middle_platform/group_product_evidence.py

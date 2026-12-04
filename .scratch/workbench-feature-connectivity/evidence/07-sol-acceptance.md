@@ -1,6 +1,6 @@
 # 07 主控独立验收
 
-日期：2026-12-05，Asia/Shanghai。沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10。产品独立测试、审查及实际浏览器已通过；最终交付及串行集成仍待本记录补齐，不以本文件创建表示整票关闭。
+日期：2026-12-05，Asia/Shanghai。沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10。产品独立测试、审查、实际浏览器和串行集成接缝已通过，push精确读回后释放代码锁；正式提供方外缺仍未关闭。
 
 ## 固定版本与独立验证
 
@@ -28,7 +28,14 @@
 
 仅测试修正 `f95fefb85aea4f78abac4741b0d06fcd31e0d263` 从本次真实已接受的 SCRM receipt.batch_id/source_batch_ids 严格挑选唯一 publication，并永久验证两条原帖、重启、各自来源和零外发。无浏览器复现先 **1 failed、4.62秒**，修后 **1 passed、3.54秒**。主控已审增量，较 f421ead 仅同一测试文件23行增加、2行删除，产品未变。
 
-第三次实际 Orca 浏览器使用 f95fefb 测试 helper 及完全相同的 f421ead 产品，作者回报 **1 passed、106.60秒**，覆盖正常 matched/完整 empty/四类 unknown、限定卖家、原链接及不可变历史页面。最终 cleanup、报告、截图及交付 SHA 由主控随后读回，不据此重跑无变化的86项。
+第三次实际 Orca 浏览器使用 f95fefb 测试 helper 及完全相同的 f421ead 产品，**1 passed、106.595秒**，覆盖正常 matched/完整 empty/四类 unknown、限定卖家、原链接及不可变历史页面。主控实读最终JUnit确认1项、0失败/错误/跳过，命令日志无error、末项 `closed=true`，随机9166端口没有监听；检查持久截图正常显示原引用历史。工件根为 `runtime/connectivity-acceptance/07-platform-browser-f95fefb/`，没有重跑无变化的86项。
+
+## 最终交付、集成与解锁
+
+- 票分支 `codex/connectivity-local-07` 最终交付 `c924a07882540c6b2d2c4a8c33446d3fd48c25a5`，主控精确远端读回一致，票树干净。该交付只合入指定主控文档a2de602；相对固定产品，产品与样本适配器字节完全相同，后续仅获准测试助手和说明证据变化。
+- 主控核对相对当前已push a2de602的18文件差异均在完整授权范围、基线祖先和diff检查通过，唯一集成树串行合入为 `9cebdd67d680f449c099e0dccd130fbbdae9e206`；产品、永久测试和接入说明树与交付完全一致。
+- 集成版正常持久双publication/重启、真实识别工具全部授权查询、同钟三次原引用历史共 **3 passed、0 failed/skipped、7.44秒**；Node语法及diff检查通过。报告 `runtime/connectivity-acceptance/07-9cebdd6-integration.xml`。
+- 普通push成功，主控从正式远端精确读回9cebdd67；07完整产品/测试/说明锁释放。代码合同可供08/09/11/13隔离接力，07正式提供方缺项继续传递，整票完整关闭仍为7/24，不把隔离交付自动算作正式接通。
 
 ## 正式依赖与边界
 

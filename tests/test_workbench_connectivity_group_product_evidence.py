@@ -1,7 +1,13 @@
 """Persistent SCRM source, standard full service and connected evidence review."""
 import copy
+import json
+import os
+from pathlib import Path
+import subprocess
+from threading import Thread
 
 import pytest
+from werkzeug.serving import make_server
 
 from middle_platform.posting_compliance import wecom_event_id
 from middle_platform.workbench import create_app as create_workbench
@@ -310,3 +316,123 @@ def test_pending_order_and_its_history_remain_excluded_after_empty_or_failed_rea
         checked = evidence.recheck(checked).json
         assert checked["recommendation"]["state"] == "excluded"
         assert "pending_shipment" in checked["recommendation"]["reasons"]
+
+
+def exercise_evidence_browser(evidence, directory):
+    evidence.patch.setattr("werkzeug.serving.get_sockaddr", lambda host, port, family: (host, port))
+    server = make_server("127.0.0.1", 0, evidence.frontend_app, threaded=True)
+    assert server.server_port not in {19483, 19484, 18082, 18079}
+    thread = Thread(target=lambda: server.serve_forever(poll_interval=0.02), daemon=True)
+    thread.start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    environment = {key: value for key, value in os.environ.items() if key not in {"ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE"}}
+    selector = os.environ["ORCA_BROWSER_WORKTREE"]
+    artifacts = Path(os.environ.get("ORCA_GROUP_PRODUCT_EVIDENCE_DIR", directory / "browser-evidence"))
+    artifacts.mkdir(parents=True, exist_ok=True)
+    page, journal = None, []
+
+    def browser(*arguments, stdin=None):
+        command = ["orca", *arguments, "--environment", "local", "--json"]
+        if page and arguments[0] != "tab":
+            command.extend(["--page", page])
+        result = subprocess.run(command, input=stdin, encoding="utf-8", capture_output=True, timeout=45,
+            env=environment, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        reply = json.loads(result.stdout)
+        journal.append({"command": arguments[0], "result": reply.get("result"), "error": reply.get("error")})
+        assert result.returncode == 0 and reply["ok"], (arguments[0], result.stdout, result.stderr)
+        return reply["result"]
+
+    def verify(post, values, *, absent=()):
+        element = f'[data-group-product-post="{post["event_id"]}"]'
+        expression = "(() => { const body = document.querySelector(" + json.dumps(element) + ").innerText;"
+        expression += "for (const text of " + json.dumps(values, ensure_ascii=False) + ") if (!body.includes(text)) throw new Error('missing: ' + text);"
+        expression += "for (const text of " + json.dumps(absent, ensure_ascii=False) + ") if (body.includes(text)) throw new Error('unexpected: ' + text); })()"
+        browser("eval", "--expression", expression)
+
+    def review(post, text):
+        element = f'[data-action="group-product-recheck"][data-id="{post["event_id"]}"]'
+        browser("wait", "--selector", element + ":not([disabled])")
+        browser("click", "--element", element)
+        browser("wait", "--text", text)
+
+    def show(post):
+        browser("reload")
+        summary = f'[data-group-product-post="{post["event_id"]}"] > summary'
+        browser("wait", "--selector", summary)
+        browser("click", "--element", summary)
+
+    try:
+        original, _ = evidence.original()
+        actions = copy.deepcopy(evidence.case.store.actions())
+        evidence.proof = {"observed_at": int(evidence.clock()) - 1}
+        page = browser("tab", "create", "--worktree", selector,
+                       "--url", origin + "/#business/group-product-posts")["browserPageId"]
+        browser("snapshot", "--interactive")
+        browser("wait", "--selector", '#login-form input[name="username"]')
+        browser("fill", "--element", '#login-form input[name="username"]', "--value", "admin")
+        browser("fill", "--element", '#login-form input[name="password"]', "--value-stdin", stdin=PASSWORD)
+        browser("click", "--element", '#login-form button[type="submit"]')
+        browser("wait", "--selector", '[data-action="group-product-recheck"]')
+        browser("click", "--element", f'[data-group-product-post="{original["event_id"]}"] > summary')
+        verify(original, [original["text"], original["short_link"], "尚未读取", "订单历史覆盖：不足"])
+        assert evidence.reads == []
+        review(original, "核实可推荐")
+        verify(original, ["核实可推荐", "我方读取时间", "源观测时间", "synthetic-order-history", "订单历史覆盖：完整"])
+        browser("screenshot")
+        evidence.clock.advance(2)
+        evidence.proof, evidence.omit_orders = {}, True
+        review(original, "订单覆盖不足")
+        verify(original, ["推荐状态未知", "订单历史覆盖：不足"], absent=["核实可推荐"])
+        evidence.clock.advance(2)
+        evidence.omit_orders = False
+        order = {"order_id": "browser-order", "product_id": "phone-evidence",
+                 "status": "pending_shipment", "occurred_at": int(evidence.clock())}
+        evidence.proof = {"orders": [order]}
+        review(original, "有效待发货订单")
+        verify(original, ["排除推荐", "有效待发货订单"], absent=["首台成交已核实"])
+        evidence.clock.advance(2)
+        evidence.proof = {"orders": [{**order, "status": "shipped", "occurred_at": int(evidence.clock())}]}
+        review(original, "首台成交已核实")
+        verify(original, ["对应订单已发货", "browser-order", "首台成交已核实"])
+        evidence.clock.advance(2)
+        evidence.read_error = TimeoutError()
+        review(original, "证据来源不可用")
+        verify(original, ["排除推荐", "首台成交已核实", "订单历史覆盖：不足"])
+        browser("screenshot")
+        assert evidence.case.store.actions() == actions
+        evidence.read_error, evidence.proof = None, {}
+        claimed, raw = evidence.original()
+        evidence.submit_native("１", sender="browser-buyer", reply_conversation_id=GROUP,
+            quote={"fields": [{"number": 2, "utf8": str(raw["data"]["clientMsgId"])}], "display_text": "１"})
+        evidence.deliver()
+        show(claimed)
+        reads = len(evidence.reads)
+        review(claimed, "已认领")
+        verify(claimed, ["已认领", "交易认领", "wecom_native_quote", "排除推荐"], absent=["首台成交已核实", "首台成交 ·"])
+        assert len(evidence.reads) == reads + 1
+        checked = evidence.post(claimed["event_id"])
+        evidence.start()
+        show(claimed)
+        verify(claimed, ["已认领", "交易认领", "wecom_native_quote"])
+        assert len(evidence.reads) == reads + 1 and evidence.post(claimed["event_id"]) == checked
+        browser("screenshot")
+        assert evidence.source.rows("middle_platform_outbound") == [] and evidence.case.messenger.sends == []
+        return {"browser_page_id": page, "origin": origin, "original_id": original["event_id"],
+                "claim_id": claimed["event_id"], "reader_calls": len(evidence.reads)}
+    finally:
+        try:
+            if page:
+                browser("tab", "close", "--page", page)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            (artifacts / "group-product-browser-log.json").write_text(json.dumps(journal, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+@pytest.mark.skipif(os.environ.get("ORCA_CONNECTIVITY_GROUP_PRODUCT_BROWSER") != "1", reason="explicit isolated Orca browser acceptance")
+def test_actual_connected_browser_rechecks_originals_and_separates_claim_from_shipment(wecom_workbench, tmp_path):
+    source, patch = wecom_workbench
+    receipt = exercise_evidence_browser(EvidenceCase(source, patch, tmp_path), tmp_path)
+    artifacts = Path(os.environ.get("ORCA_GROUP_PRODUCT_EVIDENCE_DIR", tmp_path / "browser-evidence"))
+    (artifacts / "group-product-browser-receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")

@@ -432,6 +432,13 @@ def test_original_sandbox_reset_preserves_worker_controls_without_a_workbench_re
 
 
 def reserve_sale(bridge):
+    from tests.test_workbench_connectivity_sold_reconciliation import SoldBackend
+
+    if not isinstance(bridge.backend, SoldBackend):
+        backend = SoldBackend(bridge.clock, scope=bridge.settings.scope)
+        backend.products, backend.permissions = bridge.backend.products, bridge.backend.permissions
+        bridge.backend = backend
+        bridge.service.backend = backend
     publication = bridge.store.put("publication", "bridge-linked-publication", {
         "merchant_id": "seller", "group_id": "g1", "state": "linked", "filters": {"model": "iPhone 14"},
         "product_ids": ["p1"], "sold_quantity": 0})

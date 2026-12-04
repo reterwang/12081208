@@ -428,6 +428,11 @@ class TradeBusinessTests(unittest.TestCase):
         self.assertFalse(self.backend.executions)
 
     def test_seller_partial_sale_is_sourced_and_cannot_touch_others(self):
+        from tests.test_workbench_connectivity_sold_reconciliation import SoldBackend
+
+        self.backend = SoldBackend(self.clock, scope=self.settings.scope)
+        self.backend.execute_state = "confirmed"
+        self.service = TradeService(self.store, self.backend, self.messenger, self.recognizer, self.settings, clock=self.clock)
         self.backend.products = [product()]
         self.message("上新", {"intent": "sell", "filters": {"model": "iPhone 14"}}, sender="seller")
         self.message("出了一台", {"intent": "sold", "product_ids": ["p1"], "sale_quantity": 1}, sender="seller")

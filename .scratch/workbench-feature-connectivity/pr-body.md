@@ -11,7 +11,7 @@
 - **01 已独立验收并集成**：完整业务入口、模块隔离、线程/心跳、版本/源码/资产指纹和准确缺项；进程起点及recovery不自动外发，合法新触发可引用旧原帖。交付`741356a378009c89cc7f3fc7f65ddcb1a5fd67c5`，集成`1f8d9d0a22f6d799051d645954b4d6351c1de90f`。
 - **23 已独立验收并集成**：按操作者/实例/群隔离的持久草稿、人工图文逐项回执、断连迟到仅入站恢复且保持原时间/去重/零恢复自动外发。交付`ad58e82a26ca8ac7237d01841a2d1cf920ce07db`，集成`9209516203de019dd4c0819e92e19aafcb017c58`。
 - **02 已独立验收并集成**：四层暂停/恢复、持久未来起点、最终提交守卫及不补发；首交付同群多账号巡检P2交原Worker修复后独立反例闭环。返工`6af5b2c33051fa3fa50269fe9e949900948b2c1f`，串行集成`ed4289e54f690e996c2328b3fb641882c957e5fd`，产品树一致、接缝复验及push精确读回，整票锁释放；历史首交付未被误接纳。
-- **03 已正式接力执行**：asus16实际预检通过，从上述已验收产品SHA启动，Task `task_5e52001a0c72` / Dispatch `ctx_21fa2e95e77a`，launch ready/turnStart observed，默认Codex、setup=skip。目标为全局/分群显式继承、有效来源版本及实际样本正文；完整锁一次授予，不拆半票。04/05/07的正常页面均必改03持锁app.js，整票调度等待，业务前置仍None；07正式提供方契约缺项另记。其余票按完整图与新锁集合继续，不等待CI或用户下一批命令。
+- **03 首交付P2不接纳，原Worker返工**：`refs/heads/feat-03-effective-copy@232fad0c6fbc3071bdee25d5723c1f803ff738ce`已精确读回、范围/祖先核对，Sol独立516 pytest passed、0 failed、1独立SCRM浏览器按需skipped、0 cancelled，两份Node/diff通过。但两轴动态确证：empty首查提交后仅改无关new_seller正文/全局分支或followup时长，会被通用首查文案freshness门禁误判unknown，合法新货从1 transition/1隔离调用变0/0。未集成/解锁；当前同asus16原Worker返工Task `task_e106bc71f832` / Dispatch `ctx_984395a55594`、followUpOf原`ctx_21fa2e95e77a`，仅加group_replies首查守卫单文件锁，不扩运输或18范围。04/05/07仍整票UI锁等待，业务前置None不变；07正式提供方契约缺项另记。其余票按完整图继续，不等待CI或用户下一批命令。
 - 当前3/24票已验收集成，其余21票持续推进。正式平台、图片、飞书和原生组合能力须按各票核实，替身或未就绪显示不替代真实依赖证据。
 
 ## 验证与缺项
@@ -19,7 +19,8 @@
 - 01固定交付版Sol独立297个pytest用例通过、同版connected浏览器及集成专项5 passed；23独立168个用例通过及集成专项4 passed。早期工具失败和纠正均保留原始事实，不把重跑重复累加为新覆盖。
 - 01/23交付CI及对应产品集成CI均四任务success；01最新集成SHA的run47330795416已completed/success。
 - 02修复固定6af版Sol独立15专项＋380相邻＋86样本＝481个不同pytest用例通过，0 failed/skipped/cancelled；同版connected浏览器四层/嵌套/原因版本起点及零恢复增发通过，Node语法和diff通过。集成后01/02/23接缝5 passed。规格轴另有独立86项及7组来源/原生故障反例通过，不重复累加。旧版失败、工具错误、主动停止的无最终统计矩阵均保留真实记录。
+- 03旧版绿矩阵不能抵消新配置组合的确证P2；双轴分别禁网/临时库复现，基线阳性和无配置变化对照均保留。最终修复版仍需Sol精确SHA、独立审查/反例、必要测试、同版浏览器及串行集成接缝，不用旧版浏览器或CI豁免关闭产品问题。
 - 历史02首交付run47345173687及返工run47349312409均四jobfailure、无执行步骤；两次已核实annotation为账户付款/spending limit导致未启动，不是产品断言失败或CI通过。用户随后已明确豁免本轮CI，此历史不再阻塞03或后续任何开发验收；不重跑/等待CI、不改workflow或付费设置。
 - 工作台浏览器、SCRM浏览器、开发替身验证、真实正式依赖、规则启用、部署和收件人可见性分别记录；25仍待另授权。
 
-逐票证据：`evidence/01-sol-acceptance.md`、`evidence/23-sol-acceptance.md`、`evidence/02-sol-acceptance.md`；当前状态以`program-status.md`为准。待01–24整票验收及24最终同版回归/升级回退/全分支代码审查闭环后才标ready，始终不自行合main。
+逐票证据：`evidence/01-sol-acceptance.md`、`evidence/23-sol-acceptance.md`、`evidence/02-sol-acceptance.md`、`evidence/03-sol-acceptance.md`；当前状态以`program-status.md`为准。待01–24整票验收及24最终同版回归/升级回退/全分支代码审查闭环后才标ready，始终不自行合main。

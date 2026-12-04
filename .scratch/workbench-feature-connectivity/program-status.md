@@ -1,6 +1,6 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-04 22:40 Asia/Shanghai
+Updated: 2026-12-04 23:13 Asia/Shanghai
 
 ## 恢复入口与授权
 
@@ -27,7 +27,7 @@ Updated: 2026-12-04 22:40 Asia/Shanghai
 | 最新已验收产品集成 | `ed4289e54f690e996c2328b3fb641882c957e5fd`，含01＋23＋02；产品树与02最终快照一致，集成接缝5 passed，已push并精确读回。后续主控文档tip不改变该产品版本事实 |
 | laptop32 / asus16 | 两机实时预检通过：setup=ready/kind=git/hostId=local；后台身份、干净检出、精确SHA、项目imports、Git读与dry-run写已核实；默认Magpie provider/gateway在线，实际Worker已执行工具，launch均turnStart=observed |
 | 01 / 23 / 02 | 01、23、02已验收集成且解锁；02返工6af5b2c独立两轴/反例、481项测试及同版四层浏览器通过，已集成为ed4289e并复验/push读回；CI本轮经用户豁免 |
-| 03 | asus16实际预检通过后已正式启动，Task `task_5e52001a0c72` / Dispatch `ctx_21fa2e95e77a`，固定基线`ed4289e54f690e996c2328b3fb641882c957e5fd`，launch ready/turnStart observed；不等待CI |
+| 03 | 首交付`232fad0…`独立516 pytest通过/1独立SCRM浏览器按需跳过，但双轴确证P2：无关配置更新阻断合法新到货。未接纳/集成/解锁；已同原Worker返工，当前Task `task_e106bc71f832` / Dispatch `ctx_984395a55594`，不等待CI |
 | 验收结果 | 01–24中已验收集成3票（01、02、23），未完成21票；整票失败0/跳过0/取消0。测试早期失败/重跑单列，不与票数混算 |
 
 ## 完整任务图与执行账本
@@ -38,7 +38,7 @@ Updated: 2026-12-04 22:40 Asia/Shanghai
 | --- | --- | --- | --- | --- | --- |
 | 01 | runtime-readiness | 无 | laptop32 | 已验收集成，整票锁释放；25真实验证不计入 | `task_65d1f932e136` / `ctx_0887d0f6282d` / 交付`741356a…` / 集成`1f8d9d0a…` |
 | 02 | pause-resume | 无 | asus16 | 已验收集成，整票锁释放；CI本轮经用户豁免 | `task_16b5b8564b55` / `ctx_d6a50445b603`，原`ctx_3434badd8a4c` / 返工`6af5b2c…` / 集成`ed4289e…` |
-| 03 | effective-reply-text | 无 | asus16 | 执行中，取得完整写锁；CI本轮经用户豁免 | `task_5e52001a0c72` / `ctx_21fa2e95e77a` / 固定基线`ed4289e…` |
+| 03 | effective-reply-text | 无 | asus16 | 首交付P2不接纳，原Worker返工；完整锁保留，CI豁免 | `task_e106bc71f832` / `ctx_984395a55594`，原`ctx_21fa2e95e77a` / 未接纳`232fad0…` / 基线`ed4289e…` |
 | 04 | demand-lifecycle | 无 | laptop32 | 未开始，原工作只读审阅已记录；与03整票app/rules锁冲突 | — |
 | 05 | seller-intake | 无 | laptop32 | 未开始，原工作只读审阅已记录；与03整票app.js锁冲突 | — |
 | 06 | image-recognition | 04,05 | laptop32 | 未开始，等前置验收 | — |
@@ -64,7 +64,7 @@ Updated: 2026-12-04 22:40 Asia/Shanghai
 
 ## 整票锁与调度合同
 
-- 当前锁：01、02、23均已独立验收、集成复验和push精确读回，全部写锁释放，原Worker均settled不继续写入。03由`task_5e52001a0c72` / `ctx_21fa2e95e77a`取得`dispatch/03-effective-reply-text.md`完整集合（6产品文件、8既有测试、预准新增1专项及本票证据），到独立验收/集成复验/push读回才释放。04争app/rules、05和07必争app.js，均整票调度等待，不沿用已释放的02锁。只有Sol可修改本账本/正式票/dispatch。
+- 当前锁：01、02、23均已独立验收、集成复验和push精确读回，全部写锁释放，原Worker均settled不继续写入。03当前返工`task_e106bc71f832` / `ctx_984395a55594`复用原Worker/工作树，持`dispatch/03-effective-reply-text.md`完整集合及已批准`wecom_group_replies.py`单文件首查守卫扩锁（共7产品、8既有测试、预准新增1专项及本票证据），到独立验收/集成复验/push读回才释放。04争app/rules、05和07必争app.js，均整票调度等待，不沿用已释放的02锁。只有Sol可修改本账本/正式票/dispatch。
 - 01：工作台/中台运行、启动、状态及测试；不得改 SCRM 或交接结构/来源身份/recovery/原时间语义。
 - 23已交付：SCRM组件及交接专项测试；后续若新问题返工交原Dispatch并重新授全票锁，不允许迟到变更自动集成。
 - 每票一次性取得完整 UI/API/bridge/执行/测试文件锁；新增文件先交 Sol 决定。
@@ -226,3 +226,19 @@ Updated: 2026-12-04 22:40 Asia/Shanghai
 - 基于新ed产品树和03全锁重算：04必须改app.js及wecom_group_rules.py，05正常卖货证据展示必改app.js，07正式来源/覆盖的正常事项读回必改app.js，均与03冲突，不沿用02 business锁或按函数拆票；其业务前置仍None。07正式提供方契约未见核实证据是另一个外缺，不等于证明服务不存在。12/20/22等待指定asus16资源及完整锁；其他票按原依赖待验收，不新增业务前置。详见`evidence/next-lock-frontier.md`。
 - 当前3/24已验收集成，03执行中，其余持续按全图接力；唯一总PR保持draft，不合main、不部署、不执行25。完成本次主控文档push/PR同步后遵循Orca next结束回合，等待03自动唤醒；不是停止程序，也不等待用户下一批或CI豁免确认。
 - 独立只读审查确认当前决定、brief/spec/评审、01–24全部正式票和03派单无有效CI条款冲突；Sol另检查24/24正式票均含豁免说明、diff --check通过。03预检shell已显式退出并核实exit=0，正式远端不存在dry-run预检分支；未触碰03 Worker终端或任何受管实例。
+
+### 2026-12-04 23:08 03首交付独立验收中
+
+- 真实Sol caller仍为原`orca_session_id:95f6226c-4953-4c48-ac08-5455275d463a`且live，唯一Run不变，开发集成HEAD `a04f027b1f58c84b90c43b7da697e5f9369a71ae`且干净。03的`msg_960216120040`已整体到达，未以消费式轮询读取邮箱。
+- 正式远端`refs/heads/feat-03-effective-copy`已精确读回/fetch为`232fad0c6fbc3071bdee25d5723c1f803ff738ce`，ed4289e祖先及10文件全锁范围通过，提交带`[skip ci]`。Worker自报516 passed/1独立SCRM浏览器按需跳过、同版connected两草稿409保留及两个新触发实际正文，均待Sol独立接受，非CI通过。
+- Sol独立精确archive专项43 passed、0 failed/skipped/cancelled，两份Node语法/diff通过；其余相邻矩阵及两轴只读审查/故障反例中。证据`evidence/03-sol-acceptance.md`。03仍未集成、不解锁，04/05/07完整锁等待不变；同步只读准备04选择性复用和下一全票锁，不提前派半票或从候选SHA开工。
+- CI本轮01–24含24继续按用户豁免，不查、不触发、不重跑或等待Actions；产品缺陷如确认仍交原03 Worker返工，无需用户追加批准。最终版独立验收/浏览器、串行集成复验、push读回后才接力下一票，25边界不变。
+
+### 2026-12-04 23:13 03首交付P2拒收 / 原Worker最小返工
+
+- Sol固定232fad0快照独立43专项＋473相邻＝516个不同pytest用例通过，0 failed/1独立SCRM浏览器按需skipped/0 cancelled；Node两份语法及diff通过。动态实现轴另以ed4289e和232fad0六例禁网/临时库对照，发现03新增P2：empty首查已submitted后仅改new_seller_text或followup_hours，旧empty正文与条件未变，合法新货从基线1 transition/1离线调用变为0/0、unknown/first_reply_text_changed。规格轴独立复现分群无关文案及无关全局分支两种变化，结论一致。
+- 问题为`wecom_group_rules.py:642–645`把旧首查归档文案版本比较塞入公共`before_send()`，污染arrivals的旧empty事实资格。是03新回归，不是CI/外部缺项或要求03提前完成18运输。03不接纳、不集成、不解锁；Sol不代补产品尾工。
+- 最小扩围仅`middle_platform/wecom_group_replies.py`首查freshness自身准备守卫，保留原同事务/动作键/01–02门禁及样本完整预览检查，不改arrival/outbound/适配器/回执。要求新增无关群配置/全局分支变化后新货、同日/跨日建议阳性及旧首查变更拒发原key反例，重跑适用矩阵和最终版浏览器；完整指令`dispatch/03-rework-first-reply-freshness.md`。
+- 已一次`send --to dispatch:ctx_21fa2e95e77a --type handoff`成功，`delivery=reopened`、`followUpOf=ctx_21fa2e95e77a`，当前Task `task_e106bc71f832` / Dispatch `ctx_984395a55594`、state=ready、agent=codex；仍原asus16 houndshark工作树及分支feat-03-effective-copy，不重建Run、换Worker或切模型。旧232fad0迟到回执不自动集成，后续以当前返工attempt核对。
+- 3/24已验收集成不变。04/05/07仍完整UI锁等待，其他asus16无前置票等指定机器资源，依赖票等原业务前置；并行只读准备04最小整票范围及原脏hunk复用，不从未验收候选SHA提前派工。按Orca next完成主控文档push/唯一draft PR同步后结束本回合，等返工自动唤醒；不等CI或用户下一批命令。
+- 04只读准备已持久化`evidence/04-preparation.md`：完整10产品候选、原脏目录逐hunk/manifest方式、标准full识别及合并source_batch_ids/数量缺口与验证。04并不天然需要admin/config/bridge，12有完整不交锁的优先并行候选；20/22仍必争app.js。当前03锁不释放、不提前派发，修复验收后重核最终SHA、全锁和两机后台预检再立即接力。

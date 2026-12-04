@@ -39,6 +39,8 @@ tests/test_workbench_remote.py
 
 仅预准新增`tests/test_workbench_connectivity_reply_text.py`及本票证据`.scratch/workbench-feature-connectivity/evidence/03-effective-reply-text.md`。证据记录本票Task/Dispatch、基线/实际分支、真实命令与结果、首次失败及修正、浏览器/版本/行为和外部缺项。正式票、账本、brief、dispatch与总PR由Sol唯一写入。
 
+首交付232fad0独立审查后的最小扩围：额外授予`middle_platform/wecom_group_replies.py`单文件，限首查文案freshness守卫从公共业务来源/条件门禁分离并正确接入既有首查准备事务，不改运输协议/动作键/目标/租约/回执。完整返工条件与新增反例见`03-rework-first-reply-freshness.md`。03原锁继续保留，未验收集成或解锁；不得修改arrival/outbound或后续运输票绕过问题。
+
 API/remote/bridge产品当前已有payload透明转发，本票不默认授锁；business/server/config、启动脚手架、SCRM、原生运输、其它测试/票/证据均不在写锁内。若有确实必要缺口，先问Sol具体单文件扩围，不先改或拆半票。
 
 ## 必须贯穿正常入口与实际动作

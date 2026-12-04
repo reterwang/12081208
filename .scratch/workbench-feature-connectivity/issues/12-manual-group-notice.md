@@ -8,7 +8,7 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 执行中；asus16 Task task_fb3e1b0822ba / Dispatch ctx_8bd690023f82，固定基线a612d989ebcd786315b69a352ff78c676e125db9，greenling独立工作树，默认Codex且setup=skip。完整锁及回执以 ../program-status.md 和 ../dispatch/12-manual-group-notice.md 为准；未验收、未集成。
+Execution: 原asus16 Worker已交付e45aa33f3a51f803138c4722aaee7b6c61ef9506，Task task_fb3e1b0822ba / Dispatch ctx_8bd690023f82保留；未验收、未集成。用户要求本机直接接管，新主控在codex/connectivity-local-12独立工作树修复已复现撤权竞态，正式11029契约缺项另记，不把合成成功当正式就绪。完整锁与交接见 ../program-status.md 顶部及 ../takeover-checkpoint.md。
 
 **规格覆盖：** US36–38、US47–49；T03、T14–15。
 

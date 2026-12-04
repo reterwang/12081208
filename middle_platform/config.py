@@ -63,6 +63,9 @@ class Settings:
     wecom_test_quote_enabled: bool = False
     wecom_test_quote_url: str = ""
     wecom_test_quote_key_file: str = ""
+    manual_group_notice_enabled: bool = False
+    manual_group_notice_url: str = ""
+    manual_group_notice_key_file: str = ""
     api_key_file: str = ""
     internal_key_file: str = ""
     operator_key_file: str = ""
@@ -135,6 +138,8 @@ class Settings:
             raise ValueError("CSV test inventory is preview-only by default; ordinary sends, reminders and production mode must be off")
         if type(self.wecom_test_quote_enabled) is not bool:
             raise ValueError("invalid WeCom test purchase quote switch")
+        if type(self.manual_group_notice_enabled) is not bool:
+            raise ValueError("invalid manual WeCom group notice switch")
         if self.wecom_test_quote_enabled:
             origin = (re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/?", self.wecom_test_quote_url)
                       if isinstance(self.wecom_test_quote_url, str) else None)
@@ -179,7 +184,7 @@ class Settings:
             value = environment[variable]
             if field in {"send_enabled", "reply_planning_enabled", "background_enabled", "feishu_enabled", "sandbox_enabled",
                          "publication_links_required", "posting_compliance_enabled", "posting_reminders_enabled",
-                         "wecom_test_quote_enabled"}:
+                         "wecom_test_quote_enabled", "manual_group_notice_enabled"}:
                 if value.lower() not in {"true", "false", "1", "0"}:
                     raise ValueError("invalid boolean configuration: " + variable)
                 value = value.lower() in {"true", "1"}

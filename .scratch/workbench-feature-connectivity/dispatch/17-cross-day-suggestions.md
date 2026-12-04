@@ -12,12 +12,13 @@ GET/展开/刷新只消费已持久的触发快照及08最新核实投影，不�
 
 公开红例已确认follow读取期间的条件/暂停/到期竞态。最小事务方法为短事务读取/授权快照→事务外权威证据及路由核实并独立持久→最终短事务纯读重核row/version、条件/剩余量/期限、route/epoch/暂停及08本地证据版本后CAS登记。最终段不再调用外部reader、_lookup/before_send/public/revision或whitelist._current；失败不得回滚读取期间已经生效的人工决定/负向证据。保留实际并发写者接缝，不改通用store或业务事务。
 
-期限显示使用当前有效配置和已有创建期限的较早值；不能保存更长值就延长既有建议、重新启用补历史建议或改变求购生命周期。若实际08投影不足以只读表达候选状态，先将具体公开反例和最小必要字段交主控决定，不读取未验收树或为抢锁拆票。
+期限显示使用当前有效配置和已有持久期限上限的较早值；不能保存更长值就延长既有建议、重新启用补历史建议或改变求购生命周期。公开反例明确为创建2h→缩到1h→再配2h，既有建议仍1h且到期不复活。主控批准在既有rules.save实际缩短followup_hours时，同一短存储事务调用arrivals具名薄方法，按精确route把未followed的已有建议expires_at收紧到已存上限与原求购时间+新小时的较早值；不扫描审计、不外部读源、不改求购/activation/动作。延长只作用后续新建议，相同值零副作用，已followed保处理历史。若实际08投影不足以只读表达候选状态，先将具体公开反例和最小必要字段交主控决定，不读取未验收树或为抢锁拆票。
 
 ## 完整产品锁预准
 
 ```text
 middle_platform/wecom_group_arrivals.py
+middle_platform/wecom_group_rules.py
 middle_platform/runtime_readiness.py
 middle_platform/web/workbench/group-arrivals.js
 middle_platform/web/workbench/admin.js
@@ -25,7 +26,7 @@ middle_platform/web/workbench/admin.js
 
 允许新增 `tests/test_workbench_connectivity_cross_day_suggestions.py`、`tests/test_workbench_cross_day_suggestions_ui.py`，精确相邻修改仅 `tests/test_workbench_wecom_group_arrivals.py`。现有库存变化后follow拒绝、权限、到期、跨午夜、重复和恢复阳性保留。其它测试先只读运行，具体兼容失败交主控；不批量放宽 fixture。
 
-说明仅 `docs/wecom-group-arrivals.md` 与本票 `evidence/17-cross-day-suggestions.md`，不占用并行09的 `docs/integrations.md`。规则、business、API/remote/bridge/runtime/app、08产品及18推送文件默认只读；具体现有公开接缝不足时先最小扩锁。主控确认所有文件含说明和测试均不重叠后，才可与09整票并行。
+说明仅 `docs/wecom-group-arrivals.md` 与本票 `evidence/17-cross-day-suggestions.md`，不占用并行09的 `docs/integrations.md`。rules仅窄扩上述save期限持久收紧接缝，不改14等待/回复/运输；business、API/remote/bridge/runtime/app、08产品及18推送文件默认只读。具体现有公开接缝不足时先最小扩锁。主控已重核新增rules与并行09所有文件含说明/测试不重叠，仍为完整票并行。
 
 ## 验证和交付
 

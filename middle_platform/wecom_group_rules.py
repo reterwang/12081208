@@ -471,7 +471,6 @@ class WeComGroupRules:
             return "unknown", "group_post_read_unverified", []
         uncertain = evidence.get("complete") is not True
         matches = []
-        matched_stocks = {}
         excluded_products = set()
         for post in posts:
             try:
@@ -496,12 +495,6 @@ class WeComGroupRules:
                     or type(coverage.get("observed_at")) is not int or coverage["observed_at"] < observed):
                 uncertain = True
                 continue
-            stock = specs.get("stock_id") or recommendation["product_id"]
-            if stock in matched_stocks:
-                if matched_stocks[stock] != specs:
-                    uncertain = True
-            else:
-                matched_stocks[stock] = specs
             matches.append({**{field: post[field] for field in ("event_id", "message_id", "occurred_at", "merchant_id", "text", "short_link")},
                             "product_id": recommendation["product_id"], "reason": "exact_conditions_and_recommendable",
                             "coverage": coverage, "specification_source": evidence["source"],
@@ -511,15 +504,24 @@ class WeComGroupRules:
             for post in matches:
                 if post["product_id"] not in excluded_products:
                     latest.setdefault(post["product_id"], post)
-            matches = list(latest.values())[:3]
+            matches = list(latest.values())
             if not matches and originals.has_unprocessed_originals():
                 return "unknown", "group_product_intake_pending", []
+        matched_stocks = {}
+        for post in matches:
+            specs = evidence["products"][post["event_id"]]
+            stock = specs.get("stock_id") or post["product_id"]
+            if stock in matched_stocks:
+                if matched_stocks[stock] != specs:
+                    uncertain = True
+            else:
+                matched_stocks[stock] = specs
         if uncertain and STRUCTURED_CONDITION_KEYS & filters.keys():
             return "unknown", "group_post_coverage_incomplete", []
         if filters.get("model_options") and sum(specs["quantity"] for specs in matched_stocks.values()) < (quantity or 1):
             matches = []
         if matches:
-            return "matched", "confirmed_group_posts", matches
+            return "matched", "confirmed_group_posts", matches[:3] if self.test_inventory else matches
         return ("unknown", "group_post_coverage_incomplete", []) if uncertain else ("empty", "complete_group_post_check", [])
 
     def _current(self, row):

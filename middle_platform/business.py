@@ -1770,8 +1770,8 @@ class TradeService:
                     if kind == "demand":
                         changes.update(state="active", unanswered=0)
                     elif kind == "batch":
-                        if "recognition" in body:
-                            self._prepare_reassociation(kind, entity)
+                        self._prepare_reassociation(kind, entity, resume_pending=decision in {"resume", "continue"}
+                            and "recognition" not in body and entity["state"] in {"waiting", "processing", "blocked"})
                         revision = entity.get("recognition_revision", 0) + 1
                         changes.update(state="waiting", quiet_at=self.clock(), recognition_revision=revision)
                         if "recognition" in body:
@@ -1864,20 +1864,24 @@ class TradeService:
         return {"manual_corrected_at": self.clock(), "manual_protected_batches": list(dict.fromkeys(
             [*(batch_id for source in sources for batch_id in source.get("manual_protected_batches", [])), *pending]))}
 
-    def _prepare_reassociation(self, kind: str, entity: dict) -> None:
+    def _prepare_reassociation(self, kind: str, entity: dict, *, resume_pending: bool = False) -> None:
         subjects = {entity["id"]}
         if kind == "batch":
             matters = [item for name in ("demand", "publication") for item in self.store.list(name)
                        if entity["id"] in {*item.get("source_batch_ids", []), item.get("batch_id"), item.get("last_batch_id")}]
+            decisions = [item["data"].get("decision", {}) for item in self.store.evidence()
+                         if item["name"] == "human_decision" and item["subject"] == entity["id"]]
             if matters or entity.get("corrected_by") or any(
-                    item["name"] == "human_decision" and item["subject"] == entity["id"] for item in self.store.evidence()):
+                    not resume_pending or item.get("decision", item.get("action")) not in {"pause", "resume", "continue"}
+                    for item in decisions):
                 raise TradeConflict("registered matters and reviewed decisions must be corrected on their current object")
         actions = [item for item in self.store.actions() if item["kind"] in {"message", "backend"}
                    and (item["subject"] in subjects or item["payload"].get("batch_id") == entity["id"])]
-        if any(item["state"] in {"executing", "submitted", "unknown"} and not self._technical_message(item, item["outcome"]) for item in actions):
-            raise TradeConflict("submitted or uncertain side effects must be reconciled before reassociation")
-        if any(item["kind"] == "backend" and item["state"] == "confirmed" for item in actions):
-            raise TradeConflict("confirmed inventory writes cannot be replayed through reassociation")
+        if any(item["state"] in {"executing", "submitted", "unknown"}
+               and (kind == "batch" or not self._technical_message(item, item["outcome"])) for item in actions):
+            raise TradeConflict("submitted or uncertain side effects cannot be replayed through reassociation")
+        if any(item["state"] == "confirmed" and (kind == "batch" or item["kind"] == "backend") for item in actions):
+            raise TradeConflict("confirmed side effects cannot be replayed through reassociation")
         for action in actions:
             if action["state"] in {"queued", "blocked", "failed"}:
                 self.store.settle(action["action_key"], "cancelled", {"reason": "superseded by reviewed association"})

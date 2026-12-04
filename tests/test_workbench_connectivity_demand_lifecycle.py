@@ -12,11 +12,14 @@ import pytest
 from werkzeug.serving import make_server
 
 from middle_platform.recognition import TradeRecognizer
+from middle_platform.posting_compliance import wecom_event_id
 from middle_platform.server import create_app
 from middle_platform.workbench import create_app as create_workbench
 from tests.test_catalog_purchase_trade import ScriptedModel, tool_call
 from tests.test_wecom_workbench_ingress import ACCOUNT, BINDING, BUYER, GROUP, ORIGIN, _LocalResponse, callback, wecom_workbench
 from tests.test_workbench_bridge import BridgeHarness, PREFIX, forbid_network
+from tests.test_workbench_group_csv_inventory import case as csv_inventory_case, save_inventory
+from tests.test_workbench_group_product_posts import LINK
 from tests.test_workbench_wecom_group_rules import case as group_rules_case, offer, run as run_group_rules
 
 
@@ -536,6 +539,126 @@ def test_batch_reclassification_cannot_recreate_matters_after_registration_or_a_
     assert case.store.get("demand", demand["id"])["source_batch_ids"] == [receipt["batch_id"]]
 
 
+@pytest.mark.parametrize("decision", ["resume", "continue", "correct", "associate"])
+@pytest.mark.parametrize("route", ["batch", "issue"])
+@pytest.mark.parametrize("ending", ["complete", "cancel"])
+def test_normal_full_batch_requeue_without_replacement_cannot_recreate_a_human_ended_demand(tmp_path, monkeypatch, decision, route, ending):
+    case = BridgeHarness(tmp_path)
+    model = normal_full(case, tmp_path, monkeypatch, tool_call("lookup_phone_models", {"query": "iPhone 14"}),
+        tool_call("finish", {"intents": [{"intent": "buy", "brand_source": "explicit", "catalog_model_id": "apple-14",
+            "model_name": "iPhone 14", "filters": {"brand": "苹果", "model": "iPhone 14"}, "quantity": 5},
+            {"intent": "clarify", "text": "请提供身份证"}]}))
+    receipt = case.ingest(text="求购iPhone 14共5台")
+    case.clock.advance(31)
+    case.worker()
+    demand, = case.store.list("demand")
+    response = case.client.post(f"/api/matters/demand/{demand['id']}/decisions", headers=case.csrf,
+        json={"decision": ending, "expected_version": demand["_version"], "reason": "核对后结束当前求购"})
+    assert response.status_code == 200, response.text
+    batch = case.store.get("batch", receipt["batch_id"])
+    target = batch if route == "batch" else next(item for item in case.store.list("issue")
+        if item["kind"] == "batch" and item["subject_id"] == batch["id"])
+    body = {"decision": decision, "expected_version": target["_version"], "reason": "旧源继续"}
+    if route == "issue":
+        body.update(decision="resume", subject_decision=decision, subject_expected_version=batch["_version"])
+    before = copy.deepcopy((case.store.list("demand"), case.store.list("batch"), case.store.list("issue"),
+                            case.store.actions(), case.store.evidence()))
+    calls = len(model.requests)
+    response = case.client.post(f"/api/matters/{route}/{target['id']}/decisions", headers=case.csrf, json=body)
+    assert response.status_code == 409, response.text
+    assert (case.store.list("demand"), case.store.list("batch"), case.store.list("issue"),
+            case.store.actions(), case.store.evidence()) == before
+    case.worker()
+    assert [(item["id"], item["state"]) for item in case.store.list("demand")] == [
+        (demand["id"], "completed" if ending == "complete" else "cancelled")]
+    assert len(model.requests) == calls
+    assert case.messenger.sends == []
+
+
+@pytest.mark.parametrize("decision", ["resume", "continue"])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_normal_full_unregistered_batch_can_resume_after_pause_or_recognition_failure(tmp_path, monkeypatch, decision, blocked):
+    case = BridgeHarness(tmp_path)
+    responses = [{"choices": []}] if blocked else []
+    normal_full(case, tmp_path, monkeypatch, *responses, tool_call("lookup_phone_models", {"query": "iPhone 14"}),
+        tool_call("finish", {"intents": [{"intent": "buy", "brand_source": "explicit", "catalog_model_id": "apple-14",
+            "model_name": "iPhone 14", "filters": {"brand": "苹果", "model": "iPhone 14"}, "quantity": 5}]}))
+    receipt = case.ingest(text="求购iPhone 14共5台")
+    if blocked:
+        case.clock.advance(31)
+        case.worker()
+        assert case.store.get("batch", receipt["batch_id"])["state"] == "blocked"
+    else:
+        batch = case.store.get("batch", receipt["batch_id"])
+        response = case.client.post(f"/api/matters/batch/{batch['id']}/decisions", headers=case.csrf,
+            json={"decision": "pause", "expected_version": batch["_version"], "reason": "先核实未处理原文"})
+        assert response.status_code == 200, response.text
+        case.clock.advance(31)
+        case.worker()
+    assert case.store.list("demand") == []
+    batch = case.store.get("batch", receipt["batch_id"])
+    response = case.client.post(f"/api/matters/batch/{batch['id']}/decisions", headers=case.csrf,
+        json={"decision": decision, "expected_version": batch["_version"], "reason": "恢复尚未登记的批次"})
+    assert response.status_code == 200, response.text
+    case.worker()
+    demand, = case.store.list("demand")
+    assert demand["state"] == "active" and demand["quantity"] == 5
+    assert demand["source_batch_ids"] == [receipt["batch_id"]]
+    assert case.store.get("batch", batch["id"])["state"] == "processed"
+    assert case.messenger.sends == []
+
+
+@pytest.mark.parametrize("proof", ["confirmed", "technical_submitted"])
+def test_normal_full_requeue_cannot_replay_an_already_sent_clarification(tmp_path, monkeypatch, proof):
+    case = BridgeHarness(tmp_path)
+    route = {"scope": case.settings.scope, "account_id": ACCOUNT, "binding_id": BINDING, "group_id": GROUP}
+    routes_path = tmp_path / "trusted-clarification-routes.json"
+    routes_path.write_text(json.dumps([{"route": route, "name": "Synthetic clarification group"}]), encoding="utf-8")
+    normal_full(case, tmp_path, monkeypatch, tool_call("finish", {"intents": [
+        {"intent": "clarify", "text": "请确认哪条原事项"}]}), settings_overrides={"send_enabled": True,
+            "wecom_group_mode": "production", "wecom_group_routes_file": str(routes_path)})
+    path = PREFIX + "/wecom-group-whitelist"
+    current = case.client.get(path).json
+    response = case.client.put(path, headers=case.csrf, json={"expected_version": current["version"],
+        "route_revision": current["route_revision"], "selections": [{"route": route, "category": "production"}]})
+    assert response.status_code == 200, response.text
+    if proof == "technical_submitted":
+        case.messenger.outcome = {"scope": case.settings.scope, "state": "submitted", "proof_level": "submission",
+            "message_id": "synthetic-clarification-reply", "account_id": ACCOUNT, "binding_id": BINDING,
+            "conversation_id": GROUP, "receiver_visible": False}
+    case.clock.advance(1)
+    event = {**route, "event_id": wecom_event_id(BINDING, ACCOUNT, GROUP, "synthetic-clarification"),
+        "message_id": "synthetic-clarification", "type": "wechat.message", "direction": "in", "sender_id": BUYER,
+        "conversation_id": GROUP, "occurred_at": int(case.clock()),
+        "content": {"text": "请澄清求购具体事项", "media": [], "wecom_posting": {"quote_status": "none"}}}
+    response = case.client.post("/api/events", headers=case.token("api"), json=event)
+    assert response.status_code == 202, response.text
+    case.clock.advance(31)
+    case.worker()
+    action, = [item for item in case.store.actions() if item["kind"] == "message"]
+    if proof == "technical_submitted":
+        case.messenger.inspection = {**case.messenger.outcome, "action_key": action["action_key"],
+            "proof_level": "local_echo_confirmed", "local_echo_confirmed": True,
+            "evidence": {"source": "local_outbound_echo", "message_id": "synthetic-clarification-reply",
+                         "conversation_id": GROUP}}
+        case.worker()
+        action = case.store.action(action["action_key"])
+        assert action["state"] == "submitted" and action["outcome"]["local_echo_confirmed"] is True
+    else:
+        assert action["state"] == "confirmed"
+    assert len(case.messenger.sends) == 1
+    assert case.client.get("/api/matters/action/" + action["action_key"]).status_code == 200
+    batch, = case.store.list("batch")
+    before = copy.deepcopy((case.store.list("batch"), case.store.list("clarification"),
+                            case.store.actions(), case.store.evidence()))
+    response = case.client.post("/api/matters/batch/" + batch["id"] + "/decisions", headers=case.csrf,
+        json={"decision": "resume", "expected_version": batch["_version"], "reason": "旧源不能重发已提交的消息"})
+    assert response.status_code == 409, response.text
+    assert (case.store.list("batch"), case.store.list("clarification"), case.store.actions(), case.store.evidence()) == before
+    case.worker()
+    assert len(case.store.list("clarification")) == 1 and len(case.messenger.sends) == 1
+
+
 def test_old_unlinked_model_buy_cannot_create_a_second_demand_after_manual_correction(tmp_path):
     case = BridgeHarness(tmp_path)
     case.login()
@@ -612,6 +735,54 @@ def test_group_model_options_share_a_stock_total_without_erasing_distinct_origin
     case.spec["battery_health"] = 90
     case.covered = False
     assert case.service.group_rules._lookup(row, filters, 3)[0] == "unknown"
+
+
+def test_csv_model_options_count_only_final_products_after_a_claim_excludes_repeated_posts(csv_inventory_case):
+    case = csv_inventory_case
+    second_link = LINK + "-iphone14"
+    save_inventory(case, [{"short_link": second_link, "product_id": "other-phone", "model": "iPhone 14", "quantity": 1}],
+                   brand="苹果", quantity=3)
+    original = offer(case)
+    repeat = offer(case, "同商品另一条原帖 " + LINK)
+    second = case.event("出售iPhone 14 " + second_link, sender="seller")
+    case.recognizer.plans[second["content"]["text"]] = [{"intent": "sell", "filters": {"model": "iPhone 14"},
+        "source_links": [second_link], "source_message_ids": [second["event_id"]]}]
+    for event in (original, repeat, second):
+        case.ingest(event)
+    run_group_rules(case, 31)
+    case.ingest(case.event("1", sender="claiming-buyer", quote_status="linked", quoted=original))
+    run_group_rules(case, 31)
+    service = case.client.application.extensions["trade_service"]
+    filters = {"model_options": [{"brand": "苹果", "model": "iPhone 15 Pro"}, {"brand": "苹果", "model": "iPhone 14"}]}
+    state, _, matches = service.group_rules._lookup(case.route, filters, 3)
+    assert (state, matches) == ("empty", [])
+    state, _, matches = service.group_rules._lookup(case.route, filters, 1)
+    assert state == "matched" and [item["event_id"] for item in matches] == [second["event_id"]]
+    assert {item["event_id"] for item in service.group_product_posts.list()} == {
+        original["event_id"], repeat["event_id"], second["event_id"]}
+    assert case.messenger.sends == [] and case.backend.queries == []
+
+
+def test_csv_model_options_total_is_not_limited_by_three_display_recommendations(csv_inventory_case):
+    case = csv_inventory_case
+    variants = [{"short_link": LINK + "-" + str(index), "product_id": "other-phone-" + str(index),
+                 "model": "iPhone 14"} for index in range(1, 4)]
+    save_inventory(case, variants, brand="苹果", quantity=1)
+    case.ingest(offer(case))
+    for row in variants:
+        case.clock.advance(1)
+        event = case.event("出售iPhone 14 " + row["short_link"], sender="seller")
+        case.recognizer.plans[event["content"]["text"]] = [{"intent": "sell", "filters": {"model": "iPhone 14"},
+            "source_links": [row["short_link"]], "source_message_ids": [event["event_id"]]}]
+        case.ingest(event)
+    run_group_rules(case, 31)
+    service = case.client.application.extensions["trade_service"]
+    filters = {"model_options": [{"brand": "苹果", "model": "iPhone 15 Pro"}, {"brand": "苹果", "model": "iPhone 14"}]}
+    state, _, matches = service.group_rules._lookup(case.route, filters, 4)
+    assert state == "matched" and len(matches) == 3
+    assert len(service.group_product_posts.list()) == 4
+    assert service.group_rules._lookup(case.route, filters, 5)[0] == "empty"
+    assert case.messenger.sends == [] and case.backend.queries == []
 
 
 @pytest.mark.parametrize("decision", ["complete", "cancel"])

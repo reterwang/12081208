@@ -54,3 +54,10 @@
 - 最新无前置frontier为04/05/07/12/20/22。04按既定laptop32优先，12在asus16且可完整不交锁；20/22仍与04争app.js，不能为并发拆半票。
 - laptop32两次project setups均`remote_runtime_unavailable`，未派发04、不擅自换机；它不阻塞asus16上的其它整票。asus16项目登记ready、后台预检已在真实Administrator身份通过Python3.12.13/Node24.22.3/精确41f96bd/Git读及dry-run写，Codex默认Magpie在线，实际Worker turn仍由启动回执继续证明。
 - 04惰性复用源已选择性发布`../reuse/04-purchase-options-reference.md`，不整commit迁入原目录其它写入者的095b1df；13份哈希前后稳定、原目录仍有脏工作，不接管或覆盖。实际固定基线/授权锁/Task/Dispatch以正式派单及账本后续记录为准。
+
+## 2026-12-05 00:07 12完整派发，04未启动
+
+- 实际frontier为04/05/07/12/20/22；01/02/03/23已验收集成，03不能仍作为待执行候选。12已在指定asus16启动`task_fb3e1b0822ba` / `ctx_8bd690023f82`，固定a612d989ebcd786315b69a352ff78c676e125db9，完整锁见正式自足派单。
+- 04的10产品与12的6产品/3测试/2文档及本票证据无交集，不是为并发拆前后端半票。04完整派单和惰性复用资料已准备，但laptop32的environment项目登记再次返回remote_runtime_unavailable；未授04实际执行锁、不擅自换机或借同名SSH项启动。
+- asus16后台预检确证精确a612可取得、主线仍ecaabd2、登记检出clean、Git读/dry-run写、Python3.12.13/imports及Node24.22.3和默认Magpie gateway。两次默认schannel握手失败保留；一次性OpenSSL并保持sslVerify=true后通过，不改持久Git或网络配置，预检shell已exit=0。12真实launch ready/turnStart=observed、setup=skip、无模型覆盖。
+- 当前20/22等待指定asus16资源和完整共享锁；04/05/07等待指定laptop32恢复及按序整票调度，其余仍按原业务前置。12存在正式11029响应/权限证据待核，不据此停止可安全的隔离实现，也不能把替身当正式成功或绕过25。CI经用户豁免不作为锁/依赖门禁，收到本票回执后继续原Worker和完整图自动接力。

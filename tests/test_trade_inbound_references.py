@@ -134,6 +134,12 @@ def test_resolver_verifies_the_full_collection_and_preserves_error_classes(harne
     assert result["products"] == harness.state.snapshot()["products"]
     assert result["synthetic"] and result["permission_checked"] and result["quantity_reliable"]
     assert result["catalog_version"] == harness.state.snapshot()["catalog_version"]
+    evidence = result["query_evidence"]
+    assert evidence["query"] == {"viewer_id": "M03", "filters": {}, "seller_id": "M03", "group_id": "G01"}
+    assert evidence["reference"] == harness.link() and evidence["product_ids"] == ["P01"]
+    assert evidence["source"] == {"id": "sandbox-state", "domain": "synthetic", "dataset_id": harness.state.scope,
+                                  "version": "catalog:" + str(result["catalog_version"]), "observed_at": None}
+    assert evidence["coverage"] == {"complete": True, "basis": "reference_collection"}
     with pytest.raises(ValueError):
         backend.resolve_product_reference(harness.link("P01", "missing"), "M03")
     for reference, viewer, seller, group in ((sandbox_product_reference("other-scope", ["P01"]), "M03", "M03", "G01"),
@@ -176,10 +182,28 @@ def test_valid_input_is_linked_from_original_evidence_without_a_mechanical_reply
     assert publication["sources"] == [{"message_id": source_id, "text": "15 Pro靓机2900 " + harness.link(),
                                        "source_links": [harness.link()]}]
     assert publication["reference_receipts"][0]["permission_checked"] is True
+    receipt = publication["reference_receipts"][0]
+    assert receipt["source"]["domain"] == "synthetic"
+    assert receipt["source"]["observed_at"] is None
+    assert receipt["viewer_id"] == receipt["seller_id"] == "M03" and receipt["group_id"] == "G01"
+    assert receipt["coverage"] == {"complete": True, "basis": "reference_collection"}
     assert publication["quantity"] is None
     assert not harness.store.list("issue")
     assert harness.state.snapshot()["queries"] == []
     harness.assert_no_execution()
+
+
+def test_synthetic_inventory_evidence_uses_actual_scope_and_catalog_version(harness):
+    result = harness.state.backend.query_goods("M01", {"model": "iPhone 15 Pro"})
+    evidence = result["query_evidence"]
+    assert result["complete"] is True
+    assert evidence["query"] == {"viewer_id": "M01", "filters": {"model": "15 Pro"}, "seller_id": "", "group_id": ""}
+    assert evidence["source"]["version"] == "catalog:" + str(result["catalog_version"])
+    assert evidence["source"]["observed_at"] is None
+    assert evidence["coverage"] == {"complete": True, "basis": "full_enumeration"}
+    harness.state.mutate({"products": {"upsert": [{"id": "P01", "quantity": 2}]}})
+    changed = harness.state.backend.query_goods("M01", {"model": "iPhone 15 Pro"})
+    assert changed["query_evidence"]["source"]["version"] != evidence["source"]["version"]
 
 
 def test_separate_description_then_one_link_retains_both_message_sources(harness):

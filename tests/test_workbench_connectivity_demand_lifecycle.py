@@ -396,10 +396,6 @@ def test_normal_persistent_scrm_source_reaches_standard_full_connected_and_survi
     case.backend.permissions[BUYER] = {GROUP}
     case.backend.products = [{**product, "group_id": GROUP, "battery_health": 90, "original": True}
                              for product in case.backend.products]
-    query = case.backend.query_goods
-    patch.setattr(case.backend, "query_goods", lambda *args, **kwargs: {**query(*args, **kwargs),
-                  "complete": True, "source": "synthetic-full-adapter"})
-
     def loopback(_opener, request, timeout=None):
         assert request.full_url.startswith(ORIGIN + "/"), request.full_url
         path = request.full_url[len(ORIGIN):]
@@ -819,9 +815,6 @@ def test_normal_full_multiple_accepted_models_share_quantity_and_recheck_structu
         {"id": "listing-15", "stock_id": "stock-15", "brand": "苹果", "model": "15 Pro", "capacity": "256G",
          "original": True, "battery_health": 90, "quantity": 2, "price": 2500, "status": "available", "version": 1,
          "seller_id": "seller", "group_id": "g1"}]
-    query = case.backend.query_goods
-    monkeypatch.setattr(case.backend, "query_goods", lambda *args, **kwargs: {**query(*args, **kwargs),
-                        "complete": True, "source": "synthetic-full-adapter"})
     case.clock.advance(1)
     receipt = case.ingest(text="求购iPhone 14或iPhone 15 Pro，共5台，128G或256G，颜色不限，要原机电池85以上")
     case.clock.advance(31)

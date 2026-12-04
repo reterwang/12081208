@@ -111,7 +111,7 @@ class WorkbenchBackend(SandboxBackend):
 
         canonical = sandbox_product_reference(self.state.scope, identifiers)
         result = super().resolve_product_reference(canonical, viewer_id, seller_id=seller_id, group_id=group_id)
-        return {**result, "reference": reference}
+        return {**result, "reference": reference, "query_evidence": {**result["query_evidence"], "reference": reference}}
 
 
 class WorkbenchStore(TradeStore):

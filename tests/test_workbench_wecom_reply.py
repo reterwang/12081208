@@ -153,7 +153,11 @@ def test_connected_preview_keeps_the_vendor_message_id_and_rejects_stale_or_ambi
     query_goods = bridge.backend.query_goods
 
     def sample_goods(*args, **kwargs):
-        return {**query_goods(*args, **kwargs), "data_source": "sample", "dataset_id": bridge.backend.dataset_id}
+        result = query_goods(*args, **kwargs)
+        result.pop("synthetic", None)
+        return {**result, "data_source": "sample", "dataset_id": bridge.backend.dataset_id,
+                "query_evidence": {**result["query_evidence"], "source": {**result["query_evidence"]["source"],
+                    "domain": "sample", "dataset_id": bridge.backend.dataset_id}}}
 
     def forbidden_link(*args, **kwargs):
         pytest.fail("sample inventory preview must never create a buyer result link")

@@ -9,7 +9,7 @@ import unicodedata
 from typing import Callable
 
 from .contracts import (STRUCTURED_CONDITION_KEYS, IntegrationUnavailable, JsonEndpoint,
-                        query_goods_options, validate_filters, validate_snapshot)
+                        query_goods_snapshot, resolve_product_reference_snapshot, validate_filters)
 from .inbound import extract_source_links
 from .phone_catalog import TRADE_BRAND_PROMPT, normalize_name, trade_catalog_lookup
 from .purchase import (PURCHASE_INTENT_SCHEMA, PURCHASE_PROMPT, PURCHASE_RESULT_SCHEMA, REQUIREMENT_SCHEMA, PurchaseValidationError,
@@ -476,15 +476,13 @@ class TradeRecognizer:
         def resolve_reference(reference):
             if not isinstance(reference, str) or reference not in allowed_links:
                 raise PermissionError("product reference must occur in the original messages")
-            return self.backend.resolve_product_reference(reference, merchant_id, seller_id=merchant_id,
-                                                          group_id=context.get("group_id", ""))
+            return resolve_product_reference_snapshot(self.backend, reference, merchant_id, seller_id=merchant_id,
+                                                       group_id=context.get("group_id", ""), resolved_at=self.store.clock())
 
         bound = {
             "list_demands": lambda: demands,
-            "query_goods": lambda filters: validate_snapshot(
-                query_goods_options(self.backend, merchant_id, filters) if STRUCTURED_CONDITION_KEYS & filters.keys()
-                else self.backend.query_goods(merchant_id, filters), filters,
-                                                            preferred_group_id=context.get("group_id", "")),
+            "query_goods": lambda filters: query_goods_snapshot(self.backend, merchant_id, filters,
+                queried_at=self.store.clock(), preferred_group_id=context.get("group_id", "")),
             "resolve_product_reference": resolve_reference,
         }
         if self.catalog is not None:

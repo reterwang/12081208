@@ -16,6 +16,11 @@ from .config import read_secret
 class IntegrationUnavailable(RuntimeError):
     """A required verified contract is missing or temporarily unavailable."""
 
+    def __init__(self, message, *, reason_code="", query_receipt=None):
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.query_receipt = query_receipt
+
 
 class TradeBackend(Protocol):
     def resolve_member(self, wechat_id: str, group_id: str) -> dict: ...
@@ -275,7 +280,7 @@ def _same_provenance(snapshots: list[dict]) -> bool:
     return all(all(snapshot.get(field) == first.get(field) for field in fields) for snapshot in snapshots[1:])
 
 
-def query_goods_options(backend, viewer_id: str, filters: dict, **scope) -> dict:
+def query_goods_options(backend, viewer_id: str, filters: dict, *, query_context=None, **scope) -> dict:
     """Query every accepted model and union only complete, same-source snapshots."""
     branches = filter_branches(filters)
     if any(branch.get("excluded") for branch in branches):
@@ -313,14 +318,20 @@ def query_goods_options(backend, viewer_id: str, filters: dict, **scope) -> dict
                     raise IntegrationUnavailable("inventory seller is outside the query scope")
                 if any(key in product and product[key] != snapshot.get(key) for key in ("data_source", "dataset_id", "source")):
                     raise IntegrationUnavailable("inventory product source is inconsistent")
-            snapshot = validate_snapshot(snapshot, branch, preferred_group_id=scope.get("group_id", ""))
+            snapshot = validate_snapshot(snapshot, branch, preferred_group_id=scope.get("group_id", ""),
+                                         query_context={**query_context, "filters": branch} if query_context else None)
             if snapshot.get("quantity_reliable") is not True:
                 raise IntegrationUnavailable("inventory quantity or identity is unverified")
             snapshots.append(snapshot)
         except (IntegrationUnavailable, PermissionError, OSError, ValueError, TypeError) as error:
+            if query_context:
+                raise query_unavailable(query_context, getattr(error, "reason_code", "") or "branch_unknown") from None
             raise IntegrationUnavailable(f"model {branch.get('model', '')} inventory query is unknown") from error
     if not _same_provenance(snapshots):
         raise IntegrationUnavailable("accepted model inventory sources are inconsistent")
+    if query_context and any(snapshot["query_receipt"]["source"] != snapshots[0]["query_receipt"]["source"]
+                             for snapshot in snapshots[1:]):
+        raise query_unavailable(query_context, "source_conflict")
     unique = {}
     reliable = all(snapshot.get("quantity_reliable") is True for snapshot in snapshots)
     for snapshot in snapshots:
@@ -335,12 +346,161 @@ def query_goods_options(backend, viewer_id: str, filters: dict, **scope) -> dict
     first = snapshots[0]
     products = list(unique.values())
     group_products = [item for item in products if scope.get("group_id") and item.get("group_id") == scope["group_id"]]
-    return {**first, "products": products, "quantity_reliable": reliable,
+    evidence = {"query_evidence": {"query": _query_fields(query_context), "source": first["query_receipt"]["source"],
+                                 "coverage": {"complete": True, "basis": "all_model_branches"}}} if query_context else {}
+    return {**first, **evidence, "products": products, "quantity_reliable": reliable,
             "quantity": sum(item["quantity"] for item in products) if reliable else None,
             "group_match_count": len(group_products),
             "group_match_quantity": sum(item["quantity"] for item in group_products) if reliable else None,
             "complete": all(snapshot.get("complete") is True for snapshot in snapshots),
-            "model_queries": [{"filters": branch, "status": "checked"} for branch in branches]}
+            "model_queries": [{"filters": branch, "status": "checked",
+                **({"query_receipt": snapshot["query_receipt"]} if query_context else {})}
+                for branch, snapshot in zip(branches, snapshots)]}
+
+
+def _query_fields(context):
+    return {"viewer_id": context["viewer_id"], "filters": copy.deepcopy(validate_filters(context["filters"])),
+            "group_id": context.get("group_id", ""), "seller_id": context.get("seller_id", "")}
+
+
+def query_unavailable(context, reason_code):
+    if reason_code not in {"products_missing", "permission_unverified", "permission_denied", "source_unverified", "source_conflict",
+                           "query_scope_conflict", "coverage_incomplete", "product_facts_unverified", "query_unavailable",
+                           "invalid_snapshot", "branch_unknown"}:
+        reason_code = "query_unavailable"
+    receipt = {"schema_version": 1, "outcome": "unknown", "reason_code": reason_code,
+               "query": _query_fields(context), "queried_at": context.get("queried_at")}
+    return IntegrationUnavailable("inventory query is unknown: " + reason_code,
+                                  reason_code=reason_code, query_receipt=receipt)
+
+
+def query_goods_snapshot(backend, viewer_id, filters, *, queried_at, seller_id="", group_id="", preferred_group_id=""):
+    context = {"viewer_id": viewer_id, "filters": validate_filters(filters), "seller_id": seller_id,
+               "group_id": group_id, "queried_at": queried_at}
+    try:
+        normalized = context["filters"]
+        snapshot = (query_goods_options(backend, viewer_id, copy.deepcopy(normalized), query_context=context,
+                                       seller_id=seller_id, group_id=group_id)
+                    if STRUCTURED_CONDITION_KEYS & normalized.keys()
+                    else backend.query_goods(viewer_id, copy.deepcopy(normalized), seller_id=seller_id, group_id=group_id))
+        result = validate_snapshot(snapshot, normalized, preferred_group_id=preferred_group_id, query_context=context)
+        result.pop("query_evidence", None)
+        return result
+    except IntegrationUnavailable as error:
+        if error.query_receipt and error.query_receipt.get("query") == _query_fields(context):
+            raise
+        raise query_unavailable(context, error.reason_code or "invalid_snapshot") from None
+    except PermissionError:
+        raise query_unavailable(context, "permission_denied") from None
+    except (TimeoutError, ConnectionError, OSError):
+        raise query_unavailable(context, "query_unavailable") from None
+    except (ValueError, TypeError):
+        raise query_unavailable(context, "invalid_snapshot") from None
+
+
+def resolve_product_reference_snapshot(backend, reference, viewer_id, *, resolved_at, seller_id="", group_id=""):
+    context = {"viewer_id": viewer_id, "filters": {}, "seller_id": seller_id, "group_id": group_id, "queried_at": resolved_at}
+    try:
+        resolved = backend.resolve_product_reference(reference, viewer_id, seller_id=seller_id, group_id=group_id)
+        if not isinstance(resolved, dict) or resolved.get("reference") != reference:
+            raise IntegrationUnavailable("original reference was not verified")
+        identifiers, products = resolved.get("product_ids"), resolved.get("products")
+        if (not isinstance(identifiers, list) or not 1 <= len(identifiers) <= 100
+                or any(not isinstance(identifier, str) or not identifier.strip() for identifier in identifiers)
+                or len(set(identifiers)) != len(identifiers) or not isinstance(products, list)
+                or len(products) != len(identifiers) or any(not isinstance(product, dict) for product in products)
+                or {product.get("id") for product in products} != set(identifiers)):
+            raise IntegrationUnavailable("original reference collection is incomplete")
+        if any(seller_id and product.get("seller_id") != seller_id or group_id and product.get("group_id") != group_id
+               for product in products):
+            raise PermissionError("original reference is outside the requested seller or group")
+        if any(not exact_match(product, {}) for product in products):
+            raise ValueError("original reference is no longer available")
+        evidence = resolved.get("query_evidence")
+        if (not isinstance(evidence, dict) or evidence.get("reference") != reference
+                or evidence.get("product_ids") != identifiers
+                or not isinstance(evidence.get("coverage"), dict)
+                or evidence["coverage"].get("basis") != "reference_collection"):
+            raise IntegrationUnavailable("original reference coverage is unverified")
+        snapshot = validate_snapshot(resolved, {}, query_context=context)
+        proof = snapshot["query_receipt"]
+        receipt = {"schema_version": 1, "reference": reference, "product_ids": list(identifiers),
+                   "viewer_id": viewer_id, "seller_id": seller_id, "group_id": group_id,
+                   "source": proof["source"], "coverage": proof["coverage"], "permission_checked": True,
+                   "catalog_version": resolved.get("catalog_version") if type(resolved.get("catalog_version")) is int else None,
+                   "synthetic": proof["source"]["domain"] == "synthetic",
+                   "resolved_at": resolved_at}
+        return {"reference": reference, "product_ids": list(identifiers), "products": copy.deepcopy(products),
+                "permission_checked": True, "quantity_reliable": snapshot["quantity_reliable"],
+                "reference_receipt": receipt}
+    except PermissionError:
+        raise PermissionError("original reference permission or scope was denied") from None
+    except (ValueError, TypeError):
+        raise ValueError("original reference or current availability is invalid") from None
+    except (IntegrationUnavailable, OSError):
+        raise IntegrationUnavailable("original reference resolution is unknown") from None
+
+
+def _safe_source(source):
+    if not isinstance(source, dict) or source.get("domain") not in {"sample", "synthetic", "provider"}:
+        return None
+    if not isinstance(source.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}", source["id"]):
+        return None
+    result = {"id": source["id"], "domain": source["domain"]}
+    for field in ("dataset_id", "version"):
+        value = source.get(field)
+        if value is not None:
+            if not isinstance(value, str) or not value.strip() or len(value) > 200 or not value.isprintable():
+                return None
+            result[field] = value
+    observed = source.get("observed_at")
+    if observed is not None and (type(observed) not in {int, float} or not math.isfinite(observed) or observed < 0):
+        return None
+    result["observed_at"] = observed
+    if not result.get("version") and observed is None:
+        return None
+    if result["domain"] in {"sample", "synthetic"} and not result.get("dataset_id"):
+        return None
+    return result
+
+
+def _query_receipt(snapshot, filters, context):
+    evidence = snapshot.get("query_evidence")
+    if not isinstance(evidence, dict):
+        raise query_unavailable(context, "source_unverified")
+    if evidence.get("query") != _query_fields(context):
+        raise query_unavailable(context, "query_scope_conflict")
+    source = _safe_source(evidence.get("source"))
+    if source is None:
+        raise query_unavailable(context, "source_unverified")
+    domains = {"platform": "provider", "simulation": "synthetic"}
+    declared = domains.get(snapshot.get("data_source"), snapshot.get("data_source"))
+    if (declared and declared != source["domain"]
+            or snapshot.get("source") and snapshot["source"] != source["id"]
+            or snapshot.get("dataset_id") and snapshot["dataset_id"] != source.get("dataset_id")
+            or snapshot.get("synthetic") is True and source["domain"] != "synthetic"):
+        raise query_unavailable(context, "source_conflict")
+    coverage = evidence.get("coverage")
+    if (snapshot.get("complete") is not True or not isinstance(coverage, dict) or coverage.get("complete") is not True
+            or coverage.get("basis") not in {"full_enumeration", "complete_query", "all_model_branches", "reference_collection"}
+            or snapshot.get("has_more") is True or snapshot.get("next_cursor")):
+        raise query_unavailable(context, "coverage_incomplete")
+    for product in snapshot["products"]:
+        if (not isinstance(product, dict) or not isinstance(product.get("id"), str) or not product["id"].strip()
+                or product.get("status") not in {"available", "sold", "unlisted"}):
+            raise query_unavailable(context, "product_facts_unverified")
+        if product["status"] == "available" and (type(product.get("quantity")) is not int or product["quantity"] < 0):
+            raise query_unavailable(context, "product_facts_unverified")
+        if context.get("group_id") and product.get("group_id") != context["group_id"]:
+            raise query_unavailable(context, "query_scope_conflict")
+        if context.get("seller_id") and product.get("seller_id") != context["seller_id"]:
+            raise query_unavailable(context, "query_scope_conflict")
+        if (product.get("source") and product["source"] != source["id"]
+                or product.get("dataset_id") and product["dataset_id"] != source.get("dataset_id")
+                or product.get("data_source") and domains.get(product["data_source"], product["data_source"]) != source["domain"]):
+            raise query_unavailable(context, "source_conflict")
+    return {"schema_version": 1, "query": _query_fields(context), "source": source,
+            "coverage": {"complete": True, "basis": coverage["basis"]}, "queried_at": context.get("queried_at")}
 
 
 def match_conditions(product: dict, filters: dict) -> bool | None:
@@ -398,18 +558,23 @@ def exact_match(product: dict, filters: dict) -> bool:
         return False
 
 
-def validate_snapshot(snapshot: dict, filters: dict, *, preferred_group_id: str = "") -> dict:
-    """Require permission proof and deduplicate by stable inventory identity."""
+def validate_snapshot(snapshot: dict, filters: dict, *, preferred_group_id: str = "", query_context=None) -> dict:
+    """Match inventory; bound query consumers additionally require source and coverage evidence."""
     validate_filters(filters)
     if not isinstance(snapshot, dict) or snapshot.get("permission_checked") is not True:
+        if query_context:
+            raise query_unavailable(query_context, "permission_unverified")
         raise IntegrationUnavailable("platform must verify current viewer permissions")
+    if not isinstance(snapshot.get("products"), list):
+        if query_context:
+            raise query_unavailable(query_context, "products_missing")
+        raise IntegrationUnavailable("invalid platform inventory snapshot")
+    receipt = _query_receipt(snapshot, filters, query_context) if query_context else None
     if STRUCTURED_CONDITION_KEYS & filters.keys() and snapshot.get("complete") is not True:
         raise IntegrationUnavailable("inventory coverage for explicit conditions is incomplete")
     unique = {}
     reliable = snapshot.get("quantity_reliable") is True
-    products = snapshot.get("products", [])
-    if not isinstance(products, list):
-        raise IntegrationUnavailable("invalid platform inventory snapshot")
+    products = snapshot["products"]
     if preferred_group_id:
         products = sorted(products, key=lambda product: not isinstance(product, dict) or product.get("group_id") != preferred_group_id)
     for product in products:
@@ -430,7 +595,8 @@ def validate_snapshot(snapshot: dict, filters: dict, *, preferred_group_id: str 
             reliable = False
     matched = list(unique.values())
     group_matches = [item for item in matched if preferred_group_id and item.get("group_id") == preferred_group_id]
-    return {**snapshot, "products": matched, "quantity_reliable": reliable,
+    proof = {"query_receipt": {**receipt, "outcome": "matched" if matched else "empty", "reason_code": ""}} if receipt else {}
+    return {**snapshot, **proof, "products": matched, "quantity_reliable": reliable,
             "quantity": sum(item["quantity"] for item in matched) if reliable else None,
             "preferred_group_id": preferred_group_id, "group_match_count": len(group_matches),
             "group_match_quantity": sum(item["quantity"] for item in group_matches) if reliable else None}

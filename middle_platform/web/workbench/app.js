@@ -768,9 +768,52 @@ function currentMatchCheck(entity) {
 
 function matchCheckText(check) {
   if (!check) return '当前条件尚无可核验的查询结果。';
-  if (check.status !== 'checked' || check.permission_checked !== true) return '查询未完成，无法判断是否有符合条件的在架货源。';
+  if (!validMatchCheck(check)) return '查询未完成，无法判断是否有符合条件的在架货源。';
   if (check.count === 0) return '暂未找到符合当前条件的在架货源。';
   return `匹配 ${check.count} 条${check.quantity_reliable ? ` / ${check.quantity} 台` : '，库存台数待核实'}。`;
+}
+
+function validMatchCheck(check) {
+  return check?.status === 'checked' && check.permission_checked === true &&
+    ['matched', 'empty'].includes(check.query_receipt?.outcome) && check.query_receipt?.coverage?.complete === true;
+}
+
+function renderSourceProof(source, coverage) {
+  const domains = {sample: '样本数据', synthetic: '合成数据', provider: '平台数据'};
+  const bases = {full_enumeration: '完整枚举', complete_query: '完整查询', all_model_branches: '全部机型分支已覆盖', reference_collection: '完整引用集合'};
+  return `<dl class="key-values"><div class="key-value"><dt>来源</dt><dd>${escape(domains[source?.domain] || '来源未核实')} · ${escape(source?.id || '未提供')}</dd></div>
+    <div class="key-value"><dt>数据集 / 源版本</dt><dd>${escape(source?.dataset_id || '未提供')} · ${escape(source?.version || '未提供')}</dd></div>
+    <div class="key-value"><dt>源观测时间</dt><dd>${source?.observed_at == null ? '源观测时间未提供' : formatTime(source.observed_at, true)}</dd></div>
+    <div class="key-value"><dt>覆盖依据</dt><dd>${escape(coverage?.complete === true ? bases[coverage.basis] || '覆盖依据待核实' : '完整覆盖未证实')}</dd></div></dl>`;
+}
+
+function renderQueryReceipt(receipt, preferredGroupId = '') {
+  if (!receipt) return '';
+  const query = receipt.query || {};
+  const outcomes = {matched: '已匹配', empty: '完整查询无匹配', unknown: '查询未知'};
+  const reasons = {products_missing: '缺少明确商品列表', permission_unverified: '适配器权限未核实', permission_denied: '当前查询无权访问',
+    source_unverified: '来源或版本依据缺失', source_conflict: '来源或版本相互冲突', query_scope_conflict: '查询身份或范围冲突',
+    coverage_incomplete: '覆盖不足或分页未完成', product_facts_unverified: '商品事实不完整', query_unavailable: '查询依赖暂不可用',
+    invalid_snapshot: '查询证据无法核实', branch_unknown: '部分机型查询未完成'};
+  return `<section class="detail-block" data-query-outcome="${escape(receipt.outcome)}"><h3>本方归一化查询回执 · ${escape(outcomes[receipt.outcome] || '查询未知')}</h3>
+    ${receipt.outcome === 'unknown' ? `<p class="notice warning">${escape(reasons[receipt.reason_code] || '查询证据不足')} · ${escape(receipt.reason_code)}</p>` : ''}
+    <dl class="key-values"><div class="key-value"><dt>实际查询主体</dt><dd>${escape(query.viewer_id || '未提供')}</dd></div>
+    <div class="key-value"><dt>实际查询范围</dt><dd>${escape(query.group_id ? `限定群：${groupName(query.group_id)} · ${query.group_id}` : '全部授权货源（all_authorized）')} · ${escape(query.seller_id ? `卖家 ${query.seller_id}` : '未限定卖家')}</dd></div>
+    <div class="key-value"><dt>优先展示群</dt><dd>${escape(preferredGroupId ? `${groupName(preferredGroupId)} · ${preferredGroupId}` : '未指定')}（仅排序与群小计）</dd></div>
+    <div class="key-value"><dt>我方查询时间</dt><dd>${receipt.queried_at == null ? '未提供' : formatTime(receipt.queried_at, true)}</dd></div></dl>
+    ${renderSourceProof(receipt.source, receipt.coverage)}<details><summary>本次实际查询条件</summary><pre>${escape(JSON.stringify(query.filters || {}, null, 2))}</pre></details></section>`;
+}
+
+function renderReferenceReceipts(subject) {
+  const receipts = subject.reference_receipts || [];
+  if (!receipts.length) return '';
+  return `<section class="detail-block"><h2>原链接核验依据</h2>${receipts.map(receipt => `<div class="detail-block">
+    <p class="source-quote">原短链：${escape(receipt.reference)}</p><p>原集合商品：${escape((receipt.product_ids || []).join(' / '))}</p>
+    <dl class="key-values"><div class="key-value"><dt>实际查看者 / 卖家</dt><dd>${escape(receipt.viewer_id || '未提供')} / ${escape(receipt.seller_id || '未提供')}</dd></div>
+    <div class="key-value"><dt>适用群</dt><dd>${escape(receipt.group_id || '未提供')}</dd></div>
+    <div class="key-value"><dt>权限</dt><dd>${receipt.permission_checked === true ? '本次适配器权限校验已通过' : '未核实'}</dd></div>
+    <div class="key-value"><dt>我方解析时间</dt><dd>${receipt.resolved_at == null ? '未提供' : formatTime(receipt.resolved_at, true)}</dd></div></dl>
+    ${renderSourceProof(receipt.source, receipt.coverage)}</div>`).join('')}</section>`;
 }
 
 function renderStockRows(products, subject, linkProducts, quantityReliable = true) {
@@ -784,14 +827,14 @@ function renderStockRows(products, subject, linkProducts, quantityReliable = tru
 
 function renderDemandMatch(subject) {
   const check = currentMatchCheck(subject);
-  const valid = check?.status === 'checked' && check.permission_checked === true;
+  const valid = validMatchCheck(check);
   const link = valid ? buyerLink(subject) : '';
   const products = valid ? check.products || [] : [];
   const groupSummary = valid && check.preferred_group_id ? `来源群 ${check.group_count} 条${check.quantity_reliable ? ` / ${check.group_quantity} 台` : ''} · ` : '';
   return `<section class="detail-block"><div class="card-header"><h2>符合条件的当前货源</h2>${link ? `<a href="${link}" target="_blank" rel="noopener" class="text-button">打开买家结果</a>` : ''}</div>
     <p>${escape(matchCheckText(check))}</p><p class="caption muted">库存来源：${escape(stockSource(check?.data_source ? check : subject))}${valid && check.dataset_id ? ` · ${escape(check.dataset_id)}` : ''}</p>
-    ${check ? `<p class="caption muted">${escape(groupSummary)}${valid ? '查询时已核验买家权限 · ' : ''}条件 v${escape(check.condition_version)} · ${formatTime(check.checked_at, true)}</p>` : ''}
-    ${renderStockRows(products, subject, Boolean(link) && environment().synthetic, Boolean(check?.quantity_reliable))}${valid && products.length < check.count ? `<p class="caption muted">仅展示前 ${products.length} 条库存明细。</p>` : ''}</section>`;
+    ${check ? `<p class="caption muted">${escape(groupSummary)}${valid ? '本次适配器权限校验已通过 · ' : ''}条件 v${escape(check.condition_version)} · ${formatTime(check.checked_at, true)}</p>` : ''}
+    ${renderStockRows(products, subject, Boolean(link) && environment().synthetic, Boolean(check?.quantity_reliable))}${valid && products.length < check.count ? `<p class="caption muted">仅展示前 ${products.length} 条库存明细。</p>` : ''}</section>${renderQueryReceipt(check?.query_receipt, check?.preferred_group_id)}`;
 }
 
 function renderPurchaseIntakeFields(intent) {
@@ -932,7 +975,7 @@ function renderDrawer() {
     <div class="drawer-status">${badge(status, tone)}<span class="caption muted">${historical ? '保留原记录，未纳入求购事项 · ' : `条件 v${subject.condition_version || 1} · `}更新于 ${formatTime(subject.updated_at || subject.created_at)}</span>${canDecide && !historical && !terminal.has(subject.state) ? `<button class="button secondary desktop-only" data-action="matter-pause">${subject.human_paused ? '恢复事项' : '暂停事项'}</button>` : ''}</div>
     <div class="drawer-content">${subject.blocked_by?.length ? `<div class="notice warning"><p>${escape(controlSummary(subject.blocked_by))}</p><p>事项操作仅改变本事项，不解除上级控制。</p></div>` : ''}${selected.kind === 'issue' && detail.state === 'open' ? `<div class="notice warning"><p>${escape(issueSummary(detail))}</p></div>` : ''}
     ${kind !== 'batch' ? `<section class="detail-block"><div class="card-header"><h2>${kind === 'publication' ? '当前货源条件' : '当前生效条件'}</h2>${canDecide && !terminal.has(subject.state) ? '<button class="text-button desktop-only" data-action="correct">纠正条件</button>' : ''}</div><dl class="key-values">${fields.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd>${escape(value ?? '未指定')}</dd></div>`).join('')}</dl><p class="caption muted">明确的条件严格匹配；价格保留来源商品原价。</p></section>` : ''}
-    ${kind === 'demand' ? renderDemandMatch(subject) : kind === 'publication' ? `<section class="detail-block"><h2>已关联商品</h2>${renderStockRows(products, subject, true) || `<p class="muted">当前未提供商品明细 · 关联编号：${escape(productIds.join(' / ') || '未关联')}</p>`}</section>` : ''}
+    ${kind === 'demand' ? renderDemandMatch(subject) : kind === 'publication' ? `<section class="detail-block"><h2>已关联商品</h2>${renderStockRows(products, subject, true) || `<p class="muted">当前未提供商品明细 · 关联编号：${escape(productIds.join(' / ') || '未关联')}</p>`}</section>${renderReferenceReceipts(subject)}${renderQueryReceipt(subject.query_receipt)}` : ''}
     ${kind === 'demand' ? wecomReplyPreview(subject) : ''}
     <section class="detail-block"><div class="card-header"><h2>来源与判断依据</h2><button class="text-button" data-action="trace">展开完整链路</button></div>${sourceContent(subject)}<p class="caption muted">${environment().connected ? '原中台识别与人工决定' : '有限场景规则识别'} · 已保留原文</p></section>
     ${renderSourceRecognition(subject)}
@@ -1043,6 +1086,9 @@ function renderTrace() {
   const linkedEvidence = state.evidence.filter(item => item.subject === identifier(entity) || item.subject === entity.subject || item.subject === entity.subject_id);
   const relevantActions = selected.subjectKind === 'action' ? [entity] : linkedActions(entity);
   const actionToInspect = relevantActions.find(action => ['message', 'backend'].includes(action.kind) && ['unknown', 'submitted', 'blocked'].includes(action.state));
+  const check = currentMatchCheck(entity);
+  const queryHistory = linkedEvidence.filter(item => item.data?.query_receipt || item.data?.reference_receipts?.length);
+  const queryHistoryHtml = queryHistory.length ? `<details class="technical-details"><summary>历史查询依据 · ${queryHistory.length} 条</summary>${queryHistory.map(item => `<p>${item.data.condition_version !== undefined ? '条件' : '关联'} v${escape(item.data.condition_version ?? item.data.association_version)}</p>${item.data.query_receipt ? renderQueryReceipt(item.data.query_receipt) : renderReferenceReceipts(item.data)}`).join('')}</details>` : '';
   const stages = [
     ['01  原始消息', events.length ? events.map(event => `${event.event_id} · ${event.content?.text || event.text || '附件消息'}`).join('\n') : '当前动作的原文请沿关联事项查看。'],
     [environment().connected ? '02  中台业务识别' : '02  有限场景识别', `${(entity.source_batches || []).length} 个来源批次；${environment().connected ? '沿原中台识别、人工判断与来源记录核对。' : '识别范围仅限本地演练规则。'}`],
@@ -1051,7 +1097,7 @@ function renderTrace() {
     ['05  动作提交', relevantActions.length ? relevantActions.map(action => `${action.action_key} · ${statusOf(action, 'action')[0]}`).join('\n') : '当前没有关联的已提交动作。'],
     ['06  结果核对', relevantActions.some(action => action.state === 'unknown') ? '仍有结果待核实。未证明未执行前，不自动重试。' : `${environment().synthetic ? '合成账本' : '执行账本'}状态与业务结束分别记录，接收方可见与交易完成须另行核实。`],
   ];
-  drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">运行链路</p><h1>为什么得到这个结果</h1><p class="caption muted">${escape(shortId(identifier(entity)))}</p></div><button class="text-button" data-action="close-drawer">关闭</button></header>${stages.map(([title, body]) => `<section class="trace-step"><h3>${title}</h3><p class="source-quote">${escape(body)}</p></section>`).join('')}${renderSourceRecognition(entity)}<details class="technical-details"><summary>展开技术详情 · ${linkedEvidence.length} 条业务依据</summary><pre>${escape(JSON.stringify({ source_batches: entity.source_batches, evidence: linkedEvidence, actions: relevantActions }, null, 2))}</pre></details>${actionToInspect ? `<footer class="drawer-footer desktop-only"><span></span><button class="button primary" data-action="matter" data-kind="action" data-id="${escape(actionToInspect.action_key)}">去核实结果</button></footer>` : ''}`, '完整运行链路');
+  drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">运行链路</p><h1>为什么得到这个结果</h1><p class="caption muted">${escape(shortId(identifier(entity)))}</p></div><button class="text-button" data-action="close-drawer">关闭</button></header>${stages.map(([title, body]) => `<section class="trace-step"><h3>${title}</h3><p class="source-quote">${escape(body)}</p></section>`).join('')}${renderQueryReceipt(check?.query_receipt || entity.query_receipt, check?.preferred_group_id)}${renderReferenceReceipts(entity)}${renderSourceRecognition(entity)}${queryHistoryHtml}<details class="technical-details"><summary>展开技术详情 · ${linkedEvidence.length} 条业务依据</summary><pre>${escape(JSON.stringify({ source_batches: entity.source_batches, query_receipt: check?.query_receipt || entity.query_receipt, reference_receipts: entity.reference_receipts, model_queries: check?.model_queries, evidence: linkedEvidence, actions: relevantActions }, null, 2))}</pre></details>${actionToInspect ? `<footer class="drawer-footer desktop-only"><span></span><button class="button primary" data-action="matter" data-kind="action" data-id="${escape(actionToInspect.action_key)}">去核实结果</button></footer>` : ''}`, '完整运行链路');
 }
 
 function startOperation(type) {

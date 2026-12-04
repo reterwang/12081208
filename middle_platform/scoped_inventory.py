@@ -1,6 +1,7 @@
 """Read-only sample inventory behind the ordinary trade backend contract."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -95,6 +96,8 @@ class ScopedInventoryBackend(MissingTradeBackend):
                              "stock_id": self._scoped_id("stock", record["stock_id"]),
                              "seller_id": self._scoped_id("seller", record["seller_id"])})
         self._products = tuple(products)
+        manifest_bytes = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        self._manifest_version = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
         self._sellers = frozenset(product["seller_id"] for product in products)
         self._buyers = set()
         self._lock = Lock()
@@ -131,4 +134,9 @@ class ScopedInventoryBackend(MissingTradeBackend):
         products = [dict(product) for product in self._products
                     if (not seller_id or product["seller_id"] == seller_id) and exact_match(product, filters)]
         return {"products": products, "permission_checked": True, "quantity_reliable": True,
-                "complete": True, **self._provenance()}
+                "complete": True, **self._provenance(), "query_evidence": {
+                    "query": {"viewer_id": viewer_id, "filters": filters, "group_id": group_id, "seller_id": seller_id},
+                    "source": {"id": "scoped-inventory", "domain": "sample", "dataset_id": self.dataset_id,
+                               "version": self._manifest_version, "observed_at": None},
+                    "coverage": {"complete": True, "basis": "full_enumeration"},
+                }}

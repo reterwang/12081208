@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import quote
 
-from .contracts import exact_match, validate_filters, validate_snapshot
+from .contracts import IntegrationUnavailable, exact_match, match_conditions, validate_filters, validate_snapshot
 from .inbound import parse_sandbox_product_reference, sandbox_product_reference
 from .store import TradeConflict, encode
 
@@ -309,21 +309,32 @@ class SandboxBackend:
 
     def query_goods(self, viewer_id: str, filters: dict, *, seller_id: str = "", group_id: str = "") -> dict:
         _merchant(viewer_id)
-        validate_filters(filters)
+        filters = validate_filters(filters)
         if seller_id:
             _merchant(seller_id)
         if group_id and group_id not in GROUPS:
             raise PermissionError("unknown synthetic group")
         with self.state._transaction() as state:
-            products = [copy.deepcopy(product) for product in state["products"] if self._visible(state, viewer_id, product)
-                        and (not seller_id or product["seller_id"] == seller_id)
-                        and (not group_id or product["group_id"] == group_id) and exact_match(product, filters)]
+            visible = [product for product in state["products"] if self._visible(state, viewer_id, product)
+                       and (not seller_id or product["seller_id"] == seller_id)
+                       and (not group_id or product["group_id"] == group_id)]
+            if any(product["status"] == "available" and product["quantity"] > 0
+                   and match_conditions(product, filters) is None for product in visible):
+                raise IntegrationUnavailable("synthetic inventory is missing a requested condition")
+            products = [copy.deepcopy(product) for product in visible if exact_match(product, filters)]
             state["queries"].append({"viewer_id": viewer_id, "filters": copy.deepcopy(filters), "seller_id": seller_id,
                                      "group_id": group_id, "product_ids": [product["id"] for product in products],
                                      "catalog_version": state["catalog_version"], "at": float(self.state.clock()),
                                      "permission_checked": True, "synthetic": True})
             return {"products": products, "permission_checked": True, "quantity_reliable": state["quantity_reliable"],
-                    "catalog_version": state["catalog_version"], "synthetic": True}
+                    "catalog_version": state["catalog_version"], "synthetic": True, "complete": True,
+                    "data_source": "synthetic", "source": "sandbox-state", "dataset_id": self.state.scope,
+                    "query_evidence": {
+                        "query": {"viewer_id": viewer_id, "filters": copy.deepcopy(filters), "seller_id": seller_id, "group_id": group_id},
+                        "source": {"id": "sandbox-state", "domain": "synthetic", "dataset_id": self.state.scope,
+                                   "version": "catalog:" + str(state["catalog_version"]), "observed_at": None},
+                        "coverage": {"complete": True, "basis": "full_enumeration"},
+                    }}
 
     def product_link(self, product_ids: list[str], viewer_id: str) -> str:
         _merchant(viewer_id)
@@ -358,7 +369,14 @@ class SandboxBackend:
                                       "quantity_reliable": state["quantity_reliable"]}, {})
         return {"reference": reference, "product_ids": product_ids, "products": copy.deepcopy(products),
                 "permission_checked": True, "quantity_reliable": snapshot["quantity_reliable"], "synthetic": True,
-                "catalog_version": state["catalog_version"]}
+                "catalog_version": state["catalog_version"], "complete": True, "data_source": "synthetic",
+                "source": "sandbox-state", "dataset_id": self.state.scope, "query_evidence": {
+                    "query": {"viewer_id": viewer_id, "filters": {}, "seller_id": seller_id, "group_id": group_id},
+                    "reference": reference, "product_ids": list(product_ids),
+                    "source": {"id": "sandbox-state", "domain": "synthetic", "dataset_id": self.state.scope,
+                               "version": "catalog:" + str(state["catalog_version"]), "observed_at": None},
+                    "coverage": {"complete": True, "basis": "reference_collection"},
+                }}
 
     def result_link(self, result_id: str, filters: dict, buyer_id: str) -> str:
         _identifier(result_id, "result identity")

@@ -6,7 +6,7 @@
 
 Status: ready-for-agent
 
-Execution: 未开始；用户已授权实施，派发及整票锁以 ../program-status.md 为准。
+Execution: 执行中；laptop32 / task_65d1f932e136 / ctx_0887d0f6282d；整票锁保留，未通过Sol验收。详见 ../program-status.md。
 
 **规格覆盖：** US01–08、US47–49；T01、T03、T18。
 
@@ -16,3 +16,13 @@ Execution: 未开始；用户已授权实施，派发及整票锁以 ../program-
 - [ ] 启动不会重置已有等待、窗口、名单或暂停；新增能力默认不替用户开启；未生效业务字段隐藏或明确说明限制及部署归属。
 - [ ] 复用既有租约、事务和动作键，以重复入站、轮询与编排并发、重启验证同一动作不重复提交；历史、未知和中断任务不自动恢复发送。
 - [ ] 在隔离环境用正常入口、持久账本和受控依赖验证成功及缺项；各后续票提供的适配器接入同一入口，整体验收由24完成。
+
+## Comments
+
+### 2026-12-04 Sol认领记录
+
+- Run `run_9a35a14b3d78`；固定开工基线`582912bc620f471688fa1adbfbab32ab2487c848`，已在正式远端可拉取。
+- laptop32上原Worker：Task `task_65d1f932e136` / Dispatch `ctx_0887d0f6282d`；工作树`C:/Users/admin/orca/workspaces/automated-group-operations/connectivity-01-runtime`，实际分支`connectivity-01-runtime`。
+- launch为ready、turnStart=observed、setup=skip，沿用默认Codex，无model/effort覆盖；实际Worker已执行工具，交付提交及Sol验收均待完成。
+- 完整允许写入集合见`../dispatch/01-runtime-readiness.md`；锁持有至Sol独立验收、集成、复验和push成功，不因Worker自报完成释放。
+- 19:09按原问题`msg_2e966a58a346`批准增加`middle_platform/wecom_group_outbound.py`单文件锁，仅full mode可选事务内门禁；默认/旧模式及全部既有安全校验保持。边界和行为测试见`../dispatch/01-scope-reply-outbound.md`。

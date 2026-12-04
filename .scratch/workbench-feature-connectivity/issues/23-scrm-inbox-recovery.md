@@ -6,7 +6,7 @@
 
 Status: ready-for-agent
 
-Execution: 准备交付；asus16 / task_6967578bb7ad / ctx_48dfd84a3a07；一次性Git作者身份已批准，待提交推送及Sol验收，整票锁保留。详见 ../program-status.md。
+Execution: 独立验收通过待集成；asus16 / task_6967578bb7ad / ctx_48dfd84a3a07；交付ad58e82a26ca8ac7237d01841a2d1cf920ce07db，待集成复验push，整票锁保留。详见 ../program-status.md。
 
 **规格覆盖：** US09、US39–40、US47–49；T03、T15–16、T18。
 
@@ -31,3 +31,9 @@ Execution: 准备交付；asus16 / task_6967578bb7ad / ctx_48dfd84a3a07；一次
 - 原问题`msg_d83df1c3cee8`：首次commit因该Worker未配置Git作者被拒；本票暂存改动和原Worker继续保留，未重派。
 - 实时读取本机既有Git身份及本程序历史，批准只在本次提交命令使用同一身份的`git -c`，不修改全局/系统配置。完整边界见`../dispatch/23-git-author-reply.md`。
 - Worker报告最终浏览器/传输失败专项3 passed，暂记为自测，等待完整远端SHA、diff和独立验收；不勾选验收项。
+
+### 2026-12-04 Sol独立交付验收
+
+- 正式远端交付`refs/heads/connectivity-23-scrm@ad58e82a26ca8ac7237d01841a2d1cf920ce07db`已读回；实际分支已核实，完整diff/祖先/授锁范围通过。
+- 标准/安全实现轴与规格轴分别审查无阻断；Sol同版独立覆盖168用例，初次1浏览器工具路由调用失败纠正后1 passed，无未闭环失败/跳过/取消；交付SHA适用CI四任务成功。完整证据见`../evidence/23-sol-acceptance.md`。
+- 待Sol串行集成、产品树核对、相邻复验和push成功后再勾选本次开发验收。真实生产通道/原生媒体及独立收件人未验收，不把本票隔离结果当25完成。

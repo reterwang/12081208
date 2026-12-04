@@ -8,7 +8,7 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 未开始；用户已授权实施，派发及整票锁以 ../program-status.md 为准。
+Execution: 执行中；asus16 Task `task_5e52001a0c72` / Dispatch `ctx_21fa2e95e77a`，固定开工基线`ed4289e54f690e996c2328b3fb641882c957e5fd`，工作树`C:/Users/Administrator/orca/workspaces/automated-group-operations/houndshark`。launch ready、turnStart observed、默认Codex及setup=skip；实际Git分支待Worker核实。完整写锁见`../dispatch/03-effective-reply-text.md`，持续到Sol验收、集成复验和push读回，不等待CI。
 
 **规格覆盖：** US04–08、US23、US30、US49；T02、T09。
 

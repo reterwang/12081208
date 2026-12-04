@@ -24,3 +24,20 @@
 - 01的`runtime_send_after`是进程起点，不等于pause/resume起点；02必须按适用作用域持久复核未来触发，不靠改变全局进程起点来做分群恢复。native按业务触发区分purchase/arrival/source/trigger，不能误拒绝新到货引用旧求购。
 - 受限样本引用直接走专用端点，`wecom_test_purchase_quote._block()`为LocalSampleQuotes共用接缝，一并纳入02全锁，避免样本路径穿透控制。
 - laptop32的04/05整票必须修改business及正常UI；07现有`business._snapshot()`未传精确group，持久snapshot丢提供方覆盖/时效信息，app将零结果直接视作empty。仅做recognizer或adapter不能交付整票，三者均与02锁相交，因此串行等待。没有为了表面并发拆票，也没有伪造业务依赖。
+
+## 02完成后按ed4289e与03完整锁重新计算
+
+2026-12-04 22:40。02已通过独立审查、精确SHA核对、481项不同测试、同版connected浏览器及集成接缝5项，串行集成`ed4289e54f690e996c2328b3fb641882c957e5fd`已push精确读回，02全部锁释放。用户已明确豁免本轮01–24的CI，不再触发/重跑/等待Actions；历史失败保留，不把豁免记通过。
+
+03已在asus16启动`task_5e52001a0c72` / `ctx_21fa2e95e77a`，固定ed4289e，全票锁见`../dispatch/03-effective-reply-text.md`。本轮只读复核直接基于该产品树及新锁，不沿用02已释放的business.py锁。
+
+| laptop32整票 | 正常功能不可回避的修改及03交集 |
+| --- | --- |
+| 04 | app.js的纠正表单及formConditions仅处理固定标量，原识别/有效条件、多机型任选、拆并和版本冲突的正常页需修改；wecom_group_rules.py当前只消费单model。交集为app.js、wecom_group_rules.py |
+| 05 | app.js的renderSourceRecognition只消费purchase_intake，缺seller_intake；货源列表平台价格/数量优先会掩盖逐帖自报，正常详情缺卖货目录/机况/缺项分支。仅补business.source_batch_details不能让页面自动消费；不可避免交集为app.js |
+| 07 | business.query_goods未传group_id，非样本结果压通用platform且丢provider/coverage；contracts只核permission_checked。app.js将checked/permission/count=0直接显无货，来源页无真实provider/覆盖消费。后端unknown保护不等于完成页面读回；不可避免交集为app.js |
+
+- 07的goods.js虽有来源/覆盖和原短链缺口且不与03争锁，不能替代工作台事项页；runtime详情synthetic=True可在connected bridge覆写，不能断言runtime或group_rules必改。既有共享测试可只读运行并新增07专项，不为证明冲突机械扩测试锁；单独app.js已足以排除整票并行。
+- 04/05原脏成果只读复用候选仍保留，不迁整包、不冒认旧验收。04/05/07的业务前置继续None，当前只是03整票文件锁调度等待，不拆后端/识别/适配器半票、不以不同函数制造并发。
+- 07另有真实提供方契约/权限证据缺项：仓内仅发现我方`/v1/trade/*`语义协议，未见正式provider已核实材料；不是断言外部服务不存在。此外缺与03锁等待分报，实际正式适配器与注入范围待契约核实，不为占并发提前关整票。
+- 12/20/22属于指定asus16，等待03占用的机器资源和完整锁；06/08/09/10/11/13–19/21/24按已批准业务前置未齐。当前无已核实可在laptop32独立完整并行的票；03验收、集成复验、push读回后立即重算并按批准顺序接力，不等待CI或用户下一批命令。

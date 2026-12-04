@@ -28,6 +28,8 @@
 
 在本工作树持久维护 `program-status.md`，至少记载：真实 Sol 会话、Run、集成分支和总 PR、精确基线、01–25票状态、依赖、整票写锁、执行机/Task/Dispatch、提交SHA、验收命令和结果、通过/失败/跳过/取消、外部阻塞、下一个可执行集合。每票验收及每次接力后更新。压缩上下文、唤醒或恢复时先读账本，从原 Run/Dispatch/Worker 继续，不另起重复程序。
 
+当前恢复点（2026-12-04 22:40）：同一Sol `orca_session_id:95f6226c-4953-4c48-ac08-5455275d463a` / Run `run_9a35a14b3d78` / 唯一总PR #10。01、02、23已验收集成且解锁，最新已验收产品`ed4289e54f690e996c2328b3fb641882c957e5fd`已推送读回；CI本轮经用户豁免而非通过。03从该SHA在asus16正式启动，Task `task_5e52001a0c72` / Dispatch `ctx_21fa2e95e77a`，全部锁见自足派单`dispatch/03-effective-reply-text.md`。当前3/24完成，04/05/07因03整票UI锁等待而非新增业务依赖。其后持续同Run自动接力；下文启动步骤是历史初始合同，不得据此重建Run或重派01/23。
+
 ## 版本与现有工作保护
 
 唯一正式远端：`https://github.com/reterwang/automated-group-operations.git`。

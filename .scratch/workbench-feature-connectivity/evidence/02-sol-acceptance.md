@@ -1,6 +1,6 @@
 # 02：Sol独立验收与返工记录
 
-日期：2026-12-04，Asia/Shanghai。当前阶段：原Worker返工6af5b2c已通过独立代码/规格审查、481项本机测试和同版四层connected浏览器验收，待Sol串行集成、接缝复验和push读回后解锁。首交付P2与CI失败保留历史；CI本轮已经用户明确豁免，不再等待计费。本文件不以Worker succeeded关闭工单。
+日期：2026-12-04，Asia/Shanghai。当前阶段：原Worker返工6af5b2c已独立验收并串行集成为ed4289e，产品树一致、接缝5 passed、push精确读回，整票锁已释放。首交付P2与CI失败保留历史；CI本轮已经用户明确豁免而非通过，不再等待计费。本文件不以Worker succeeded关闭工单。
 
 ## 固定版本与范围
 
@@ -95,3 +95,10 @@ Sol在用户新决定到达前已核实新6af push run `47349312409`确属该SHA
 用户随后明确“先不跑 ci 吧 验收 测试没问题就过 不要有阻塞”。Sol已完整读取并同步`../decision-ci-waiver-2026-12-04.md`：CI本轮经用户明确豁免，01–24及24最终验收不主动触发/重跑/等待Actions，未执行/未通过不阻塞；后续本程序提交适用时加`[skip ci]`。不改workflow、全仓Actions、付费或分支保护，不重写旧提交；必要产品验证不减少，25未授权。
 
 本票当前代码/行为独立验收无未闭环缺陷，进入Sol唯一串行集成；全锁保持到集成产品树核对、接缝复验和开发分支push精确读回。完成后立即以新已验收共享SHA接力03，不再等待CI或询问下一批。
+
+## 串行集成、接缝复验和推送闭环
+
+- Sol先提交本轮用户CI决定和独立验收文档为eb6761f，再以`--no-ff`串行merge精确6af，生成`ed4289e54f690e996c2328b3fb641882c957e5fd`。两提交消息均带`[skip ci]`，未重写Worker或历史提交；main/workflow/计费/分支保护均未改。
+- 对`middle_platform`、`tests`、`integrations`、`deploy`、main-switch及requirements逐路径`git diff --exit-code 6af HEAD`通过，产品树与已验收快照一致；无机械或业务冲突。
+- 在集成树、新独立环境执行下列接缝5 passed、0 failed/skipped/cancelled、41.04秒：02全局恢复旧入站零提交、同群账号巡检、到货新触发引用旧求购；01 full重启旧触发隔离/旧引用目标兼容；01/23 full SCRM batch/maintenance/notification各一次。报告`runtime/connectivity-acceptance/02-integrated-targeted.xml`。
+- 正式开发分支push成功，`git ls-remote origin refs/heads/codex/workbench-feature-connectivity`精确读回ed4289e完整SHA。02全部写锁释放，01–24现3票已验收集成；03固定新SHA进入实际asus16 Git/依赖预检并接力，不等待CI。

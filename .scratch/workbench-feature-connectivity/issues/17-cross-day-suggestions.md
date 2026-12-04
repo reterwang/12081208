@@ -8,7 +8,7 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 已从独立验收并push读回的d9bf61143202bdcf365aaaae39c37e1800a2fa7b接力，本机干净独立树connectivity-local-17、分支codex/connectivity-local-17；owner /root/implement_17，完整锁见../dispatch/17-cross-day-suggestions.md。04/08代码合同已验收，正式外缺继续传递，无新远程Task/Dispatch。
+Execution: 隔离代码已独立验收集成/push精确读回，完整代码锁释放。返修产品8ac584537c6f077e386031c56485caeae6375f2a、最终交付740ded2456a675c1812b3d4f8b6c17ce2d75e149、集成4433b2064b623dc308418aec8fc080d3a881bc92；主控固定10项、作者96项、新同产品浏览器、独立P2复审及集成5项通过，见../evidence/17-sol-acceptance.md。07/08正式来源/覆盖外缺继续传递，不宣称正式整票完成；无新远程Task/Dispatch。
 
 **规格覆盖：** US20–21、US26–28、US49；T02–03、T11。
 

@@ -270,7 +270,10 @@ function renderOverview() {
   ];
   const notifications = [...state.notifications].reverse().slice(0, 3);
   const steps = [['01  消息接入', `${state.messages.length} 条已记录`], ['02  业务识别', `${state.batches.length} 批 · ${state.batches.filter(item => item.state !== 'processed').length} 批待确认`], ['03  持续事项', `${demands.length + publications.length} 项活跃`], ['04  严格匹配', `${matches} 条当前匹配`], ['05  动作执行', `${unknown} 条结果待核实`]];
-  return `${heading('让业务持续运行', '需要你判断的例外，在这里集中处理。', `<button class="button secondary" data-action="scope-control" ${session.role !== 'admin' ? 'disabled title="需要管理员权限"' : ''}>暂停范围</button>${currentEnvironment.simulationAllowed ? '<button class="button primary" data-action="navigate" data-page="simulation">进入模拟演练</button>' : ''}`)}
+  const globalPause = state.controls.find(control => control.scope_type === 'global' && control.scope_id === 'all' && control.paused);
+  const adminOnly = session.role !== 'admin' ? 'disabled title="需要管理员权限"' : '';
+  return `${heading('让业务持续运行', '需要你判断的例外，在这里集中处理。', `<button class="button secondary" data-action="scope-control" ${adminOnly}>暂停范围</button>${globalPause ? `<button class="button primary" data-action="global-resume" ${adminOnly}>恢复全局</button>` : ''}${currentEnvironment.simulationAllowed ? '<button class="button primary" data-action="navigate" data-page="simulation">进入模拟演练</button>' : ''}`)}
+    ${globalPause ? `<div class="notice warning"><p>全局自动化已暂停 · ${escape(controlSummary([globalPause]))}</p></div>` : ''}
     <section class="mobile-only card mobile-running-card"><div class="card-header"><h2>业务正在持续运行</h2>${badge(currentEnvironment.chip)}</div><p class="muted">${state.messages.length} 条消息已记录 · ${state.batches.filter(item => item.state === 'processed').length} 批已处理</p><p class="caption muted">业务时间 ${formatTime(state.now, true)}</p><button class="text-button" data-action="navigate" data-page="records">查看运行脉络 ${icon('arrow')}</button></section>
     <section class="metrics-grid" aria-label="当前运行状态">${metrics.map(([label, count, note], index) => `<article class="metric-card ${index > 1 ? 'desktop-only' : ''}"><span class="metric-label">${label}</span><strong class="metric-value">${count}</strong><span class="metric-note">${escape(note)}</span></article>`).join('')}</section>
     <section class="card desktop-only"><div class="card-header"><h2>运行脉络</h2></div><div class="flow-strip">${steps.map(([title, description]) => `<div class="flow-step"><strong>${title}</strong><span>${description}</span></div>`).join('')}</div></section>
@@ -832,7 +835,7 @@ function renderDrawer() {
   const products = state.products.filter(product => productIds.includes(product.id));
   drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">${kindName}${selected.kind === 'issue' ? ` · ${escape(shortId(detail.id))}` : ''}</p><h1>${escape(kind === 'batch' ? '核对消息中的业务条件' : conditionTitle(subject))}</h1><p class="caption muted">${escape(shortId(identifier(subject)))} · ${escape(merchantName(subject.merchant_id))} ${escape(subject.merchant_id || '')} · ${escape(groupName(subject.group_id))}</p></div><button class="text-button" data-action="close-drawer">关闭</button></header>
     <div class="drawer-status">${badge(status, tone)}<span class="caption muted">${historical ? '保留原记录，未纳入求购事项 · ' : `条件 v${subject.condition_version || 1} · `}更新于 ${formatTime(subject.updated_at || subject.created_at)}</span>${canDecide && !historical && !terminal.has(subject.state) ? `<button class="button secondary desktop-only" data-action="matter-pause">${subject.human_paused ? '恢复事项' : '暂停事项'}</button>` : ''}</div>
-    <div class="drawer-content">${selected.kind === 'issue' && detail.state === 'open' ? `<div class="notice warning"><p>${escape(issueSummary(detail))}</p></div>` : ''}
+    <div class="drawer-content">${subject.blocked_by?.length ? `<div class="notice warning"><p>${escape(controlSummary(subject.blocked_by))}</p><p>事项操作仅改变本事项，不解除上级控制。</p></div>` : ''}${selected.kind === 'issue' && detail.state === 'open' ? `<div class="notice warning"><p>${escape(issueSummary(detail))}</p></div>` : ''}
     ${kind !== 'batch' ? `<section class="detail-block"><div class="card-header"><h2>${kind === 'publication' ? '当前货源条件' : '当前生效条件'}</h2>${canDecide && !terminal.has(subject.state) ? '<button class="text-button desktop-only" data-action="correct">纠正条件</button>' : ''}</div><dl class="key-values">${fields.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd>${escape(value ?? '未指定')}</dd></div>`).join('')}</dl><p class="caption muted">明确的条件严格匹配；价格保留来源商品原价。</p></section>` : ''}
     ${kind === 'demand' ? renderDemandMatch(subject) : kind === 'publication' ? `<section class="detail-block"><h2>已关联商品</h2>${renderStockRows(products, subject, true) || `<p class="muted">当前未提供商品明细 · 关联编号：${escape(productIds.join(' / ') || '未关联')}</p>`}</section>` : ''}
     ${kind === 'demand' ? wecomReplyPreview(subject) : ''}
@@ -980,15 +983,33 @@ async function submitOperation(form) {
   } });
 }
 
-function scopeControl() {
-  openModal({ title: '暂停范围内的自动动作', subtitle: '入站消息继续记录，其他获准范围仍可运行。', body: `<label class="field">暂停范围<select name="scope">${[['global:all', '全部账号与群'], ...state.directory.accounts.map(item => [`account:${item.id}`, `接入账号 · ${item.name}`]), ...state.directory.groups.map(item => [`group:${item.id}`, `群 · ${item.name}`])].map(([value, label]) => `<option value="${escape(value)}">${escape(label)}</option>`).join('')}</select></label><label class="field">暂停原因（必填）<textarea name="reason" required placeholder="说明本次暂停的业务原因"></textarea></label><div class="notice warning"><p>已提交与结果未知动作继续保留核对流程；暂停不会撤回已经提交的动作。</p></div>`, footer: '<button class="button secondary" data-modal-close>暂不暂停</button><button class="button primary" data-modal-submit>确认暂停</button>', onSubmit: async data => {
-    const separator = data.scope.indexOf(':');
-    const scope_type = data.scope.slice(0, separator);
-    const scope_id = data.scope.slice(separator + 1);
-    await api('/api/workbench/controls', { method: 'POST', body: { scope_type, scope_id, paused: true, reason: data.reason } });
-    closeModal();
-    await refresh();
-    toast('范围暂停已记录，入站消息继续收集');
+const controlScopeNames = { global: '全局', account: '账号', group: '群', item: '事项', policy: '策略' };
+
+function controlSummary(blockers) {
+  return blockers.map(control => `${controlScopeNames[control.scope_type] || '控制'} · ${control.reason || '已暂停'}${control._version ? `（v${control._version}）` : ''}`).join('；');
+}
+
+function scopeControl(resume = false) {
+  const reviewed = new Map(state.controls.map(control => [`${control.scope_type}:${control.scope_id}`, control]));
+  const global = reviewed.get('global:all');
+  if (resume && !global?.paused) return;
+  const choices = [['global:all', '全部账号与群'], ...state.directory.accounts.map(item => [`account:${item.id}`, `接入账号 · ${item.name}`]), ...state.directory.groups.map(item => [`group:${item.id}`, `群 · ${item.name}`])];
+  const summary = resume ? `<div class="notice warning"><p>${escape(controlSummary([global]))}</p><p>只解除全局暂停。账号、群、事项及部署、规则约束继续生效，不补发旧动作。</p></div>` : `<label class="field">暂停范围<select name="scope">${choices.map(([value, label]) => `<option value="${escape(value)}">${escape(label)}</option>`).join('')}</select></label><div class="notice warning"><p>已提交与结果未知动作继续核对；暂停不会撤回已提交的动作。</p></div>`;
+  const label = resume ? '恢复' : '暂停';
+  openModal({ title: resume ? '恢复全局自动动作' : '暂停范围内的自动动作', subtitle: '入站消息继续记录，其他获准范围仍可运行。', body: `${summary}<label class="field">${label}原因（必填）<textarea name="reason" required></textarea></label>`, footer: `<button class="button secondary" data-modal-close>取消</button><button class="button primary" data-modal-submit>确认${label}</button>`, onSubmit: async data => {
+    const scope = resume ? 'global:all' : data.scope;
+    const separator = scope.indexOf(':');
+    try {
+      const result = await api('/api/workbench/controls', { method: 'POST', body: { scope_type: scope.slice(0, separator), scope_id: scope.slice(separator + 1), paused: !resume, reason: data.reason, expected_version: reviewed.get(scope)?._version ?? 0 } });
+      closeModal();
+      await refresh();
+      toast(`${resume ? '全局恢复' : '范围暂停'}已记录（v${result._version}）`);
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      closeModal();
+      await refresh();
+      toast('控制版本已变化，请核对当前状态后重新操作');
+    }
   } });
 }
 
@@ -1053,7 +1074,7 @@ function showNotifications() {
 }
 
 async function handleAction(action, element, event) {
-  const writeActions = ['scope-control', 'new-matter', 'correct', 'matter-pause', 'complete', 'retry-action', 'inspect-action', 'split', 'merge', 'posting-decision'];
+  const writeActions = ['scope-control', 'global-resume', 'new-matter', 'correct', 'matter-pause', 'complete', 'retry-action', 'inspect-action', 'split', 'merge', 'posting-decision'];
   if (session?.role === 'reply_admin' && writeActions.includes(action)) throw new Error('文案配置账号不能提交其他业务变更');
   if (ui.connectionError && writeActions.includes(action)) throw new Error('当前为上次读取的数据，请先恢复连接再处理');
   if (window.matchMedia('(max-width:700px)').matches && writeActions.includes(action)) { toast('请在电脑端完成业务处理'); return true; }
@@ -1088,6 +1109,7 @@ async function handleAction(action, element, event) {
   else if (action === 'split' || action === 'merge') { startOperation(action); }
   else if (action === 'cancel-operation') { const id = ui.operation.id; ui.operation = null; render(); await showMatter('demand', id); }
   else if (action === 'scope-control') { scopeControl(); }
+  else if (action === 'global-resume') { scopeControl(true); }
   else if (action === 'new-matter') { newMatter(); }
   else if (action === 'notifications') { showNotifications(); }
   else if (action === 'record-detail') {

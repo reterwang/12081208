@@ -6,6 +6,7 @@ import json
 import math
 import re
 import time
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -152,22 +153,35 @@ class TradeService:
             self._wecom_recovery_batch(self._source_batch(self.store.get("demand", entry["demand_id"])))
             for entry in action["payload"].get("entries", ()))
 
-    def _runtime_fresh_event(self, event_id, route=None):
+    def _runtime_fresh_event(self, event_id, route=None, *, after=None):
+        after = self.runtime_send_after if after is None else after
+        if after is None:
+            return False
         source = self.store.event_record(event_id)
         if not source or source["result"].get("accepted") is not True or source["result"].get("ignored"):
             return False
         event = source["payload"]
         occurred = event.get("occurred_at")
-        return (not is_wecom_recovery(event) and source["created_at"] > self.runtime_send_after
+        return (not is_wecom_recovery(event) and source["created_at"] > after
                 and event.get("direction", "in") == "in" and type(occurred) in (int, float)
-                and self.runtime_send_after < occurred <= self.clock() + 5
+                and after < occurred <= self.clock() + 5
                 and (route is None or _coordinates(event) == route and event.get("type") == "wechat.message"))
 
     def _runtime_fresh_batch(self, batch):
         return bool(batch and batch.get("events") and all(
             self._runtime_fresh_event(event["event_id"]) for event in batch["events"]))
 
+    @property
+    def _execution_control(self):
+        runtime = getattr(self, "runtime", None)
+        return runtime if hasattr(runtime, "execution_after") else None
+
     def _runtime_native_allowed(self, identity):
+        route = identity["route"]
+        control = self._execution_control
+        after = self.runtime_send_after if self.runtime_send_after is not None else float("-inf")
+        if control is not None and not control.group_allowed(route["group_id"], route["account_id"]):
+            return False
         sources = {field for field in ("purchase_event_id", "arrival_event_id", "source_event_id", "trigger") if field in identity}
         if sources == {"purchase_event_id", "arrival_event_id"}:
             trigger = identity["arrival_event_id"]
@@ -179,7 +193,17 @@ class TradeService:
             trigger = identity["trigger"]["event_id"]
         else:
             return False
-        return self._runtime_fresh_event(trigger, identity["route"])
+        if control is not None:
+            purchase = identity.get("purchase_event_id", "")
+            decision = self.store.get(self.group_rules.decision_kind, purchase)
+            demand = self.store.get("demand", decision["demand_id"]) if decision and decision.get("demand_id") else None
+            receipts = (self.store.event_record(identifier) or {} for identifier in dict.fromkeys((trigger, purchase)) if identifier)
+            batches = [self.store.get("batch", receipt.get("result", {}).get("batch_id", "")) for receipt in receipts]
+            subjects = [subject for subject in (demand, *batches) if subject]
+            if any(subject.get("human_paused") for subject in subjects):
+                return False
+            after = max(after, control.execution_after(route["group_id"], route["account_id"], subjects))
+        return after == float("-inf") or self._runtime_fresh_event(trigger, route, after=after)
 
     def _runtime_notification_allowed(self, action):
         if action["created_at"] <= self.runtime_send_after:
@@ -260,6 +284,10 @@ class TradeService:
             occurred = event.get("occurred_at")
             fresh = (self.runtime_send_after is not None and not recovered and type(occurred) in (int, float)
                      and self.runtime_send_after < occurred <= self.clock() + 5)
+            control_after = (self._execution_control.execution_after(event.get("group_id", ""), event.get("account_id"))
+                             if self._execution_control is not None else float("-inf"))
+            control_fresh = (not recovered and self.clock() > control_after and type(occurred) in (int, float)
+                             and control_after < occurred <= self.clock() + 5)
             pending = [item for item in self.store.list("batch") if item["subject"] == subject
                        and item["state"] == "waiting" and item["type"] == event["type"]
                        and self._wecom_recovery_batch(item) == recovered
@@ -268,6 +296,9 @@ class TradeService:
                                for field in ("group_id", "account_id", "binding_id"))
                        and not item.get("closed_by_outbound") and not item.get("group_rule_isolated")
                        and (self.runtime_send_after is None or self._runtime_fresh_batch(item) == fresh)
+                       and (control_after == float("-inf") or all(
+                            self._runtime_fresh_event(previous["event_id"], after=control_after)
+                            for previous in item["events"]) == control_fresh)
                        and item["quiet_at"] >= self.clock()]
             batch = pending[-1] if pending and not isolated and event["type"] == "wechat.message" else None
             if batch is None:
@@ -1305,6 +1336,11 @@ class TradeService:
             for action in self.store.actions(("queued",)):
                 if action["kind"] in {"message", "backend"} and not self.group_action_current(action):
                     self._cancel_group_action(action)
+        control = self._execution_control
+        if control is not None:
+            for action in self.store.actions(("queued",)):
+                if action["kind"] in {"message", "backend", REMINDER_KIND} and control.action_before_control_start(action):
+                    self._cancel_group_action(action, "control_start_no_send")
         if self.workbench_control is not None:
             self.workbench_control.before_dispatch(self)
         for action in self.store.actions(("confirmed", "submitted")):
@@ -1360,10 +1396,22 @@ class TradeService:
             if not claimed:
                 continue
             try:
-                if not self.group_action_current(claimed):
-                    self._cancel_group_action(claimed)
-                    continue
-                outcome = self.messenger.send(payload, key) if action["kind"] == "message" else self.backend.execute(payload["operation"], payload, key)
+                with control.lock if control is not None else nullcontext():
+                    if not self.group_action_current(claimed):
+                        self._cancel_group_action(claimed)
+                        continue
+                    if control is not None:
+                        live = self.store.action(key)
+                        if live["state"] != "executing" or live["lease_token"] != claimed["lease_token"]:
+                            continue
+                        if control.action_before_control_start(live):
+                            self._cancel_group_action(live, "control_start_no_send")
+                            continue
+                        if not control.action_allowed(live):
+                            self.store.settle(key, "blocked", {"reason": "control_changed_before_send"}, token=claimed["lease_token"])
+                            self._release_quota(live)
+                            continue
+                    outcome = self.messenger.send(payload, key) if action["kind"] == "message" else self.backend.execute(payload["operation"], payload, key)
                 if not isinstance(outcome, dict) or outcome.get("state") not in {"submitted", "confirmed", "unknown", "blocked", "failed"}:
                     outcome = {"state": "unknown", "reason": "adapter returned no verifiable execution state"}
             except (IntegrationUnavailable, PermissionError, ValueError) as exc:
@@ -1384,14 +1432,14 @@ class TradeService:
             self.store.audit("execution:" + key, "action_" + outcome["state"], action["group_id"], key,
                              "transport" if action["kind"] == "message" else "platform_write", {"kind": action["kind"], "receiver_visible": outcome.get("receiver_visible") is True})
 
-    def _cancel_group_action(self, action):
+    def _cancel_group_action(self, action, reason=None):
         key = action["action_key"]
         with self.store.transaction():
             current = self.store.action(key)
             if not current or current["state"] != action["state"]:
                 return
             batch = self.store.get("batch", action["payload"].get("batch_id", ""))
-            reason = "wecom_recovery_no_send" if self._recovered_action_source(action, batch) else "wecom_group_not_active"
+            reason = reason or ("wecom_recovery_no_send" if self._recovered_action_source(action, batch) else "wecom_group_not_active")
             if self.store.settle(key, "cancelled", {"reason": reason}, token=action.get("lease_token") or None):
                 self._release_quota(action)
 
@@ -1564,6 +1612,9 @@ class TradeService:
             if body.get("expected_version") != version:
                 raise TradeConflict("decision target changed after review")
             decision = body.get("decision", body.get("action"))
+            if (self._execution_control is not None and kind in {"demand", "batch", "publication"}
+                    and decision == "resume" and not entity.get("human_paused") and "automation_after" in entity):
+                return entity
             if kind == "issue" and entity.get("reason") == ISSUE_REASON:
                 return self.posting.decide(entity, body, operator)
             if kind == "action" and entity["kind"] in {"posting_check", REMINDER_KIND}:
@@ -1571,8 +1622,12 @@ class TradeService:
             if decision in {"split", "merge", "associate"} and (not isinstance(body.get("reason"), str) or not body["reason"].strip()):
                 raise ValueError("structural corrections require an audit reason")
             if kind == "action":
-                if decision in {"retry", "resume", "continue"} and not self.group_action_current(entity):
-                    raise TradeConflict("WeCom group is not active for this action")
+                if decision in {"retry", "resume", "continue"}:
+                    if not self.group_action_current(entity):
+                        raise TradeConflict("WeCom group is not active for this action")
+                    if (self._execution_control is not None and entity["kind"] in {"message", "backend"}
+                            and self._execution_control.action_before_control_start(entity)):
+                        raise TradeConflict("action predates the current automation start")
                 if self.workbench_control is not None and entity["state"] in {"executing", "unknown", "submitted", "confirmed"}:
                     raise TradeConflict("executing or submitted actions require reconciliation and cannot be changed by an operator")
                 if decision in {"resume", "continue"} and (self.store.get("action_hold", identifier) or {}).get("state") == "active":
@@ -1604,6 +1659,9 @@ class TradeService:
                 changes = {"filters": filters, "requested_product_ids": product_ids, "product_ids": [],
                            "association_version": entity.get("association_version", 1) + 1,
                            "human_paused": False, "next_check_at": self.clock()}
+                if self._execution_control is not None and entity.get("human_paused"):
+                    changes.update(automation_after=max(self.clock(), entity.get("automation_after", 0)),
+                                   pause_reason="", human_pause_detail="")
                 if entity.get("reference_required"):
                     links, message_ids = select_source_references(body, entity["sources"], allow_fallback=False)
                     price = body.get("quoted_price", entity["quoted_price"])
@@ -1633,7 +1691,7 @@ class TradeService:
             elif kind in {"demand", "publication", "batch", "issue"}:
                 changes = {}
                 if decision == "pause":
-                    changes.update(human_paused=True, pause_reason="human_decision")
+                    changes.update(human_paused=True, pause_reason="human_decision", human_pause_detail=body.get("reason", ""))
                 elif decision in {"dismiss", "ignore"} and kind == "batch":
                     self._prepare_reassociation(kind, entity)
                     changes.update(state="processed", human_dismissed=True)
@@ -1677,6 +1735,9 @@ class TradeService:
                         changes.update(resolved_collected_update=entity["collected_update"], collected_update=None)
                 else:
                     raise ValueError("unsupported decision")
+                if self._execution_control is not None and entity.get("human_paused") and changes.get("human_paused") is False:
+                    changes.update(automation_after=max(self.clock(), entity.get("automation_after", 0)),
+                                   pause_reason="", human_pause_detail="")
                 result = self.store.put(kind, identifier, {**entity, **changes}, expected_version=version)
             else:
                 raise ValueError("unsupported decision target")

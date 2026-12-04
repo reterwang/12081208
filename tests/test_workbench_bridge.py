@@ -102,11 +102,11 @@ class BridgeHarness:
         assert response.status_code == 200, response.text
         return response.json
 
-    def ingest(self, *, group="g1", sender="buyer", text="bridge-buy"):
+    def ingest(self, *, group="g1", sender="buyer", text="bridge-buy", account="original-account"):
         self.serial += 1
         event = {"event_id": "bridge-event-" + str(self.serial), "scope": self.settings.scope,
             "type": "wechat.message", "conversation_id": group, "group_id": group, "sender_id": sender,
-            "account_id": "original-account", "occurred_at": self.clock(), "direction": "in",
+            "account_id": account, "occurred_at": self.clock(), "direction": "in",
             "content": {"text": text, "media": []}}
         response = self.client.post("/api/events", json=event, headers=self.token("api"))
         assert response.status_code == 202, response.text

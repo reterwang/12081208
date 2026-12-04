@@ -118,10 +118,18 @@ function paused(ctx, kind, id) {
 
 function rangeState(ctx, kind, item) {
   if (paused(ctx, "global", "all")) return {label: "全局已暂停", tone: "warning"};
-  if (kind === "group" && accountIds(item).some((id) => paused(ctx, "account", id))) return {label: "账号已暂停", tone: "warning"};
   if (paused(ctx, kind, item.id)) return {label: "已暂停", tone: "warning"};
   if (ctx.state.policies?.values?.automation_enabled === false) return {label: "策略已停用", tone: "warning"};
-  return {label: "运行中", tone: "brand"};
+  const accounts = kind === "group" ? accountIds(item) : [];
+  const held = accounts.filter((id) => paused(ctx, "account", id));
+  if (held.length) return {label: held.length === accounts.length ? "账号已暂停" : "部分账号已暂停", tone: "warning"};
+  return {label: "未暂停", tone: "neutral"};
+}
+
+function rangeControlReasons(ctx, kind, item) {
+  const blockers = [...list(item.blocked_by), ...(kind === "group" ? Object.values(item.account_blockers || {}).flat() : [])];
+  return [...new Map(blockers.map((row) => [`${row.scope_type}:${row.scope_id}`, row])).values()]
+    .map((row) => `<span class="admin-cell-meta">${escape(ctx, `${({global: "全局", account: "账号", group: "群", policy: "策略"})[row.scope_type]} · ${row.scope_id} · ${row.reason} · v${row._version}`)}</span>`).join("");
 }
 
 function policyDraft(ctx) {
@@ -411,7 +419,7 @@ function accountTable(ctx) {
     const env = environment(ctx);
     const source = env.connected ? syntheticItem(ctx, item) ? "原中台合成账号" : "原中台观测账号" : "本地演练账号";
     const connection = env.connected ? syntheticItem(ctx, item) ? "合成接入" : item.status === "observed" ? "已观察到消息" : item.status === "offline" ? "离线记录" : "接入状态未核实" : item.status === "offline" ? "模拟离线" : "模拟接入";
-    return [`<strong>${escape(ctx, item.name || item.id)}</strong><span class="admin-cell-meta">${escape(ctx, item.id)} · ${source}</span>`, groups.map((group) => `${escape(ctx, group.id)} · ${escape(ctx, group.name)}`).join("<br>") || "尚未关联群", ctx.badge(connection, "neutral"), ctx.badge(status.label, status.tone), time(ctx, item.updated_at), directoryActions(ctx, "account", item)];
+    return [`<strong>${escape(ctx, item.name || item.id)}</strong><span class="admin-cell-meta">${escape(ctx, item.id)} · ${source}</span>`, groups.map((group) => `${escape(ctx, group.id)} · ${escape(ctx, group.name)}`).join("<br>") || "尚未关联群", ctx.badge(connection, "neutral"), ctx.badge(status.label, status.tone) + rangeControlReasons(ctx, "account", item), time(ctx, item.updated_at), directoryActions(ctx, "account", item)];
   });
   return `<section class="card admin-directory-card"><div class="admin-table-heading"><h2>接入账号</h2><p class="muted">账号负责接入，商户代表买卖双方身份；观测记录不代表当前在线。</p></div>${table(ctx, ["接入账号", "关联群", "接入状态", "自动化状态", "更新时间", "操作"], rows, "暂无接入账号记录")}</section>`;
 }
@@ -420,7 +428,7 @@ function groupTable(ctx) {
   const rows = rowsFor(ctx, "groups").map((item) => {
     const members = list(item.member_ids).length ? item.member_ids : rowsFor(ctx, "merchants").filter((merchant) => list(merchant.groups).includes(item.id)).map((merchant) => merchant.id);
     const status = rangeState(ctx, "group", item);
-    return [`<strong>${escape(ctx, item.name || item.id)}</strong><span class="admin-cell-meta">${escape(ctx, item.id)} · 关联账号 ${escape(ctx, accountIds(item).join("、") || "未提供")}</span>`, members.map((id) => escape(ctx, id)).join(" · ") || "暂无成员记录", `${members.length} 位商户`, ctx.badge(status.label, status.tone), button(ctx, "商户权限", "admin-permissions", {className: "ghost", data: {id: item.id}}), directoryActions(ctx, "group", item)];
+    return [`<strong>${escape(ctx, item.name || item.id)}</strong><span class="admin-cell-meta">${escape(ctx, item.id)} · 关联账号 ${escape(ctx, accountIds(item).join("、") || "未提供")}</span>`, members.map((id) => escape(ctx, id)).join(" · ") || "暂无成员记录", `${members.length} 位商户`, ctx.badge(status.label, status.tone) + rangeControlReasons(ctx, "group", item), button(ctx, "商户权限", "admin-permissions", {className: "ghost", data: {id: item.id}}), directoryActions(ctx, "group", item)];
   });
   return `<section class="card admin-directory-card"><div class="admin-table-heading"><h2>群与运行范围</h2><p class="muted">${environment(ctx).connected && !environment(ctx).synthetic ? "目录来自已观察到的消息，群关系不代表当前成员或货源授权。" : "暂停期间仍然接收并记录入站消息。"}</p></div>${table(ctx, ["群 / 接入账号", "商户关系", "成员", "运行状态", "可见范围", "操作"], rows, "暂无群档案记录")}</section>`;
 }
@@ -1300,10 +1308,12 @@ function openControl(ctx, element) {
   const pause = element.dataset.paused === "true";
   const item = entity(ctx, kind === "account" ? "accounts" : "groups", id);
   if (!item) throw new Error("未找到此运行范围，请刷新后重试。");
-  const parent = paused(ctx, "global", "all") || kind === "group" && accountIds(item).some((accountId) => paused(ctx, "account", accountId));
+  const expectedVersion = controls(ctx).find((row) => row.scope_type === kind && row.scope_id === id)?._version ?? 0;
+  const parent = paused(ctx, "global", "all") || ctx.state.policies?.values?.automation_enabled === false
+    || kind === "group" && accountIds(item).some((accountId) => paused(ctx, "account", accountId));
   ctx.openModal({
     title: `${pause ? "暂停" : "恢复"}${kind === "account" ? "账号" : "群"}自动化`,
-    subtitle: `${item.name || id} · ${id}`,
+    subtitle: `${item.name || id} · ${id} · v${expectedVersion}`,
     body: `${notice(ctx, pause ? "只暂停所选范围的新自动动作，继续接收并记录入站消息。其他获准范围可以继续。" : "恢复后按最新业务状态重新判断，不补发过期动作；已提交和结果未知的动作继续核对。", "warning")}${!pause && parent ? notice(ctx, "仍有上级范围暂停。解除当前暂停不会绕过账号或全局约束。", "warning") : ""}${field(ctx, "操作原因", "reason", "", {required: true, maxlength: 500})}`,
     footer: footer(ctx, pause ? "确认暂停" : "确认恢复", {danger: pause}),
     onSubmit: async (data) => {
@@ -1311,10 +1321,19 @@ function openControl(ctx, element) {
       requireAdmin(ctx);
       const reason = String(data.reason || "").trim();
       if (!reason) throw new Error("请填写操作原因。");
-      await ctx.api("/api/workbench/controls", {method: "POST", body: {scope_type: kind, scope_id: id, paused: pause, reason}});
+      let result;
+      try {
+        result = await ctx.api("/api/workbench/controls", {method: "POST", body: {scope_type: kind, scope_id: id, paused: pause, reason, expected_version: expectedVersion}});
+      } catch (error) {
+        if (error.status !== 409) throw error;
+        ctx.closeModal();
+        await ctx.refresh();
+        ctx.toast("控制版本已变化，请核对当前状态后重新操作。");
+        return;
+      }
       ctx.closeModal();
       await ctx.refresh();
-      ctx.toast(`${id} 的${pause ? "暂停" : "恢复"}决定已保存${!pause && parent ? "，仍受上级暂停约束" : ""}。`);
+      ctx.toast(`${id} 的${pause ? "暂停" : "恢复"}决定已保存（v${result._version}）${!pause && result.blocked_by?.length ? "，仍受上级控制约束" : ""}。`);
     },
   });
 }

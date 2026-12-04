@@ -126,7 +126,7 @@ def queued_followup(runtime, monkeypatch):
     return next(action for action in runtime.store.actions(("queued",)) if action["payload"].get("followup"))
 
 
-def test_resume_rebuilds_queued_initial_reply_from_current_catalog_without_mutating_old_payload(runtime):
+def test_resume_does_not_rebuild_queued_initial_reply_from_current_catalog(runtime):
     runtime.catalog({"products": []})
     send(runtime)
     runtime.advance(10)
@@ -146,15 +146,12 @@ def test_resume_rebuilds_queued_initial_reply_from_current_catalog_without_mutat
     old_action = runtime.store.action(original["action_key"])
     assert old_action["payload"] == original_payload
     assert old_action["state"] == "cancelled"
-    inbox = runtime.sandbox.snapshot()["inbox"]
-    assert len(inbox) == 1
-    assert inbox[0]["action_key"] != original["action_key"]
-    assert "3 台" in inbox[0]["payload"]["text"]
-    assert "暂未找到" not in inbox[0]["payload"]["text"]
-    assert runtime.store.list("demand")[0]["match_quantity"] == 3
+    assert old_action["outcome"]["reason"] == "control_start_no_send"
+    assert runtime.sandbox.snapshot()["inbox"] == []
+    assert [action["action_key"] for action in runtime.store.actions() if action["kind"] == "message"] == [original["action_key"]]
 
 
-def test_resume_rebuilds_queued_followup_and_consumes_only_one_allowance(runtime, monkeypatch):
+def test_resume_releases_queued_followup_allowance_without_rebuilding(runtime, monkeypatch):
     original = queued_followup(runtime, monkeypatch)
     original_payload = copy.deepcopy(original["payload"])
     before = runtime.store.list("demand")[0]
@@ -170,15 +167,12 @@ def test_resume_rebuilds_queued_followup_and_consumes_only_one_allowance(runtime
     assert old_action["state"] == "cancelled"
     assert old_action["payload"] == original_payload
     inbox = runtime.sandbox.snapshot()["inbox"]
-    assert len(inbox) == initial_send_count + 1
-    replacement = inbox[-1]
-    assert replacement["action_key"] != original["action_key"]
-    assert replacement["payload"]["followup"] is True
-    assert "2 台" in replacement["payload"]["text"]
-    assert "3 台" not in replacement["payload"]["text"]
+    assert len(inbox) == initial_send_count
+    assert [action["action_key"] for action in runtime.store.actions()
+            if action["payload"].get("followup")] == [original["action_key"]]
     current = runtime.store.list("demand")[0]
-    assert sum(current["quota"].values()) == 1
-    assert current["unanswered"] == 1
+    assert sum(current["quota"].values()) == 0
+    assert current["unanswered"] == 0
     assert current["pending_notification"] == ""
 
 
@@ -196,8 +190,6 @@ def test_resume_cancels_queued_followup_when_all_matching_inventory_disappeared(
     assert cancelled["payload"] == original_payload
     assert len(runtime.sandbox.snapshot()["inbox"]) == send_count
     current = runtime.store.list("demand")[0]
-    assert current["match_count"] == 0
-    assert current["pending_since"] is None
     assert current["pending_notification"] == ""
     assert sum(current["quota"].values()) == 0
     assert current["unanswered"] == 0
@@ -269,11 +261,9 @@ def test_resume_blocks_old_all_sold_action_when_inventory_grew_during_pause(runt
 
     set_group_pause(runtime, False)
     stale = runtime.store.action(original["action_key"])
-    assert stale["state"] == "blocked"
-    assert stale["outcome"].get("definitely_not_executed") is True
+    assert stale["state"] == "cancelled"
+    assert stale["outcome"]["reason"] == "control_start_no_send"
     assert stale["payload"] == original_payload
-    assert any(issue["kind"] == "action" and issue["subject_id"] == original["action_key"] and issue["state"] == "open"
-               for issue in runtime.store.list("issue"))
     runtime.run()
     current = runtime.sandbox.snapshot()
     assert current["products"][0]["quantity"] == 10

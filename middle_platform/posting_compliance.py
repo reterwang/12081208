@@ -94,9 +94,10 @@ class GroupPostingCompliance:
     def _send_enabled(self):
         return self.settings.posting_reminders_enabled
 
-    def _group_allowed(self, group):
+    def _event_allowed(self, event):
         control = self.trade.workbench_control
-        return control is None or control.group_allowed(group)
+        return control is None or (event.get("group_id") and event.get("account_id")
+                                   and control.group_allowed(event["group_id"], event["account_id"]))
 
     def stage(self, event, batch_id):
         if (not self.settings.posting_compliance_enabled or not self._in_scope(event)
@@ -210,11 +211,20 @@ class GroupPostingCompliance:
                 "text": PUBLICATION_REMINDER_TEXT if targeted else REMINDER_TEXT,
                 "message_class": GROUP_POSTING_REMINDER_CLASS, "source_event_id": event["event_id"]}
 
+    def _check_source(self, action):
+        source = self.store.event_record(action["subject"])
+        if (source and source["result"].get("accepted") is True
+                and source["result"].get("batch_id") == action["payload"]["batch_id"]):
+            return source["payload"]
+        return None
+
+    def _check_allowed(self, action):
+        event = self._check_source(action)
+        return event is not None and self._event_allowed(event)
+
     def _check(self, action):
         identifier, payload = action["subject"], action["payload"]
-        source = self.store.event_record(identifier)
-        event = source["payload"] if (source and source["result"].get("accepted") is True
-                                      and source["result"].get("batch_id") == payload["batch_id"]) else None
+        event = self._check_source(action)
         if event is None or not self._in_scope(event) or self.store.get("posting_record", identifier):
             return
         roster_version = payload.get("roster_version")
@@ -260,7 +270,7 @@ class GroupPostingCompliance:
                 if self.store.action(key)["state"] == "queued":
                     self.store.settle(key, "cancelled", {"reason": "posting_activation_changed"})
             return False
-        if not self._group_allowed(action["group_id"]) or not (claimed := self.store.claim(key)):
+        if not self._check_allowed(action) or not (claimed := self.store.claim(key)):
             return False
         exempt = self._check(claimed) == "employee"
         self.store.settle(key, "confirmed", {"checked": True, **({"patrol_exemption": "employee"} if exempt else {})},
@@ -321,7 +331,7 @@ class GroupPostingCompliance:
         def prepare():
             live = self.store.action(key)
             if (live is None or live["state"] != "executing" or live["lease_token"] != action["lease_token"]
-                    or not self._group_allowed(event["group_id"]) or self._reminder_source(live) != (event, True)):
+                    or not self._event_allowed(event) or self._reminder_source(live) != (event, True)):
                 return None, "reminder_no_longer_eligible"
             quote = {field: event[field] for field in ("event_id", "message_id", "sender_id")}
             quote["text"] = event["content"]["text"]
@@ -342,13 +352,15 @@ class GroupPostingCompliance:
         key = action["action_key"]
         with self.store.transaction():
             action = self.store.action(key)
-            if action is None or action["state"] != "queued" or not self._group_allowed(action["group_id"]):
+            if action is None or action["state"] != "queued":
                 return
             eligible = self._reminder_source(action)
             if eligible is None:
                 self.store.settle(key, "cancelled", {"reason": "reminder_no_longer_eligible"})
                 return
             event, targeted = eligible
+            if not self._event_allowed(event):
+                return
             claimed = self.store.claim(key)
         if not claimed:
             return
@@ -356,7 +368,7 @@ class GroupPostingCompliance:
             if targeted:
                 outcome = self._native_reminder(claimed, event)
             else:
-                if not self._group_allowed(event["group_id"]) or self._reminder_source(claimed) != (event, False):
+                if not self._event_allowed(event) or self._reminder_source(claimed) != (event, False):
                     self.store.settle(key, "cancelled", {"reason": "reminder_no_longer_eligible"}, token=claimed["lease_token"])
                     return
                 outcome = self._receipt(action, event, self.trade.messenger.send(action["payload"], key))
@@ -385,7 +397,7 @@ class GroupPostingCompliance:
         for action in self.store.due((REMINDER_KIND,)):
             self._dispatch(action)
         return not maintenance and enabled and any(action["kind"] == "posting_check" and action["payload"]["activation"] == self.activation
-                   and self._group_allowed(action["group_id"]) for action in self.store.due(("posting_check",)))
+                   and self._check_allowed(action) for action in self.store.due(("posting_check",)))
 
     def decide(self, issue, body, operator):
         decision, reason = body.get("decision"), body.get("reason")

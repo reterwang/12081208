@@ -63,6 +63,8 @@ class WeComTestPurchaseQuotes:
             return "test_quote_window_elapsed"
         if self.trade.workbench_control is None or not self.trade.group_replies._workbench_allowed(row):
             return "automation_paused"
+        if not self.trade._runtime_native_allowed({"route": route, "purchase_event_id": row["event_id"]}):
+            return "runtime_trigger_not_current"
         return None
 
     def decision_gate(self, row, due):

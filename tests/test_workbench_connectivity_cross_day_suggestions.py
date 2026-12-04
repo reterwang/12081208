@@ -24,9 +24,10 @@ RULES = "/api/workbench/wecom-group-rules"
 
 
 class CrossDayCase(EvidenceCase):
-    def __init__(self, source, patch, directory):
+    def __init__(self, source, patch, directory, *, reply_reader=None):
         self.catalog_reads = []
         self.catalog_complete = True
+        self.reply_reader = reply_reader
         self.specification = {"brand": "苹果", "model": "iPhone 15 Pro", "capacity": "256G", "quantity": 2}
         source.trade.clock.now = datetime(2026, 11, 13, 15, 40, tzinfo=timezone.utc).timestamp()
         super().__init__(source, patch, directory)
@@ -34,6 +35,7 @@ class CrossDayCase(EvidenceCase):
 
     def start(self):
         self.adapters["group_rule_catalog"] = self.catalog
+        self.adapters["group_rule_reply"] = self.reply_reader
         super().start()
 
     def catalog(self, route, posts):
@@ -173,23 +175,47 @@ def test_manual_follow_rejects_changes_during_authoritative_evidence_read(wecom_
     assert source.rows("middle_platform_outbound") == [] and case.case.messenger.sends == []
 
 
-def test_separate_public_writer_can_correct_demand_while_follow_reads_evidence(wecom_workbench, tmp_path):
+@pytest.mark.parametrize("reader_phase", ["product", "member", "reply"])
+def test_separate_public_writer_can_correct_demand_while_follow_reads_evidence(wecom_workbench, tmp_path, reader_phase):
     source, patch = wecom_workbench
-    case = CrossDayCase(source, patch, tmp_path)
-    _, _, _, _, row = case.ready()
+    reply_calls = []
+
+    def reply_reader(event, original):
+        reply_calls.append(event["event_id"])
+        during_read()
+        return {"event_id": event["event_id"], "target_event_id": original["event_id"],
+            "source": "synthetic-native-reply", "product": {**case.specification, "status": "available"}}
+
+    case = CrossDayCase(source, patch, tmp_path, reply_reader=reply_reader if reader_phase == "reply" else None)
+    purchase, raw, _, _, row = case.ready()
+    if reader_phase == "reply":
+        reply_id, _ = case.submit_native("我有符合条件的两台手机", sender="fixture-seller", reply_conversation_id=GROUP,
+            quote={"fields": [{"number": 2, "utf8": str(raw["data"]["clientMsgId"])}],
+                   "display_text": "我有符合条件的两台手机"})
+        case.deliver()
+        reply_batch = case.detail("batch", source.receipts[-1]["batch_id"])
+        accepted_reply = next(event for event in reply_batch["events"] if event["event_id"] == reply_id)
+        assert accepted_reply["content"]["wecom_posting"] == {"quote_status": "linked",
+            "quoted_message_id": purchase["message_id"], "reply_text": "我有符合条件的两台手机"}
+
     writer_app = create_app(case.settings, notifications=case.case.notifications, trade_adapters=case.adapters)
-    completed = Event()
+    client = writer_app.test_client()
+    login = client.post("/api/session", json={"username": case.settings.operator_id,
+        "password": case.case.credentials["operator"].read_text(encoding="utf-8")})
+    assert login.status_code == 200, login.text
+    demand_path = "/api/workbench/bridge/matters/demand/" + row["empty"]["demand_id"]
+    demand_response = client.get(demand_path)
+    assert demand_response.status_code == 200, demand_response.text
+    demand = demand_response.json
+    started, completed = Event(), Event()
     results = []
+    diagnostic = {}
     writer = None
 
     def correct():
         try:
-            client = writer_app.test_client()
-            login = client.post("/api/session", json={"username": case.settings.operator_id,
-                "password": case.case.credentials["operator"].read_text(encoding="utf-8")})
-            assert login.status_code == 200, login.text
-            demand = client.get("/api/workbench/bridge/matters/demand/" + row["empty"]["demand_id"]).json
-            results.append(client.post("/api/workbench/bridge/matters/demand/" + demand["id"] + "/decisions",
+            started.set()
+            results.append(client.post(demand_path + "/decisions",
                 headers={"X-CSRF-Token": login.json["csrf"]}, json={"decision": "correct",
                     "expected_version": demand["_version"], "reason": "独立写者在证据读取期间核对条件",
                     "filters": {"model": "iPhone 15 Pro", "capacity": "512G"}}))
@@ -201,22 +227,45 @@ def test_separate_public_writer_can_correct_demand_while_follow_reads_evidence(w
         case.during_read = None
         writer = Thread(target=correct, daemon=True)
         writer.start()
-        assert completed.wait(3), "the evidence read must not retain a database write lock"
+        assert started.wait(1)
+        diagnostic["writer_finished_during_reader"] = completed.wait(3)
 
-    case.during_read = during_read
+    if reader_phase == "product":
+        case.during_read = during_read
+    elif reader_phase == "member":
+        original_resolve = case.backend.resolve_member
+        armed = True
+
+        def resolve(sender, group):
+            nonlocal armed
+            if armed:
+                armed = False
+                during_read()
+            return original_resolve(sender, group)
+
+        patch.setattr(case.backend, "resolve_member", resolve)
     try:
         response = case.follow(row)
-        assert response.status_code == 409, response.text
-        assert completed.is_set() and len(results) == 1
-        assert results[0].status_code == 200, results[0].text
-        current, = case.suggestions()
-        assert current["state"] == "inactive" and "purchase_conditions_changed" in current["eligibility"]["reasons"]
-        assert current["current_purchase"]["filters"] == {"model": "15 Pro", "capacity": "512G"}
-        assert "followed_at" not in current
     finally:
         if writer:
-            writer.join(timeout=5)
+            writer.join(timeout=10)
+    assert completed.is_set() and len(results) == 1, {**diagnostic, "follow_status": response.status_code,
+        "follow_response": response.text, "reply_calls": reply_calls}
+    assert results[0].status_code == 200, results[0].text
+    current, = case.suggestions()
+    assert current["state"] == "inactive" and "purchase_conditions_changed" in current["eligibility"]["reasons"]
+    assert current["current_purchase"]["filters"] == {"model": "15 Pro", "capacity": "512G"}
+    assert "followed_at" not in current
+    if reader_phase == "reply":
+        assert reply_calls == [reply_id]
+        record = next(item for item in case.rules()["records"] if item["event_id"] == purchase["event_id"])
+        assert record["state"] == "skipped" and record["reason"] == "verified_native_reply"
+        assert record["reply"]["event_id"] == reply_id
     assert source.rows("middle_platform_outbound") == [] and case.case.messenger.sends == []
+    assert case.backend.executions == []
+    assert diagnostic["writer_finished_during_reader"], {"phase": reader_phase, **diagnostic,
+        "follow_status": response.status_code, "writer_status": results[0].status_code}
+    assert response.status_code == 409, response.text
 
 
 def test_runtime_distinguishes_manual_suggestions_from_automatic_arrival_delivery(wecom_workbench, tmp_path):

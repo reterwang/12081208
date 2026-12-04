@@ -633,22 +633,29 @@ class WeComGroupRules:
 
     def _review_before_send(self, event_id):
         with self.store.transaction():
-            row = self.store.get(self.decision_kind, event_id)
-            if not row:
-                return {"allowed": False, "state": "unknown", "reason": "purchase_not_recorded"}
-            if row["reason"] == "purchase_source_unverified":
-                return {"allowed": False, "state": "unknown", "reason": row["reason"]}
-            demand, filters, reason = self._current(row)
-            if reason:
-                return {"allowed": False, "state": "unknown", "reason": reason}
-            remaining = self._remaining(demand)
-            if row["state"] != "skipped" and (reply := self._reply(row, filters, remaining)):
-                row = self._finish(row, "skipped", "verified_native_reply", reply=reply, lookup_state=row["state"],
-                                   lookup_decided_at=row.get("decided_at"), reply_filters=filters,
-                                   reply_quantity=remaining)
-            if row["state"] in ("matched", "empty") and (row.get("condition_version") != demand["condition_version"]
-                    or row.get("filters") != filters or row.get("quantity") != remaining):
-                return {"allowed": False, "state": "unknown", "reason": "purchase_conditions_changed"}
-            window = self.automatic_window(_coordinates(row), "purchase_lookup")
-            return {"allowed": row["state"] in ("matched", "empty") and window["allowed"],
-                    "state": row["state"], "reason": row["reason"], "record": row, "window": window}
+            return self._review_purchase(event_id)
+
+    def review_manual_follow(self, event_id):
+        """Review current purchase evidence without retaining an outer write transaction."""
+        return self._review_purchase(event_id)
+
+    def _review_purchase(self, event_id):
+        row = self.store.get(self.decision_kind, event_id)
+        if not row:
+            return {"allowed": False, "state": "unknown", "reason": "purchase_not_recorded"}
+        if row["reason"] == "purchase_source_unverified":
+            return {"allowed": False, "state": "unknown", "reason": row["reason"]}
+        demand, filters, reason = self._current(row)
+        if reason:
+            return {"allowed": False, "state": "unknown", "reason": reason}
+        remaining = self._remaining(demand)
+        if row["state"] != "skipped" and (reply := self._reply(row, filters, remaining)):
+            row = self._finish(row, "skipped", "verified_native_reply", reply=reply, lookup_state=row["state"],
+                               lookup_decided_at=row.get("decided_at"), reply_filters=filters,
+                               reply_quantity=remaining)
+        if row["state"] in ("matched", "empty") and (row.get("condition_version") != demand["condition_version"]
+                or row.get("filters") != filters or row.get("quantity") != remaining):
+            return {"allowed": False, "state": "unknown", "reason": "purchase_conditions_changed"}
+        window = self.automatic_window(_coordinates(row), "purchase_lookup")
+        return {"allowed": row["state"] in ("matched", "empty") and window["allowed"],
+                "state": row["state"], "reason": row["reason"], "record": row, "window": window}

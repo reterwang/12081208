@@ -76,6 +76,10 @@ class WeComGroupArrivals:
         return (self.rules.before_send(transition["purchase"]["event_id"])["state"] == "empty"
                 and self._live(transition) is not None)
 
+    def _verified_manual_follow(self, transition):
+        return (self.rules.review_manual_follow(transition["purchase"]["event_id"])["state"] == "empty"
+                and self._live(transition) is not None)
+
     def observe_batch(self, admitted):
         originals = self.trade.group_product_posts.list()
         for post in sorted(admitted, key=lambda item: item["occurred_at"]):
@@ -236,11 +240,11 @@ class WeComGroupArrivals:
                 return current
             if current["state"] != "pending":
                 raise TradeConflict("跟进建议已失效或当前证据无法核实")
-        verified = self._verified(row) and self._still_matched(row)
+        verified = self._verified_manual_follow(row) and self._still_matched(row)
         with self.store.transaction():
             expected = self._review_versions(row)
         current = self._view(row)
-        verified = verified and current["state"] == "pending" and self._verified(row)
+        verified = verified and current["state"] == "pending" and self._verified_manual_follow(row)
         with self.store.transaction():
             latest = self.store.get(self.suggestion_kind, identifier)
             if latest and latest["state"] == "followed":

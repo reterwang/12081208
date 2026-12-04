@@ -1,0 +1,45 @@
+# 07 平台查询与证据：完整本机接力派单
+
+本文件是主控准备的后续整票合同，尚未授写锁、未创建票树。沿用Run `run_9a35a14b3d78`和唯一总PR #10；不得自行启动、抢锁或伪造远程Task/Dispatch。实际开工树、分支和完整SHA由主控在前票独立验收、集成及push精确读回后指定。
+
+## 必读与已作决定
+
+读取根AGENTS、GLOSSARY、docs/agents/issue-tracker.md、docs/integrations.md、父spec、issues/07-platform-queries.md和CI决定。只读准备位于主控树真正忽略的`runtime/07-local-preparation.md`，执行机使用主控给定的绝对路径；它不是已交付功能或当前行号承诺。
+
+- 原`test_trade_business.py`中所有有权群库存与镜像去重是有效旧契约；保留跨授权群查询及“其他可查看货源”，不能机械给所有调用加group过滤并删旧断言。
+- managed本群原帖由精确路由已收录原帖及其独立证据判定，平台库存的group字段不能替代本群原帖货盘。模型工具继承可信发言人和查询范围，不能让模型自填身份、群或卖家扩权。
+- `SemanticTradeBackend`是我方协议，不是正式提供方的已发布接口。未找到实际提供方身份、权限、分页、时效或短链契约时，继续本方归一化、隔离成功接线和失败保护；正式依赖保留阻塞，不能猜URL/字段或把本票整票关掉。
+- 不发明业务TTL，不把我方查询时间当提供方观测时间，不以`permission_checked=true`代替完整覆盖；失败只保留当前范围和脱敏原因，不强求伪造成功证据。
+
+## 完整写锁预准
+
+```text
+middle_platform/contracts.py
+middle_platform/business.py
+middle_platform/recognition.py
+middle_platform/scoped_inventory.py
+middle_platform/sandbox_state.py
+middle_platform/web/workbench/app.js
+```
+
+新增测试可写`tests/test_workbench_connectivity_platform_queries.py`和`tests/test_workbench_platform_queries_ui.py`；必要精确相邻测试范围为`test_trade_business.py`、`test_trade_inbound_references.py`、`test_scoped_inventory.py`、`test_trade_sandbox_runtime.py`。说明仅`docs/integrations.md`和本票`evidence/07-platform-queries.md`。其它文件只读；确需修正已有fixture时先向主控给出具体失败、旧契约与最小扩锁，不批量放宽校验或更新无关断言。
+
+标准工厂已有`trade_adapters`，不机械扩大server/config/run_business范围。只有正式具名提供方契约和所需标准装配明确后，主控才批准具体新增provider及实际必要装配文件。不创建任意插件加载器、新查询服务或库存后台。
+
+## 必须交付的行为
+
+1. 通过标准`create_app(settings, trade_adapters=...)`及正常公开业务/原帖入口，继承可信稳定商户、群和卖家上下文查询；结果按既有旧跨授权群与本群语义分别解释。原短链仅解析当前原文来源，保留原引用、稳定商品集合与卖家/群，不抓取任意用户URL，不用条件相似搜索代替解析。
+2. 查询只在具备可信权限、完整范围/覆盖和所需事实时确认empty；省略products、分页不全、来源不明、权限/身份冲突、分支失败或覆盖不足均保留unknown及安全原因，不生成无货承诺。正例与同范围可信完整空集必须同时验收。
+3. 形成明确标为本方归一化的安全查询证据，保留提供方/数据域、实际条件、viewer、适用群/卖家、覆盖、源观测依据、我方查询时间和脱敏结果。字段必须由获准适配器真实证据映射，不能称为正式接口本来提供的字段。未知证据不填默认完整值。
+4. 当前条件的match_check可读回安全原因及查询证据；条件变化和重新查询后，旧条件的回执保留在现有不可变审计，不能套用当前条件。复用现有TradeStore与审计，不预造第二套证据数据库。
+5. 正常publication详情显示既有`reference_receipts`及原短链/商品/卖家/群/目录或源版本/权限/我方解析时间；正常求购详情与完整链路展示实际查询证据和matched/empty/unknown。样本、合成和正式来源明确区分，不将自报或样本冠名正式库存。
+6. 员工确认、昵称或档案改名不改变业务权限；买家仍以自己的凭据访问，认证及买家页面的整票改动留11。卖货/报售写入留10，本群证据留08，原生寻址留13。
+7. 同最终源码，合成SCRM持久交接→标准full→connected从正常页面查看成功、有权卖家查询、完整空集、缺覆盖/无权/超时/来源冲突及短链证据；重启保留回执，重复事件不扩大查询或生成重复动作。仅预构造服务或Node假DOM不能替代标准装配及实际浏览器。
+
+## 验证、交付与停止条件
+
+先公开入口红测，再按最小纵向行为修复。复用现有隔离Python3.12与可信合成依赖；先新专项和UI，再必要业务/短链/样本/04与05接缝；不机械重跑已验收12或全仓矩阵。实际Orca浏览器用`ORCA_CONNECTIVITY_PLATFORM_BROWSER=1`和主控已核实的`ORCA_BROWSER_WORKTREE`容器，不用会被SCRM夹具清除的`SCRM_*`标志，finally关闭自建页与随机回环服务，不focus。
+
+CI已明确豁免，不触发、重跑、查询或等待Actions，未运行不记通过，提交带`[skip ci]`。不合main、不部署、不启用真实规则、不读取正式凭据/库、不调用真实模型或平台、不群发。原脏树只读保护。
+
+只在票分支提交推送，交付固定基线、最终完整SHA、精确远端读回、实际diff、首次失败/修正、passed/failed/skipped分列与正式依赖缺项。产品集成变化须同步必要验证，纯主控文档不无限追赶。只有Sol独立验收、串行集成、必要接缝和push读回后释放锁；正式提供方未知时保留未完成，不以缺项解释页面替代真实成功。

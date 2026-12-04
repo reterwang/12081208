@@ -51,7 +51,7 @@ node --check middle_platform/web/workbench/admin.js
 git diff --check
 ```
 
-正常实际Orca页面检查成功、多帖/一帖多件、缺项待核、原生来源及报售关联边界；复用已核对浏览器容器，URL指向票源码临时回环服务。`SCRM_ORCA_BROWSER_TEST=1` 与 `ORCA_BROWSER_WORKTREE=path:C:\Users\admin\orca\workspaces\自动化群运营系统\workbench-connectivity-sol`；不focus，密码stdin，finally关闭页及fixture。Node假DOM不替代该步。
+正常实际Orca页面检查成功、多帖/一帖多件、缺项待核、原生来源及报售关联边界；复用已核对浏览器容器，URL指向票源码临时回环服务。本票新增用例采用独立`ORCA_CONNECTIVITY_SELLER_BROWSER=1`与`ORCA_BROWSER_WORKTREE=path:C:\Users\admin\orca\workspaces\自动化群运营系统\workbench-connectivity-sol`；不要使用会被SCRM夹具清除的`SCRM_*`开关。不focus，密码stdin，finally关闭页及fixture。Node假DOM不替代该步。
 
 CI用户豁免：不触发/重跑/查询等待Actions；未运行不记通过，适用commit带 `[skip ci]`。不合main、不更新受管实例、不用真实模型/飞书/平台写入/群发送，不读取正式凭据或库。
 

@@ -1,0 +1,49 @@
+# 20 逐群巡检、员工确认与计数：完整本机接力派单
+
+此为主控准备合同，未授产品锁或创建票树。沿用Run `run_9a35a14b3d78`和唯一总PR #10；主控在当前整票验收集成、push读回后指定独立树、票分支和实际完整基线SHA。不得从准备状态自行开工或伪造Orca Task/Dispatch。
+
+## 必读与方法
+
+读取根AGENTS、GLOSSARY、tracker、docs/integrations.md、父spec、issues/20-patrol-counts.md及CI决定。精确准备在主控树真正忽略的`runtime/20-local-preparation.md`，路径由主控提供；旧行号及c24版本不当作当前实现事实。
+
+复用唯一TradeService、TradeStore、现有轮询、巡检判定、计数和人工误报处置；不造runner。逐完整四维route新增持久启停及独立代次，部署flag是权限上限，不自动开启任何群。保留进程activation/started_at，禁止重启消费旧queued检查；不能用持久UUID替换进程保护。
+
+## 完整写锁预准
+
+```text
+middle_platform/posting_compliance.py
+middle_platform/posting_roster.py
+middle_platform/workbench_runtime.py
+middle_platform/workbench_bridge.py
+middle_platform/workbench_api.py
+middle_platform/workbench_remote.py
+middle_platform/runtime_readiness.py
+middle_platform/web/workbench/admin.js
+middle_platform/web/workbench/app.js
+```
+
+新增测试可写`tests/test_workbench_connectivity_patrol.py`；精确相邻补测允许`test_workbench_posting_roster.py`、`test_workbench_posting_roster_ui.py`、`test_workbench_posting_counts_ui.py`、`test_trade_group_patrol.py`和`test_wecom_whitelist_enforcement.py`。说明仅`docs/integrations.md`及`evidence/20-patrol-counts.md`。其它文件只读，具体兼容fixture或标准装配确需扩锁时先给主控最小反例。
+
+不默认扩大business/contracts/server/config/whitelist或SCRM运输范围。正式名册的具名可复用只读实现为`.scratch/workbench-main-switch/wecom_members.py`，含11035账号、11040完整分页及绑定再核；它不是当前真实权限证明。需要产品化时，由主控明确具名模块、测试及必要标准工厂/CLI配置锁，不复制默认路径/账号，不创建任意导入器，不读真群试猜。
+
+## 必须完整实现的行为
+
+1. 管理员在正常所选群员工页面分别明确启停巡检/提醒，默认均关闭；读取、确认员工、保存和重启不隐式开启。运营只读，沿用本地会话、CSRF和上游转发身份；不接受客户端activation、时间或权限。
+2. 按scope/account_id/binding_id/group_id保存CAS版本、当前白名单epoch、各自启用代次/时间/操作者。只有false→true产生新起点，同值提交无副作用；关闭巡检同时关闭提醒且再开不自动恢复提醒。关闭动作不能被名册或通道临时故障阻止。
+3. 修复已确认roster旧epoch漏洞：确认时持久当前epoch，展示及role都复核；撤群再启用旧确认失效，重新确认相同员工集合也写入并增加版本。新加入/重新入群仅相应成员待核；不因新增一人清空其它已确认身份，不创建业务商户或交易权限。
+4. 原消息在本次逐群巡检与进程启用点之后才stage；固定完整route/epoch、巡检代次、当时名册和提醒资格。分类回调返回后及落盘/提醒提交前再次核对；关闭、换代、撤群、名单变化不能迟到写入新违规或排提醒。另一群继续独立工作。
+5. 巡检无需商户映射或发送能力，可信成员和商品链接判据足够时可独立判定计数。缺源/旧名单/未知链接/机况缺项或识别失败按既有规则待核，不能当已确认违规。原生交易认领沿原语义，不记为平台成交。
+6. 复用每原消息稳定check/reminder键及记录。按原群、稳定成员、北京时间原消息日期最多计一次；重投/多命中/并发不增数，误报撤销扣除计数但留原记录、原因、操作者和版本；提醒结果不改次数，处罚仍由人工决定。
+7. 当前21正式原生整改能力未交付时，提醒入口可见但启用明确阻塞且不改变已保存状态；不能借12人工公告、全局send或离线channel非None认定正式能力。巡检闭环仍可完成。整改正文固定且预览，不开放任意编辑。
+8. 运行状态和记录页使用逐群真实开关/有效值/原因/起点/版本；零记录的获准群也可选择。白名单有效不等于巡检开启；真实名册/判据未配置时准确标缺项，不能把空名单当已核实无员工。
+9. 标准`create_app(settings, trade_adapters=...)`正常构造→connected确认员工/启停→合成持久SCRM回调→真实classifier/判据→记录/计数/待办→正常页面误报处置的完整隔离闭环。测试后给service赋值不替代标准装配；纯Node也不替代同版实际Orca浏览器。
+
+## 验证与交付
+
+按已确认公开接缝先红后绿。覆盖两群独立/默认关闭、CSRF和双角色、陈旧版本与epoch、名册off→on同集合重新确认、成员重入、classifier迟到时撤权、旧queued和重启、重复/北京时间日界及误报。保留legacy非managed语义及01/02既有暂停、起点和不补发保护；不批量删测试掩盖旧契约。
+
+先新专项及roster/UI/counts，再必要巡检/白名单/01运行/02暂停接缝；只在产品变化或具体风险下追加，不机械重跑12全矩阵。实际Orca浏览器新增用例使用独立`ORCA_CONNECTIVITY_PATROL_BROWSER=1`和主控已核实容器；不要用会被SCRM夹具清除的`SCRM_*`标志。不focus，密码stdin，finally关闭自建页及随机回环服务。
+
+CI经用户豁免，不触发、查询、重跑或等待Actions，不计通过，提交带`[skip ci]`。不合main、不部署、不触碰受管端口/正式库/凭据/名单，不真实模型/平台/通知/群外发，原脏树保持保护。
+
+仅票分支commit/push，交付完整SHA和精确远端读回、基线关系、实际diff、真实测试分列及首次失败/修正。正式名册、判据、21通道与真实验收分别记录；不把合成成功称正式启用。Sol独立验收、串行集成、必要接缝及push读回后才释放锁，不自行接下一票。

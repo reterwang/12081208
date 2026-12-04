@@ -28,6 +28,8 @@ middle_platform/web/workbench/app.js
 
 09已修共享部分时仅作必要兼容，不重复重构。新增测试 `tests/test_workbench_connectivity_sold_reconciliation.py`、`tests/test_workbench_sold_reconciliation_ui.py`；精确相邻修改限 `tests/test_trade_inbound_references.py`、`tests/test_trade_reply_routing.py`、`tests/test_workbench_bridge.py`。说明仅现有 `docs/seller-intake.md` 的本人报售/原帖锚点及状态核对段和本票 `evidence/10-sold-reconciliation.md`；不写并行14的docs/integrations.md。其它测试只读选必要回归，具体旧fixture冲突/公共证据缺口交主控最小扩锁，不能批量填verified/complete。
 
+2026-12-05具名测试兼容扩锁：作者实际运行09相邻UI得19 passed、1 failed，唯一失败 `tests/test_workbench_membership_sync_ui.py::test_other_action_types_retain_their_existing_proof_and_inspection_controls[backend-proof1]`，原仅definitely_not_executed的mark_sold证明仍预期可retry。09当时明确保留旧mark_sold合同，本票现在应收紧。仅允许该backend参数采用10严格同动作/目标/当前attempt及原键重试许可proof，并增加原弱proof拒绝配对；message参数和全部会员阳性/负向保持。不扩其它09测试，不放宽本票校验。完整原失败工件实际位置及结果须记作者证据，不能把green命名文件当通过。
+
 默认不锁store/server/config/API/remote、08原帖产品或SCRM运输。09的同动作合同若需要本票合成backend补关联，先报具体失败和精确sandbox文件；不放宽正式校验，不把所有旧confirmed当可信。
 
 ## 状态回执、核对和重试

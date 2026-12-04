@@ -31,6 +31,7 @@
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
+[data-local-read-only="true"] :is(#inboxSettings, #replyForm) { display: none !important; }
 body { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100vh; height: 100dvh; margin: 0; }
 button, a, input, textarea { font: inherit; color: inherit; }
 button, a[href] { cursor: pointer; }

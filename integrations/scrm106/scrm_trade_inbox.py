@@ -119,9 +119,10 @@ def _quote_reference(data, group):
 
 
 class TradeInbox:
-    def __init__(self, connect, route):
+    def __init__(self, connect, route, *, local_read_only=False):
         self.connect = connect
         self.route = route
+        self.local_read_only = local_read_only
 
     def group(self, group):
         if self.route is None or self.route.group != group:
@@ -129,6 +130,8 @@ class TradeInbox:
         return group, self.route.account
 
     def _watermark(self, connection):
+        if self.local_read_only:
+            return 0
         row = connection.execute("SELECT through_id FROM trade_inbox_reads WHERE scope=? AND binding_id=? "
                                  "AND account_id=? AND conversation_id=?", self.route.coordinates).fetchone()
         return row[0] if row else 0

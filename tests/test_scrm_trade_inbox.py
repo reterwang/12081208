@@ -2,7 +2,9 @@ import base64
 import io
 import json
 from contextlib import closing
+from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlencode
 from unittest.mock import Mock
 
@@ -52,6 +54,179 @@ def listing(scrm, **parameters):
 
 def post(scrm, operation, body, **headers):
     return post_callback(scrm, body, path="/api/trade-inbox/" + operation, headers={"Cookie": COOKIE, **headers})
+
+
+LOCAL_HOST = ("Host", "127.0.0.1:18082")
+LOCAL_FETCH = ("Sec-Fetch-Site", "same-origin")
+
+
+def local_request(scrm, path, headers=(LOCAL_HOST, LOCAL_FETCH), *, method="GET", payload=None, peer="127.0.0.1"):
+    handler = scrm.CallbackHandler.__new__(scrm.CallbackHandler)
+    handler.server = SimpleNamespace(server_address=("127.0.0.1", 18082))
+    handler.client_address = (peer, 10123)
+    handler.command = method
+    handler.request_version = "HTTP/1.1"
+    handler.requestline = f"{method} {path} {handler.request_version}"
+    handler.path = path
+    handler.headers = Message()
+    for name, value in headers:
+        handler.headers[name] = value
+    body = json.dumps(payload).encode() if payload is not None else b""
+    if body:
+        handler.headers["Content-Length"] = str(len(body))
+        handler.headers["Content-Type"] = "application/json"
+    handler.rfile = io.BytesIO(body)
+    handler.wfile = io.BytesIO()
+    handler.send_response = Mock()
+    handler.send_header = Mock()
+    handler._headers_buffer = []
+    getattr(handler, f"do_{method}")()
+    handler.send_response.assert_called_once()
+    return handler.send_response.call_args.args[0], handler.wfile.getvalue().removeprefix(b"\r\n"), dict(
+        call.args for call in handler.send_header.call_args_list)
+
+
+@pytest.fixture
+def local_inbox(inbox):
+    case, patch, _ = inbox
+    scrm = case.scrm
+    patch.setenv("SCRM_TRADE_INBOX_LOCAL_READ_ONLY", "1")
+    patch.setattr(scrm.AUTH_CONTROLLER, "browser_authorized", case.forbidden)
+    for operation in ("probe_client", "fetch_message_media", "weiling_exec_command", "schedule_message_image_persist"):
+        patch.setattr(scrm, operation, case.forbidden)
+    return case, patch
+
+
+def test_local_inbox_opens_without_identity_and_reads_only_its_group(local_inbox):
+    case, _ = local_inbox
+    scrm = case.scrm
+    status, page, headers = local_request(scrm, "/", (LOCAL_HOST, ("Sec-Fetch-Site", "none"),
+                                                    ("Sec-Fetch-Dest", "document")))
+    assert status == 200 and b'data-local-read-only="true"' in page
+    assert "Set-Cookie" not in headers and headers["Cross-Origin-Resource-Policy"] == "same-origin"
+    assert local_request(scrm, "/trade-inbox/assets/inbox.js")[0] == 200
+    assert json.loads(local_request(scrm, "/api/trade-inbox")[1])["wecom"]["can_send"] is False
+    for path in ("/login", "/api/auth/status", "/api/config", "/trade-inbox/settings"):
+        assert local_request(scrm, path)[0] == 404
+    event = callback("local-inbox-message", case.start + 1)
+    assert local_request(scrm, "/wecom", (LOCAL_HOST,), method="POST", payload=event)[:2] == (200, b"ok")
+    query = urlencode({"group": GROUP})
+    assert json.loads(local_request(scrm, f"/api/trade-inbox/messages?{query}")[1])["messages"][0]["id"] == "local-inbox-message"
+    assert local_request(scrm, "/api/trade-inbox/messages?group=R%3Aoutside")[0] == 404
+    assert local_request(scrm, "/wecom", method="POST", payload=event)[0] == 403
+    for path in ("/api/trade-inbox/read", "/api/trade-inbox/reply", "/v1/channel/send", "/api/update/install"):
+        assert local_request(scrm, path, method="POST", payload={})[0] == 403
+    with closing(scrm.db_connect()) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM trade_inbox_reads").fetchone()[0] == 0
+    case.forbidden.assert_not_called()
+
+
+def test_local_inbox_keeps_native_device_gate_and_existing_workbench_delivery(local_inbox):
+    case, patch = local_inbox
+    scrm = case.scrm
+    event = callback("local-bridge-message", case.start + 1)
+    patch.setattr(scrm.AUTH_CONTROLLER, "device_lease_authorized", lambda: False)
+    assert local_request(scrm, "/wecom", (LOCAL_HOST,), method="POST", payload=event)[0] == 503
+    assert local_request(scrm, "/", (LOCAL_HOST,))[0] == 200
+    assert not case.rows("middle_platform_source_outbox")
+    patch.setattr(scrm.AUTH_CONTROLLER, "device_lease_authorized", lambda: True)
+    assert local_request(scrm, "/wecom", (LOCAL_HOST,), method="POST", payload=event)[0] == 200
+    assert case.deliver_once() and not case.deliver_once()
+    assert len(case.receipts) == 1 and case.receipts[0]["status"] == "accepted"
+    assert "delivery_mode" not in json.loads(case.rows("middle_platform_source_outbox")[0]["payload_json"])
+    case.forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize("headers,peer", [
+    ((LOCAL_HOST,), "127.0.0.1"),
+    ((LOCAL_HOST, ("Sec-Fetch-Site", "cross-site")), "127.0.0.1"),
+    ((LOCAL_HOST, ("Sec-Fetch-Site", "same-site")), "127.0.0.1"),
+    ((LOCAL_HOST, LOCAL_FETCH, ("Origin", "http://other.invalid")), "127.0.0.1"),
+    ((LOCAL_HOST, LOCAL_FETCH, ("X-Forwarded-Host", "other.invalid")), "127.0.0.1"),
+    ((("Host", "localhost:18082"), LOCAL_FETCH), "127.0.0.1"),
+    ((LOCAL_HOST, LOCAL_HOST, LOCAL_FETCH), "127.0.0.1"),
+    ((LOCAL_HOST, LOCAL_FETCH), "192.0.2.1"),
+])
+def test_local_inbox_rejects_noncanonical_reads(local_inbox, headers, peer):
+    case, _ = local_inbox
+    assert local_request(case.scrm, "/api/trade-inbox", headers, peer=peer)[0] == 403
+
+
+def test_local_inbox_only_reads_media_already_inside_its_directory(local_inbox, tmp_path):
+    case, _ = local_inbox
+    scrm = case.scrm
+    cache = scrm.local_media_directory()
+    cache.mkdir(exist_ok=True)
+    image_path = cache / "fixture.png"
+    image_path.write_bytes(IMG)
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(IMG)
+    with closing(scrm.db_connect()) as connection, connection:
+        connection.execute("INSERT INTO conversations(conversation_id,account_id,conversation_type,created_at,updated_at) "
+                           "VALUES (?,?,'group',1,1)", (GROUP, ACCOUNT))
+        sequence = connection.execute(
+            "INSERT INTO messages(message_id,conversation_id,account_id,conversation_type,message_type,content_type,"
+            "received_at,created_at,raw_json) VALUES ('cached-image',?,?,'group','image',3,1,1,'{}')",
+            (GROUP, ACCOUNT)).lastrowid
+        connection.execute("INSERT INTO media_files(message_id,conversation_id,account_id,media_type,file_path,download_status,"
+                           "created_at,updated_at) VALUES ('cached-image',?,?,'image',?,'completed',1,1)",
+                           (GROUP, ACCOUNT, str(outside)))
+    query = urlencode({"group": GROUP, "message": sequence})
+    assert local_request(scrm, f"/api/trade-inbox/media?{query}")[0] == 404
+    with closing(scrm.db_connect()) as connection, connection:
+        connection.execute("UPDATE media_files SET file_path=? WHERE message_id='cached-image'", (str(image_path),))
+    assert local_request(scrm, f"/api/trade-inbox/media?{query}")[:2] == (200, IMG)
+    case.forbidden.assert_not_called()
+
+
+def test_local_inbox_reads_existing_schema_without_creating_a_read_table(local_inbox):
+    case, _ = local_inbox
+    scrm = case.scrm
+    with closing(scrm.db_connect()) as connection, connection:
+        connection.execute("DROP TABLE trade_inbox_reads")
+    assert local_request(scrm, "/api/trade-inbox")[0] == 200
+    assert local_request(scrm, "/api/trade-inbox/messages?" + urlencode({"group": GROUP}))[0] == 200
+    with closing(scrm.db_connect()) as connection:
+        assert connection.execute("SELECT 1 FROM sqlite_master WHERE name='trade_inbox_reads'").fetchone() is None
+
+
+def test_local_inbox_startup_requires_original_loopback_instance(local_inbox):
+    case, patch = local_inbox
+    scrm = case.scrm
+    state_path = scrm.BASE_DIR / "state" / "runtime-client.json"
+    state_path.parent.mkdir()
+    endpoint = "http://127.0.0.1:8060/api/client/ExecCommand"
+    callback_url = "http://127.0.0.1:18079/wecom"
+    manifest = {"base_dir": str(scrm.BASE_DIR), "db_path": str(scrm.DB_PATH), "listen_host": "127.0.0.1",
+                "listen_port": 18082, "wecom_api": endpoint, "callback_url": callback_url,
+                "binding_id": scrm.CONFIG["binding_id"]}
+    (scrm.BASE_DIR / "instance-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    state_path.write_text(json.dumps({"binding_id": scrm.CONFIG["binding_id"], "weling_user_id": ACCOUNT,
+                                     "client_id": str(CLIENT), "online": False}), encoding="utf-8")
+    marker = {"endpoint": endpoint, "weling_user_id": ACCOUNT}
+    marker_path = scrm.BASE_DIR / "shared-v0.json"
+    marker_path.write_text(json.dumps(marker), encoding="utf-8")
+    patch.setitem(scrm.CONFIG, "listen_port", 18082)
+    patch.setitem(scrm.CONFIG, "wecom_api", endpoint)
+    patch.setenv("CALLBACK_URL", callback_url)
+    patch.setenv("SCRM_CLIENT_STATE_FILE", str(state_path))
+    patch.setenv("SCRM_MANAGED_INSTANCE", "1")
+    scrm.validate_trade_inbox_local_instance()
+    marker_path.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="配置、实例绑定或回调不一致"):
+        scrm.validate_trade_inbox_local_instance()
+    marker_path.write_text(json.dumps(marker), encoding="utf-8")
+    with patch.context() as mismatch:
+        mismatch.setenv("CALLBACK_URL", "http://127.0.0.1:18078/wecom")
+        with pytest.raises(ValueError, match="配置、实例绑定或回调不一致"):
+            scrm.validate_trade_inbox_local_instance()
+    patch.setitem(scrm.CONFIG, "listen_host", "0.0.0.0")
+    with pytest.raises(ValueError, match="企微回环实例"):
+        scrm.validate_trade_inbox_local_instance()
+    patch.setitem(scrm.CONFIG, "listen_host", "127.0.0.1")
+    patch.setattr(scrm, "DB_PATH", scrm.BASE_DIR / "missing.db")
+    with pytest.raises(ValueError, match="原聊天数据库"):
+        scrm.validate_trade_inbox_local_instance()
 
 
 def test_managed_a_page_reads_original_clock_quote_and_scoped_media(inbox, tmp_path):

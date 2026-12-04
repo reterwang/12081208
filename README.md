@@ -22,10 +22,11 @@ Linux / macOS 使用 `python3.12 -m venv .venv`，其余命令将解释器换为
 - 从远端 `main` 建立独立分支，例如 `git switch -c codex/your-topic`，通过 PR 合并。每个分支只做一个方向的改动。
 - 并行启动时给每个检出单独的 `--port` 和 `--data-dir`；不要共享 SQLite、凭据或真实群接入配置。
 - 前端资产在 `middle_platform/web/workbench/`，业务流程在 `middle_platform/business.py`，外部契约在 `middle_platform/contracts.py`，开发任务记在 `.scratch/`，统一术语见 [领域词汇](GLOSSARY.md)。
-- 从仓库根目录运行 `python -m pytest -q tests deploy/test_prepare.py`。GitHub Actions 对推送与 PR 自动运行 Linux、Windows 的离线测试。企微入站回归默认使用同仓的 [SCRM 组件](integrations/scrm106/README.md) 和合成回调；其他需外部源码的用例仍按需启用。离线测试不代表真实渠道验收。
+- 从仓库根目录运行 `python -m pytest -q tests deploy/test_prepare.py .scratch/workbench-main-switch`。GitHub Actions 对推送与 PR 自动运行 Linux、Windows 的离线测试；每个平台按 `-k workbench` 和 `-k "not workbench"` 拆成互补的两组，完整覆盖同一套测试并记录慢测耗时，每组限时 15 分钟。企微入站回归默认使用同仓的 [SCRM 组件](integrations/scrm106/README.md) 和合成回调；其他需外部源码的用例仍按需启用。离线测试不代表真实渠道验收。
 
 ## 接入与部署
 
 - [接入与数据边界](docs/integrations.md)：connected 模式、企微入站、目录和库存样本、外部测试依赖。
+- [本机工作台适配工具](.scratch/workbench-main-switch/README.md)：既有实例的管理员入口、群成员读取、样本求购引用、备份及预检，均须显式提供私有部署参数。
 - [容器构建](deploy/README.md)：通过固定版本的外部 Autoloop 源码构建，仓库不包含其源码归档、密钥或镜像。
 - 真群原文、真实商户与账号标识、运行账本、完整业务货盘及模型凭据应存放在获准环境，不能随代码提交。本仓库的机型目录和库存文件都是合成样本，不能当作正式库存或授权证明。

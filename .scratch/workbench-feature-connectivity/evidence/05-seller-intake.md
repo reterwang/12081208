@@ -48,7 +48,7 @@ C:/Users/admin/orca/workspaces/自动化群运营系统/workbench-connectivity-s
 | 验证轮次 | 实际结果 | 版本与用途 |
 | --- | --- | --- |
 | seller/catalog/inbound/media/04 lifecycle 相邻回归 | 275 passed、1 skipped，76.95s | 数字问题发现前的相邻接缝；唯一 skip 是 Windows 无法创建符号链接，不能当最终数字修复验收 |
-| 数字修复后的 seller/catalog/inbound | 143 passed、0 skipped，13.69s | 覆盖通用意图、逐件证据及 sold 归属；此后三个相关产品主干字节未变 |
+| 数字修复后的 seller/catalog/inbound | 143 passed、0 skipped，13.69s | 数字修复阶段的通用意图、逐件证据及 sold 归属历史结果；后续总额变更由最终 96 项影响专项补验 |
 | connected/UI/归属/运行状态/22 UI | 57 passed、4 skipped，52.98s | 数字修复后；4 个 skip 是未打开 22 实际浏览器开关，不计作运行通过 |
 | 05 初版主要矩阵 | 164 passed、0 skipped，66.99s | 含 resume 和平台价反例；最后 excluded 优先级收尾前 |
 | 原帖/证据/UI 精准回归 | 27 passed、0 skipped，24.73s | ea546550，覆盖 excluded 修正；随后总价审查未接纳该版本 |

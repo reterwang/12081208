@@ -6,7 +6,7 @@
 
 Status: ready-for-agent
 
-Execution: 执行中；laptop32 / task_65d1f932e136 / ctx_0887d0f6282d；整票锁保留，未通过Sol验收。详见 ../program-status.md。
+Execution: Sol独立开发验收通过，待串行集成/复验/push；laptop32 / task_65d1f932e136 / ctx_0887d0f6282d；交付741356a378009c89cc7f3fc7f65ddcb1a5fd67c5，整票锁保留。详见 ../program-status.md。
 
 **规格覆盖：** US01–08、US47–49；T01、T03、T18。
 
@@ -31,3 +31,9 @@ Execution: 执行中；laptop32 / task_65d1f932e136 / ctx_0887d0f6282d；整票�
 
 - 原问题`msg_728e8ee6884a`：01实际Worker缺Git author/committer，批准本次commit及必要merge仅命令级`git -c`沿用已核实Sol身份，不写任何Git配置。完整回复见`../dispatch/01-git-author-reply.md`。
 - 当前集成文档tip为48adb626…；23产品正在独立验收，不以未集成分支作接力基线。若01交付前已有新产品集成SHA，按原合同同步并复验。
+
+### 2026-12-04 Sol独立验收
+
+- 正式远端精确交付741356a…已核对首派及23集成祖先、完整15文件diff和授锁范围；产品与Worker浏览器版b9954958…一致。
+- 独立同版pytest297 passed、0 failed/skipped/cancelled；正常connected工作台浏览器读回版本/资产/真心跳及缺项；通知并发疑点经正式claim guard确定性反例撤销。适用CI四任务success。详见`../evidence/01-sol-acceptance.md`。
+- 待串行集成、相邻复验和push读回后再勾选开发验收并释放整票锁；真实依赖/通道及25不在本票通过声明内。

@@ -1,6 +1,6 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-04 19:38 Asia/Shanghai
+Updated: 2026-12-04 20:03 Asia/Shanghai
 
 ## 恢复入口与授权
 
@@ -25,7 +25,7 @@ Updated: 2026-12-04 19:38 Asia/Shanghai
 | 可共享基线 | 首派固定`582912bc620f471688fa1adbfbab32ab2487c848`，已push并ls-remote读回；含最新正式main ecaabd2…，无原脏目录源码复制 |
 | 最新已验收产品集成 | `9209516203de019dd4c0819e92e19aafcb017c58`，仅合入23；已相邻复验和push读回。后续主控文档tip不改变该产品版本事实 |
 | laptop32 / asus16 | 两机实时预检通过：setup=ready/kind=git/hostId=local；后台身份、干净检出、精确SHA、项目imports、Git读与dry-run写已核实；默认Magpie provider/gateway在线，实际Worker已执行工具，launch均turnStart=observed |
-| 01 / 23 | 01执行中，23已验收集成且释放锁；asus16原Worker已settled，保留恢复点，后续整票锁等待01 |
+| 01 / 23 | 01独立开发验收通过、待串行集成复验及push，完整锁保留；23已验收集成且释放锁；02待01释放整票锁 |
 | 验收结果 | 01–24中已验收集成1票（23），未完成23票；整票失败0/跳过0/取消0。测试早期失败/重跑单列，不与票数混算 |
 
 ## 完整任务图与执行账本
@@ -34,7 +34,7 @@ Updated: 2026-12-04 19:38 Asia/Shanghai
 
 | 票 | 名称 | 业务前置 | 执行机 | 阶段 | Task / Dispatch / 提交 |
 | --- | --- | --- | --- | --- | --- |
-| 01 | runtime-readiness | 无 | laptop32 | 执行中；19:09批准单文件扩锁 | `task_65d1f932e136` / `ctx_0887d0f6282d` / 待交付 |
+| 01 | runtime-readiness | 无 | laptop32 | 独立开发验收通过，待串行集成/复验/push；锁保留 | `task_65d1f932e136` / `ctx_0887d0f6282d` / `741356a378009c89cc7f3fc7f65ddcb1a5fd67c5` |
 | 02 | pause-resume | 无 | asus16 | 未开始；下个优先，等待01完整锁释放（不是业务前置） | — |
 | 03 | effective-reply-text | 无 | asus16 | 未开始 | — |
 | 04 | demand-lifecycle | 无 | laptop32 | 未开始，先审查原工作树可复用成果 | — |
@@ -156,3 +156,17 @@ Updated: 2026-12-04 19:38 Asia/Shanghai
 - 创建唯一draft总PR [#10](https://github.com/reterwang/automated-group-operations/pull/10)，base main@ecaabd2…，head开发分支@92095162…；open/draft、未合并。PR正文明确完整01–24持续实施、当前只有23及真实验证边界。
 - 交付版CI四项成功；新集成SHA的push CI `47326836235`当前in_progress，另行跟踪，不冒用交付版结果。01交付前须包含本次已推送产品集成，并相邻复验SCRM正式恢复/只读边界；已通过原Dispatch发送要求，消息`msg_8189e92814b8`，未新建或替代Worker。
 - 全图重算：01继续执行；02/03/04/05/07/12/20/22业务前置均已满足，但两机只能领各自分配整票，asus16候选02/03/12/20/22全票均与01锁相交。依据见`evidence/next-lock-frontier.md`；不拆半票、不制造业务依赖。下一步01验收集成释放后优先02，其余随实际锁继续接力，无需用户下一批指令。
+
+### 2026-12-04 19:52 01交付进入独立验收
+
+- 本机实时重新核实`caller.orcaSessionId=orca_session_id:95f6226c-4953-4c48-ac08-5455275d463a`、`live=true`及原Run `run_9a35a14b3d78`；未重建Run/Worker。当前集成文档tip为`2101d5015f34477479027377a6f2b83ddfddca4c`，最新已验收产品仍为23集成`9209516203de019dd4c0819e92e19aafcb017c58`。
+- 01原Worker通过`msg_18dec1f68cc5`交付`refs/heads/connectivity-01-runtime@741356a378009c89cc7f3fc7f65ddcb1a5fd67c5`，已从正式远端读回及fetch。Worker自报必选172通过、相邻109通过及1个超时单独复跑通过、合23后34通过/1按需浏览器跳过、增强5通过；这些不是Sol验收结果。
+- Sol正在固定SHA核对祖先、完整diff/范围、实际full入口和重启/recovery禁外发、线程与同版浏览器证据。只读规格审查提示通知扫描与发送之间可能有并发缝隙，尚未判定闭环；未集成01、未释放锁、未启动下游。
+- 重新计算完整01–24 frontier与02全票锁，待独立验收及串行集成push读回后立即接力；没有用户待答事项。25仍未授权。
+
+### 2026-12-04 20:03 01独立验收通过，进入串行集成
+
+- 完整diff、基线祖先、授锁范围、同版产品树和两个独立审查轴已核对。Sol在固定741356a快照pytest297 passed，0 failed/skipped/cancelled；正常connected工作台浏览器独立读回同版/资产/近期真心跳与准确缺项。证据见`evidence/01-sol-acceptance.md`。
+- 通知竞态疑点经正式action_guard链与三组确定性插入反例闭环，原P1撤销；无产品返工或额外扩锁。浏览器首次CLI的@参数引用错误在动作前被拒，纠正后通过，已记录而非隐去。
+- 01交付CI `47328092316`四任务success；23集成CI `47326836235`四任务success，后者原in_progress记录已闭环。
+- 仍未集成/释放01；下一步仅Sol串行merge、产品树核对、接缝复验与push读回，随后02优先asus16。实际741356a审查确认02与laptop32的04/05/07都争用business.py/app.js等，必须整票串行等待，不拆半票、不伪造业务依赖。

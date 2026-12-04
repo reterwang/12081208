@@ -10,6 +10,7 @@ from typing import Literal
 DEFAULT_REPLY_TEMPLATES = {
     "matched": "{group_result}{other_result}。",
     "empty": "{group_result}{other_result}。可按同一条件稍后再查。",
+    "new_seller": "欢迎本群关注这位尚未成交首台的新卖家，请核对原帖。",
 }
 _GROUP_RESULT = "{group_result}"
 _OTHER_RESULT = "{other_result}"
@@ -97,28 +98,66 @@ def _describe(finding: InventoryFinding, stock_label: str) -> str:
     return f"有符合条件的{stock_label}，已核实 {quantity} 台"
 
 
-def validate_reply_templates(templates: dict) -> dict:
-    if not isinstance(templates, dict) or set(templates) != set(DEFAULT_REPLY_TEMPLATES):
-        raise ValueError("both WeCom reply templates are required")
-    validated = {}
-    for branch, template in templates.items():
-        if not isinstance(template, str) or not 1 <= len(template.strip()) <= 500:
-            raise ValueError("WeCom reply templates must be between 1 and 500 characters")
+def read_reply_templates(store):
+    stored = store.get("wecom_reply_templates", "current") or {"_version": 0}
+    return {**{branch: stored.get(branch, default) for branch, default in DEFAULT_REPLY_TEMPLATES.items()},
+            "_version": stored["_version"]}
+
+
+def validate_reply_text(branch, template, *, group=False, legacy=False):
+    limit = 2000 if legacy else 500
+    if not isinstance(template, str) or not template.strip() or len(template) > limit:
+        raise ValueError("invalid WeCom reply text length")
+    literal = template
+    if branch != "new_seller" and not group:
         if (template.count(_GROUP_RESULT) != 1 or template.count(_OTHER_RESULT) != 1
                 or template.index(_GROUP_RESULT) > template.index(_OTHER_RESULT)):
             raise ValueError("WeCom reply templates must retain each verified result in order")
-        literal = unicodedata.normalize("NFKC", template.replace(_GROUP_RESULT, "").replace(_OTHER_RESULT, ""))
-        if (any(character in "{}" or (not character.isprintable() and character != "\n")
-                for character in literal) or re.search(r"[0-9]|[一二两三四五六七八九十百千万]+\s*[台部件个套]", literal)
-                or _LINK_OR_PROMISE.search(literal)):
-            raise ValueError("WeCom reply templates cannot add unverified numbers, links or sale promises")
-        validated[branch] = template.strip()
-    return validated
+        literal = template.replace(_GROUP_RESULT, "").replace(_OTHER_RESULT, "")
+    literal = unicodedata.normalize("NFKC", literal)
+    if (any(character in "{}" or (not character.isprintable() and character not in ("\r\n\t" if legacy else "\n"))
+            for character in literal) or re.search(r"[0-9]|[一二两三四五六七八九十百千万]+\s*[台部件个套]", literal)
+            or _LINK_OR_PROMISE.search(literal)):
+        raise ValueError("WeCom reply templates cannot add unverified numbers, links or sale promises")
+    return template
+
+
+def validate_reply_templates(templates: dict) -> dict:
+    if not isinstance(templates, dict) or set(templates) not in ({"matched", "empty"}, set(DEFAULT_REPLY_TEMPLATES)):
+        raise ValueError("both inventory templates are required")
+    return {branch: validate_reply_text(branch, text).strip() for branch, text in templates.items()}
+
+
+def resolve_reply_text(branch, defaults, *, group_settings=None, group_version=0, modes=None):
+    if branch not in DEFAULT_REPLY_TEMPLATES:
+        return None
+    saved = group_settings.get(branch + "_text") if group_settings is not None else None
+    mode = modes[branch] if modes is not None else "override" if saved is not None else "inherit"
+    override = mode == "override"
+    return {"branch": branch, "mode": mode, "source": "group_override" if override else "global_default",
+            "saved_text": saved, "text": saved if override else defaults[branch], "group_version": group_version,
+            "global_version": None if override else defaults["_version"]}
+
+
+def render_reply_text(effective, *, verified_group_result=None, verified_other_result=""):
+    """Render with caller-verified result phrases; no result means no inventory copy."""
+    if effective is None:
+        return None
+    branch = effective["branch"]
+    group = effective["source"] == "group_override"
+    template = validate_reply_text(branch, effective["text"], group=group, legacy=True)
+    if branch == "new_seller":
+        return template
+    if not verified_group_result:
+        return None
+    if _GROUP_RESULT not in template:
+        return template
+    return template.replace(_GROUP_RESULT, verified_group_result).replace(_OTHER_RESULT, verified_other_result)
 
 
 def render_wecom_inventory_reply(
     *, data_domain: Literal["formal", "sample"], current_group: InventoryFinding,
-    other_viewable: InventoryFinding | None = None, templates: dict | None = None,
+    other_viewable: InventoryFinding | None = None, templates: dict | None = None, effective: dict | None = None,
 ) -> str:
     """Build a text-only preview; omit other stock when group disclosure is not approved."""
     if data_domain == "formal":
@@ -132,8 +171,11 @@ def render_wecom_inventory_reply(
     other = _describe(other_viewable, stock_label) if other_viewable is not None else None
     current_text = f"本群：{current}"
     other_text = f"；{other_label}：{other}" if other is not None else ""
-    if templates is None or _FIXED_UNKNOWN in (current, other):
+    if _FIXED_UNKNOWN in (current, other) or templates is None and effective is None:
         return prefix + current_text + other_text + "。"
     branch = "matched" if any(finding and finding.state == "matched" for finding in (current_group, other_viewable)) else "empty"
-    template = validate_reply_templates(templates)[branch]
-    return prefix + template.replace(_GROUP_RESULT, current_text).replace(_OTHER_RESULT, other_text)
+    if effective is None:
+        effective = resolve_reply_text(branch, {**validate_reply_templates(templates), "_version": 0})
+    if effective["branch"] != branch:
+        raise ValueError("reply text does not match verified inventory branch")
+    return prefix + render_reply_text(effective, verified_group_result=current_text, verified_other_result=other_text)

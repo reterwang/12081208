@@ -11,7 +11,7 @@ const POLICY_FIELDS = {
 };
 
 const WECOM_REPLY_PATH = "/api/settings/wecom-reply-templates";
-const WECOM_REPLY_FIELDS = {matched: "有匹配", empty: "无匹配"};
+const WECOM_REPLY_FIELDS = {matched: "有匹配", empty: "已核实无匹配", new_seller: "新卖家"};
 const WECOM_REPLY_LIMIT = 500;
 const WECOM_REPLY_RESULTS = ["{group_result}", "{other_result}"];
 const GROUP_SEND_PATH = "/api/workbench/group-sends";
@@ -27,7 +27,6 @@ const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_fo
 const WECOM_RULE_FIELDS = {purchase_wait_minutes: "求购等待（分钟）", followup_hours: "跟进建议时限（小时）",
   new_seller_gap_days: "新卖家间隔（自然日）", new_seller_last_day: "新卖家最晚日（含）",
   work_start: "北京时间开始（HH:MM）", work_end: "北京时间结束（HH:MM）"};
-const WECOM_RULE_TEXTS = {matched_text: "有匹配文案", empty_text: "已核实无匹配文案", new_seller_text: "新卖家文案"};
 const WECOM_RULE_STATES = {waiting: "等待中", skipped: "有效引用回复，跳过", matched: "有匹配", empty: "已核实无匹配", unknown: "未知 / 待核实"};
 const PRODUCT_STATES = {available: "在售", sold: "已售完", unlisted: "未上架"};
 const ROLE_LABELS = {admin: "管理员", operator: "运营人员", reply_admin: "文案配置员", buyer: "买家", seller: "卖家", both: "买卖双方"};
@@ -182,7 +181,7 @@ function applyReplyTemplates(store, values) {
     throw new Error("未收到可用的企微回复文案版本。");
   }
   store.values = values;
-  store.draft = {matched: values.matched, empty: values.empty};
+  store.draft = Object.fromEntries(Object.keys(WECOM_REPLY_FIELDS).map((name) => [name, values[name]]));
   store.conflicted = false;
 }
 
@@ -194,6 +193,7 @@ export async function loadWecomReplyTemplates(ctx, reload = false) {
   ctx.render();
   try {
     applyReplyTemplates(store, await ctx.api(WECOM_REPLY_PATH));
+    reflectGlobalReplies(ctx, store.values);
   } catch (error) {
     store.error = [404, 405, 501].includes(error.status)
       ? "当前服务暂不支持读取企微回复文案。原有贸易群策略不受影响。"
@@ -212,11 +212,11 @@ function renderReplyTemplates(ctx) {
   const switchAccount = ctx.session?.can_edit_wecom_reply_templates === false && !mobile()
     ? button(ctx, "使用文案配置账号", "admin-role-switch", {data: {role: "reply_admin"}}) : "";
   return `<form class="card admin-policy-card admin-reply-card" data-admin-form="wecom-reply-templates" aria-labelledby="wecom-reply-title">
-    <div class="admin-card-heading"><div><h2 id="wecom-reply-title">企微求购回复文案</h2><p class="muted">用同一条求购原消息做引用目标；工作台根据已核实的查询结果选择文案。</p></div>${version === undefined ? "" : ctx.badge(`v${version}`, "brand")}</div>
-    <p class="admin-help" id="wecom-reply-help"><code>{group_result}</code> 是本群结果，<code>{other_result}</code> 是可在本群披露的其他货源，两者各保留一次且本群在前。没有获准的其他结果时，系统会把后一个占位替换为空；有结果时自带分隔符。每份最多 ${WECOM_REPLY_LIMIT} 字，不加链接、写死的数量或可售承诺。</p>
+    <div class="admin-card-heading"><div><h2 id="wecom-reply-title">企微求购回复文案 · 全局默认</h2><p class="muted">仅对选择继承全局默认的群和文案分支生效。分群覆盖请在「企微授权群规则」核对。</p></div>${version === undefined ? "" : ctx.badge(`v${version}`, "brand")}</div>
+    <p class="admin-help" id="wecom-reply-help">有匹配和无匹配须按顺序各保留一次 <code>{group_result}</code>、<code>{other_result}</code>。未获准披露其他结果时，后一个占位替换为空。新卖家文案不用占位符。每份最多 ${WECOM_REPLY_LIMIT} 字，不加链接、写死的数量或可售承诺。</p>
     <p class="admin-help">「无匹配」只用于查数成功且范围完整的情况；查数未知、失败或引用未核实均不外发。样本回复由系统固定添加「仅供演练，不代表真实可售库存，不可下单」声明。</p>
     ${store.values ? `<div class="admin-field-grid">${Object.entries(WECOM_REPLY_FIELDS).map(([name, label]) => `<label class="field admin-field" for="wecom-reply-${name}"><span>${label}</span><textarea id="wecom-reply-${name}" name="${name}" rows="4" maxlength="${WECOM_REPLY_LIMIT}" aria-describedby="wecom-reply-help" data-action="admin-input" data-draft="wecom-reply-templates" required${readonly || busy ? " readonly" : ""}>
-${escape(ctx, store.draft[name])}</textarea></label>`).join("")}</div>` : ""}
+${escape(ctx, store.draft[name])}</textarea><span class="admin-cell-meta">已保存的全局默认 v${version}</span><span class="source-quote">${escape(ctx, store.values[name])}</span></label>`).join("")}</div>` : ""}
     ${busy || !store.values && !store.error ? `<p class="admin-help" role="status">${store.saving ? "正在保存企微回复文案…" : "正在读取企微回复文案…"}</p>` : ""}
     ${store.conflicted ? `<p class="form-error" role="alert">文案已有更新，本次未保存。草稿已保留；可先复制，再载入最新文案核对后重新编辑。</p>` : ""}
     ${store.error ? `<p class="form-error" role="alert">${escape(ctx, store.error)}</p>` : ""}
@@ -235,6 +235,41 @@ function selectRuleRoute(store, key) {
   const entry = list(store.snapshot?.routes).find((item) => groupSendKey(item.route) === key);
   store.route = entry ? key : "";
   store.draft = entry ? {...entry.settings} : null;
+  store.modes = entry?.reply_text ? Object.fromEntries(Object.entries(entry.reply_text).map(([branch, copy]) => [branch, copy.mode])) : null;
+  store.editGlobalVersion = entry?.global_reply_version;
+  store.conflicted = false;
+  store.dirty = false;
+}
+
+function reflectGlobalReplies(ctx, values) {
+  const store = ruleState(ctx);
+  for (const entry of list(store.snapshot?.routes)) {
+    if (!entry.reply_text || values._version < entry.global_reply_version) continue;
+    entry.global_reply_version = values._version;
+    for (const [branch, copy] of Object.entries(entry.reply_text)) {
+      if (copy.mode === "inherit") Object.assign(copy, {text: values[branch], global_version: values._version});
+    }
+  }
+  if (!store.dirty) store.editGlobalVersion = list(store.snapshot?.routes).find((item) => groupSendKey(item.route) === store.route)?.global_reply_version;
+}
+
+function replyTextSource(copy) {
+  if (!copy) return "";
+  return copy.source === "group_override" ? `分群覆盖 v${copy.group_version}` : `全局默认 v${copy.global_version} · 分群 v${copy.group_version}`;
+}
+
+function renderRuleCopy(ctx, entry, store, disabled) {
+  return Object.entries(WECOM_REPLY_FIELDS).map(([branch, label]) => {
+    const name = `${branch}_text`;
+    const copy = entry.reply_text?.[branch];
+    const inherits = store.modes?.[branch] === "inherit";
+    const mode = copy ? select(ctx, `${label}来源`, `reply_mode_${branch}`, [
+      {value: "inherit", label: "继承全局默认"}, {value: "override", label: "分群覆盖"},
+    ], store.modes[branch], `data-action="admin-input" data-draft="wecom-rules"${disabled ? " disabled" : ""}`) : "";
+    return `<div>${mode}<label class="field admin-field"><span>${label}覆盖草稿</span><textarea name="${name}" rows="3" maxlength="2000" required data-action="admin-input" data-draft="wecom-rules"${disabled || inherits ? " disabled" : ""}>\n${escape(ctx, store.draft[name])}</textarea></label>${copy ? `
+      <p class="admin-cell-meta">已保存覆盖值：${escape(ctx, copy.saved_text ?? "未保存")}</p>
+      <p class="admin-cell-meta">当前有效 · ${escape(ctx, replyTextSource(copy))}</p><p class="source-quote">${escape(ctx, copy.text)}</p>` : ""}</div>`;
+  }).join("");
 }
 
 const FIRST_REPLY_STATES = {not_sent: "未发", submitted: "已提交（离线回执）", failed: "提交失败", unknown: "待核实", mixed: "见各动作结果"};
@@ -248,8 +283,8 @@ function renderFirstReply(ctx, reply) {
 
 function renderCsvReply(ctx, preview, reply) {
   const label = ({submitted: "已提交 · 未验证送达", unknown: "结果待核实 · 不重试", not_sent: "未发送"})[reply?.status] ?? "未发送";
-  return `<strong>CSV 演练 · ${escape(ctx, label)}</strong>${reply ? `<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.updated_at)}</span>` : ""}<details><summary>引用求购原消息 ${escape(ctx, preview.quote?.message_id)}</summary>
-    <pre class="source-quote">${escape(ctx, preview.quote?.text)}</pre><p>${escape(ctx, preview.text)}</p></details>`;
+  return `<strong>${preview.source === "sample-miniapp-json" ? "JSON 样本" : "CSV 演练"} · ${escape(ctx, label)}</strong>${reply ? `<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.updated_at)}</span>` : ""}<details><summary>引用求购原消息 ${escape(ctx, preview.quote?.message_id)}</summary>
+    <pre class="source-quote">${escape(ctx, preview.quote?.text)}</pre><span class="admin-cell-meta">${escape(ctx, replyTextSource(preview.reply_text))}</span><p class="source-quote">${escape(ctx, preview.text)}</p></details>`;
 }
 
 function renderArrivalPush(ctx, push) {
@@ -295,6 +330,7 @@ function renderWecomRules(ctx) {
     <div class="admin-card-heading"><div><h2 id="wecom-group-rules-title">企微授权群规则</h2><p class="muted">默认停用；保存参数不启用规则。工作时间只约束自动外发；已提交不是已送达。</p></div>
     ${button(ctx, store.snapshot ? "刷新设置与判定" : "读取授权群规则", "admin-wecom-rules-read", {disabled: busy, disabledReason: "正在处理请求"})}</div>
     ${store.error ? notice(ctx, store.error, "warning") : ""}
+    ${store.conflicted ? notice(ctx, "配置已有更新，本次未保存。草稿已保留；请先复制需要保留的内容，再刷新载入最新版本。", "warning") : ""}
     ${store.snapshot && !entries.length ? notice(ctx, "没有已核实的企微规则授权路由。") : ""}
     ${entry?.inventory_source === "group-test-csv" ? notice(ctx, entry.test_quote_configured
       ? "当前只查本群 CSV 样本库存。首查规则启用后，符合条件的新求购会在此测试群原生引用回复一次。"
@@ -302,8 +338,9 @@ function renderWecomRules(ctx) {
     ${entry ? `${select(ctx, "授权路由", "rule_route", options, store.route, `data-action="admin-input" data-draft="wecom-rules"${busy ? " disabled" : ""}`)}
       <form class="admin-wecom-rule-form">
         <div class="admin-field-grid">${Object.entries(WECOM_RULE_FIELDS).map(([name, label]) => field(ctx, label, name, store.draft[name], {type: name.startsWith("work_") ? "text" : "number", required: true, min: name.startsWith("work_") ? undefined : 1, disabled, draft: "wecom-rules"})).join("")}</div>
-        <div class="admin-field-grid">${Object.entries(WECOM_RULE_TEXTS).map(([name, label]) => `<label class="field admin-field"><span>${label}</span><textarea name="${name}" rows="3" maxlength="2000" required data-action="admin-input" data-draft="wecom-rules"${disabled ? " disabled" : ""}>\n${escape(ctx, store.draft[name])}</textarea></label>`).join("")}</div>
-        ${editable ? button(ctx, "保存参数（不启用）", "admin-wecom-rules-save", {className: "primary", disabled: busy, disabledReason: "正在处理请求"}) : ""}
+        ${entry.reply_text ? `<p class="admin-help">群参数 v${escape(ctx, entry.settings_version)}。分群覆盖使用普通正文，不用占位符；每份新文案最多 ${WECOM_REPLY_LIMIT} 字。切换来源只更新草稿，保存后生效。</p>` : ""}
+        <div class="admin-field-grid">${renderRuleCopy(ctx, entry, store, disabled)}</div>
+        ${editable ? button(ctx, "保存参数（不启用）", "admin-wecom-rules-save", {className: "primary", disabled: busy || store.conflicted, disabledReason: store.conflicted ? "请载入最新版本" : "正在处理请求"}) : ""}
       </form>
       <div class="admin-wecom-rule-toggles">${list(store.snapshot.rules).filter((rule) => Object.hasOwn(WECOM_RULE_LABELS, rule)).map((rule) => {
         const active = entry.activation?.[rule];
@@ -323,10 +360,11 @@ async function useWecomRules(ctx, action, element) {
   if (action !== "admin-wecom-rules-read" && (!entry || !admin(ctx) || mobile())) return;
   let request = null;
   if (action === "admin-wecom-rules-save") {
-    if (!element.closest("form")?.reportValidity()) return;
+    if (store.conflicted || !element.closest("form")?.reportValidity()) return;
     const settings = {...store.draft};
     for (const key of Object.keys(WECOM_RULE_FIELDS).filter((key) => !key.startsWith("work_"))) settings[key] = Number(settings[key]);
-    request = ["/settings", {route: entry.route, settings}];
+    request = ["/settings", {route: entry.route, settings, ...(store.modes ? {reply_modes: {...store.modes},
+      expected_version: entry.settings_version, expected_global_version: store.editGlobalVersion} : {})}];
   } else if (action === "admin-wecom-rules-activate" && Object.hasOwn(WECOM_RULE_LABELS, element.dataset.rule)) {
     request = ["/activation", {route: entry.route, rule: element.dataset.rule, enabled: element.dataset.enabled === "true"}];
   }
@@ -339,8 +377,8 @@ async function useWecomRules(ctx, action, element) {
       const [suffix, body] = request;
       const saved = await ctx.api(WECOM_RULE_PATH + suffix, {method: "PUT", body});
       if (suffix === "/settings") {
-        entry.settings = saved.settings;
-        store.draft = {...saved.settings};
+        Object.assign(entry, saved);
+        selectRuleRoute(store, store.route);
         ctx.toast("规则参数已保存；启用状态未改变。");
       } else {
         entry.activation = saved.activation;
@@ -353,7 +391,8 @@ async function useWecomRules(ctx, action, element) {
       selectRuleRoute(store, selected ? groupSendKey(selected.route) : "");
     }
   } catch (error) {
-    store.error = error.message || "未能确认规则操作，请刷新核对。";
+    if (request?.[0] === "/settings" && error.status === 409) store.conflicted = true;
+    else store.error = error.message || "未能确认规则操作，请刷新核对。";
   } finally {
     store.busy = false;
     ctx.render();
@@ -1166,16 +1205,15 @@ export async function saveWecomReplyTemplates(ctx, form) {
   if (!canEditReplyTemplates(ctx)) throw new Error("此操作需要文案配置权限");
   const store = replyTemplatesState(ctx);
   if (!store.values || store.loading || store.saving || store.conflicted) return;
-  const {matched, empty} = formData(form);
-  store.draft = {matched, empty};
+  store.draft = formData(form);
   store.error = "";
   const [groupResult, otherResult] = WECOM_REPLY_RESULTS;
   for (const [name, label] of Object.entries(WECOM_REPLY_FIELDS)) {
     const template = (store.draft[name] || "").trim();
     if (!template || [...template].length > WECOM_REPLY_LIMIT) {
       store.error = `「${label}」文案须填写 1 至 ${WECOM_REPLY_LIMIT} 字。`;
-    } else if (template.split(groupResult).length !== 2 || template.split(otherResult).length !== 2
-        || template.indexOf(groupResult) > template.indexOf(otherResult)) {
+    } else if (name !== "new_seller" && (template.split(groupResult).length !== 2 || template.split(otherResult).length !== 2
+        || template.indexOf(groupResult) > template.indexOf(otherResult))) {
       store.error = `「${label}」文案须按 {group_result}、{other_result} 的顺序各保留一次。`;
     }
     if (store.error) { ctx.render(); return; }
@@ -1183,8 +1221,10 @@ export async function saveWecomReplyTemplates(ctx, form) {
   store.saving = true;
   ctx.render();
   try {
-    const body = {matched: matched.trim(), empty: empty.trim(), expected_version: store.values._version};
+    const body = {...Object.fromEntries(Object.keys(WECOM_REPLY_FIELDS).map((name) => [name, store.draft[name].trim()])),
+      expected_version: store.values._version};
     applyReplyTemplates(store, await ctx.api(WECOM_REPLY_PATH, {method: "PUT", body}));
+    reflectGlobalReplies(ctx, store.values);
     ctx.toast("企微回复文案已保存；未启用或执行外发。");
   } catch (error) {
     if (error.status === 409) store.conflicted = true;
@@ -1497,8 +1537,13 @@ function updateDraft(ctx, element) {
     if (element.name === "rule_route") {
       selectRuleRoute(store, value);
       ctx.render();
+    } else if (admin(ctx) && !mobile() && store.modes && Object.hasOwn(store.modes, element.name.replace(/^reply_mode_/, ""))) {
+      store.modes[element.name.slice("reply_mode_".length)] = value;
+      store.dirty = true;
+      ctx.render();
     } else if (admin(ctx) && !mobile() && store.draft && Object.hasOwn(store.draft, element.name)) {
       store.draft[element.name] = value;
+      store.dirty = true;
     }
   }
   if (element.dataset.draft === "group-send" && canGroupSend(ctx)) {

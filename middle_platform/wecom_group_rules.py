@@ -10,7 +10,10 @@ from .contracts import IntegrationUnavailable, exact_match, validate_filters
 from .group_product_csv import PREVIEW_NOTICE, SOURCE as TEST_INVENTORY_SOURCE
 from .inbound import extract_source_links, native_reply_text_matches
 from .posting_compliance import valid_id, wecom_event_id
+from .store import TradeConflict
 from .wecom_group_whitelist import ROUTE_FIELDS, route_key
+from .wecom_inventory_reply import (DEFAULT_REPLY_TEMPLATES, render_reply_text, resolve_reply_text,
+                                     validate_reply_text)
 
 
 RULES = ("purchase_lookup", "purchase_followup", "new_seller")
@@ -18,7 +21,7 @@ SETTINGS = {"purchase_wait_minutes": 5, "followup_hours": 12, "new_seller_gap_da
             "new_seller_last_day": 14, "work_start": "09:00", "work_end": "21:00",
             "matched_text": "本群有符合条件的商品，请核对原帖。",
             "empty_text": "暂未查到符合条件的本群商品。",
-            "new_seller_text": "欢迎本群关注这位尚未成交首台的新卖家，请核对原帖。"}
+            "new_seller_text": DEFAULT_REPLY_TEMPLATES["new_seller"]}
 BEIJING = timezone(timedelta(hours=8))
 SOURCE_FIELDS = (*ROUTE_FIELDS, "event_id", "message_id", "sender_id", "occurred_at")
 EVIDENCE_ERRORS = (IntegrationUnavailable, PermissionError, OSError, ValueError, TypeError, KeyError)
@@ -100,6 +103,26 @@ class WeComGroupRules:
         row = self.store.get(self.settings_kind, key)
         return dict(row["settings"] if row else SETTINGS)
 
+    def _reply_defaults(self):
+        reader = getattr(getattr(self.trade, "runtime", None), "wecom_reply_templates", None)
+        return reader() if reader else {**DEFAULT_REPLY_TEMPLATES, "_version": 0}
+
+    def effective_reply_text(self, route, branch):
+        key = self._authorize(route)
+        row = self.store.get(self.settings_kind, key)
+        return self._effective_reply_text(branch, row, self._reply_defaults())
+
+    @staticmethod
+    def _effective_reply_text(branch, row, defaults):
+        return resolve_reply_text(branch, defaults, group_settings=row["settings"] if row else None,
+                                  group_version=row["_version"] if row else 0, modes=row.get("reply_modes") if row else None)
+
+    def _settings_view(self, key, defaults):
+        row = self.store.get(self.settings_kind, key)
+        return {"settings": dict(row["settings"] if row else SETTINGS), "settings_version": row["_version"] if row else 0,
+                "global_reply_version": defaults["_version"], "reply_text": {
+                    branch: self._effective_reply_text(branch, row, defaults) for branch in DEFAULT_REPLY_TEMPLATES}}
+
     def _activation(self, key):
         row = self.store.get(self.activation_kind, key)
         return row["rules"] if row else {}
@@ -116,7 +139,8 @@ class WeComGroupRules:
             test_quote = self.trade.test_purchase_quotes.snapshot(row) if self.test_inventory else None
             return {**row, **({"first_reply": reply} if reply else {}), **({"arrival_push": arrival} if arrival else {}),
                     **({"test_quote_reply": test_quote} if test_quote else {})}
-        return {"rules": list(self.available_rules), "routes": [{"route": dict(route), "settings": self._settings(key),
+        defaults = self._reply_defaults()
+        return {"rules": list(self.available_rules), "routes": [{"route": dict(route), **self._settings_view(key, defaults),
                  **({"inventory_source": TEST_INVENTORY_SOURCE, "test_quote_configured": self.trade.test_purchase_quotes.configured}
                     if self.test_inventory else {}),
                  "activation": self._activation(key), "new_seller_records": self.trade.new_seller.snapshot(route),
@@ -124,12 +148,42 @@ class WeComGroupRules:
                      if _coordinates(row) == route][:50]} for key, route in self.routes.items()]}
 
     def save(self, payload, operator):
-        if set(payload) != {"route", "settings"}:
+        basic = {"route", "settings"}
+        versioned = {"expected_version", "expected_global_version", "reply_modes"}
+        legacy = set(payload) == basic
+        if not legacy and set(payload) != basic | versioned:
             raise ValueError("save settings and activation separately")
         key = self._authorize(payload["route"])
         values = _config(payload["settings"])
-        self.store.put(self.settings_kind, key, {"settings": values, "operator": operator})
-        return {"route": payload["route"], "settings": values}
+        with self.store.transaction():
+            row = self.store.get(self.settings_kind, key)
+            defaults = self._reply_defaults()
+            version = row["_version"] if row else 0
+            if legacy:
+                if row and "reply_modes" in row:
+                    raise TradeConflict("群规则参数已更新，请载入最新版本")
+                modes = None
+            else:
+                modes = payload["reply_modes"]
+                if (not isinstance(modes, dict) or modes.keys() != DEFAULT_REPLY_TEMPLATES.keys()
+                        or any(mode not in ("inherit", "override") for mode in modes.values())):
+                    raise ValueError("select inheritance or override for every reply branch")
+                if (type(payload["expected_version"]) is not int or payload["expected_version"] != version
+                        or type(payload["expected_global_version"]) is not int
+                        or ("inherit" in modes.values() and payload["expected_global_version"] != defaults["_version"])):
+                    raise TradeConflict("群规则或全局文案已更新，请载入最新版本")
+            for branch in DEFAULT_REPLY_TEMPLATES:
+                field = branch + "_text"
+                if row and values[field] == row["settings"][field]:
+                    continue
+                validate_reply_text(branch, values[field], group=True)
+            if row is None or row["settings"] != values or row.get("reply_modes") != modes:
+                self.store.put(self.settings_kind, key, {"settings": values, "operator": operator,
+                    **({"reply_modes": modes} if modes is not None else {})}, expected_version=version)
+                self.store.audit("group-rule-settings:" + uuid4().hex, "wecom_group_rule_settings_changed",
+                    payload["route"]["group_id"], key, "authenticated_operator", {"operator": operator,
+                    "before": row, "after": self._settings_view(key, defaults)})
+            return {"route": payload["route"], **self._settings_view(key, defaults)}
 
     def activate(self, payload, operator):
         if (set(payload) != {"route", "rule", "enabled"} or payload["rule"] not in self.available_rules
@@ -492,7 +546,9 @@ class WeComGroupRules:
         return self.store.put(self.decision_kind, row["event_id"], {**row, "state": state, "reason": reason,
             "decided_at": self.trade.clock(), **facts}, expected_version=row["_version"])
 
-    def _test_reply_preview(self, row, state):
+    def _test_reply_preview(self, row, state, *, verified_result=None):
+        if state not in ("matched", "empty"):
+            return None
         accepted = self.store.event_record(row["event_id"])
         event = accepted["payload"] if accepted else None
         if (not event or not self._accepted(event) or any(event[field] != row[field] for field in SOURCE_FIELDS)
@@ -501,9 +557,16 @@ class WeComGroupRules:
         text = event["content"].get("text")
         if not isinstance(text, str) or not text.strip():
             return None
+        route = _coordinates(row)
+        effective = self.effective_reply_text(route, state)
+        verified_result = verified_result or SETTINGS[state + "_text"]
+        try:
+            rendered = render_reply_text(effective, verified_group_result=verified_result)
+        except ValueError:
+            return None
         return {"source": TEST_INVENTORY_SOURCE, "sendable": False, "operation": "native_quote", "route": _coordinates(row),
                 "quote": {**{field: event[field] for field in ("event_id", "message_id", "sender_id")}, "text": text},
-                "text": PREVIEW_NOTICE + self._settings(route_key(row))[state + "_text"]}
+                "text": PREVIEW_NOTICE + rendered, "reply_text": effective}
 
     def run(self):
         if not self.routes:
@@ -539,8 +602,14 @@ class WeComGroupRules:
                         else:
                             state, reason, matches = "unknown", "purchase_source_unverified", []
                     elif "activation_id" in row and state in ("matched", "empty"):
-                        facts["first_reply_gate"] = {**self.trade.group_replies.decision_gate(row),
-                            "text": self._settings(route_key(row))[state + "_text"]}
+                        effective = self.effective_reply_text(_coordinates(row), state)
+                        try:
+                            text = render_reply_text(effective, verified_group_result=SETTINGS[state + "_text"].removesuffix("。"))
+                        except ValueError:
+                            text = None
+                        if text is not None:
+                            facts["first_reply_gate"] = {**self.trade.group_replies.decision_gate(row),
+                                "text": text, "reply_text": effective}
                     self._finish(row, state, reason, matches=matches, **facts)
         return pending
 

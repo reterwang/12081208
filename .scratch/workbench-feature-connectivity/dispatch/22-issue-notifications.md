@@ -1,10 +1,10 @@
 # 22 站内待办与飞书投递：本机完整接通
 
-此票由当前 Codex Desktop 主控授予本机独立工作树执行。沿用 Run `run_9a35a14b3d78` 和唯一总 PR #10；不冒用原 Orca sender、不建重复 Run/PR。此文件为准备派单，04 的 app.js 完整锁释放且主控指定精确基线后才能写入。
+此票由当前 Codex Desktop 主控授予本机独立工作树执行。沿用 Run `run_9a35a14b3d78` 和唯一总 PR #10；不冒用原 Orca sender、不建重复 Run/PR。04已验收集成、push精确读回并释放全部锁；本票实际开工身份与基线如下，不将旧准备状态当现状。
 
 ## 基线、范围与边界
 
-- 预备基线 `c24dd09c5322084bd1333f6c018e856092aa7a89`，含已独立验收的01/02/03/23及12隔离代码；实际开工须使用04已验收后的主控指定完整SHA。
+- 实际固定基线 `509369609df9869236d862853a59df024592fc9a`，含已独立验收的01/02/03/04/23及12隔离代码，主控已push并精确远端读回。工作树`C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-22`，分支`codex/connectivity-local-22`，执行者`/root/running_adapter_audit`；本机续办不填造新的远程Task/Dispatch。早期预备c24基线由本条覆盖。
 - 正式仓库 `https://github.com/reterwang/automated-group-operations.git`。只在主控创建的独立票工作树、票分支工作；原脏工作树保持保护，不复制或重置。
 - 必读根 AGENTS、GLOSSARY、docs/agents/issue-tracker.md、docs/integrations.md、父 spec、issues/22-issue-notifications.md、decision-ci-waiver-2026-12-04.md。
 - CI 经用户明确豁免：不触发、重跑或查询等待 Actions，未执行不记通过。适用提交带 `[skip ci]`。不改 workflow/全仓 Actions/分支保护/付费。

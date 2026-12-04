@@ -1,13 +1,13 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-04 19:36 Asia/Shanghai
+Updated: 2026-12-04 19:38 Asia/Shanghai
 
 ## 恢复入口与授权
 
 - Sol caller: `orca_session_id:95f6226c-4953-4c48-ac08-5455275d463a`，`caller.live=true`，Orca `1.4.287`。
 - 本目标唯一 Run: `run_9a35a14b3d78`。从本 Run / 原 Dispatch / 原 Worker 继续；不复用历史发送 Run，不重复派发。
 - 唯一协调/集成工作树: `C:/Users/admin/orca/workspaces/自动化群运营系统/workbench-connectivity-sol`。
-- 唯一集成分支: `codex/workbench-feature-connectivity`；总 PR 尚未创建，首个实际功能集成后建立唯一 draft PR。
+- 唯一集成分支: `codex/workbench-feature-connectivity`；唯一总 PR [#10](https://github.com/reterwang/automated-group-operations/pull/10)，open/draft、未合并。首次建立时head为`9209516203de019dd4c0819e92e19aafcb017c58`；后续仅维护此PR。
 - 唯一正式远端: `https://github.com/reterwang/automated-group-operations.git`。
 - 初始 HEAD / origin/main / 实际远端 main: `0abb8671d355bef731d2a7fbc6d7c6c9beddefb5`，已用 `git ls-remote origin refs/heads/main` 核对。
 - 首派前远端main变化：PR#9已于18:45合入`ecaabd2dd9bb18712d1f2544b09989631227795d`；Sol fetch核实并仅合入本开发集成分支，合并提交`55710404d19940e6af5390014a8b94527ae7d49b`。首派共享SHA已锁定为`582912bc620f471688fa1adbfbab32ab2487c848`；main未由本程序修改。
@@ -23,9 +23,10 @@ Updated: 2026-12-04 19:36 Asia/Shanghai
 | 项目规则与 skills | 已完整读取本机/原目录根AGENTS、tracker、triage、domain、接入边界、GLOSSARY、implement-spec、to-tickets、tdd及当前Orca指引 |
 | 正式工单 | 已完整审阅父规格、评审及25张草案；已发布issues/01–25，01–24 ready-for-agent、25 needs-info；历史草案原样保留 |
 | 可共享基线 | 首派固定`582912bc620f471688fa1adbfbab32ab2487c848`，已push并ls-remote读回；含最新正式main ecaabd2…，无原脏目录源码复制 |
+| 最新已验收产品集成 | `9209516203de019dd4c0819e92e19aafcb017c58`，仅合入23；已相邻复验和push读回。后续主控文档tip不改变该产品版本事实 |
 | laptop32 / asus16 | 两机实时预检通过：setup=ready/kind=git/hostId=local；后台身份、干净检出、精确SHA、项目imports、Git读与dry-run写已核实；默认Magpie provider/gateway在线，实际Worker已执行工具，launch均turnStart=observed |
-| 01 / 23 | 01执行中，23已通过交付独立审查待集成；实际Task/Dispatch见下表；两组整票写锁保留且互不相交 |
-| 验收结果 | 23交付独立验证已通过，尚待集成复验push才完成；其余0票完成。测试及早期失败单列在验收证据，不与整票数混算 |
+| 01 / 23 | 01执行中，23已验收集成且释放锁；asus16原Worker已settled，保留恢复点，后续整票锁等待01 |
+| 验收结果 | 01–24中已验收集成1票（23），未完成23票；整票失败0/跳过0/取消0。测试早期失败/重跑单列，不与票数混算 |
 
 ## 完整任务图与执行账本
 
@@ -34,7 +35,7 @@ Updated: 2026-12-04 19:36 Asia/Shanghai
 | 票 | 名称 | 业务前置 | 执行机 | 阶段 | Task / Dispatch / 提交 |
 | --- | --- | --- | --- | --- | --- |
 | 01 | runtime-readiness | 无 | laptop32 | 执行中；19:09批准单文件扩锁 | `task_65d1f932e136` / `ctx_0887d0f6282d` / 待交付 |
-| 02 | pause-resume | 无 | asus16 | 未开始 | — |
+| 02 | pause-resume | 无 | asus16 | 未开始；下个优先，等待01完整锁释放（不是业务前置） | — |
 | 03 | effective-reply-text | 无 | asus16 | 未开始 | — |
 | 04 | demand-lifecycle | 无 | laptop32 | 未开始，先审查原工作树可复用成果 | — |
 | 05 | seller-intake | 无 | laptop32 | 未开始，先审查原工作树可复用成果 | — |
@@ -55,15 +56,15 @@ Updated: 2026-12-04 19:36 Asia/Shanghai
 | 20 | patrol-counts | 无 | asus16 | 未开始 | — |
 | 21 | native-correction | 15,20 | asus16 | 未开始，等前置验收 | — |
 | 22 | issue-notifications | 无 | asus16 | 未开始 | — |
-| 23 | scrm-inbox-recovery | 无 | asus16 | 独立验收通过待集成复验push，锁保留 | `task_6967578bb7ad` / `ctx_48dfd84a3a07` / `ad58e82a26ca8ac7237d01841a2d1cf920ce07db` |
+| 23 | scrm-inbox-recovery | 无 | asus16 | 已验收集成，开发整票通过；锁释放，25真实验证不计入 | `task_6967578bb7ad` / `ctx_48dfd84a3a07` / 交付`ad58e82a…` / 集成`92095162…` |
 | 24 | full-regression-release | 01–23 | laptop32 唯一可写 Owner；asus16 只读证据协助 | 未开始，等全部前置验收 | — |
 | 25 | managed-live-acceptance | 24 及独立授权 | local Sol | needs-info，未授权不执行 | — |
 
 ## 整票锁与调度合同
 
-- 当前锁：01全票集合见`dispatch/01-runtime-readiness.md`，23全票集合见`dispatch/23-scrm-inbox-recovery.md`。Sol已核对两组完整允许写入文件不相交，一次性授予；19:09按原Worker问题批准01增加`middle_platform/wecom_group_outbound.py`单文件锁，仍不与23相交。其他票未持锁。只有Sol可修改本账本/正式票/dispatch。
+- 当前锁：仅01全票集合见`dispatch/01-runtime-readiness.md`，含19:09批准的`middle_platform/wecom_group_outbound.py`单文件扩锁。23完成独立验收、串行集成复验及push读回后已释放全部锁，不再写入；其他票未持锁。只有Sol可修改本账本/正式票/dispatch。
 - 01：工作台/中台运行、启动、状态及测试；不得改 SCRM 或交接结构/来源身份/recovery/原时间语义。
-- 23：SCRM 组件及交接专项测试；不得写 01 的 workbench/backend/runner/UI。缺口交回 Sol，等锁释放及新 SHA 后继续同一票。
+- 23已交付：SCRM组件及交接专项测试；后续若新问题返工交原Dispatch并重新授全票锁，不允许迟到变更自动集成。
 - 每票一次性取得完整 UI/API/bridge/执行/测试文件锁；新增文件先交 Sol 决定。
 - Worker 完成仍保留锁，Sol 独立审查、集成、复验、推送之后才释放；正常返工交原 Worker。
 - 每次回执/验收/集成/恢复先读本账本、处理整批回执、重算 01–24 全图 frontier 与锁，立即接力。
@@ -147,3 +148,11 @@ Updated: 2026-12-04 19:36 Asia/Shanghai
 - 本机固定SHA快照复验：主链路/机器引用99 passed及1浏览器工具路由失败；清除Sol误加的ORCA_ENVIRONMENT参数后，同SHA浏览器1 passed；组件68 passed。独立覆盖共168个用例，当前0未闭环失败、0跳过、0取消；早期1次工具失败保留，不冒充从未失败。
 - 交付SHA的push CI `47324683891`：Ubuntu/Windows × workbench/core四任务均completed/success；无失败或取消。未读取CI测试计数，不虚报全量用例数；默认CI不含显式Orca浏览器，浏览器由本机另验。
 - 下一步：提交本机接管/验收文档，串行合入23交付SHA；核对产品树一致性并做相邻行为复验，push读回后才释放23锁。首个功能集成后建立唯一draft总PR。01后续必须基于实际新产品集成SHA同步复验。
+
+### 2026-12-04 19:38 23已验收集成 / 唯一总PR建立
+
+- Sol串行merge提交`9209516203de019dd4c0819e92e19aafcb017c58`，无冲突；产品目录integrations/tests/middle_platform及main-switch与独立验收的ad58e82a…逐项diff为空。未合main、未部署。
+- 集成树恢复/逐项授权/异常专项：4 passed、25 deselected、0 failed/skipped/cancelled；JS语法/diff检查通过，push后ls-remote精确读回92095162…；23至此完成开发整票验收和集成，释放全部写锁。
+- 创建唯一draft总PR [#10](https://github.com/reterwang/automated-group-operations/pull/10)，base main@ecaabd2…，head开发分支@92095162…；open/draft、未合并。PR正文明确完整01–24持续实施、当前只有23及真实验证边界。
+- 交付版CI四项成功；新集成SHA的push CI `47326836235`当前in_progress，另行跟踪，不冒用交付版结果。01交付前须包含本次已推送产品集成，并相邻复验SCRM正式恢复/只读边界；已通过原Dispatch发送要求，消息`msg_8189e92814b8`，未新建或替代Worker。
+- 全图重算：01继续执行；02/03/04/05/07/12/20/22业务前置均已满足，但两机只能领各自分配整票，asus16候选02/03/12/20/22全票均与01锁相交。依据见`evidence/next-lock-frontier.md`；不拆半票、不制造业务依赖。下一步01验收集成释放后优先02，其余随实际锁继续接力，无需用户下一批指令。

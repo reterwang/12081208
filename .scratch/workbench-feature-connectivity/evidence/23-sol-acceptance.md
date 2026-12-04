@@ -1,6 +1,6 @@
 # 23：Sol独立验收
 
-日期：2026-12-04，Asia/Shanghai。阶段：交付独立验收通过，集成复验和push待记录。授权仅开发/隔离验证，不是25真实链路验收。
+日期：2026-12-04，Asia/Shanghai。阶段：开发整票已验收集成，复验和push已读回。授权仅开发/隔离验证，不是25真实链路验收。
 
 ## 固定版本、范围和来源
 
@@ -41,4 +41,6 @@
 
 ## 集成门禁
 
-独立交付验收已满足；Sol尚须串行merge、核对产品树与本版一致、适当相邻复验、push及远端读回。完成后才释放23整票锁并在账本标“已验收集成”。
+Sol以`9209516203de019dd4c0819e92e19aafcb017c58`串行merge交付，无冲突；核对integrations/tests/middle_platform及main-switch与独立验证的ad58e82a…无差异。集成树运行`python -m pytest -q tests/test_wecom_workbench_ingress.py tests/test_scrm_trade_inbox.py -k 'persists_outage or revalidates or separates_partial'`，4 passed、25 deselected、0 failed/skipped/cancelled；JS及diff检查通过。仅推获准开发分支，`ls-remote`精确读回92095162…；至此释放23整票锁。
+
+首个产品集成后已建立唯一draft总PR #10，未合main。新集成SHA的push CI `47326836235`当前in_progress，与交付SHA CI分开跟踪；最终24还须同版全回归与全分支代码审查，不能以本票168通过代替整个程序完成。

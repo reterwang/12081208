@@ -1,6 +1,8 @@
 # 07 平台查询与证据：完整本机接力派单
 
-本文件是主控准备的后续整票合同，尚未授写锁、未创建票树。沿用Run `run_9a35a14b3d78`和唯一总PR #10；不得自行启动、抢锁或伪造远程Task/Dispatch。实际开工树、分支和完整SHA由主控在前票独立验收、集成及push精确读回后指定。
+主控已在05独立验收、串行集成、3个必要接缝通过及push精确读回后授本票完整写锁。沿用Run `run_9a35a14b3d78`和唯一总PR #10，不伪造远程Task/Dispatch。
+
+实际基线：`ad9c94359404de897cf554239e127ef509420cdc`，其中已验收产品集成为`baf2e603de649a4ab74e261c1d9b1234ddfb8aa6`，随后仅05说明文档更正。独立票树`C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-07`、分支`codex/connectivity-local-07`已由Sol创建并核对HEAD与干净状态，执行者`/root/running_adapter_audit`。主控树后续纯协调文档不要求反复合入；产品集成变化才按影响验证。执行前再次核对完整SHA。
 
 ## 必读与已作决定
 
@@ -13,7 +15,7 @@
 - 不发明业务TTL，不把我方查询时间当提供方观测时间，不以`permission_checked=true`代替完整覆盖；失败只保留当前范围和脱敏原因，不强求伪造成功证据。
 - 本票尚未实施；下游只可消费后续经主控实际验收集成的明确代码合同，不能凭本派单解除依赖。隔离接力与正式整票关闭分别登记，见`decision-code-dependencies-2026-12-05.md`；正式外缺原样传递，不计本票完成。
 
-## 完整写锁预准
+## 完整写锁
 
 ```text
 middle_platform/contracts.py

@@ -5,8 +5,8 @@ Updated: 2026-12-05 05:35 Asia/Shanghai
 ## 当前接管点（覆盖下文历史调度状态）
 
 - 用户已要求“你直接接手过来吧”。当前Codex Desktop原对话接管01–24的主控、最终验收和唯一集成写入权；旧Sol已明确停止派工和写入，见[交接检查点](takeover-checkpoint.md)。不冒用旧sender，不创建重复Run或PR。
-- 沿用Run `run_9a35a14b3d78`、集成分支`codex/workbench-feature-connectivity`和总PR #10。完整仓库接线验收为01/02/03/04/05/22/23共7/24；12隔离代码已验收集成、正式11029响应契约阻塞，不计整票关闭。接管基线为d618，最新产品集成为`baf2e603de649a4ab74e261c1d9b1234ddfb8aa6`，后续纯证据更正`ad9c94359404de897cf554239e127ef509420cdc`已push精确读回。
-- 后续本机独立工单工作树实施，不等待laptop32恢复。22最终交付8526a1e、固定产品15954858已独立验收集成，核心43、四态实际浏览器4通过，主控关键接缝3及集成2通过、push精确读回后解锁。05已在`C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-05`、分支`codex/connectivity-local-05`从已push读回的1c4f20c开工；执行者`/root/review_04_final`，本机续办不伪造新的Orca Task/Dispatch。
+- 沿用Run `run_9a35a14b3d78`、集成分支`codex/workbench-feature-connectivity`和总PR #10。完整仓库接线验收为01/02/03/04/05/22/23共7/24；07/12隔离代码另已验收集成、正式契约缺项不计整票关闭。接管基线为d618，最新产品集成为 `9cebdd67d680f449c099e0dccd130fbbdae9e206`，已push精确读回；后续协调文档不改变产品版本事实。
+- 后续本机独立工单工作树实施，不等待laptop32恢复。22最终交付8526a1e、固定产品15954858已独立验收集成，核心43、四态实际浏览器4通过，主控关键接缝3及集成2通过、push精确读回后解锁。05在独立树完成验收，现复用执行者`/root/review_04_final`接08，本机续办不伪造新的Orca Task/Dispatch。
 - 12原Worker交付e45的目录撤权竞态及本机修复审查发现的双库锁反转已修正。最终修复`488a98d`、本票合并后`c909c66749556ca1d0d0f46f772136a0aab306da`，串行集成daecad；独立审查核对最终产品hash一致，108专项/相邻通过、实际Orca公告浏览器通过；同集成版公告/独立SCRM浏览器及接缝5通过、0跳过。见[evidence/12-sol-acceptance.md](evidence/12-sol-acceptance.md)。本票代码锁已释放，正式阻塞保留。
 - 11029正式响应、机器权限及路由证据仍缺；隔离开发通过与正式就绪分别记录，不能据合成回执关闭真实能力验收项。CI继续按用户决定豁免；25、main合并、受管部署及真实操作边界不变。
 - 04独立验收发现的旧batch重排和CSV共享数量问题已在`cd31a1ae7fac4244b46bdedf5804843a4f9c9028`修复。最终核心135、业务/群规则221、获准controls及暂停恢复26、同版实际Orca浏览器1通过；独立公开入口反例和最终交付范围校验通过。主控串行集成5093696后核对产品/测试树完全一致，持久SCRM→full→connected恢复、issue递归拒重排及控制恢复不补发3项接缝通过，push精确读回后04完整锁释放；见[evidence/04-sol-acceptance.md](evidence/04-sol-acceptance.md)。

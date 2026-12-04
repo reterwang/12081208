@@ -56,6 +56,7 @@ SELLER_PROMPT = """
 每项source_message_ids恰好一个原消息，source_links逐字保留该原帖链接，不从其他消息借链接。没有链接仍提交原提取供人工核实。
 item_text必须逐字摘取该件商品的连续原文，包含原机型及该件规格、报价和机况，不跨另一件商品。同一帖多件分别给item_text，允许共用原消息及原链接。
 quoted_price附price_evidence，quantity附quantity_evidence；证据逐字选自该商品item_text且数值和语义一致。没说数量不默认1，电池、容量、总价或其它商品报价不能当单价或数量。
+总价、总计、合计、打包价及整批金额只保留原话，不能作为quoted_price，也不自行按数量换算单价；原文另有明确单价时只核对该单价证据。
 condition_notes逐字保留本商品机况。attributes可提battery_health、original、location、purchase_channel、warranty_days，每字段用attribute_evidence同名字段逐字给依据。
 换屏、换电芯不能当original=true；国行为location，不是渠道。多台电池、数量或报价不能明确配对时needs_review=true，保留reason，省略不能核实的值，不猜。
 提取是自报证据，不代表可售或库存核实；继续保留已有求购、修改、取消、完成、售出、客服、澄清和聊天分流。
@@ -74,6 +75,8 @@ _SELLER_VALIDATOR = validators.extend(Draft202012Validator, type_checker=(
 _AMOUNT = r"(?:0|[1-9]\d*)(?:\.\d{1,2})?"
 _PRICE = re.compile(r"(?:报价|单价|售价|卖价|标价|价格|价钱|够卖|💰|￥|¥)\s*[:：为是]?\s*(?P<prefix>" + _AMOUNT + r")"
                     r"|(?<![\d.])(?P<suffix>" + _AMOUNT + r")\s*(?:元|块钱?|💰|￥|¥)")
+_TOTAL_PRICE = re.compile(r"总(?:价格?|报价|售价|金额|计|共|额)|合(?:计|共)|共计|一共|打包|整批|整包|一起(?:价|卖|出售)|全部(?:价|报价)")
+_CLAUSE_BOUNDARY = re.compile(r"[，,；;。！？!?\n]")
 _QUANTITY = re.compile(r"(?<![\d.])(?P<amount>\d+|[零一二两三四五六七八九十百千万]+)\s*(?:台|部|个)")
 _BATTERY = re.compile(r"(?:电池(?:健康度?|寿命|效率)?|🔋)\s*[:：为是]?\s*(?P<amount>" + _AMOUNT + r")\s*%?")
 _WARRANTY = re.compile(r"(?:剩余保修|保修剩余|保修|在保|余保)\s*[:：为是]?\s*(?P<amount>\d+)\s*天")
@@ -119,8 +122,18 @@ def _chinese_count(value):
 def _amounts(pattern, text, *, count=False):
     values = []
     normalized = _text(text)
-    for match in pattern.finditer(normalized):
+    matches = list(pattern.finditer(normalized))
+    for index, match in enumerate(matches):
         prefix, suffix = normalized[:match.start()], normalized[match.end():]
+        if pattern is _PRICE:
+            prior_end = matches[index - 1].end() if index else 0
+            next_start = matches[index + 1].start() if index + 1 < len(matches) else len(normalized)
+            before = _CLAUSE_BOUNDARY.split(normalized[prior_end:match.start()])[-1]
+            after = normalized[match.end():next_start]
+            if (_TOTAL_PRICE.search(before + match[0])
+                    or (index + 1 == len(matches) or _CLAUSE_BOUNDARY.search(after))
+                    and _TOTAL_PRICE.search(_CLAUSE_BOUNDARY.split(after)[0])):
+                continue
         if (_NEGATION.search(prefix) or _AMBIGUOUS_NUMBER.search(suffix)
                 or count and re.search(r"每(?:一)?\s*$", prefix)
                 or pattern is _PRICE and re.match(r"\s*(?:台|部|个|g(?:b)?|t(?:b)?|%|天)", suffix, re.IGNORECASE)):

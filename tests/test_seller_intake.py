@@ -110,6 +110,35 @@ def test_legal_numeric_fields_cannot_borrow_a_different_value_or_semantic(tmp_pa
     assert len(endpoint.requests) == 2
 
 
+@pytest.mark.parametrize("price_text", ["总价3000元", "打包价3000元", "总计3000元", "合计3000元",
+                                       "共计3000元", "整批报价3000元", "总报价3000元", "3000元打包"])
+@pytest.mark.parametrize("bare_evidence", [False, True])
+def test_total_seller_amount_is_not_a_unit_price_even_with_a_bare_amount_fragment(
+        tmp_path, catalog, price_text, bare_evidence):
+    item_text = ITEM_15.replace("报价3000", price_text)
+    intent = seller_intent(item_text=item_text, price_evidence="3000元" if bare_evidence else price_text)
+    clarification = {"intent": "clarify", "text": "请确认单价"}
+    result, _ = recognize(tmp_path, catalog, [intent, clarification],
+        messages=[{"message_id": "source-15", "text": item_text + " " + LINK_15}])
+    assert result["intents"] == [clarification]
+    item, = result["seller_intake"]["items"]
+    assert item["status"] == "needs_review" and "price_evidence_unverified" in item["reasons"]
+    assert item["raw_intent"] == intent and "effective_intent" not in item
+
+
+@pytest.mark.parametrize("price_text,evidence,price", [("单价3000元", "单价3000元", 3000), ("每台3000元", "每台3000元", 3000),
+    ("单价3000元，总价6000元", "单价3000元", 3000), ("总计6000元，单价3000元", "单价3000元", 3000),
+    ("单价1500元 总价3000元", "单价1500元", 1500)])
+def test_explicit_seller_unit_price_stays_independent_from_a_separate_total(tmp_path, catalog, price_text, evidence, price):
+    item_text = ITEM_15.replace("报价3000", price_text)
+    intent = seller_intent(item_text=item_text, price_evidence=evidence, quoted_price=price)
+    result, _ = recognize(tmp_path, catalog, [intent],
+        messages=[{"message_id": "source-15", "text": item_text + " " + LINK_15}])
+    assert result["seller_intake"]["status"] == "recognized"
+    assert result["intents"][0]["quoted_price"] == price
+    assert result["seller_intake"]["items"][0]["raw_intent"] == intent
+
+
 def test_two_original_posts_keep_independent_model_price_quantity_and_links(tmp_path, catalog):
     first, second = seller_intent(), second_seller_intent()
     messages = [{"message_id": "source-15", "text": ITEM_15 + " " + LINK_15},

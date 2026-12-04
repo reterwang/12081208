@@ -180,12 +180,18 @@ def test_persistent_seller_source_keeps_per_post_evidence_and_multi_item_review(
     invalid = seller.detail("batch", source.receipts[-1]["batch_id"])
     assert invalid["state"] == "blocked"
     assert invalid["seller_intake"]["items"][0]["raw_intent"]["quoted_price"] == {"invalid_number": "NaN"}
+    total_text = ITEM_15.replace("报价3000", "总价3000元")
+    total_id, _ = seller.submit(total_text + " " + LINK_15)
+    seller.deliver()
+    seller.recognize([seller_intent(source_message_ids=[total_id], item_text=total_text, price_evidence="总价3000元")])
+    total = seller.detail("batch", source.receipts[-1]["batch_id"])
+    assert total["state"] == "blocked" and "price_evidence_unverified" in total["seller_intake"]["reasons"]
     issues = seller.state()["issues"]
     assert {item["subject_id"] for item in issues if item["reason"] == "seller_conditions_need_review"} == {
-        multi["id"], missing["id"], invalid["id"]}
+        multi["id"], missing["id"], invalid["id"], total["id"]}
     assert all(item["state"] == "open" for item in issues)
-    assert len(seller.state()["group_product_posts"]) == 4
-    assert len(source.rows("messages")) == len(source.rows("middle_platform_source_outbox")) == 5
+    assert len(seller.state()["group_product_posts"]) == 5
+    assert len(source.rows("messages")) == len(source.rows("middle_platform_source_outbox")) == 6
     assert all(row["status"] == "accepted" for row in source.rows("middle_platform_source_outbox"))
     assert seller.case.store.list("publication") == [] and seller.backend.products == []
     assert seller.backend.queries == [] and seller.reads == []
@@ -194,7 +200,7 @@ def test_persistent_seller_source_keeps_per_post_evidence_and_multi_item_review(
     source.legacy_needs.assert_not_called()
 
     if os.environ.get("ORCA_CONNECTIVITY_SELLER_BROWSER") == "1":
-        exercise_seller_browser(seller, batch, multi, missing, invalid)
+        exercise_seller_browser(seller, batch, multi, missing, invalid, total)
     before = copy.deepcopy((seller.case.store.list("batch"), seller.case.store.list("group_product_post"),
                             seller.case.store.list("issue"), seller.case.store.actions()))
     seller.start()
@@ -222,6 +228,46 @@ def test_standard_full_seller_missing_catalog_is_visible_without_creating_supply
     assert readiness["dependencies"]["phone_catalog"]["adapter_loaded"] is False
     assert state["publications"] == [] and seller.backend.queries == []
     assert seller.detail("issue", state["issues"][0]["id"])["source_batches"][0]["seller_intake"]["items"]
+
+
+@pytest.mark.parametrize("price_text", ["总价3000元", "打包价3000元", "总计3000元", "合计3000元"])
+def test_total_seller_price_is_reviewable_without_losing_other_valid_full_intents(wecom_workbench, tmp_path, price_text):
+    source, patch = wecom_workbench
+    seller = SellerCase(source, patch, tmp_path)
+    item_text = ITEM_15.replace("报价3000", price_text)
+    event_id, _ = seller.submit(item_text + " " + LINK_15 + "；另求购iPhone 15 Pro一台")
+    seller.deliver()
+    intent = seller_intent(source_message_ids=[event_id], item_text=item_text, price_evidence=price_text)
+    seller.backend.permissions[BUYER] = {GROUP}
+    seller.recognize([intent, {"intent": "clarify", "text": "请确认单价"},
+        {"intent": "buy", "brand_source": "explicit", "catalog_model_id": "apple-15-pro",
+         "model_name": "iPhone 15 Pro", "filters": {"brand": "苹果", "model": "iPhone 15 Pro"},
+         "quantity": 1, "source_message_ids": [event_id]}])
+    detail = seller.detail("batch", source.receipts[-1]["batch_id"])
+    assert detail["state"] == "blocked" and detail["seller_intake"]["status"] == "needs_review"
+    item, = detail["seller_intake"]["items"]
+    assert "price_evidence_unverified" in item["reasons"] and item["raw_intent"] == intent
+    assert "effective_intent" not in item and item_text in item["source_text"]
+    assert {item["intent"] for item in detail["recognition"]["intents"]} == {"buy", "clarify"}
+    assert len(seller.case.store.list("demand")) == len(seller.case.store.list("clarification")) == 1
+    assert seller.case.store.list("publication") == [] and seller.backend.products == []
+    assert source.rows("middle_platform_outbound") == []
+
+
+def test_full_explicit_unit_price_with_a_total_keeps_the_original_unit_value(wecom_workbench, tmp_path):
+    source, patch = wecom_workbench
+    seller = SellerCase(source, patch, tmp_path)
+    item_text = ITEM_15.replace("报价3000 数量2台", "数量2台 单价1500元 总价3000元")
+    event_id, _ = seller.submit(item_text + " " + LINK_15)
+    seller.deliver()
+    seller.recognize([seller_intent(source_message_ids=[event_id], item_text=item_text,
+                                   quoted_price=1500, price_evidence="单价1500元")])
+    detail = seller.detail("batch", source.receipts[-1]["batch_id"])
+    assert detail["state"] == "processed" and detail["seller_intake"]["status"] == "recognized"
+    item, = detail["seller_intake"]["items"]
+    assert item["effective_intent"]["quoted_price"] == item["raw_intent"]["quoted_price"] == 1500
+    assert item["raw_intent"]["quantity"] == 2 and item["raw_intent"]["price_evidence"] == "单价1500元"
+    assert seller.case.store.list("publication") == [] and seller.backend.products == []
 
 
 @pytest.mark.parametrize("invalid_price,label", [(float("nan"), "NaN"), (float("inf"), "Infinity"),
@@ -298,7 +344,7 @@ def test_recovered_seller_callback_remains_source_bound_and_cannot_replay_action
     assert len(seller.state()["group_product_posts"]) == 1 and source.rows("middle_platform_outbound") == []
 
 
-def exercise_seller_browser(seller, success, multi, missing, invalid):
+def exercise_seller_browser(seller, success, multi, missing, invalid, total):
     def local_bind_address(host, port, family, socket_type, protocol, flags=0):
         assert (host, port, family, socket_type, protocol, flags) == (
             "127.0.0.1", 0, socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, 0)
@@ -343,7 +389,8 @@ def exercise_seller_browser(seller, success, multi, missing, invalid):
         for batch, expected in ((success, ["卖货自报提取", "3000", "4000", "原短链", "目录 SHA-256"]),
                                 (multi, ["卖货自报提取", "一帖包含多件商品", "数量2台", "数量3台"]),
                                 (missing, ["卖货自报提取", "缺少原商品链接", "待核对"]),
-                                (invalid, ["卖货自报提取", "无效数字（NaN）", "卖货字段不完整或格式有误"])):
+                                (invalid, ["卖货自报提取", "无效数字（NaN）", "卖货字段不完整或格式有误"]),
+                                (total, ["卖货自报提取", "总价3000元", "报价与原话不一致或依据不足", "待核对"])):
             browser("click", "--element", f'[data-action="record-detail"][data-kind="batch"][data-id="{batch["id"]}"]')
             browser("wait", "--selector", '#drawer-root [data-seller-intake]')
             contains("#drawer-root", expected)
@@ -355,9 +402,9 @@ def exercise_seller_browser(seller, success, multi, missing, invalid):
         for original in seller.state()["group_product_posts"]:
             browser("click", "--element", f'details[data-group-product-post="{original["event_id"]}"] summary')
         contains("#page-content", ["本群商品原帖", "卖货自报提取", "3000", "4000", "一帖包含多件商品", "无效数字（NaN）",
-                                     GROUP, BUYER, "980001", "980002"])
+                                     "总价3000元", "报价与原话不一致或依据不足", GROUP, BUYER, "980001", "980002"])
         journal.append({"checks": ["standard-full-scrm", "success-per-post", "multiple-items-review", "missing-link-review",
-                                    "invalid-number-review", "native-source"]})
+                                    "invalid-number-review", "total-price-review", "native-source"]})
     finally:
         try:
             if page:

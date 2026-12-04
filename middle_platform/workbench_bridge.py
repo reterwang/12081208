@@ -16,7 +16,7 @@ from .autoloop_client import AutoloopError
 from .business import stable_id
 from .contracts import IntegrationUnavailable, validate_snapshot
 from .inbound import sandbox_product_reference
-from .posting_compliance import ISSUE_REASON
+from .posting_compliance import ISSUE_REASON, REMINDER_KIND
 from .sandbox_state import MERCHANTS
 from .scoped_inventory import ScopedInventoryBackend
 from .store import TradeConflict, TradeStore, encode
@@ -80,6 +80,8 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         service.runtime = self
         service.workbench_control = self
         service.store.action_guard = self.action_allowed
+        for outbound in (service.group_replies.outbound, service.posting.outbound):
+            outbound.submission_guard = service._runtime_native_allowed
         values = {key: value for key, value in self.policy()["values"].items() if key != "automation_enabled"}
         service.settings = replace(service.settings, **values)
 
@@ -142,28 +144,18 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         accounts = self._accounts(group)
         return next(iter(accounts)) if len(accounts) == 1 else ""
 
-    def _blocked(self, group):
-        result = []
-        if not self.policy()["values"]["automation_enabled"]:
-            result.append({"scope_type": "policy", "scope_id": "automation_enabled", "reason": "自动化策略已关闭"})
-        accounts = self._accounts(group)
-        result.extend(control for control in self.management.list("control") if control["paused"] and
-                      (control["scope_type"] == "global" or control["scope_type"] == "group" and control["scope_id"] == group
-                       or control["scope_type"] == "account" and control["scope_id"] in accounts))
-        return result
-
     def demand_group(self, demand):
         identifiers = list(reversed(demand.get("source_batch_ids", [])))
-        sources = [(batch.get("group_id", ""), batch.get("sender_id", "")) for identifier in identifiers
+        sources = [(batch.get("group_id", ""), batch.get("sender_id", ""), self._batch_account(batch)) for identifier in identifiers
                    if (batch := self.store.get("batch", identifier)) and self.service.group_work_current(batch)]
         if self.service.group_whitelist.managed and not self.service._entity_group_current(demand):
             return ""
         if not sources and demand.get("group_id"):
-            sources = [(demand["group_id"], demand.get("sender_id", ""))]
-        for group, sender in dict.fromkeys(sources):
+            sources = [(demand["group_id"], demand.get("sender_id", ""), None)]
+        for group, sender, account in dict.fromkeys(sources):
             if self.service.group_whitelist.managed and group != demand["group_id"]:
                 continue
-            if not group or not self.group_allowed(group):
+            if not group or not self.group_allowed(group, account):
                 continue
             if not sender:
                 continue
@@ -186,10 +178,13 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
                         (self.demand_group(demand) or not demand.get("group_id") and self.group_allowed("")))
         if action["kind"] == "batch_work":
             batch = self.store.get("batch", action["payload"]["batch_id"])
-            return bool(batch and not batch.get("human_paused") and self.group_allowed(batch.get("group_id", "")))
-        if action["kind"] not in {"message", "backend"}:
+            return bool(batch and not batch.get("human_paused") and
+                        self.group_allowed(batch.get("group_id", ""), self._batch_account(batch)))
+        if action["kind"] not in {"message", "backend", REMINDER_KIND}:
             return True
-        if not self.group_allowed(action.get("group_id", "")):
+        if not self._action_scope_allowed(action):
+            return False
+        if self.action_before_control_start(action):
             return False
         if action["payload"].get("followup") and self.service._next_window() > self.clock():
             return False
@@ -250,21 +245,17 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
     def control(self, payload, operator):
         with self.lock:
             identifier = require_operator(operator, admin=True)
-            require_object(payload, {"scope_type", "scope_id", "paused", "reason"})
-            reason = require_reason(payload)
+            require_object(payload, {"scope_type", "scope_id", "paused", "reason", "expected_version"})
+            require_reason(payload)
             directory = self._directory()
             valid = {"global": {"all"}, "group": {item["id"] for item in directory["groups"]}, "account": {item["id"] for item in directory["accounts"]}}
             kind, target = payload.get("scope_type"), payload.get("scope_id")
-            if kind not in valid or not isinstance(target, str) or target not in valid[kind] or type(payload.get("paused")) is not bool:
+            if not isinstance(kind, str) or kind not in valid or not isinstance(target, str) or target not in valid[kind] or type(payload.get("paused")) is not bool:
                 raise ValueError("暂停范围或状态无效")
-            key = kind + ":" + target
-            with self.management.transaction():
-                before = self.management.get("control", key)
-                result = self.management.put("control", key, {"scope_type": kind, "scope_id": target, "paused": payload["paused"],
-                    "reason": reason, "operator": identifier, "at": self.clock()})
-                self._audit("scope_control_changed", identifier, {"before": before, "after": result}, subject=key, management=True)
-            self.run()
-            return {**result, "synthetic": self.synthetic}
+            result, changed = self._write_control(payload, identifier)
+            if changed:
+                self.run()
+            return {**result, "synthetic": self.synthetic, "blocked_by": self._control_blockers(kind, target)}
 
     def _policy_values(self, payload):
         require_object(payload, {"values", "expected_version", "reason"})
@@ -427,9 +418,9 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         with self.lock, self.source.lock if self.synthetic else nullcontext():
             require_operator(operator)
             state = self.service.state()
-            for collection in ("demands", "publications", "issues", "batches", "actions"):
-                state[collection] = [{**item, "synthetic": self.synthetic, "account_id": self._account(item.get("group_id", "")),
-                    "blocked_by": self._blocked(item.get("group_id", "")), "effective_paused": bool(item.get("human_paused") or self._blocked(item.get("group_id", "")))}
+            for collection, kind in (("demands", "demand"), ("publications", "publication"), ("issues", "issue"),
+                                     ("batches", "batch"), ("actions", "action")):
+                state[collection] = [{**item, "synthetic": self.synthetic, **self.matter_controls(kind, item)}
                     for item in state[collection]]
             messages = [{"id": event["event_id"], "text": event.get("content", {}).get("text", ""), "media": event.get("content", {}).get("media", []),
                          "sender_id": event.get("sender_id", ""), "group_id": event.get("group_id", ""), "conversation_id": event.get("conversation_id", ""),
@@ -468,8 +459,13 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             if self.runtime_readiness is not None:
                 readiness["runtime"] = self.runtime_readiness.snapshot(self)
             directory = self._directory()
+            for account in directory["accounts"]:
+                account["blocked_by"] = self._blocked("", account["id"])
             for group in directory["groups"]:
-                group.update(blocked_by=self._blocked(group["id"]), effective_paused=bool(self._blocked(group["id"])))
+                blockers = self._blocked(group["id"])
+                account_blockers = {identifier: self._blocked(group["id"], identifier) for identifier in group["account_ids"]}
+                group.update(blocked_by=blockers, effective_paused=bool(blockers or account_blockers and all(account_blockers.values())),
+                             account_blockers=account_blockers)
             notifications = [{"id": "issue:" + item["id"], "title": item.get("text", item.get("reason", "需要人工处理")), "kind": "issue",
                 "subject_id": item["id"], "at": item["updated_at"], "state": item["state"], "synthetic": self.synthetic} for item in state["issues"]]
             notifications.extend({"id": item["event_key"], "title": item["name"], "kind": item["name"], "subject_id": item["subject"],

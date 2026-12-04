@@ -16,6 +16,8 @@
 
 报售准备与派发前沿用07实际限定卖家/群的查询和08原帖当前性，复核权限、商品集合、数量可靠/正整数、不超库存、all_sold与显式数量、预期版本及已保存reservation。缺源/关联/版本或排队后变化零execute；保留原受管来源时效、recovery不补写、暂停只收集、full起点和共享stock保护。认领始终只是claim，收录/认领/卖货提取均不直接mark_sold；卖家报售记录明确 `source=seller_report, platform_order=false`。
 
+2026-12-05写权限方法收口：07的permission_checked仅证明读货盘，不能推导mark_sold写权限。允许在本票contracts/business及既授runtime范围消费同次snapshot显式sale_permission事实，默认缺失即拒绝：核同权威source、scope/本人卖家/原群、operation=mark_sold、明确allowed/current、精确商品集合和不为空且与实际商品对应的expected_versions。沿既有四维route进一步核对已有上下文，不新造正式端点、权限服务或猜提供方协议；只在本票具名合成adapter显式提供，不批量增强所有旧Backend。准备、派发前与人工retry重核当前资格；inspect核原动作效果，不能因实际执行自然改变库存版本就永远拒绝原动作确认。补读权限true但写缺/false、错主体/群/商品/版本及排队撤权的公开零execute配对。内部快照不证明正式提供方原子版本/写权限契约已就绪，正式缺项继续保留。
+
 ## 完整产品锁预准
 
 ```text

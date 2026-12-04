@@ -1,6 +1,6 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-04 Asia/Shanghai
+Updated: 2026-12-04 19:19 Asia/Shanghai
 
 ## 恢复入口与授权
 
@@ -10,7 +10,7 @@ Updated: 2026-12-04 Asia/Shanghai
 - 唯一集成分支: `codex/workbench-feature-connectivity`；总 PR 尚未创建，首个实际功能集成后建立唯一 draft PR。
 - 唯一正式远端: `https://github.com/reterwang/automated-group-operations.git`。
 - 初始 HEAD / origin/main / 实际远端 main: `0abb8671d355bef731d2a7fbc6d7c6c9beddefb5`，已用 `git ls-remote origin refs/heads/main` 核对。
-- 首派前远端main变化：PR#9已于18:45合入`ecaabd2dd9bb18712d1f2544b09989631227795d`；Sol fetch核实并仅合入本开发集成分支，合并提交`55710404d19940e6af5390014a8b94527ae7d49b`，正重锁首派共享SHA。main未由本程序修改。
+- 首派前远端main变化：PR#9已于18:45合入`ecaabd2dd9bb18712d1f2544b09989631227795d`；Sol fetch核实并仅合入本开发集成分支，合并提交`55710404d19940e6af5390014a8b94527ae7d49b`。首派共享SHA已锁定为`582912bc620f471688fa1adbfbab32ab2487c848`；main未由本程序修改。
 - 原工作树保持只读：`C:/Users/admin/Desktop/AI项目/自动化群运营系统`；禁止 reset/clean/switch、覆盖、批量 stage 或复制脏目录。
 - 已授权：01–24 全部实施、整票派发/返工、离线合成数据验收、开发分支提交推送及唯一总 PR。
 - 未授权：25、main 合并、受管部署、真实模型/通知/平台写入/真实群外发、真实收件人验收。新增能力不自动开启。
@@ -22,9 +22,9 @@ Updated: 2026-12-04 Asia/Shanghai
 | 交接 brief | 已完整读取；完整任务图和自动唤醒推进合同生效 |
 | 项目规则与 skills | 已完整读取本机/原目录根AGENTS、tracker、triage、domain、接入边界、GLOSSARY、implement-spec、to-tickets、tdd及当前Orca指引 |
 | 正式工单 | 已完整审阅父规格、评审及25张草案；已发布issues/01–25，01–24 ready-for-agent、25 needs-info；历史草案原样保留 |
-| 可共享基线 | 首次文档提交43de100055d73f34becb6fa303411b67b731d5e2已推送并读回；发现main前进后已合入正式main，正提交预检/来源更正后重锁首派SHA |
-| laptop32 / asus16 | 实时environment配对可达，各自setup=ready/kind=git/hostId=local/repoId已核实，Codex已安装；后台身份/登录/精确SHA及Git权限待预检 |
-| 01 / 23 | 尚未派发；无 Task / Dispatch，尚无实际写锁 |
+| 可共享基线 | 首派固定`582912bc620f471688fa1adbfbab32ab2487c848`，已push并ls-remote读回；含最新正式main ecaabd2…，无原脏目录源码复制 |
+| laptop32 / asus16 | 两机实时预检通过：setup=ready/kind=git/hostId=local；后台身份、干净检出、精确SHA、项目imports、Git读与dry-run写已核实；默认Magpie provider/gateway在线，实际Worker已执行工具，launch均turnStart=observed |
+| 01 / 23 | 已启动执行，实际Task/Dispatch见下表；setup=skip、默认Codex、无model/effort覆盖；两组整票写锁互不相交 |
 | 验收结果 | 通过 0，失败 0，跳过 0，取消 0；尚无票完成 |
 
 ## 完整任务图与执行账本
@@ -33,7 +33,7 @@ Updated: 2026-12-04 Asia/Shanghai
 
 | 票 | 名称 | 业务前置 | 执行机 | 阶段 | Task / Dispatch / 提交 |
 | --- | --- | --- | --- | --- | --- |
-| 01 | runtime-readiness | 无 | laptop32 | 未开始，首批 | — |
+| 01 | runtime-readiness | 无 | laptop32 | 执行中；19:09批准单文件扩锁 | `task_65d1f932e136` / `ctx_0887d0f6282d` / 待交付 |
 | 02 | pause-resume | 无 | asus16 | 未开始 | — |
 | 03 | effective-reply-text | 无 | asus16 | 未开始 | — |
 | 04 | demand-lifecycle | 无 | laptop32 | 未开始，先审查原工作树可复用成果 | — |
@@ -55,13 +55,13 @@ Updated: 2026-12-04 Asia/Shanghai
 | 20 | patrol-counts | 无 | asus16 | 未开始 | — |
 | 21 | native-correction | 15,20 | asus16 | 未开始，等前置验收 | — |
 | 22 | issue-notifications | 无 | asus16 | 未开始 | — |
-| 23 | scrm-inbox-recovery | 无 | asus16 | 未开始，首批 | — |
+| 23 | scrm-inbox-recovery | 无 | asus16 | 准备交付；一次性Git作者身份已批准，待提交推送及Sol验收，锁保留 | `task_6967578bb7ad` / `ctx_48dfd84a3a07` / 待交付 |
 | 24 | full-regression-release | 01–23 | laptop32 唯一可写 Owner；asus16 只读证据协助 | 未开始，等全部前置验收 | — |
 | 25 | managed-live-acceptance | 24 及独立授权 | local Sol | needs-info，未授权不执行 | — |
 
 ## 整票锁与调度合同
 
-- 当前锁：无；01 / 23 的整票文件清单须预检后一次性获取。
+- 当前锁：01全票集合见`dispatch/01-runtime-readiness.md`，23全票集合见`dispatch/23-scrm-inbox-recovery.md`。Sol已核对两组完整允许写入文件不相交，一次性授予；19:09按原Worker问题批准01增加`middle_platform/wecom_group_outbound.py`单文件锁，仍不与23相交。其他票未持锁。只有Sol可修改本账本/正式票/dispatch。
 - 01：工作台/中台运行、启动、状态及测试；不得改 SCRM 或交接结构/来源身份/recovery/原时间语义。
 - 23：SCRM 组件及交接专项测试；不得写 01 的 workbench/backend/runner/UI。缺口交回 Sol，等锁释放及新 SHA 后继续同一票。
 - 每票一次性取得完整 UI/API/bridge/执行/测试文件锁；新增文件先交 Sol 决定。
@@ -96,3 +96,38 @@ Updated: 2026-12-04 Asia/Shanghai
 - 原登记main检出较旧，不能在不checkout的预检中用工作树requirements路径；未切换/覆盖它。两机隔离开发venv缺cryptography，正按已提交依赖版本补齐cryptography==46.0.3、PyMySQL==1.1.1、openpyxl==3.1.5，不改真实SCRM环境。
 - 实际main在首派前前进至ecaabd2…，已fetch审阅完整diff文件和docs/integrations、SCRM README的新增边界。与本程序文档无冲突，Sol决定纳入最新正式main；原脏目录不动，seller/model-options仍留待后续单票审阅复用。
 - 首派前重新执行完整后台身份/Codex登录/依赖/精确SHA/权限预检，不用旧PREFLIGHT_OK冒充新证据。
+
+### 2026-12-04 首派预检成功与安全裁定
+
+- laptop32: user=`zz-20260807wmkk\admin`，machine=`ZZ-20260807WMKK`，Python3.12.13、Node24.22.3；项目imports通过，精确SHA582912bc…已fetch可解析，检出始终干净，Git读及`push --dry-run`通过。
+- asus16: user=`zz-20241028swys\administrator`，machine=`ZZ-20241028SWYS`，Python3.12.13、Node20.18.0；同样精确SHA/imports/干净/Git读及dry-run写通过。
+- 两机现有Codex provider是Magpie，默认model未变；CLI无OAuth登录为该代理模式预期，不能误记真实登录失败。已读取本机provider配置和`magpie status --json`的running=true；不复制凭据、不新登录、不改模型。实际worker执行需launch与Worker回执继续证明。
+- 01/23自足派单已写：完整SHA、规则、全票文件锁、测试命令、默认模型、禁止真实业务、Git分支交付不单开PR、问题回Sol、原Worker返工、验收后才释放锁及Placement均已明确。
+- PR#9只读模式与正式恢复的跨票风险已写入两份派单：只读会禁handoff probe及恢复起点，不可直接接全业务runner后声称recovery零外发；正式inbox路径独立验证，必要时Sol等锁释放扩同票。
+- 下一步：并行worker-start；逐份读launch回执，有next/failedStage按原Dispatch恢复，不盲重派；记录实际Task/Dispatch后结束本回合等待Orca唤醒，继续同Run完整01–24任务图。
+
+### 2026-12-04 首派实际回执与运行恢复点
+
+- 本机身份和Run再次实时核对：`caller.orcaSessionId=orca_session_id:95f6226c-4953-4c48-ac08-5455275d463a`、`live=true`，`run-current=run_9a35a14b3d78`。没有创建重复Run或替代Worker。
+- 01：laptop32，Task `task_65d1f932e136`，Dispatch `ctx_0887d0f6282d`，工作树`C:/Users/admin/orca/workspaces/automated-group-operations/connectivity-01-runtime`；Worker首次输出确认分支`connectivity-01-runtime`，固定开工SHA为`582912bc620f471688fa1adbfbab32ab2487c848`。
+- 23：asus16，Task `task_6967578bb7ad`，Dispatch `ctx_48dfd84a3a07`，工作树`C:/Users/Administrator/orca/workspaces/automated-group-operations/connectivity-23-scrm`；分支等待Worker明确交付，不根据工作树名推断。固定开工SHA同上。
+- 两次launch均exit=0、state=ready、stage=input_accepted、turnStart=observed、setup=skip，agent=codex且model/effort均未覆盖。原Dispatch非消费式核对为live/working；两Worker均已执行工具。脱敏摘要见`evidence/orca-launch/launch-summary.md`；原始回执只留本机，不提交私库。
+- 23当前27 passed只是Worker基线输出，不是Sol整票验收。当前仍无worker_done、无验收通过、无功能集成，也未开总PR。
+- 后续状态文档tip前进不改变两票固定开工SHA。按派单合同，交付前合入最新已验收集成tip并重验；不将文档更新或自报完成视为依赖满足。
+
+### 2026-12-04 19:09 01原Worker问题与单文件扩锁
+
+- 原问题`msg_2e966a58a346`来自`ctx_0887d0f6282d`：逐条`source_current`无法区分旧引用目标和本次业务触发，需要full mode在既有提交事务内增加可选门禁。
+- Sol已读现有`WeComGroupOutbound.attempt()`和来源校验：批准01增加`middle_platform/wecom_group_outbound.py`单文件锁，仅提供可选事务内提交门禁；默认/旧模式不变，不能削弱既有来源、四维路由、recovery、租约/动作键或回执检查。
+- 重启起点检查针对已持久化且核实的业务触发来源，不把合法旧卖家引用误作触发；来源缺失、歧义、未知或门禁异常一律不提交。新增行为测试留在01原已授予测试文件集合内。
+- 回复正文见`dispatch/01-scope-reply-outbound.md`；`orca orchestration reply`成功，回复消息`msg_d73a9e50e354`，继续原Task/Dispatch/Worker。这不是运输协议/适配器或后续运输票的接管。
+- 只读复核确认两份派单自足、路径存在且写锁互不相交；补充回归门禁：01修改专项入口需跑main-switch两份backend测试，23修改主handler/bridge需跑`tests/test_scrm_local_test_quote.py`，均仅运行，不扩大写锁。脱敏摘要及dispatch可按现有授权提交，原始回执忽略不提交。
+- 下一步：推送本次脱敏账本与派单文档后，按Orca的next结束当前回合等待唤醒。收到问题/worker_done后自动处理整批回执、独立验收、串行集成复验推送，再按完整01–24图接力；25保持待另授权。
+
+### 2026-12-04 23提交身份问题恢复
+
+- 原问题`msg_d83df1c3cee8`来自`ctx_48dfd84a3a07`：本票实现已暂存，Worker报告Orca浏览器与传输失败专项3 passed；提交因缺Git user.name/email被拒。尚无交付SHA，不能视为整票完成或释放锁。
+- Sol实时核对本机已配置提交身份及最新本程序提交作者一致，批准本次23仅用命令级`git -c`沿用该身份，不写全局/系统配置，不触碰认证信息。具体回复见`dispatch/23-git-author-reply.md`。
+- `orca orchestration reply`已成功，回复消息`msg_f03ce5bad7a0`，没有新建Task或重派Worker。
+- Worker继续原Task/Dispatch/分支，以已经核实的集成tip `7b966275e951391075f541aed812a1f01e550a13`完成提交前同步、复验和push；仅后续账本文档不构成无限追赶，新产品集成SHA再核对。
+- 当前01仍持锁实施，23待交付和Sol独立验收；全图frontier仍为02/03/04/05/07/12/20/22，待资源及完整文件锁释放后按批准顺序接力。没有用户待答事项，不需要下一批授权。

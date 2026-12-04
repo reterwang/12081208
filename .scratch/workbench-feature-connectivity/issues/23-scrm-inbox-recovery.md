@@ -6,7 +6,7 @@
 
 Status: ready-for-agent
 
-Execution: 未开始；用户已授权实施，派发及整票锁以 ../program-status.md 为准。
+Execution: 准备交付；asus16 / task_6967578bb7ad / ctx_48dfd84a3a07；一次性Git作者身份已批准，待提交推送及Sol验收，整票锁保留。详见 ../program-status.md。
 
 **规格覆盖：** US09、US39–40、US47–49；T03、T15–16、T18。
 
@@ -16,3 +16,18 @@ Execution: 未开始；用户已授权实施，派发及整票锁以 ../program-
 - [ ] 恢复后以稳定事件标识、原时间和合规作用域交接入站，重投和重启去重；不补发人工回复，不续跑旧自动接待、主动运营或历史排队任务。
 - [ ] 隔离验证合成回调→原文/待同步保存→正常工作台持久入站→页面读回，构造断连/恢复并观察零恢复外发；仅向工作台直接注入不能替代交接验收。
 - [ ] 原会话人工文字/图片使用 SCRM 自己的界面验收，不复制工作台业务配置；发送能力及媒体真实契约缺失时明确相应功能未就绪。
+
+## Comments
+
+### 2026-12-04 Sol认领记录
+
+- Run `run_9a35a14b3d78`；固定开工基线`582912bc620f471688fa1adbfbab32ab2487c848`，已在正式远端可拉取。
+- asus16上原Worker：Task `task_6967578bb7ad` / Dispatch `ctx_48dfd84a3a07`；工作树`C:/Users/Administrator/orca/workspaces/automated-group-operations/connectivity-23-scrm`，分支待明确交付，不推断。
+- launch为ready、turnStart=observed、setup=skip，沿用默认Codex，无model/effort覆盖；实际Worker已执行工具。27 passed仅为Worker当前基线输出，不是Sol整票验收，交付提交待完成。
+- 完整允许写入集合见`../dispatch/23-scrm-inbox-recovery.md`；与01扩锁后仍互不相交，锁保留至Sol独立验收、集成、复验和push成功。
+
+### 2026-12-04 Sol回复提交身份问题
+
+- 原问题`msg_d83df1c3cee8`：首次commit因该Worker未配置Git作者被拒；本票暂存改动和原Worker继续保留，未重派。
+- 实时读取本机既有Git身份及本程序历史，批准只在本次提交命令使用同一身份的`git -c`，不修改全局/系统配置。完整边界见`../dispatch/23-git-author-reply.md`。
+- Worker报告最终浏览器/传输失败专项3 passed，暂记为自测，等待完整远端SHA、diff和独立验收；不勾选验收项。

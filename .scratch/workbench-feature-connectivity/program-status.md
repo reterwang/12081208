@@ -1,6 +1,6 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-04 20:10 Asia/Shanghai
+Updated: 2026-12-04 21:27 Asia/Shanghai
 
 ## 恢复入口与授权
 
@@ -25,7 +25,7 @@ Updated: 2026-12-04 20:10 Asia/Shanghai
 | 可共享基线 | 首派固定`582912bc620f471688fa1adbfbab32ab2487c848`，已push并ls-remote读回；含最新正式main ecaabd2…，无原脏目录源码复制 |
 | 最新已验收产品集成 | `1f8d9d0a22f6d799051d645954b4d6351c1de90f`，含01＋23；已相邻复验和push读回。后续主控文档tip不改变该产品版本事实 |
 | laptop32 / asus16 | 两机实时预检通过：setup=ready/kind=git/hostId=local；后台身份、干净检出、精确SHA、项目imports、Git读与dry-run写已核实；默认Magpie provider/gateway在线，实际Worker已执行工具，launch均turnStart=observed |
-| 01 / 23 / 02 | 01与23均已验收集成且释放锁；02已实际派发asus16，ready/turnStart=observed，默认Codex及setup=skip；当前唯一实施Worker |
+| 01 / 23 / 02 | 01与23均已验收集成且释放锁；02已实际派发asus16，ready/turnStart=observed，默认Codex及setup=skip；21:24批准仅巡检暂停恢复用例单文件扩锁，仍为当前唯一实施Worker |
 | 验收结果 | 01–24中已验收集成2票（01、23），未完成22票；整票失败0/跳过0/取消0。测试早期失败/重跑单列，不与票数混算 |
 
 ## 完整任务图与执行账本
@@ -186,3 +186,14 @@ Updated: 2026-12-04 20:10 Asia/Shanghai
 - 01验收尝试回复原`msg_18dec1f68cc5`被Orca拒为`terminal_not_found`，明确effectsApplied=false、没有发出回复；原终端已结算，无需为确认性通知重新激活Worker。未重试、未换ID。01实际验收和解锁结果持久在本账本/正式票/证据中，需要返工仍通过原Dispatch处理。
 - 唯一总PR #10已更新01＋23通过、02进行中及全部边界，仍open/draft/merged=false。01集成SHA的CI `47330795416`初次读回in_progress，后续唤醒时核实；交付版CI与已集成23的CI均已success。
 - Sol自建01浏览器tab已关闭，合成服务进程已exit=0并关闭自有两监听，不触碰受管实例。现在完成本次账本push后按Orca next结束回合等待自动唤醒；不是目标结束，不等待用户下一批授权。
+
+### 2026-12-04 21:24 02原Worker最小测试扩锁
+
+- 再次实时确认真实Sol caller仍为`orca_session_id:95f6226c-4953-4c48-ac08-5455275d463a`且live、Orca1.4.287及唯一Run `run_9a35a14b3d78`；集成分支HEAD `1c1a44f3ffdbc65009c7332e726580de7cbd710c`，工作树干净，未新建Run或替换Worker。
+- 原问题`msg_6930bdd3ab25`来自`ctx_3434badd8a4c`，申请仅增加`tests/test_group_posting_compliance.py`写锁。Sol读回实际基线：同一activation的global/group/account暂停恢复用例仍断言旧提醒恢复立即发送，确与02不补发约束冲突；紧接的跨重启不重放反例必须保持。
+- 批准仅相应用例及必要命名：旧入站可按现有语义形成巡检记录，但旧提醒零实际提交；恢复后新合法事件一次提交且重复不再发，保留暂停期断言、原重启反例和全部精确路由/权限/计数/去重边界。不改巡检产品、不接管20/21。完整范围决定`dispatch/02-scope-reply-posting-test.md`，已同步正式票和派单。
+- Worker自报额外巡检回归25 passed、3 failed（同一旧预期的三个参数）；规定矩阵491 passed、1个SCRM按需浏览器跳过；样本86 passed；工作台浏览器四层验证通过。均非Sol独立验收，且未提交推送。要求保留初次失败原因及修正后结果，不把最终绿灯写成从无失败。
+- 02仍持完整锁；01–24仅01、23已验收集成。frontier仍02/03/04/05/07/12/20/22，04/05/07与02整票共享锁冲突，其他asus16票等待该机，不新增业务依赖或拆半票。回复成功后按原Dispatch自动唤醒合同继续，25未授权边界不变。
+- `orca orchestration reply --environment local --id msg_6930bdd3ab25 --body-file dispatch/02-scope-reply-posting-test.md --json`一次成功，回复消息`msg_b99c1bd996c4`，next要求处理其余来信。无其他本次新问题需答；历史已结算问题不重答、不重新激活。独立只读审查亦确认该范围合理，阳性载荷须指新事件，不能仅凭发送总数判断。
+- 按精确集成SHA `1f8d9d0a22f6d799051d645954b4d6351c1de90f`核实push CI `47330795416`已completed/success；Ubuntu/Windows × workbench/core四任务全部success，原in_progress跟踪闭环，证据同步01验收文件。未取日志测试计数，不以CI冒充本票02或真实业务验收。
+- 下一步：仅提交推送本次主控范围决定与脱敏状态；等待02原Worker完成修正并以原Dispatch交付唤醒。收到后自主独立验收、串行集成复验push及全图接力，不等待用户下一批授权，不消费式轮询邮箱。

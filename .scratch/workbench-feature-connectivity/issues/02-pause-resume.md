@@ -28,3 +28,10 @@ Execution: 执行中；asus16 / task_f3d369c223f7 / ctx_3434badd8a4c；精确基
 - 原Run `run_9a35a14b3d78`，新本票Task `task_f3d369c223f7` / Dispatch `ctx_3434badd8a4c`，Orca创建工作树`C:/Users/Administrator/orca/workspaces/automated-group-operations/connectivity-02-pause-resume`。
 - 精确开工基线1f8d9d0a…，launch ready/turnStart=observed、setup=skip、默认Codex且无model/effort覆盖。Git实际分支及HEAD由Worker开工读回，不能由工作树名推断。
 - 本票全锁保持到Sol独立验收、串行集成、复验及push读回；Worker自报完成不关闭票或解锁。
+
+### 2026-12-04 21:24 最小测试扩锁
+
+- 原Dispatch请求仅扩`tests/test_group_posting_compliance.py`。Sol核对基线用例确实期待恢复后立即发送暂停期旧提醒，与本票不补发硬约束冲突，批准仅更新同一activation的global/group/account参数化用例及必要命名；不改巡检产品，不接管20/21。
+- 旧提醒实际提交零增量；恢复后新合法事件一次提交，重复入站/运行不再发送；保留暂停期原断言和重启不重放反例，精确路由、权限、计数和去重不弱化。决定正文见`../dispatch/02-scope-reply-posting-test.md`。
+- Worker自报额外巡检回归25 passed、3 failed（同一旧预期的三个参数），规定矩阵491 passed、1按需浏览器跳过、样本86 passed及工作台浏览器通过；均未独立验收，未提交推送。须保留首次失败和修正后整文件及相邻回归结果。
+- 原问题已一次回复成功，回复消息`msg_b99c1bd996c4`；继续原Task/Dispatch/Worker，未重派。只读独立审查同意最小扩锁，强调阳性载荷必须确指新事件，不能仅靠发送总数判断。

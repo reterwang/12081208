@@ -35,6 +35,7 @@
 - `tests/test_workbench_connected_api.py`
 - `tests/test_workbench_remote.py`
 - `tests/test_wecom_test_purchase_quote.py`
+- `tests/test_group_posting_compliance.py`：21:24批准的单文件扩锁，仅同一activation暂停/恢复参数化用例及必要命名；旧提醒零提交、新合法事件一次提交和重复不再发，保留原重启反例。完整决定见`02-scope-reply-posting-test.md`。
 
 已预准可选新增：`tests/test_workbench_connectivity_pause_resume.py`、`.scratch/workbench-feature-connectivity/evidence/02-pause-resume.md`。只在必要时使用，不为抽象而扩层。
 

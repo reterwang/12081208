@@ -48,6 +48,28 @@ git diff --check
 - `middle_platform/web/workbench/app.js`、`middle_platform/web/workbench/admin.js`
 - `middle_platform/workbench_bridge.py`、`middle_platform/workbench_runtime.py`
 - `middle_platform/business.py`、`middle_platform/wecom_test_purchase_quote.py`
+- `middle_platform/posting_compliance.py`（P2 返工获准扩围）
 - `tests/test_workbench_bridge.py`、`tests/test_workbench_controls.py`、`tests/test_workbench_connectivity_pause_resume.py`
 - `tests/test_group_posting_compliance.py`（获准仅改一个参数化用例）
 - `.scratch/workbench-feature-connectivity/evidence/02-pause-resume.md`
+
+## P2 返工：同群多账号巡检
+
+- 延续原 Dispatch `ctx_3434badd8a4c` 和分支；本次返工回执 Dispatch `ctx_d6a50445b603`，Task `task_16b5b8564b55`。开工是干净的 `018499969cdaf89576f946d5c26b6204262502a0`。正式集成 ref 读回 `be0a5fbdfbd0998bf76bf6401106e1a9f5e943d7`，相对固定基线仅新增或修改主控文档，无产品变更可合。
+- 首次测试准备尝试在生产白名单登记同群双账号，公开写入按现有目录约束拒绝（HTTP `400`，`1 failed, 14 deselected`）；改用现有旧 mode 巡检 fixture，让第二账号正常入站并被工作台观测，但不改变巡检准入。Red：`-k posting_event_account` 在原产品上 `1 failed, 14 deselected`，暂停后仍调用一次分类并落一条违规巡检记录。原提醒提交守卫已阻止外发，这不是外发穿透。
+- 在 `middle_platform/posting_compliance.py` 由持久化、已受理且与批次关联的源事件取账号，贯穿巡检领取前、待运行判断，以及普通提醒和原生引用提醒的执行前复核；不回退到按群猜账号。原准入、分类、动作键、租约和回执未改。Green：同一筛选 `1 passed, 14 deselected`。最终用例另核对恢复后旧事件可留记录但不补发，暂停同群另一账号时原账号的新事件仍能向正确群提交一次，重复事件无增量。
+- 返工只改 `middle_platform/posting_compliance.py`、`tests/test_workbench_connectivity_pause_resume.py` 和本证据；之前的浏览器结果对应上节版本，本次无界面改动、未重跑浏览器。
+- 外部缺项：原交付的 GitHub Actions run `47345173687` 四个 job 为 `failure`，没有执行步骤；Sol 核实 Windows job `145082856154` 的注释为近期付款失败或 spending limit 不足，日志对象返回 `404`。这既不是已执行的产品测试失败，也不是 CI 通过；未改 workflow、认证或计费，由 Sol 协调后续验证。
+- 返工结果：最终 02 专项 `15 passed`（含重复事件零增发）；合并回归（含完整巡检）`395 passed`；样本套件 `86 passed`。各次复跑 `0 failed, 0 skipped, 0 cancelled`；两个 `node --check` 和 `git diff --check` 通过。返工基于原交付 `018499969cdaf89576f946d5c26b6204262502a0`，固定产品基线仍是其父提交；复查集成分支 `be0a5fbdfbd0998bf76bf6401106e1a9f5e943d7` 相对固定基线只有主控文档差异。
+
+返工复跑使用与上节相同的隔离 Python、清理环境及 Node 选项：
+
+```powershell
+& $python -m pytest -q tests/test_workbench_connectivity_pause_resume.py -k posting_event_account
+& $python -m pytest -q tests/test_workbench_connectivity_pause_resume.py
+& $python -m pytest -q -rs tests/test_workbench_connectivity_pause_resume.py tests/test_group_posting_compliance.py tests/test_workbench_controls.py tests/test_workbench_shared_controls.py tests/test_workbench_runtime.py tests/test_workbench_bridge.py tests/test_workbench_connected_api.py tests/test_workbench_connectivity_runtime.py tests/test_workbench_wecom_group_replies.py tests/test_workbench_wecom_group_arrival_push.py tests/test_workbench_wecom_new_seller.py tests/test_wecom_test_purchase_quote.py tests/test_trade_group_patrol.py tests/test_wecom_patrol_native_contract.py tests/test_wecom_whitelist_enforcement.py
+& $python -m pytest -q .scratch/workbench-main-switch/test_local_reply_backend.py .scratch/workbench-main-switch/test_sample_inventory.py .scratch/workbench-main-switch/test_main_backend.py
+node --check middle_platform/web/workbench/app.js
+node --check middle_platform/web/workbench/admin.js
+git diff --check
+```

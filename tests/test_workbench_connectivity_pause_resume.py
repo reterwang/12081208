@@ -8,6 +8,7 @@ import pytest
 
 from middle_platform.workbench import create_app as create_workbench
 from middle_platform.server import create_app
+from tests.test_group_posting_compliance import ACCOUNT, GROUP, NON_TRADE, posting
 from tests.test_wecom_test_purchase_quote import quote
 from tests.test_wecom_workbench_ingress import _LocalResponse, wecom_workbench
 from tests.test_workbench_bridge import BridgeHarness, forbid_network
@@ -184,6 +185,37 @@ def test_connected_account_cutoff_does_not_cross_accounts_sharing_a_group(connec
     trade.clock.advance(31)
     trade.worker()
     assert len(trade.messenger.sends) == 2
+
+
+def test_account_pause_uses_the_posting_event_account_in_a_shared_group(posting):
+    other_account = "second-posting-account"
+    posting.start()
+    observed = posting.event(account=other_account)
+    assert posting.ingest(observed)["status"] == "accepted"
+    paused = posting.event()
+    assert posting.ingest(paused)["status"] == "accepted"
+    posting.pause(True, "account", ACCOUNT)
+    posting.run()
+    assert posting.state()["posting_compliance"]["records"] == posting.classified == posting.messenger.sends == []
+
+    posting.pause(False, "account", ACCOUNT)
+    posting.run()
+    old_record, = posting.state()["posting_compliance"]["records"]
+    assert old_record["event_id"] == paused["event_id"]
+    assert posting.messenger.sends == []
+
+    posting.pause(True, "account", other_account)
+    posting.clock.advance(1)
+    fresh = posting.event()
+    assert posting.ingest(fresh)["status"] == "accepted"
+    posting.run()
+    assert posting.classified == [NON_TRADE, NON_TRADE]
+    assert {record["event_id"] for record in posting.state()["posting_compliance"]["records"]} == {paused["event_id"], fresh["event_id"]}
+    (payload, action_key), = posting.messenger.sends
+    assert (payload["source_event_id"], payload["group_id"]) == (fresh["event_id"], GROUP)
+    assert posting.ingest(fresh)["status"] == "duplicate"
+    posting.run()
+    assert posting.messenger.sends == [(payload, action_key)]
 
 
 def test_connected_group_resume_does_not_replay_backend_writes(connected, monkeypatch):

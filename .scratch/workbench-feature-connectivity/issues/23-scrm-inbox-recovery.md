@@ -6,6 +6,8 @@
 
 Status: ready-for-agent
 
+CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
+
 Execution: 已验收集成（本次开发整票）；asus16 / task_6967578bb7ad / ctx_48dfd84a3a07；交付ad58e82a26ca8ac7237d01841a2d1cf920ce07db，集成9209516203de019dd4c0819e92e19aafcb017c58已复验/push读回，整票锁释放。25真实验收另计。
 
 **规格覆盖：** US09、US39–40、US47–49；T03、T15–16、T18。

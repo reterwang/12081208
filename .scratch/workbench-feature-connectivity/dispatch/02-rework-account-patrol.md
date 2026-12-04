@@ -1,5 +1,7 @@
 02交付018499969cdaf89576f946d5c26b6204262502a0暂不通过独立验收，未集成、未解锁。继续原Dispatch ctx_3434badd8a4c、原Worker和原分支，处理一个已确定复现的P2：同群观测到多账号时，暂停其中一个账号后，该账号的巡检仍执行分类并新增违规记录。最终提交守卫已经阻止外发，本次不是外发穿透，也不是要求提前实施20/21。
 
+后续用户决定已覆盖本派单的CI等待及禁止skip要求：[CI本轮经用户明确豁免](ci-waiver-2026-12-04.md)。下文原CI阻塞保留历史事实，不再是当前门禁。不主动触发/重跑/等待Actions，后续本程序提交适用时加`[skip ci]`；不重写旧提交、不改workflow/计费/全仓Actions/分支保护，其余必要验收和授权边界不变。
+
 固定0184999中，workbench_runtime._scope_controls未接到账户时退回_account(group)，MiddlePlatformWorkbench对多账号群返回空字符串；posting_compliance._group_allowed仍只传group，bridge.action_allowed对posting_check又直接放行。Sol和独立规格轴均用临时库、全网络阻断复现：PostingHarness.start；依次登记同群employee原账号与other-account两条入站；HTTP pause(True, account, ACCOUNT)；新入站默认违规事件；run。结果原账号group_allowed(group, account)=False但group_allowed(group)=True，新增一次classification、一条violation且posting_check confirmed；实际message/native提交仍为零。原生商品整改路径亦复现分类与记录；一般消息路径的暂停账号正确等待、活动账号正确执行。
 
 保持原有暂停期零分类、零记录、零发送不变量，并按已核实的持久事件/路由识别账号，不用群推断或把同群其他账号一并停掉。针对这一02作用域接缝，批准在现有02整票锁之外仅增加middle_platform/posting_compliance.py产品文件锁；仅最小账号控制传递与执行前复核，不改巡检分类、计数、员工/商户权限、文案、启停规则、来源/引用、原生协议、动作键/租约或回执。若通过原已授文件即可闭环可不改新增文件；不为绿灯放宽入站范围或降级安全检查。需要其他文件先问Sol。

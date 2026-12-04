@@ -1,6 +1,6 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-04 21:51 Asia/Shanghai
+Updated: 2026-12-04 22:20 Asia/Shanghai
 
 ## 恢复入口与授权
 
@@ -14,6 +14,7 @@ Updated: 2026-12-04 21:51 Asia/Shanghai
 - 原工作树保持只读：`C:/Users/admin/Desktop/AI项目/自动化群运营系统`；禁止 reset/clean/switch、覆盖、批量 stage 或复制脏目录。
 - 已授权：01–24 全部实施、整票派发/返工、离线合成数据验收、开发分支提交推送及唯一总 PR。
 - 未授权：25、main 合并、受管部署、真实模型/通知/平台写入/真实群外发、真实收件人验收。新增能力不自动开启。
+- 当前验收变更：[CI本轮经用户明确豁免](decision-ci-waiver-2026-12-04.md)，适用01–24及最终24。停止主动触发/重跑/等待Actions，后续本程序提交适用时加`[skip ci]`；历史失败/计费事实保留，不计CI通过，也不再作为验收/集成/接力阻塞。不改workflow、全仓Actions、付费或分支保护、不重写旧提交。独立审查、精确SHA、必要测试、适用浏览器和集成接缝仍须通过。
 
 ## 当前准备与派发
 
@@ -25,7 +26,7 @@ Updated: 2026-12-04 21:51 Asia/Shanghai
 | 可共享基线 | 首派固定`582912bc620f471688fa1adbfbab32ab2487c848`，已push并ls-remote读回；含最新正式main ecaabd2…，无原脏目录源码复制 |
 | 最新已验收产品集成 | `1f8d9d0a22f6d799051d645954b4d6351c1de90f`，含01＋23；已相邻复验和push读回。后续主控文档tip不改变该产品版本事实 |
 | laptop32 / asus16 | 两机实时预检通过：setup=ready/kind=git/hostId=local；后台身份、干净检出、精确SHA、项目imports、Git读与dry-run写已核实；默认Magpie provider/gateway在线，实际Worker已执行工具，launch均turnStart=observed |
-| 01 / 23 / 02 | 01与23已验收集成且解锁；02首交付0184999独立发现多账号巡检暂停P2，原Worker返工已reopened/ready，整票锁保留；Actions另受外部计费阻塞 |
+| 01 / 23 / 02 | 01与23已验收集成且解锁；02原Worker返工6af5b2c独立两轴/反例、481项测试及同版四层浏览器通过，进入串行集成/接缝复验；尚未push解锁；CI本轮经用户豁免，不等待计费 |
 | 验收结果 | 01–24中已验收集成2票（01、23），未完成22票；整票失败0/跳过0/取消0。测试早期失败/重跑单列，不与票数混算 |
 
 ## 完整任务图与执行账本
@@ -35,7 +36,7 @@ Updated: 2026-12-04 21:51 Asia/Shanghai
 | 票 | 名称 | 业务前置 | 执行机 | 阶段 | Task / Dispatch / 提交 |
 | --- | --- | --- | --- | --- | --- |
 | 01 | runtime-readiness | 无 | laptop32 | 已验收集成，整票锁释放；25真实验证不计入 | `task_65d1f932e136` / `ctx_0887d0f6282d` / 交付`741356a…` / 集成`1f8d9d0a…` |
-| 02 | pause-resume | 无 | asus16 | 原Worker返工已reopened/ready，P2已复现；未集成，全锁保留，另有CI外部缺项 | 当前`task_16b5b8564b55` / `ctx_d6a50445b603`，followUpOf原`ctx_3434badd8a4c` / 首交付`0184999…` |
+| 02 | pause-resume | 无 | asus16 | 返工6af5b2c独立审查/反例/481项测试/四层浏览器通过，进入串行集成复验；push前全锁保留；CI经用户豁免不阻塞 | 当前`task_16b5b8564b55` / `ctx_d6a50445b603`，followUpOf原`ctx_3434badd8a4c` / 首交付`0184999…` / 返工`6af5b2c…` |
 | 03 | effective-reply-text | 无 | asus16 | 未开始 | — |
 | 04 | demand-lifecycle | 无 | laptop32 | 未开始，原工作只读审阅已记录；02共享整票锁等待 | — |
 | 05 | seller-intake | 无 | laptop32 | 未开始，原工作只读审阅已记录；02共享整票锁等待 | — |
@@ -72,6 +73,8 @@ Updated: 2026-12-04 21:51 Asia/Shanghai
 - 派工后按 Orca 指引结束当前回合等待自动唤醒；不创建 poll/watch 脚本或消耗 check 信箱。等待不是停止程序。
 
 ## 外部阻塞与验收记录
+
+当前CI门禁以22:20同步的用户决定为准：本轮01–24经明确豁免，不主动触发/重跑/等待Actions。以下历史记录中的CI外部计费阻塞是当时事实，已不再阻塞本轮开发验收或整票解锁；独立产品验证仍继续，不能将豁免记为CI通过。
 
 目前尚未把任何能力判定为“正式依赖已就绪”。平台、图片、飞书、原生引用加 @ 的正式成功证据待各票核验；不能凭替身或未就绪显示关闭成功验收项。
 

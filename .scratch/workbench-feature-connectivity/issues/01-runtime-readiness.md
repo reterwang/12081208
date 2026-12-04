@@ -6,6 +6,8 @@
 
 Status: ready-for-agent
 
+CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
+
 Execution: 已验收集成（本次开发整票）；laptop32 / task_65d1f932e136 / ctx_0887d0f6282d；交付741356a378009c89cc7f3fc7f65ddcb1a5fd67c5，集成1f8d9d0a22f6d799051d645954b4d6351c1de90f已复验/push读回，整票锁释放。25真实验收另计。详见 ../program-status.md。
 
 **规格覆盖：** US01–08、US47–49；T01、T03、T18。

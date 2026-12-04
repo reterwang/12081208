@@ -6,6 +6,8 @@
 
 Status: ready-for-agent
 
+CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
+
 Execution: 未开始；01–23全部经Sol验收集成后派发。laptop32唯一整票可写Owner，asus16仅独立只读浏览器/SCRM证据协助；25不在本票执行范围。
 
 **规格覆盖：** US01–08、US47–49；T01–T19；为T20准备材料。

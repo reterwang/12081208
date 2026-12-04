@@ -6,7 +6,9 @@
 
 Status: ready-for-agent
 
-Execution: 首交付018499969cdaf89576f946d5c26b6204262502a0存在已复现P2，原Worker返工已唤醒；asus16 / 当前task_16b5b8564b55 / ctx_d6a50445b603（followUpOf原ctx_3434badd8a4c）；未集成、整票锁保留。另有Actions计费外部验证缺项。派发及验收以 ../program-status.md 为准。
+CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
+
+Execution: 原Worker返工6af5b2c33051fa3fa50269fe9e949900948b2c1f已通过独立审查/反例、481项测试及同版四层浏览器，进入Sol串行集成和接缝复验；asus16 / task_16b5b8564b55 / ctx_d6a50445b603（followUpOf原ctx_3434badd8a4c）；push读回前整票锁保留。CI本轮经用户豁免，不等待计费；历史首交付P2和CI失败保留。派发及验收以 ../program-status.md 为准。
 
 **规格覆盖：** US05、US08、US41–42、US48–49；T02、T04、T18。
 

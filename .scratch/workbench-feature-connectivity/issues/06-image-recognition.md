@@ -6,6 +6,8 @@
 
 Status: ready-for-agent
 
+CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
+
 Execution: 未开始；用户已授权实施，业务前置未验收不派发；整票锁以 ../program-status.md 为准。
 
 **规格覆盖：** US09、US12–14、US49；T03、T07。

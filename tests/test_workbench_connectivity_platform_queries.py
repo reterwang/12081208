@@ -193,7 +193,9 @@ class PlatformQueryCase:
                 "source_message_ids": [event_id], "source_links": [REFERENCE], "product_ids": ["local"],
                 "item_text": "出iPhone 14 报价2000 数量1台", "quoted_price": 2000, "price_evidence": "报价2000",
                 "quantity": 1, "quantity_evidence": "数量1台"}]})])
-        publication, = state["publications"]
+        batch_id = self.source.receipts[-1]["batch_id"]
+        publication, = [row for row in state["publications"]
+                        if row["batch_id"] == batch_id or batch_id in row.get("source_batch_ids", [])]
         response = self.frontend.get("/api/matters/publication/" + publication["id"])
         assert response.status_code == 200, response.text
         return response.json
@@ -481,6 +483,23 @@ def test_same_clock_reference_corrections_preserve_each_original_collection_vers
     for version, receipts in expected.items():
         assert any(row["subject"] == detail["id"] and row["data"].get("association_version") == version
                    and row["data"].get("reference_receipts") == receipts for row in history)
+
+
+def test_browser_publication_sequence_selects_each_accepted_batch_after_restart(wecom_workbench, tmp_path):
+    case = PlatformQueryCase(wecom_workbench, tmp_path, publication_links_required=False)
+    first = case.publish()
+    first_batch = case.source.receipts[-1]["batch_id"]
+    assert first["batch_id"] == first_batch and first["state"] == "linked"
+    case.overrides["publication_links_required"] = True
+    case.restart()
+    second = case.publish()
+    second_batch = case.source.receipts[-1]["batch_id"]
+    assert second["batch_id"] == second_batch and second["state"] == "linked"
+    assert first["id"] != second["id"] and first_batch != second_batch
+    assert case.frontend.get("/api/matters/publication/" + first["id"]).json["query_receipt"] == first["query_receipt"]
+    assert second["reference_receipts"][0]["reference"] == REFERENCE
+    assert len(case.frontend.get("/api/workbench/state").json["publications"]) == 2
+    assert case.source.rows("middle_platform_outbound") == []
 
 
 @pytest.mark.parametrize("fault,outcome,reason", [

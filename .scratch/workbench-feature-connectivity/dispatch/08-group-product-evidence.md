@@ -27,6 +27,10 @@ middle_platform/web/workbench/app.js
 
 `wecom_new_seller.py`仅为认领投影改变后的安全兼容，不能提前做19的窗口/模板/执行改造。允许新增 `tests/test_workbench_connectivity_group_product_evidence.py`、`tests/test_workbench_group_product_evidence_ui.py`；必要精确相邻修改限 `test_workbench_group_product_evidence.py`、`test_workbench_group_product_posts.py`、`test_workbench_wecom_new_seller.py`、`test_middle_platform_api.py`、`test_wecom_whitelist_enforcement.py`、`test_workbench_connectivity_runtime.py`。说明仅 `docs/integrations.md` 与本票 `evidence/08-group-product-evidence.md`。其他具体兼容失败先交主控决定最小扩锁，不批量改断言。
 
+主控后续批准 `tests/test_workbench_wecom_group_rules.py` 仅一个具体送前晚到claim用例的精确兼容：公共recheck现应持久claimed/transaction_claimed且仍零发送，不能再要求零03投影。连同既有锁内unknown claim覆盖、stale_observation及新卖家缺口优先原因共五处旧断言可精确更新；保留零quota/零发送和后续完整阳性，不修改fixture填覆盖或扩大其它规则重构。读源TypeError/KeyError也须经公开红绿落安全unknown，不能500保旧recommendable。
+
+新卖家原 `test_ineligible_target_does_not_consume_quota` 含quote_status缺失的独立1时，后续同卖家新帖仍受历史认领缺口阻断；主控批准完整保留这个危险输入并断言后续仍unknown/零外发，另增明确可信quote_status=none的配对场景证明不可推荐首帖不耗quota、下一合法帖可submitted。不得改原反例输入凑阳性。
+
 ## 必须贯通的行为
 
 1. 正常群货盘提供明确的单原帖受控复核，贯通workbench API、remote、bridge和service，沿用当前操作者权限、CSRF、版本冲突及完整四维路由/白名单。GET、展开、刷新页面只读；复核不启用规则、不外发、不写平台、不创造原帖。撤群/换代及身份不明不得用旧可推荐状态冒充当前结果。

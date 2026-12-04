@@ -8,7 +8,7 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 未开始；用户已授权实施，先审查原脏工作成果；派发及整票锁以 ../program-status.md 为准。
+Execution: 本机已授完整7产品及本票测试锁，由/root/review_04_final在独立connectivity-local-05、codex/connectivity-local-05分支从已验收且push精确读回的1c4f20ca7306828453c24e0961f3b6c48b614aaa接续。基线和树干净已核实；方法、公开报售矛盾反例及正常full/connected/实际浏览器要求见../dispatch/05-seller-intake.md。没有新Orca Task/Dispatch，不改主控集成树或真实配置；尚未验收集成。
 
 **规格覆盖：** US09、US12–13、US44、US49；T07、T08。
 

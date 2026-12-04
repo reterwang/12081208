@@ -1,6 +1,10 @@
 # 05 卖货与报售识别整合：本机完整票
 
-当前 Codex Desktop 为唯一主控和集成写入者，沿用 Run `run_9a35a14b3d78`、集成分支 `codex/workbench-feature-connectivity` 与总 PR #10。此为准备派单，未授产品锁。必须等04及当前占用文件的票独立验收、集成、push读回后，由主控提供新的精确开工SHA和独立票工作树。
+当前 Codex Desktop 为唯一主控和集成写入者，沿用 Run `run_9a35a14b3d78`、集成分支 `codex/workbench-feature-connectivity` 与总 PR #10。04及22已独立验收、集成和push精确读回；本票现正式授予下列完整产品与测试锁。
+
+- 固定开工SHA：`1c4f20ca7306828453c24e0961f3b6c48b614aaa`，含已验收01/02/03/04/22/23及12隔离代码。正式远端集成分支已精确读回一致。
+- 唯一票树：`C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-05`，分支`codex/connectivity-local-05`。主控已创建并核实HEAD与基线一致、树干净。
+- 执行者：`/root/review_04_final`，本机直接接续，无新Orca Task/Dispatch，不冒用旧sender；只有主控写集成分支、正式票、状态与总PR。
 
 ## 必读与完整范围
 
@@ -31,6 +35,8 @@ middle_platform/web/workbench/admin.js
 5. 本人sold/报售继续核对稳定卖家、群和唯一事项，多个候选、跨群/他人、数量不明不误改。显式publication_id与product_ids必须彼此一致，不能只因另一件商品也属于同卖家同群就扣其库存并改本事项；主控已通过既有公开ingest/run复现，最小反例见`../evidence/05-sold-ownership-probe.md`，归本票关联保护。只承接识别与关联证据；不能把原帖、认领或自报售出当平台订单。保留既有安全执行行为回归，新增状态写入归10。
 6. 正常批次、待办、货源/原帖详情展示每件证据、原话、目录和待核原因，明确这是自报提取；实际库存/可售/平台价格单独核验。目录实际加载情况和缺项在现有运行状态读回，不建设新阶段或新后台。
 7. 用合成SCRM回调→持久原文/待交接→正常标准full（不替换recognizer）→connected→实际Orca页面联验；重复事件和恢复不重复事项/候选/动作，重启保留来源与决定。保持01/02/03/23已有起点、暂停、有效文案和仅补入站语义。
+
+标准装配可参考已集成22的`trade_adapters={"clock": ...}`及04通用识别HTTP夹具；主成功链不要在构造后给service补装目录、recognizer或runner。旧seller校验只保证数值合法和原文包含，不证明报价/数量/机况含义及逐商品归属；保留跨帖互换报价、数量和属性的公开反例，只核明示证据，不能以目录替用户补齐字段。
 
 ## 旧成果复用与边界
 

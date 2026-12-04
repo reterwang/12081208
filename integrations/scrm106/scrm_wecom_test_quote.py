@@ -194,7 +194,9 @@ class WeComTestQuoteExecutor:
                 raise ValueError("invalid profile")
             identifiers = [_wecom_id(data[field], "account") for field in ("user_id", "userId") if field in data]
             if (not identifiers or any(identifier != account for identifier in identifiers)
-                    or response.get("type") not in (11035, "11035")
+                    or "type" in response and response["type"] not in (11035, "11035")
+                    or "type" not in response and (type(response.get("code")) not in (int, str)
+                        or response["code"] not in (200, "200"))
                     or "client" in response and _wecom_positive_int(response["client"], "client") != client
                     or any(isinstance(layer.get("code"), bool) or layer.get("code") not in (None, 0, "0", 200, "200")
                            or layer.get("error") or layer.get("error_code") not in (None, "", 0, "0")

@@ -59,7 +59,9 @@ from scrm_trade_inbox import (
     trade_inbox_enabled, wecom_message_time,
 )
 from scrm_weling_clients import WelingDirectoryError, probe_client
-from scrm_wecom_test_quote import (ENABLED as WECOM_TEST_QUOTE_ENABLED, PATH as WECOM_TEST_QUOTE_PATH,
+from scrm_wecom_test_quote import (ENABLED as WECOM_TEST_QUOTE_ENABLED, GROUP as WECOM_TEST_QUOTE_GROUP,
+                                   KEY_FILE as WECOM_TEST_QUOTE_KEY_FILE, PATH as WECOM_TEST_QUOTE_PATH,
+                                   VENDOR_ENDPOINT as WECOM_TEST_QUOTE_ENDPOINT,
                                    WeComQuoteSession, WeComTestQuoteExecutor, vendor_command as wecom_test_quote_command)
 from scrm_personal_directory import (
     PersonalDirectoryError, ensure_personal_directory_schema, load_personal_directory,
@@ -1089,8 +1091,12 @@ def weiling_callback_repair_loop(stop_event, interval_seconds=15):
             log_event("weiling_callback_repair_failed", result)
 
 
-def db_connect():
-    conn = sqlite3.connect(DB_PATH, timeout=10)
+def db_connect(*, mode=None):
+    if mode is not None or trade_inbox_local_read_only():
+        mode = mode or "rw"
+        conn = sqlite3.connect(f"{DB_PATH.as_uri()}?mode={mode}", uri=True, timeout=10)
+    else:
+        conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")
@@ -6802,8 +6808,10 @@ PERSONAL_CALLBACK_LOCK = threading.Lock()
 PERSONAL_DIRECTORY_LOCK = threading.Lock()
 
 
-MIDDLE_PLATFORM_BRIDGE = MiddlePlatformBridge(db_connect, lambda: CONFIG, clock=lambda: now_ts(),
-                                              trade_inbox_active=lambda: trade_inbox_enabled(CONFIG))
+MIDDLE_PLATFORM_BRIDGE = MiddlePlatformBridge(
+    db_connect, lambda: CONFIG, clock=lambda: now_ts(),
+    trade_inbox_active=lambda: trade_inbox_enabled(CONFIG) and not trade_inbox_local_read_only(),
+)
 
 
 def middle_platform_bridge():
@@ -6823,6 +6831,31 @@ TRADE_INBOX_STATUS_LOCK = threading.Lock()
 TRADE_INBOX_REPLY_LOCK = threading.Lock()
 TRADE_INBOX_CLIENT_STATUS = (None, 0.0, False)
 TRADE_INBOX_TEXT_LENGTH = 4096
+TRADE_INBOX_LOCAL_PAGES = {"/", "/dashboard", "/trade-inbox"}
+TRADE_INBOX_LOCAL_RESOURCES = {
+    "/trade-inbox/assets/inbox.css", "/trade-inbox/assets/inbox.js",
+    "/api/trade-inbox", "/api/trade-inbox/messages", "/api/trade-inbox/media",
+}
+
+
+def trade_inbox_local_read_only():
+    return os.environ.get("SCRM_TRADE_INBOX_LOCAL_READ_ONLY") == "1"
+
+
+def trade_inbox_local_test_quote():
+    return trade_inbox_local_read_only() and os.environ.get("SCRM_TRADE_INBOX_LOCAL_TEST_QUOTE") == "1"
+
+
+def validate_trade_inbox_local_options():
+    for option in ("SCRM_TRADE_INBOX_LOCAL_READ_ONLY", "SCRM_TRADE_INBOX_LOCAL_TEST_QUOTE"):
+        if os.environ.get(option) not in (None, "0", "1"):
+            raise ValueError(f"本机收件箱启动参数无效: {option}")
+    if os.environ.get("SCRM_TRADE_INBOX_LOCAL_TEST_QUOTE") == "1" and not trade_inbox_local_read_only():
+        raise ValueError("本机测试报价需要先启用本机只读收件箱")
+
+
+def trade_inbox_local_db():
+    return db_connect(mode="ro")
 
 
 def managed_trade_inbox_route():
@@ -6835,6 +6868,87 @@ def managed_trade_inbox_route():
     except (OSError, ValueError):
         pass
     return None
+
+
+def validate_trade_inbox_local_instance():
+    validate_trade_inbox_local_options()
+    route = managed_trade_inbox_route()
+    client_state = Path(os.environ.get("SCRM_CLIENT_STATE_FILE") or "")
+    if (not trade_inbox_enabled(CONFIG) or os.environ.get("SCRM_MANAGED_INSTANCE") != "1"
+            or CONFIG.get("listen_host") != "127.0.0.1" or route is None
+            or DB_PATH != BASE_DIR / "customer_service.db" or not DB_PATH.is_file()
+            or client_state.resolve() != BASE_DIR / "state" / "runtime-client.json"):
+        raise ValueError("本机只读收件箱需要已绑定的企微回环实例及原聊天数据库")
+    try:
+        saved, manifest, marker, state = (
+            json.loads(path.read_text(encoding="utf-8-sig"))
+            for path in (CONFIG_PATH, BASE_DIR / "instance-manifest.json", BASE_DIR / "shared-v0.json", client_state)
+        )
+        if not all(isinstance(document, dict) for document in (saved, manifest, marker, state)):
+            raise ValueError
+        listen_port = int(CONFIG.get("listen_port") or 0)
+        callback = urlparse(manifest.get("callback_url") or "")
+        endpoint = manifest.get("wecom_api")
+        if (not 0 < listen_port < 65536 or manifest.get("listen_host") != "127.0.0.1"
+                or manifest.get("listen_port") != listen_port
+                or Path(manifest.get("base_dir") or "").resolve() != BASE_DIR
+                or Path(manifest.get("db_path") or "").resolve() != DB_PATH
+                or callback.scheme != "http" or callback.hostname != "127.0.0.1"
+                or not callback.port or callback.port == listen_port
+                or callback.geturl() != f"http://127.0.0.1:{callback.port}/wecom"
+                or os.environ.get("CALLBACK_URL") != callback.geturl()
+                or manifest.get("binding_id") != route.binding or state.get("binding_id") != route.binding
+                or marker.get("messaging_channel", "wecom") != "wecom"
+                or not endpoint or marker.get("endpoint") != endpoint or CONFIG.get("wecom_api") != endpoint
+                or marker.get("weling_user_id") != route.account or state.get("weling_user_id") != route.account
+                or int(state.get("client_id") or 0) <= 0):
+            raise ValueError
+    except (OSError, ValueError, TypeError):
+        raise ValueError("本机只读收件箱的配置、实例绑定或回调不一致") from None
+    settings = middle_platform_bridge().settings(require_url=True)
+    local_quote = trade_inbox_local_test_quote()
+    if (settings["MIDDLE_PLATFORM_EXECUTOR_ENABLED"] is not False
+            or settings["MIDDLE_PLATFORM_WECOM_POSTING_REMINDERS_ENABLED"] is not False
+            or os.environ.get(WECOM_TEST_QUOTE_ENABLED, "false") != ("true" if local_quote else "false")):
+        raise ValueError("本机只读收件箱不允许启用外发执行器")
+    if local_quote:
+        if (settings["MIDDLE_PLATFORM_WECOM_POSTING_EVIDENCE_ENABLED"] is not True
+                or os.environ.get(WECOM_TEST_QUOTE_GROUP) != route.group
+                or not isinstance(endpoint, str) or endpoint.lower() != WECOM_TEST_QUOTE_ENDPOINT.lower()):
+            raise ValueError("本机测试报价需要原生入站证据及同一测试群和企微端点")
+        try:
+            key_file = Path(os.environ.get(WECOM_TEST_QUOTE_KEY_FILE, ""))
+            if not key_file.is_absolute():
+                raise ValueError
+            with key_file.open("rb") as stream:
+                key = stream.read(513).decode("ascii").strip()
+            wecom_test_quote_executor().authorize("Bearer " + key)
+        except (OSError, ValueError, ChannelExecutionError):
+            raise ValueError("本机测试报价需要独立绝对路径的有效机器密钥") from None
+    middle_platform_bridge()._source_access(settings)
+    with closing(trade_inbox_local_db()) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"messages", "conversations", "middle_platform_source_outbox"}.issubset(tables):
+            raise ValueError("本机只读收件箱未找到原聊天和工作台交接表")
+        incompatible = connection.execute(
+            "SELECT 1 FROM middle_platform_source_outbox WHERE scope=? AND binding_id=? "
+            "AND account_id=? AND conversation_id=? AND event_id GLOB 'scrm:wecom:*' "
+            "AND status IN ('pending','sending') AND (NOT json_valid(payload_json) "
+            "OR json_type(CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END, '$.delivery_mode') IS NOT NULL) LIMIT 1",
+            route.coordinates,
+        ).fetchone()
+    if incompatible:
+        raise ValueError("存在不能交给原工作台的待交接记录；请先核对，不会重投")
+
+
+def trade_inbox_local_quote_authorized():
+    if not trade_inbox_local_test_quote():
+        return False
+    try:
+        validate_trade_inbox_local_instance()
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return False
+    return True
 
 
 def trade_inbox_connected_client(route, *, refresh=False):
@@ -6860,16 +6974,19 @@ def trade_inbox_connected_client(route, *, refresh=False):
 
 
 def trade_inbox_can_send():
-    return CONFIG.get("send_mode") == "live" and AUTH_CONTROLLER.device_lease_authorized()
+    return (not trade_inbox_local_read_only() and CONFIG.get("send_mode") == "live"
+            and AUTH_CONTROLLER.device_lease_authorized())
 
 
 def trade_inbox_index(inbox):
-    client = trade_inbox_connected_client(inbox.route)
+    local = trade_inbox_local_read_only()
+    client = None if local else trade_inbox_connected_client(inbox.route)
     try:
         workbench_url = middle_platform_url(CONFIG.get("MIDDLE_PLATFORM_WORKBENCH_URL")) + "/ui" if inbox.route else ""
     except ValueError:
         workbench_url = ""
-    return {"groups": inbox.groups(), "wecom": {"state": ("online" if client else ("offline" if inbox.route else "unknown")),
+    state = "online" if client else "offline" if inbox.route and not local else "unknown"
+    return {"groups": inbox.groups(), "wecom": {"state": state,
                                               "can_send": bool(client and trade_inbox_can_send())},
             "workbench": middle_platform_bridge().trade_inbox_status(), "workbench_url": workbench_url,
             "reply_limits": trade_inbox_reply_limits()}
@@ -7010,7 +7127,8 @@ def wecom_test_quote_executor():
         return wecom_test_quote_command(client, operation, data, verify=verify, lock=CONFIG_LOCK)
 
     return WeComTestQuoteExecutor(db_connect, lambda: CONFIG,
-                                  lease_authorized=lambda: AUTH_CONTROLLER.enabled and AUTH_CONTROLLER.device_lease_authorized(),
+                                  lease_authorized=lambda: (trade_inbox_local_quote_authorized() if trade_inbox_local_read_only()
+                                                           else AUTH_CONTROLLER.enabled and AUTH_CONTROLLER.device_lease_authorized()),
                                   cutoff=lambda: WECOM_QUOTE_SESSION.live_since, command=command, clock=now_ts)
 
 
@@ -10734,12 +10852,13 @@ def media_route_predicate(route):
     return (" AND conversation_id=? AND account_id=?", (route.group, route.account)) if route else ("", ())
 
 
-def read_message_media_file(message_id, variant="full", *, route=None):
+def read_message_media_file(message_id, variant="full", *, route=None, allowed_root=None):
     """Read the media file mapped by media_files without downloading or caching it."""
     del variant  # media_files is the authoritative full-file mapping.
     scope, coordinates = media_route_predicate(route)
     media_kind_filter = " AND media_type = 'image'" if route else ""
-    with closing(db_connect()) as conn:
+    connect = trade_inbox_local_db if allowed_root is not None else db_connect
+    with closing(connect()) as conn:
         row = conn.execute(
             f"""
             SELECT * FROM media_files
@@ -10754,6 +10873,10 @@ def read_message_media_file(message_id, variant="full", *, route=None):
         ).fetchone()
     message_data = row_dict(message_row)
     media_kind = message_media_kind(message_data.get("content_type"))
+    if allowed_root is not None:
+        path = Path(row["file_path"] or "") if row else Path()
+        if not path.is_relative_to(allowed_root) or not path.resolve().is_relative_to(allowed_root):
+            return {"ok": False, "status": 404, "error": "media file is not available locally"}
     result = media_file_result(row)
     if not result.get("ok"):
         if media_kind == "image" and route is None:
@@ -23014,7 +23137,31 @@ def high_intent_operations_scheduler_loop(stop_event):
 
 
 class CallbackHandler(BaseHTTPRequestHandler):
+    def trade_inbox_local_origin(self):
+        host, port = self.server.server_address
+        authority = f"{host}:{port}"
+        target = self.requestline.split()[1]
+        return (host == self.client_address[0] == "127.0.0.1"
+                and target.startswith("/") and not target.startswith("//")
+                and self.headers.get_all("Host") == [authority]
+                and self.headers.get_all("Origin") in (None, [f"http://{authority}"])
+                and not any(name.lower() in {"forwarded", "x-real-ip"} or name.lower().startswith("x-forwarded-")
+                            for name in self.headers))
+
+    def trade_inbox_local_get(self, path, query):
+        site = self.headers.get_all("Sec-Fetch-Site")
+        navigation = (path in TRADE_INBOX_LOCAL_PAGES and site in (None, ["none"])
+                      and self.headers.get_all("Sec-Fetch-Mode") in (None, ["navigate"])
+                      and self.headers.get_all("Sec-Fetch-Dest") in (None, ["document"]))
+        if not self.trade_inbox_local_origin() or not (site == ["same-origin"] or navigation):
+            self.write_json({"error": "local_inbox_requires_same_origin"}, status=403)
+        elif path in TRADE_INBOX_LOCAL_PAGES or path in TRADE_INBOX_LOCAL_RESOURCES:
+            self.trade_inbox_get("/dashboard" if path == "/" else path, query)
+        else:
+            self.write_json({"error": "not_found"}, status=404)
+
     def trade_inbox_get(self, path, query):
+        local = trade_inbox_local_read_only()
         assets = {
             "/dashboard": ("index.html", "text/html; charset=utf-8"),
             "/trade-inbox": ("index.html", "text/html; charset=utf-8"),
@@ -23027,13 +23174,17 @@ class CallbackHandler(BaseHTTPRequestHandler):
             filename, content_type = assets[path]
             content = (TRADE_INBOX_ASSETS / filename).read_bytes()
             if content_type.startswith("text/html"):
-                self.write_html(content.decode("utf-8"), headers={
+                page = content.decode("utf-8")
+                if local:
+                    page = page.replace("<body>", '<body data-local-read-only="true">', 1)
+                self.write_html(page, headers={
                     "Content-Security-Policy": "default-src 'self'; img-src 'self' blob: data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
                 })
             else:
                 self.write_bytes(content, content_type=content_type)
             return
-        inbox = TradeInbox(db_connect, managed_trade_inbox_route())
+        inbox = TradeInbox(trade_inbox_local_db if local else db_connect, managed_trade_inbox_route(),
+                           local_read_only=local)
 
         def argument(name):
             values = query.get(name)
@@ -23052,13 +23203,15 @@ class CallbackHandler(BaseHTTPRequestHandler):
                 if variant not in {"preview", "full"}:
                     raise TradeInboxError("invalid_media_variant")
                 message_id = inbox.image_id(argument("group"), argument("message"))
-                result = read_message_media_file(message_id, variant=variant, route=inbox.route)
-                if not result.get("ok") and trade_inbox_connected_client(inbox.route):
+                result = read_message_media_file(message_id, variant=variant, route=inbox.route,
+                                                 allowed_root=local_media_directory() if local else None)
+                if not local and not result.get("ok") and trade_inbox_connected_client(inbox.route):
                     result = fetch_message_media(message_id, variant="md" if variant == "preview" else variant,
                                                  route=inbox.route)
                 content = result.get("content") if result.get("ok") else None
                 mime = ("image/bmp" if content.startswith(b"BM") else media_content_type(content)) if content else ""
-                if not mime.startswith("image/"):
+                if (not mime.startswith("image/")
+                        or local and mime not in {"image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp"}):
                     raise TradeInboxError("media_unavailable", 404)
                 self.write_bytes(content, content_type=mime)
             else:
@@ -23134,6 +23287,9 @@ class CallbackHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        if trade_inbox_local_read_only():
+            self.trade_inbox_local_get(path, query)
+            return
         cookie_header = self.headers.get("Cookie")
 
         if path == "/login":
@@ -23875,6 +24031,20 @@ class CallbackHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         cookie_header = self.headers.get("Cookie")
+
+        local_quote = trade_inbox_local_test_quote() and self.path == WECOM_TEST_QUOTE_PATH
+        if trade_inbox_local_read_only() and (
+            (self.path != "/wecom" and not local_quote) or not self.trade_inbox_local_origin() or self.headers.get_all("Origin")
+            or self.headers.get_all("Referer") or any(name.lower().startswith("sec-fetch-") for name in self.headers)
+        ):
+            self.write_json({"error": "local_inbox_read_only"}, status=403)
+            return
+
+        if local_quote and (len(self.headers.get_all("Authorization", [])) != 1
+                            or len(self.headers.get_all("Content-Length", [])) != 1
+                            or self.headers.get_all("Transfer-Encoding")):
+            self.write_json({"error": "invalid_wecom_test_quote_headers"}, status=403)
+            return
 
         if trade_inbox_enabled(CONFIG):
             if path in {"/api/trade-inbox/read", "/api/trade-inbox/reply"}:
@@ -24648,6 +24818,12 @@ class CallbackHandler(BaseHTTPRequestHandler):
             self.write_json({"error": "not_found"}, status=404)
             return
 
+        if trade_inbox_local_read_only():
+            lengths = self.headers.get_all("Content-Length") or []
+            if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,10}", lengths[0])
+                    or not int(lengths[0]) or self.headers.get_all("Transfer-Encoding")):
+                self.write_json({"error": "invalid_callback_size"}, status=400)
+                return
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length)
         text, encoding = decode_body(raw)
@@ -24655,7 +24831,10 @@ class CallbackHandler(BaseHTTPRequestHandler):
         try:
             event = parse_event(text)
         except json.JSONDecodeError as exc:
-            log_event("bad_json", {"path": self.path, "encoding": encoding, "error": str(exc), "raw": text})
+            details = {"path": self.path, "encoding": encoding, "error": str(exc)}
+            if not trade_inbox_local_read_only():
+                details["raw"] = text
+            log_event("bad_json", details)
             self.send_response(400)
             self.end_headers()
             self.wfile.write(b"bad json")
@@ -24831,6 +25010,13 @@ class CallbackHandler(BaseHTTPRequestHandler):
                 self.send_header(str(name), str(value))
         self.end_headers()
         self.wfile.write(body)
+
+    def end_headers(self):
+        if trade_inbox_local_read_only():
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+        super().end_headers()
 
     def write_html(self, html, status=200, headers=None):
         body = html.encode("utf-8")
@@ -25031,6 +25217,8 @@ class CallbackHandler(BaseHTTPRequestHandler):
             return None
 
     def log_message(self, fmt, *args):
+        if trade_inbox_local_read_only():
+            return
         print("%s - %s" % (self.address_string(), fmt % args))
 
 
@@ -25094,6 +25282,19 @@ if __name__ == "__main__":
     import multiprocessing
     multiprocessing.freeze_support()
     trade_inbox_active = trade_inbox_enabled(CONFIG)
+    try:
+        validate_trade_inbox_local_options()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    if trade_inbox_local_read_only():
+        try:
+            validate_trade_inbox_local_instance()
+        except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+            raise SystemExit(str(exc)) from None
+        if "--check-local-trade-inbox" in sys.argv:
+            raise SystemExit(0)
+    elif "--check-local-trade-inbox" in sys.argv:
+        raise SystemExit("本机只读收件箱未启用")
     if trade_inbox_active and ({"--dry-run-high-intent-dimension", "--initialize-high-intent"} & set(sys.argv)):
         raise SystemExit("旧高意向运营命令在贸易群模式下不可用")
     if not trade_inbox_active:
@@ -25102,17 +25303,19 @@ if __name__ == "__main__":
         outcome = high_intent_customer_dimension_dry_run()
         print(json.dumps(outcome, ensure_ascii=False))
         raise SystemExit(0 if outcome.get("ok") else 2)
-    ensure_runtime_files()
+    if not trade_inbox_local_read_only():
+        ensure_runtime_files()
     if not trade_inbox_active:
         recover_personal_tasks()
         start_bundled_weiling_for_live_pipeline()
-    schedule_pending_image_persists()
-    threading.Thread(
-        target=image_persist_retry_loop,
-        args=(AUTH_STOP_EVENT,),
-        daemon=True,
-        name="image-persist-retry",
-    ).start()
+    if not trade_inbox_local_read_only():
+        schedule_pending_image_persists()
+        threading.Thread(
+            target=image_persist_retry_loop,
+            args=(AUTH_STOP_EVENT,),
+            daemon=True,
+            name="image-persist-retry",
+        ).start()
     if "--initialize-high-intent" in sys.argv:
         try:
             outcome = initialize_high_intent_workspace_once()
@@ -25122,12 +25325,11 @@ if __name__ == "__main__":
             print("high-intent workspace initialization failed:", redact_proactive_error(exc), file=sys.stderr)
             raise SystemExit(1)
         raise SystemExit(0)
-    start_runtime_background_workers()
-
     host = CONFIG.get("listen_host") or "127.0.0.1"
     port = int(CONFIG.get("listen_port") or 18080)
     server = ThreadingHTTPServer((host, port), CallbackHandler)
     ACTIVE_HTTP_SERVER = server
+    start_runtime_background_workers()
     callback_repair = repair_weiling_callback_config()
     if callback_repair.get("changed"):
         log_event("weiling_callback_repaired", callback_repair)

@@ -1,0 +1,505 @@
+"""Synthetic acceptance for fresh native purchases over the fixed local sample."""
+
+from copy import deepcopy
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import time
+from unittest.mock import Mock
+
+import pytest
+
+import local_reply_backend
+from test_main_backend import deployment, rows, write_json
+
+from middle_platform import server
+from middle_platform.business import TradeService
+from middle_platform.contracts import JsonEndpoint, Messenger
+from middle_platform.group_product_csv import PREVIEW_NOTICE
+from middle_platform.posting_compliance import wecom_event_id
+from middle_platform.store import TradeStore
+from middle_platform.wecom_group_rules import SETTINGS, route_key
+from middle_platform.wecom_test_purchase_quote import KEY_PREFIX, PATH
+
+
+FILTERS = {"brand": "苹果", "model": "iPhone 15 Pro", "memory": "8G", "capacity": "256G", "condition": "靓机"}
+BUY_TEXT = "求购苹果 iPhone 15 Pro，8G 256G，靓机，要一台"
+
+
+class Clock:
+    def __init__(self):
+        self.now = int(datetime(2026, 12, 4, 4, tzinfo=timezone.utc).timestamp())
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class Recognizer:
+    def __init__(self):
+        self.requests = []
+        self.plans = {}
+
+    def recognize(self, messages, context):
+        self.requests.append(deepcopy((messages, context)))
+        return deepcopy(self.plans[messages[0]["text"]])
+
+
+class ReplyHarness:
+    def __init__(self, deployment, patch):
+        self.deployment, self.patch = deployment, patch
+        self.route = deployment["route"]
+        self.clock, self.recognizer = Clock(), Recognizer()
+        self.requests = []
+        self.members = [{"member_id": sender, "membership_id": "membership-" + sender,
+            "current": True, "verified": True} for sender in (
+                "sender-original", "second-merchant", "employee-sender", "unknown-sender", self.route["account_id"])]
+        directory = Path(deployment["file"]).parent
+        model_key = directory / "synthetic-model.key"
+        model_key.write_text("synthetic-model-key-" * 3, encoding="ascii")
+        quote_key = directory / "synthetic-quote.key"
+        quote_key.write_text("synthetic-native-quote-key-" * 3, encoding="ascii")
+        catalog = write_json(directory / "phone-catalog.json", {"records": [{
+            "brand_id": "apple", "brand": "苹果", "series_id": "iphone", "series": "iPhone",
+            "model_id": "iphone-15-pro", "model": "iPhone 15 Pro", "attributes": {}}]})
+        original_file = Path(deployment["config"]["original_settings_file"])
+        original = json.loads(original_file.read_text(encoding="utf-8"))
+        original["environment"].update(TRADE_MODEL_URL="https://synthetic-model.example.invalid/v1",
+            TRADE_MODEL_NAME="synthetic-recognition-model", TRADE_MODEL_KEY_FILE=str(model_key),
+            TRADE_PHONE_CATALOG_FILE=catalog)
+        write_json(original_file, original)
+        params_file = Path(original["authorized_route_params_file"])
+        params = json.loads(params_file.read_text(encoding="utf-8"))
+        write_json(params_file, {**params, "Q13_WECOM_START_AT": self.clock() - 500})
+        products = [{"id": "product-" + str(index), "stock_id": "stock-" + str(index),
+            "seller_id": "seller-" + str(index), "brand": "苹果", "model": "iPhone 15 Pro",
+            "memory": "8G", "capacity": "256G", "color": "黑色", "condition": "靓机",
+            "price": 3000 + index, "quantity": 2, "status": "available", "version": 1}
+            for index in range(1, 8)]
+        products[4]["capacity"] = "128G"
+        products[5]["status"] = "sold"
+        products[6]["quantity"] = 0
+        inventory_file = Path(write_json(directory / "inventory.json", {
+            "schema_version": 1, "dataset_id": "synthetic-seven-products", "products": products}))
+        roles_file = Path(write_json(directory / "roles.json", {"schema_version": 1,
+            "data_source": "sample", "dataset_id": "synthetic-reviewed-roles", "route": self.route,
+            "members": {"sender-original": "merchant", "second-merchant": "merchant",
+                "employee-sender": "employee", self.route["account_id"]: "employee"}}))
+        deployment["config"]["local_reply"] = {"enabled": True,
+            "inventory_file": str(inventory_file), "inventory_sha256": hashlib.sha256(inventory_file.read_bytes()).hexdigest(),
+            "roles_file": str(roles_file), "roles_sha256": hashlib.sha256(roles_file.read_bytes()).hexdigest(),
+            "quote_url": "http://127.0.0.1:18082", "quote_key_file": str(quote_key),
+            "poll_seconds": 1, "max_batches_per_tick": 20}
+        write_json(Path(deployment["file"]), deployment["config"])
+        for kind in ("wecom_group_purchase_decision", "wecom_group_purchase_decision_test"):
+            deployment["store"].put(kind, "historical-" + kind, {"state": "waiting", "legacy": True})
+        deployment["store"].queue("historical-message", "message", "historical", {"synthetic": True},
+            group_id=self.route["group_id"])
+        deployment["store"].queue("historical-backend", "backend", "historical", {"synthetic": True},
+            group_id=self.route["group_id"])
+        self.history = {name: rows(deployment["directory"] / name)
+            for name in ("trade.sqlite3", "workbench-management.sqlite3")}
+
+        def forbidden(*arguments, **keywords):
+            pytest.fail("local sample regression attempted a real model, ordinary sender, or network request")
+
+        def store_factory(*arguments, **keywords):
+            return TradeStore(*arguments, **{**keywords, "clock": self.clock})
+
+        def service_factory(*arguments, **keywords):
+            return TradeService(*arguments, **{**keywords, "clock": self.clock})
+
+        patch.setattr(time, "time", self.clock)
+        patch.setattr(server, "TradeStore", store_factory)
+        patch.setattr(server, "TradeService", service_factory)
+        patch.setattr(JsonEndpoint, "request", forbidden)
+        self.ordinary_send = Mock(side_effect=forbidden)
+        patch.setattr(Messenger, "send", self.ordinary_send)
+        self.start()
+        self.service.group_rules.save({"route": self.route, "settings": {
+            **SETTINGS, "purchase_wait_minutes": 1, "work_start": "00:00", "work_end": "24:00"}}, "synthetic-admin")
+        self.service.group_rules.activate({"route": self.route, "rule": "purchase_lookup", "enabled": True},
+            "synthetic-admin")
+        self.clock.advance(1)
+
+    def read_members(self, route):
+        assert route == self.route
+        return {"route": deepcopy(route), "members": deepcopy(self.members)}
+
+    def start(self):
+        self.application = local_reply_backend.create_app(self.deployment["file"],
+            members_reader=self.read_members, recognizer=self.recognizer, start_worker=False)
+        self.application.config.update(TESTING=True)
+        self.client = self.application.test_client()
+        self.service = self.application.extensions["trade_service"]
+        self.store = self.service.store
+        self.manager = self.application.extensions["workbench_bridge"]
+        self.runner = self.application.extensions["local_sample_runner"]
+        self.patch.setattr(self.service.test_purchase_quotes.endpoint, "request", self.submit)
+
+    def submit(self, method, path, body):
+        assert (method, path) == ("POST", PATH)
+        self.requests.append(deepcopy(body))
+        return {**{field: body[field] for field in (
+            "scope", "binding_id", "account_id", "conversation_id", "source_event_id")},
+            "action_key": KEY_PREFIX + body["source_event_id"].removeprefix("scrm:wecom:"),
+            "quoted_message_id": body["message_id"], "receiver_visible": False,
+            "state": "submitted", "proof_level": "submission"}
+
+    def event(self, message, *, sender="sender-original", text=BUY_TEXT, occurred_at=None, **markers):
+        return {**self.route, "type": "wechat.message", "direction": "in",
+            "conversation_id": self.route["group_id"], "sender_id": sender, "message_id": message,
+            "occurred_at": self.clock() if occurred_at is None else occurred_at,
+            "event_id": wecom_event_id(self.route["binding_id"], self.route["account_id"], self.route["group_id"], message),
+            "content": {"text": text, "media": [], "wecom_posting": {"quote_status": "none"}}, **markers}
+
+    def ingest(self, event):
+        token = Path(self.deployment["settings"].api_key_file).read_text(encoding="utf-8")
+        response = self.client.post("/api/events", json=event, headers={"Authorization": "Bearer " + token})
+        assert response.status_code == 202, response.json
+        return response.json
+
+    def buy(self, message="fresh-purchase", *, filters=None, **fields):
+        text = fields.get("text", BUY_TEXT)
+        self.recognizer.plans[text] = {"intents": [{"intent": "buy", "filters": deepcopy(
+            FILTERS if filters is None else filters), "quantity": 1}], "purchase_intake": {"status": "recognized"}}
+        event = self.event(message, **fields)
+        return event, self.ingest(event)
+
+    def run(self, seconds=0):
+        self.clock.advance(seconds)
+        return self.runner.run()
+
+    def decision(self, event):
+        return self.store.get(self.service.group_rules.decision_kind, event["event_id"])
+
+    def receipt(self, event):
+        return self.store.get(self.service.test_purchase_quotes.kind, event["event_id"])
+
+    def pause(self, paused):
+        self.manager.management.put("control", "global:all", {"scope_type": "global", "scope_id": "all",
+            "paused": paused, "reason": "Synthetic explicit control"})
+
+    def assert_history_unchanged(self):
+        for name, original in self.history.items():
+            current = rows(self.deployment["directory"] / name)
+            for table, originals in original.items():
+                assert all(row in current[table] for row in originals), (name, table)
+        assert self.store.get("batch", "historical")["state"] == "waiting"
+        assert self.store.get("wecom_group_rule_settings", route_key(self.route))["settings"]["purchase_wait_minutes"] == 9
+        self.ordinary_send.assert_not_called()
+
+
+@pytest.fixture
+def reply(deployment, monkeypatch):
+    case = ReplyHarness(deployment, monkeypatch)
+    yield case
+    case.ordinary_send.assert_not_called()
+
+
+def test_preflight_is_read_only_and_sample_metadata_is_explicit(reply, monkeypatch):
+    before = {name: rows(reply.deployment["directory"] / name)
+        for name in ("trade.sqlite3", "workbench-management.sqlite3")}
+    monkeypatch.setattr(server, "create_app", lambda *_: pytest.fail("check constructed an application"))
+    local_reply_backend.main(["--config", reply.deployment["file"], "--check"])
+    assert before == {name: rows(reply.deployment["directory"] / name) for name in before}
+    assert reply.application.extensions["local_sample_reply"] == {"enabled": True,
+        "inventory_source": "sample-miniapp-json", "product_count": 7,
+        "dataset_id": "synthetic-seven-products", "started_at": reply.runner.started_at}
+    assert not reply.application.extensions["local_processing_hold"]["active"]
+    assert reply.application.extensions["local_processing_hold"]["historical_processing_held"]
+    assert "local_sample_worker" not in reply.application.extensions
+    reply.assert_history_unchanged()
+
+
+def test_health_reports_sample_source_and_count_without_private_configuration(reply):
+    response = reply.client.get("/healthz")
+    assert response.status_code == 200 and response.is_json
+    assert response.json["component"] == "trade-middle-platform"
+    sample = response.json["local_sample_reply"]
+    assert sample == {"enabled": True, "inventory_source": "sample-miniapp-json", "product_count": 7,
+        "dataset_id": "synthetic-seven-products", "started_at": reply.runner.started_at}
+    public = response.get_data(as_text=True)
+    assert "key" not in json.dumps(sample) and "sha256" not in json.dumps(sample)
+    for filename in (reply.service.settings.api_key_file, reply.service.settings.internal_key_file,
+            reply.service.settings.operator_key_file, reply.service.settings.model_key_file,
+            reply.deployment["config"]["local_reply"]["quote_key_file"]):
+        assert filename not in public and Path(filename).read_text(encoding="utf-8") not in public
+
+
+def test_runtime_quote_key_rotation_to_operator_credential_disables_native_submission(reply):
+    event, _ = reply.buy()
+    reply.run(30)
+    quotes = reply.service.test_purchase_quotes
+    assert quotes.configured
+    quote_file = Path(reply.deployment["config"]["local_reply"]["quote_key_file"])
+    quote_file.write_text(Path(reply.service.settings.operator_key_file).read_text(encoding="utf-8"), encoding="utf-8")
+    assert not quotes.configured
+    reply.run(30)
+    decision = reply.decision(event)
+    assert decision["state"] == "matched" and "test_quote_gate" not in decision
+    assert reply.receipt(event) is None and not reply.requests
+    assert len(reply.recognizer.requests) == 1
+    reply.run(5)
+    assert not quotes.configured and not reply.requests
+    reply.assert_history_unchanged()
+
+
+@pytest.mark.parametrize("lookup_state", ["matched", "empty"])
+def test_fresh_purchase_demand_sample_decision_and_exact_native_quote_once(reply, lookup_state):
+    filters = FILTERS if lookup_state == "matched" else {**FILTERS, "model": "iPhone 16 Pro"}
+    event, accepted = reply.buy(filters=filters)
+    assert reply.run(30)["summary"].startswith("已处理 1 个")
+    batch = reply.store.get("batch", accepted["batch_id"])
+    assert batch["state"] == "processed" and len(reply.recognizer.requests) == 1
+    decision = reply.decision(event)
+    assert decision["state"] == "waiting" and not reply.requests
+    demand = reply.store.get("demand", decision["demand_id"])
+    assert demand["group_rule_source"] == event["event_id"]
+    assert demand["filters"] == {**filters, "model": "15 Pro" if lookup_state == "matched" else "16 Pro"}
+    assert demand["merchant_id"] == batch["merchant_id"] and demand["quantity"] == 1
+    reply.run(30)
+    decision = reply.decision(event)
+    assert decision["state"] == lookup_state
+    assert decision["reason"] == ("exact_sample_inventory_conditions" if lookup_state == "matched"
+        else "complete_sample_inventory_check")
+    preview = decision["reply_preview"]
+    assert preview["source"] == "sample-miniapp-json" and preview["data_source"] == "sample"
+    assert preview["text"].startswith(PREVIEW_NOTICE + "\n模拟小程序查询")
+    assert preview["sendable"] is False and preview["operation"] == "native_quote"
+    assert preview["quote"] == {"event_id": event["event_id"], "message_id": event["message_id"],
+        "sender_id": event["sender_id"], "text": event["content"]["text"]}
+    assert "http" not in preview["text"] and len(preview["text"]) < 2000
+    if lookup_state == "matched":
+        assert len(decision["matches"]) == len(preview["product_ids"]) == 3
+        assert all(match["event_id"].startswith("sample-inventory:") for match in decision["matches"])
+        for detail in ("型号 iPhone 15 Pro", "内存 8G", "容量 256G", "成色 靓机", "价格 3001 元", "库存 2 台"):
+            assert detail in preview["text"]
+    else:
+        assert decision["matches"] == preview["product_ids"] == []
+        assert "暂无符合条件" in preview["text"]
+    assert reply.requests == [{"scope": reply.route["scope"], "binding_id": reply.route["binding_id"],
+        "account_id": reply.route["account_id"], "conversation_id": reply.route["group_id"],
+        "source_event_id": event["event_id"], "message_id": event["message_id"],
+        "sender_id": event["sender_id"], "text": preview["text"], "expires_at": event["occurred_at"] + 120}]
+    assert reply.receipt(event)["status"] == "submitted"
+    assert reply.receipt(event)["reason"] == "native_quote_submitted_not_delivered"
+    assert not reply.service.group_whitelist.permit(reply.route, sending=True)
+    assert not reply.service.group_rules.before_send(event["event_id"])["allowed"]
+    assert reply.ingest(event)["duplicate"] is True
+    reply.run(5)
+    reply.start()
+    reply.run(5)
+    assert len(reply.requests) == len(reply.recognizer.requests) == 1
+    assert not reply.store.list("group_product_post")
+    reply.assert_history_unchanged()
+
+
+@pytest.mark.parametrize("sender", ["employee-sender", "unknown-sender", "account-original"])
+def test_employee_unknown_and_self_are_processed_without_model_or_reply(reply, sender):
+    event, accepted = reply.buy(sender=sender)
+    reply.run(60)
+    batch = reply.store.get("batch", accepted["batch_id"])
+    assert batch["state"] == "processed"
+    assert batch["recognition"] == {"intents": [], "purchase_intake": {
+        "status": "no_draft", "reason": "local_test_employee_or_unapproved_member"}}
+    assert reply.recognizer.requests == reply.requests == []
+    assert reply.decision(event) is None and reply.receipt(event) is None
+    assert not reply.store.list("demand")
+    reply.assert_history_unchanged()
+
+
+@pytest.mark.parametrize("marker", ["recovery", "fractional_timestamp"])
+def test_recovery_and_non_native_timestamp_never_enter_model_or_quote(reply, marker):
+    fields = {"delivery_mode": "recovery"} if marker == "recovery" else {"occurred_at": reply.clock() + 0.5}
+    event, accepted = reply.buy(**fields)
+    reply.run(60)
+    assert reply.store.get("batch", accepted["batch_id"])["state"] == "waiting"
+    assert reply.decision(event) is None and reply.receipt(event) is None
+    assert reply.recognizer.requests == reply.requests == []
+    reply.assert_history_unchanged()
+
+
+def test_paused_processing_stays_waiting_then_resumes_only_fresh_work(reply):
+    event, accepted = reply.buy()
+    reply.pause(True)
+    reply.run(30)
+    assert reply.store.get("batch", accepted["batch_id"])["state"] == "waiting"
+    assert reply.recognizer.requests == reply.requests == []
+    reply.pause(False)
+    reply.run()
+    assert reply.decision(event)["state"] == "waiting"
+    reply.run(30)
+    assert len(reply.requests) == len(reply.recognizer.requests) == 1
+    assert reply.store.get("batch", "historical")["state"] == "waiting"
+
+
+@pytest.mark.parametrize("pause_scope", ["global", "demand"])
+def test_pause_after_recognition_prevents_quote_and_does_not_backfill(reply, pause_scope):
+    event, _ = reply.buy()
+    reply.run(30)
+    if pause_scope == "global":
+        reply.pause(True)
+    else:
+        decision = reply.decision(event)
+        demand = reply.store.get("demand", decision["demand_id"])
+        reply.store.put("demand", demand["id"], {**demand, "human_paused": True})
+    reply.run(30)
+    if pause_scope == "global":
+        assert reply.receipt(event)["status"] == "not_sent"
+        assert reply.receipt(event)["reason"] == "automation_paused"
+        reply.pause(False)
+    else:
+        assert reply.decision(event)["state"] == "unknown"
+        assert reply.decision(event)["reason"] == "purchase_source_no_longer_effective"
+    reply.run(1)
+    assert reply.requests == [] and len(reply.recognizer.requests) == 1
+
+
+@pytest.mark.parametrize("restart_point", ["before_processing", "waiting_decision", "before_submission"])
+def test_restart_never_replays_prior_session_purchases(reply, restart_point):
+    event, accepted = reply.buy()
+    if restart_point != "before_processing":
+        reply.run(30)
+    else:
+        reply.clock.advance(30)
+    if restart_point == "before_submission":
+        reply.clock.advance(30)
+        reply.service.group_rules.run()
+        assert reply.decision(event)["test_quote_gate"]["reason"] is None
+    original_batch = reply.store.get("batch", accepted["batch_id"])
+    original_decision = reply.decision(event)
+    original_receipt = reply.receipt(event)
+    reply.start()
+    reply.run(30)
+    assert reply.store.get("batch", accepted["batch_id"]) == original_batch
+    assert reply.decision(event) == original_decision and reply.receipt(event) == original_receipt
+    if restart_point == "before_processing":
+        assert reply.store.get("batch", accepted["batch_id"])["state"] == "waiting"
+        assert reply.recognizer.requests == []
+    else:
+        assert len(reply.recognizer.requests) == 1
+    assert not reply.requests
+    reply.assert_history_unchanged()
+
+
+def test_after_restart_only_new_purchase_can_enter_model_and_native_quote(reply):
+    old_event, accepted = reply.buy(message="previous-start-purchase")
+    reply.clock.advance(30)
+    reply.start()
+    reply.clock.advance(1)
+    new_event, _ = reply.buy(message="current-start-purchase")
+    reply.run(60)
+    assert reply.store.get("batch", accepted["batch_id"])["state"] == "waiting"
+    assert reply.decision(old_event) is None and reply.receipt(old_event) is None
+    assert reply.decision(new_event)["state"] == "matched"
+    assert reply.receipt(new_event)["status"] == "submitted"
+    assert len(reply.recognizer.requests) == len(reply.requests) == 1
+    assert reply.requests[0]["source_event_id"] == new_event["event_id"]
+    reply.assert_history_unchanged()
+
+
+@pytest.mark.parametrize("result", ["connection_error", "different_source", "channel_rejected"])
+def test_uncertain_or_rejected_native_submission_is_never_retried(reply, result):
+    event, _ = reply.buy()
+    reply.run(30)
+
+    def endpoint(method, path, body):
+        receipt = reply.submit(method, path, body)
+        if result == "connection_error":
+            raise ConnectionError("synthetic lost response")
+        if result == "different_source":
+            return {**receipt, "source_event_id": "different-event"}
+        return {**receipt, "state": "blocked", "proof_level": "none"}
+
+    reply.patch.setattr(reply.service.test_purchase_quotes.endpoint, "request", endpoint)
+    reply.run(30)
+    receipt = reply.receipt(event)
+    assert receipt["status"] == ("not_sent" if result == "channel_rejected" else "unknown")
+    assert receipt["reason"] == ("native_quote_rejected_by_channel" if result == "channel_rejected"
+        else "test_quote_submission_unknown")
+    reply.run(5)
+    reply.start()
+    reply.run(5)
+    assert reply.receipt(event) == receipt and len(reply.requests) == 1
+    assert len(reply.recognizer.requests) == 1
+    reply.assert_history_unchanged()
+
+
+@pytest.mark.parametrize("failure", ["late_intake", "expired_decision"])
+def test_freshness_and_expiry_fail_closed_without_retry(reply, failure):
+    if failure == "late_intake":
+        reply.clock.advance(100)
+        event, _ = reply.buy(occurred_at=reply.clock() - 31)
+        reply.run(30)
+    else:
+        event, _ = reply.buy()
+        reply.run(121)
+    assert reply.decision(event)["state"] == "matched"
+    assert reply.receipt(event)["status"] == "not_sent"
+    assert reply.receipt(event)["reason"] == ("test_quote_source_not_fresh" if failure == "late_intake"
+        else "test_quote_window_elapsed")
+    reply.run(30)
+    assert reply.requests == [] and len(reply.recognizer.requests) == 1
+
+
+@pytest.mark.parametrize("change", ["inventory", "membership"])
+def test_changed_inventory_or_membership_cannot_produce_a_verified_reply(reply, change):
+    event, _ = reply.buy()
+    reply.run(30)
+    if change == "inventory":
+        Path(reply.deployment["config"]["local_reply"]["inventory_file"]).write_text("{}", encoding="utf-8")
+    else:
+        reply.members[0]["membership_id"] = "different-membership"
+    reply.run(30)
+    assert reply.decision(event)["state"] == "unknown"
+    assert reply.decision(event)["reason"] == ("sample_inventory_read_failed" if change == "inventory"
+        else "purchase_source_no_longer_effective")
+    assert reply.receipt(event) is None and not reply.requests
+
+
+def test_exact_verified_native_human_reply_suppresses_sample_reply_without_claiming_stock(reply):
+    event, _ = reply.buy()
+    reply.run(30)
+    human = reply.event("human-native-quote", sender="second-merchant", text="我看看")
+    human["content"]["wecom_posting"] = {"quote_status": "linked", "quoted_message_id": event["message_id"],
+        "quoted_event_id": event["event_id"], "quoted_sender_id": event["sender_id"], "reply_text": "我看看"}
+    reply.recognizer.plans["我看看"] = {"intents": [{"intent": "chat"}]}
+    reply.ingest(human)
+    reply.run(30)
+    decision = reply.decision(event)
+    assert decision["state"] == "skipped" and decision["reason"] == "native_quote_seen_stock_unverified"
+    assert decision["reply"]["source"] == "local_sample_native_reply_seen"
+    assert decision["reply"]["availability_verified"] is False
+    assert reply.receipt(event) is None and not reply.requests
+
+
+@pytest.mark.parametrize("failure", ["inventory_digest", "roles_digest", "quote_origin", "quote_key_path",
+    "quote_key_content", "model_http"])
+def test_preflight_rejects_unreviewed_or_shared_credentials_without_database_changes(reply, failure):
+    config = reply.deployment["config"]
+    settings = config["local_reply"]
+    if failure in ("inventory_digest", "roles_digest"):
+        settings[failure.replace("_digest", "_sha256")] = "0" * 64
+    elif failure == "quote_origin":
+        settings["quote_url"] = "http://127.0.0.1:18083"
+    elif failure == "quote_key_path":
+        settings["quote_key_file"] = reply.deployment["settings"].api_key_file
+    elif failure == "quote_key_content":
+        Path(settings["quote_key_file"]).write_text(
+            Path(reply.deployment["settings"].api_key_file).read_text(encoding="utf-8"), encoding="utf-8")
+    else:
+        original_file = Path(config["original_settings_file"])
+        original = json.loads(original_file.read_text(encoding="utf-8"))
+        original["environment"]["TRADE_MODEL_URL"] = "http://synthetic-model.example.invalid/v1"
+        write_json(original_file, original)
+    write_json(Path(reply.deployment["file"]), config)
+    before = rows(reply.deployment["directory"] / "trade.sqlite3")
+    with pytest.raises(ValueError):
+        local_reply_backend.create_app(reply.deployment["file"], members_reader=reply.read_members,
+            recognizer=reply.recognizer, start_worker=False)
+    assert rows(reply.deployment["directory"] / "trade.sqlite3") == before
+    assert not reply.requests

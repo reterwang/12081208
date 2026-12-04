@@ -1,0 +1,249 @@
+"""Explicit local test replies over fixed sample inventory and fresh native purchases."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import ipaddress
+import re
+import threading
+from pathlib import Path
+
+import main_backend
+from middle_platform import server
+from middle_platform.config import read_secret
+from middle_platform.contracts import IntegrationUnavailable, JsonEndpoint
+from middle_platform.inbound import is_wecom_recovery
+from middle_platform.phone_catalog import PhoneCatalog
+from middle_platform.recognition import CatalogPurchaseTradeRecognizer
+from middle_platform.wecom_test_purchase_quote import WeComTestPurchaseQuotes
+
+
+USER_CONFIG = {
+    "config_file": str(Path(__file__).with_name("deployment.json")),
+    "host": "127.0.0.1",
+    "port": 19484,
+    "poll_seconds": 1,
+    "max_batches_per_tick": 20,
+    "check": False,
+}
+REPLY_FIELDS = {"enabled", "inventory_file", "inventory_sha256", "roles_file", "roles_sha256",
+                "quote_url", "quote_key_file", "poll_seconds", "max_batches_per_tick"}
+
+
+def _fixed_file(filename, digest):
+    path = main_backend._absolute(filename)
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("a full reviewed sample digest is required")
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        raise ValueError("the reviewed local sample or role file changed")
+    return path
+
+
+def validate_config(filename):
+    base = main_backend.validate_config(filename)
+    reply = main_backend._json(filename).get("local_reply")
+    if not isinstance(reply, dict) or set(reply) != REPLY_FIELDS or reply["enabled"] is not True:
+        raise ValueError("local sample replies require explicit complete authorization settings")
+    for name in ("inventory", "roles"):
+        _fixed_file(reply[name + "_file"], reply[name + "_sha256"])
+    roles = main_backend._json(reply["roles_file"])
+    if (roles.get("schema_version") != 1 or roles.get("data_source") != "sample"
+            or roles.get("route") != base["route"] or not isinstance(roles.get("members"), dict)
+            or not roles["members"] or roles["members"].get(base["route"]["account_id"]) != "employee"
+            or any(role not in {"employee", "merchant"} for role in roles["members"].values())):
+        raise ValueError("reviewed local roles do not match the original route")
+    if reply["quote_url"] != "http://127.0.0.1:18082":
+        raise ValueError("local sample replies require the existing SCRM loopback origin")
+    key = main_backend._absolute(reply["quote_key_file"])
+    if type(reply["poll_seconds"]) not in (int, float) or not 0.5 <= reply["poll_seconds"] <= 10:
+        raise ValueError("invalid local sample polling interval")
+    if type(reply["max_batches_per_tick"]) is not int or not 1 <= reply["max_batches_per_tick"] <= 20:
+        raise ValueError("invalid local sample batch limit")
+    settings = base["settings"]
+    if not settings.model_url.startswith("https://") or not settings.model_name or not settings.model_key_file:
+        raise ValueError("the previously authorized recognition model must remain configured")
+    main_backend._absolute(settings.phone_catalog_file)
+    references = {Path(value).resolve() for value in (settings.api_key_file, settings.internal_key_file,
+                  settings.operator_key_file, settings.model_key_file) if value}
+    if key in references:
+        raise ValueError("local sample quoting requires an independent private machine key")
+    return {**base, "reply": reply, "roles": roles}
+
+
+class LocalSampleQuotes(WeComTestPurchaseQuotes):
+    def __init__(self, trade, configuration):
+        super().__init__(trade)
+        self.configuration = dict(configuration)
+        credential = read_secret(configuration["quote_key_file"])
+        if (not 32 <= len(credential) <= 256 or any(not 33 <= ord(char) <= 126 for char in credential)
+                or credential in {read_secret(filename) for filename in (
+                    trade.settings.api_key_file, trade.settings.internal_key_file,
+                    trade.settings.operator_key_file, trade.settings.model_key_file)}):
+            raise ValueError("the local reply machine key is invalid or reused")
+        self.key_digest = hashlib.sha256(credential.encode()).hexdigest()
+        self.endpoint = JsonEndpoint(configuration["quote_url"], configuration["quote_key_file"], timeout=12)
+
+    @property
+    def configured(self):
+        settings = self.trade.settings
+        try:
+            credential = read_secret(self.configuration["quote_key_file"])
+            if hashlib.sha256(credential.encode()).hexdigest() != self.key_digest:
+                return False
+        except ValueError:
+            return False
+        return bool(self.configuration["enabled"] is True and self.endpoint
+            and settings.wecom_group_mode == "test" and not settings.send_enabled
+            and not settings.reply_planning_enabled and not settings.posting_reminders_enabled
+            and self.trade.group_rules.backend is self.trade.backend
+            and self.trade.group_rules.test_inventory.route == self.trade.backend.route
+            and self.endpoint.url == self.configuration["quote_url"]
+            and self.endpoint.key_file == self.configuration["quote_key_file"])
+
+    def run(self):
+        if not self.configured:
+            return
+        for row in self.store.list(self.trade.group_rules.decision_kind):
+            if (row["state"] in ("matched", "empty") and "test_quote_gate" in row
+                    and row["occurred_at"] > self.started_at and row["created_at"] > self.started_at):
+                self._attempt(row)
+
+
+class FreshPurchaseRunner:
+    def __init__(self, application, configuration):
+        self.application = application
+        self.service = application.extensions["trade_service"]
+        self.manager = application.extensions["workbench_bridge"]
+        self.configuration = configuration
+        self.started_at = self.service.test_purchase_quotes.started_at
+        self.route = self.service.backend.route
+        previous = self.manager.action_allowed
+
+        def allowed(action):
+            return (action["kind"] == "batch_work"
+                and self.eligible(self.service.store.get("batch", action["payload"]["batch_id"]))
+                and previous(action))
+
+        self.service.store.action_guard = allowed
+
+    def eligible(self, batch):
+        return bool(batch and batch["type"] == "wechat.message" and batch["created_at"] > self.started_at
+            and batch.get("events") and self.service.group_work_current(batch)
+            and all(event.get("sender_id") == batch["sender_id"] and event.get("type") == "wechat.message"
+                and event.get("direction") == "in" and not is_wecom_recovery(event)
+                and all(event.get(field) == value for field, value in self.route.items())
+                and event.get("conversation_id") == self.route["group_id"]
+                and type(event.get("occurred_at")) is int and event["occurred_at"] > self.started_at
+                for event in batch["events"]))
+
+    def run(self, _context=None):
+        processed = 0
+        service, store = self.service, self.service.store
+        with self.manager.lock:
+            for batch in store.list("batch"):
+                if (processed >= self.configuration["max_batches_per_tick"] or batch["state"] != "waiting"
+                        or not self.eligible(batch) or batch["quiet_at"] > service.clock() or batch.get("human_paused")):
+                    continue
+                key = service._work_key(batch)
+                action = store.claim(key)
+                if not action:
+                    continue
+                try:
+                    member = service.backend.resolve_member(batch["sender_id"], batch["group_id"])
+                    if member.get("approved") is not True:
+                        store.put("batch", batch["id"], {**batch, "state": "processed",
+                            "recognition": {"intents": [], "purchase_intake": {"status": "no_draft",
+                                "reason": "local_test_employee_or_unapproved_member"}}})
+                    else:
+                        service._process_batch(batch)
+                except Exception as error:
+                    service._issue("batch", batch["id"], "local_sample_processing_unavailable",
+                                   type(error).__name__, batch)
+                    current = store.get("batch", batch["id"])
+                    store.put("batch", batch["id"], {**current, "state": "blocked"})
+                    store.settle(key, "blocked", {"reason": "local_sample_processing_unavailable"}, token=action["lease_token"])
+                else:
+                    store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"])
+                processed += 1
+            service.group_rules.run()
+            service.test_purchase_quotes.run()
+        return {"outcome": "done" if processed else "nothing", "summary": f"已处理 {processed} 个新测试群批次；样本查货与引用回执见群规则"}
+
+
+def create_app(filename, *, members_reader=None, recognizer=None, start_worker=True):
+    from sample_inventory import LocalSampleInventoryBackend, LocalSampleRules
+
+    config = validate_config(filename)
+    if members_reader is None:
+        from wecom_members import WeComMembers
+
+        reader = WeComMembers(config["members_options"])
+        members_reader = lambda route: reader(route, force_refresh=True)
+    application = main_backend.create_app(filename, members_reader=members_reader)
+    service = application.extensions["trade_service"]
+    manager = application.extensions["workbench_bridge"]
+    reply = config["reply"]
+    service.backend = LocalSampleInventoryBackend(reply["inventory_file"], reply["inventory_sha256"],
+                                                 config["route"], config["roles"], members_reader)
+    service.group_rules = LocalSampleRules(service, service.backend)
+    service.test_purchase_quotes = LocalSampleQuotes(service, reply)
+    service.group_product_posts.test_route = config["route"]
+    service.recognizer = recognizer or CatalogPurchaseTradeRecognizer(
+        JsonEndpoint(service.settings.model_url, service.settings.model_key_file,
+                     timeout=service.settings.request_timeout_seconds), service.settings.model_name,
+        PhoneCatalog.from_file(service.settings.phone_catalog_file),
+        max_calls=service.settings.model_max_calls, max_tokens=service.settings.model_max_tokens)
+    runner = FreshPurchaseRunner(application, reply)
+    service.run = runner.run
+    application.extensions.update(local_processing_hold={"active": False, "historical_processing_held": True,
+        "source_commit": config["source_commit"]}, local_sample_reply={"enabled": True,
+        "inventory_source": "sample-miniapp-json", "product_count": len(service.backend._products),
+        "dataset_id": service.backend.dataset_id, "started_at": runner.started_at}, local_sample_runner=runner)
+    @application.after_request
+    def local_reply_health(response):
+        from flask import request
+
+        if request.path == "/healthz" and response.status_code == 200 and response.is_json:
+            response.set_data(application.json.dumps({**response.get_json(),
+                "local_sample_reply": application.extensions["local_sample_reply"]}))
+        return response
+
+    stop = threading.Event()
+    application.extensions["local_sample_stop"] = stop
+    if start_worker:
+        def poll():
+            while not stop.wait(reply["poll_seconds"]):
+                try:
+                    runner.run()
+                except Exception:
+                    server.LOGGER.exception("local sample purchase polling failed; no replay was attempted")
+
+        worker = threading.Thread(target=poll, name="local-sample-purchases", daemon=True)
+        application.extensions["local_sample_worker"] = worker
+        worker.start()
+    return application
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default=USER_CONFIG["config_file"])
+    parser.add_argument("--host", default=USER_CONFIG["host"])
+    parser.add_argument("--port", type=int, default=USER_CONFIG["port"])
+    parser.add_argument("--check", action="store_true", default=USER_CONFIG["check"])
+    arguments = parser.parse_args(argv)
+    try:
+        if not ipaddress.ip_address(arguments.host).is_loopback or arguments.port != 19484:
+            raise ValueError("retain the original local backend host and port")
+        if arguments.check:
+            validate_config(arguments.config)
+            print("Local sample reply configuration validated; no application or sender was started.")
+            return
+        application = create_app(arguments.config)
+    except (ValueError, OSError, KeyError, TypeError, IntegrationUnavailable) as error:
+        parser.error(type(error).__name__ + ": local sample reply preflight failed")
+    application.run(host=arguments.host, port=arguments.port, debug=False, use_reloader=False)
+
+
+if __name__ == "__main__":
+    main()

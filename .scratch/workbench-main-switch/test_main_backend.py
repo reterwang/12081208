@@ -1,0 +1,233 @@
+"""Synthetic regression checks for the held, current-main local backend."""
+
+import importlib.util
+import json
+import socket
+import sqlite3
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from middle_platform import server
+from middle_platform.config import Settings
+from middle_platform.inbound import SCRM_HANDOFF_PROBE
+from middle_platform.posting_compliance import wecom_event_id
+from middle_platform.store import TradeStore
+from middle_platform.wecom_group_rules import SETTINGS, route_key
+from middle_platform.workbench_runtime import DEFAULT_POLICIES
+
+
+SPEC = importlib.util.spec_from_file_location("main_backend", Path(__file__).with_name("main_backend.py"))
+backend = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(backend)
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value), encoding="utf-8")
+    return str(path)
+
+
+def rows(path):
+    with sqlite3.connect(path) as connection:
+        return {table: connection.execute("SELECT * FROM " + table).fetchall() for table in backend.TABLES}
+
+
+@pytest.fixture
+def deployment(tmp_path, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("synthetic launch must not start a thread or contact an external service")
+
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", forbidden)
+    monkeypatch.setattr(threading.Thread, "start", forbidden)
+    scope = "q13-synthetic-main-switch"
+    directory = tmp_path / "state"
+    directory.mkdir()
+    secrets = {}
+    for name in ("api", "internal", "operator"):
+        filename = tmp_path / (name + ".key")
+        filename.write_text(name * 40, encoding="utf-8")
+        secrets[name] = str(filename)
+    settings = Settings(scope=scope, data_dir=str(directory), background_enabled=True,
+        reply_planning_enabled=False, api_key_file=secrets["api"], internal_key_file=secrets["internal"],
+        operator_key_file=secrets["operator"])
+    route = {"scope": scope, "account_id": "account-original", "binding_id": "binding-original", "group_id": "R:original"}
+    store = TradeStore(directory / "trade.sqlite3", scope)
+    store.put("batch", "historical", {"state": "waiting", "type": "wechat.message", "group_id": route["group_id"],
+        "conversation_id": route["group_id"], "sender_id": "sender-original", "subject": "historical", "quiet_at": 1,
+        "events": []})
+    store.queue("process:historical", "batch_work", "historical", {"batch_id": "historical"}, group_id=route["group_id"])
+    store.queue("batch:historical", "orchestrator", "historical", {"id": "batch:historical", "type": "trade.work"})
+    store.finish_event("historical-receipt", {"synthetic": True}, {"accepted": True})
+    store.audit("historical-evidence", "synthetic", route["group_id"])
+    store.put("wecom_group_rule_settings", route_key(route), {"settings": {**SETTINGS, "purchase_wait_minutes": 9}})
+    management = TradeStore(directory / "workbench-management.sqlite3", scope + ":workbench")
+    policy = {"automation_enabled": True, **{field: getattr(settings, field) for field in DEFAULT_POLICIES
+              if field != "automation_enabled"}}
+    management.put("policy", "current", {"version": 7, "values": policy, "history": []})
+    params = write_json(tmp_path / "params.json", {"Q13_WECOM_" + field.upper(): value for field, value in route.items()
+                        if field != "scope"} | {"Q13_WECOM_START_AT": int(time.time()) - 500})
+    environment = {"TRADE_SCOPE": scope, "TRADE_DATA_DIR": str(directory), "TRADE_BACKGROUND_ENABLED": "true",
+        "TRADE_SEND_ENABLED": "false", "TRADE_REPLY_PLANNING_ENABLED": "false", "TRADE_API_KEY_FILE": secrets["api"],
+        "TRADE_INTERNAL_KEY_FILE": secrets["internal"], "TRADE_OPERATOR_KEY_FILE": secrets["operator"]}
+    original = write_json(tmp_path / "original.json", {"authorized_route_params_file": params, "environment": environment})
+    catalog = write_json(tmp_path / "routes.json", [{"route": route, "name": "Synthetic authorized group"}])
+    config = {"original_settings_file": original, "source_directory": str(Path(server.__file__).resolve().parent.parent),
+        "source_commit": "0abb8671d355bef731d2a7fbc6d7c6c9beddefb5", "group_routes_file": catalog,
+        "members_options": {"route": route}, "hold_reason": "Synthetic identity reconfiguration hold"}
+    config_file = write_json(tmp_path / "deployment.json", config)
+    return {"file": config_file, "config": config, "route": route, "store": store, "management": management,
+            "settings": settings, "directory": directory, "environment": environment}
+
+
+def app_for(deployment):
+    def reader(route):
+        assert route == deployment["route"]
+        return {"route": route, "members": [{"member_id": "sender-original", "membership_id": "membership-new",
+            "nickname": "Synthetic member", "current": True, "verified": True}]}
+
+    application = backend.create_app(deployment["file"], members_reader=reader)
+    application.config["TESTING"] = True
+    return application
+
+
+def test_check_reads_only_metadata_and_preserves_both_databases(deployment, monkeypatch):
+    before = {name: rows(deployment["directory"] / name) for name in ("trade.sqlite3", "workbench-management.sqlite3")}
+    monkeypatch.setattr(backend.server, "create_app", lambda *_: pytest.fail("check constructed an application"))
+    backend.main(["--config", deployment["file"], "--check"])
+    for name, content in before.items():
+        assert rows(deployment["directory"] / name) == content
+
+
+def test_held_main_preserves_original_rows_rules_and_policy(deployment):
+    trade_before = rows(deployment["directory"] / "trade.sqlite3")
+    management_before = rows(deployment["directory"] / "workbench-management.sqlite3")
+    application = app_for(deployment)
+    service = application.extensions["trade_service"]
+    assert service.run({"events": []}) == {"outcome": "nothing", "summary": deployment["config"]["hold_reason"]}
+    for table, original_rows in trade_before.items():
+        assert all(row in rows(deployment["directory"] / "trade.sqlite3")[table] for row in original_rows)
+    assert rows(deployment["directory"] / "workbench-management.sqlite3") == management_before
+    assert service.store.get("batch", "historical")["state"] == "waiting"
+    assert service.group_rules.snapshot()["routes"][0]["settings"]["purchase_wait_minutes"] == 9
+    assert service.group_rules.snapshot()["routes"][0]["activation"] == {}
+    assert service.settings.background_enabled and application.extensions["settings"].background_enabled
+    assert not {"outbox_stop", "notification_stop", "test_outbox_thread"} & application.extensions.keys()
+    assert application.extensions["local_processing_hold"]["active"]
+    for kind in backend.BLOCKED_ACTIONS:
+        assert not service.store.action_guard({"kind": kind})
+    assert service.backend.__class__.__name__ == "MissingTradeBackend"
+    assert service.recognizer.controlled.endpoint.__class__.__name__ == "JsonEndpoint"
+
+
+def test_whitelist_single_test_route_and_roster_unconfirmed(deployment):
+    application = app_for(deployment)
+    service = application.extensions["trade_service"]
+    snapshot = service.group_whitelist.snapshot()
+    assert snapshot["available"] and snapshot["mode"] == "test"
+    assert len(snapshot["routes"]) == 1
+    assert snapshot["routes"][0] == {"route": deployment["route"], "name": "Synthetic authorized group",
+                                      "category": "test", "active": True}
+    epoch = service.group_whitelist.epoch(deployment["route"])
+    assert not service.group_whitelist.permit(deployment["route"], sending=True)
+    roster = service.posting.roster.snapshot(deployment["route"]["group_id"])
+    assert roster["available"] and not roster["members"][0]["confirmed"]
+    assert not service.store.list("posting_roster")
+    assert app_for(deployment).extensions["trade_service"].group_whitelist.epoch(deployment["route"]) == epoch
+    write_json(Path(deployment["config"]["group_routes_file"]), [{"route": {**deployment["route"], "group_id": "R:other"}, "name": "Other"}])
+    assert not service.group_whitelist.snapshot()["available"]
+    assert not service.group_whitelist.permit({**deployment["route"], "group_id": "R:other"})
+
+
+def test_administrator_disabled_group_stays_disabled_after_restart(deployment):
+    service = app_for(deployment).extensions["trade_service"]
+    whitelist = service.group_whitelist
+    assert whitelist.epoch(deployment["route"]) is not None
+    snapshot = whitelist.snapshot()
+    disabled = whitelist.save({"expected_version": snapshot["version"],
+        "route_revision": snapshot["route_revision"],
+        "selections": [{"route": deployment["route"], "category": "off"}]}, "synthetic-admin")
+    assert disabled["routes"][0]["category"] == "off"
+    assert not disabled["routes"][0]["active"]
+    assert whitelist.epoch(deployment["route"]) is None
+    restarted = app_for(deployment).extensions["trade_service"].group_whitelist
+    assert restarted.snapshot() == disabled
+    assert restarted.epoch(deployment["route"]) is None
+    assert not restarted.permit(deployment["route"])
+
+
+def test_main_internal_run_and_authenticated_rule_edit_remain_available(deployment):
+    application = app_for(deployment)
+    client = application.test_client()
+    headers = {"Authorization": "Bearer " + Path(deployment["settings"].internal_key_file).read_text()}
+    before = rows(deployment["directory"] / "trade.sqlite3")
+    assert client.post("/internal/run", json={}).status_code == 401
+    assert client.post("/internal/run", json={}, headers=headers).json == {
+        "outcome": "nothing", "summary": deployment["config"]["hold_reason"]}
+    assert rows(deployment["directory"] / "trade.sqlite3") == before
+    login = client.post("/api/session", json={"username": deployment["settings"].operator_id,
+        "password": Path(deployment["settings"].operator_key_file).read_text()})
+    assert login.status_code == 200
+    headers = {"X-CSRF-Token": login.json["csrf"]}
+    path = "/api/workbench/bridge/wecom-group-rules/settings"
+    payload = {"route": deployment["route"], "settings": {**SETTINGS, "purchase_wait_minutes": 17}}
+    assert client.put(path, json=payload).status_code == 403
+    assert client.put(path, json=payload, headers=headers).json["settings"]["purchase_wait_minutes"] == 17
+    roster = client.get("/api/workbench/bridge/wecom-patrol-members?group_id=R:original")
+    proof = roster.json
+    response = client.put("/api/workbench/bridge/wecom-patrol-members", headers=headers,
+        json={"route": deployment["route"], "roster_revision": proof["roster_revision"],
+              "expected_version": proof["version"], "employee_ids": []})
+    assert response.status_code == 200 and response.json["members"][0]["confirmed"]
+    assert application.extensions["trade_service"].store.get("batch", "historical")["state"] == "waiting"
+
+
+def test_ingress_retains_main_auth_probe_and_exact_route(deployment):
+    application = app_for(deployment)
+    service = application.extensions["trade_service"]
+    client = application.test_client()
+    headers = {"Authorization": "Bearer " + Path(deployment["settings"].api_key_file).read_text()}
+    probe = {"type": SCRM_HANDOFF_PROBE, "scope": deployment["route"]["scope"]}
+    assert client.post("/api/events", json=probe).status_code == 401
+    assert client.post("/api/events", json=probe, headers=headers).json["status"] == "ready"
+    route = deployment["route"]
+    event = {**route, "type": "wechat.message", "direction": "in", "conversation_id": route["group_id"],
+        "sender_id": "sender-original", "message_id": "fresh-message", "occurred_at": time.time(),
+        "content": {"text": "synthetic fresh message", "media": []}}
+    event["event_id"] = wecom_event_id(route["binding_id"], route["account_id"], route["group_id"], event["message_id"])
+    assert client.post("/api/events", json=event).status_code == 401
+    before = rows(deployment["directory"] / "trade.sqlite3")
+    for field, value in (("scope", "other"), ("account_id", "other"), ("binding_id", "other"),
+                         ("group_id", "R:other"), ("conversation_id", "R:other"), ("direction", "out"),
+                         ("occurred_at", 1)):
+        assert client.post("/api/events", json={**event, field: value}, headers=headers).status_code == 403
+        assert rows(deployment["directory"] / "trade.sqlite3") == before
+    response = client.post("/api/events", json=event, headers=headers)
+    assert response.status_code == 202 and "batch_id" in response.json
+    assert service.store.get("batch", "historical")["state"] == "waiting"
+    assert client.get("/healthz").json["component"] == "trade-middle-platform"
+
+
+@pytest.mark.parametrize("failure", ("missing_db", "wrong_scope", "policy", "catalog", "source", "sends"))
+def test_preflight_rejects_unsafe_inputs_without_replacing_existing_rows(deployment, failure):
+    if failure == "missing_db":
+        (deployment["directory"] / "trade.sqlite3").unlink()
+    elif failure == "wrong_scope":
+        TradeStore(deployment["directory"] / "trade.sqlite3", "other-scope").put("synthetic", "x", {})
+    elif failure == "policy":
+        policy = deployment["management"].get("policy", "current")
+        deployment["management"].put("policy", "current", {**policy, "values": {**policy["values"], "automation_enabled": False}})
+    elif failure == "catalog":
+        write_json(Path(deployment["config"]["group_routes_file"]), [{"route": {**deployment["route"], "group_id": "R:other"}, "name": "Other"}])
+    elif failure == "source":
+        deployment["config"]["source_directory"] = str(deployment["directory"])
+        write_json(Path(deployment["file"]), deployment["config"])
+    else:
+        original = json.loads(Path(deployment["config"]["original_settings_file"]).read_text())
+        original["environment"]["TRADE_SEND_ENABLED"] = "true"
+        write_json(Path(deployment["config"]["original_settings_file"]), original)
+    with pytest.raises((ValueError, OSError)):
+        backend.validate_config(deployment["file"])

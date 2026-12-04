@@ -567,6 +567,7 @@ def exercise_query_browser(platform, directory):
                        "offline-platform-query", "完整枚举", "源观测时间未提供", "我方查询时间"])
         browser("screenshot")
         click('#drawer-root [data-action="trace"]')
+        click('#drawer-root details.technical-details:last-of-type > summary')
         body_includes(["历史查询依据", "query_receipt", "all_authorized"])
         platform.backend.products = []
         empty = platform.purchase()
@@ -594,6 +595,7 @@ def exercise_query_browser(platform, directory):
         open_matter("publication", original["id"])
         body_includes(["原链接核验依据", REFERENCE, "local", BUYER, GROUP, "完整引用集合", "我方解析时间"])
         click('#drawer-root [data-action="trace"]')
+        click('#drawer-root details.technical-details:last-of-type > summary')
         body_includes(["原链接核验依据", "reference_receipts"])
         browser("screenshot")
         before = copy.deepcopy((platform.case.store.list("publication"), platform.case.store.evidence(), platform.backend.queries))
@@ -607,7 +609,7 @@ def exercise_query_browser(platform, directory):
     finally:
         try:
             if page:
-                browser("tab", "close", page)
+                browser("tab", "close", "--page", page)
         finally:
             server.shutdown()
             server.server_close()

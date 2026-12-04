@@ -12,6 +12,8 @@ GET/展开/刷新只消费已持久的触发快照及08最新核实投影，不�
 
 公开红例已确认follow读取期间的条件/暂停/到期竞态。最小事务方法为短事务读取/授权快照→事务外权威证据及路由核实并独立持久→最终短事务纯读重核row/version、条件/剩余量/期限、route/epoch/暂停及08本地证据版本后CAS登记。最终段不再调用外部reader、_lookup/before_send/public/revision或whitelist._current；失败不得回滚读取期间已经生效的人工决定/负向证据。保留实际并发写者接缝，不改通用store或业务事务。
 
+固定候选b3a0e04的独立审查又以公开双连接writer实证：即使follow外层已出事务，原rules.before_send内部仍把成员权威读取包在BEGIN IMMEDIATE中，商品reader对照通过而member reader连续3秒阻塞人工纠正。主控据此窄扩rules锁，允许提取既有复核判断体并增加仅供人工follow的具名事务外复核入口；自动before_send及原_review_before_send的事务/双守卫保留，创建/捕获不顺带重构。成员、回复及商品权威读取均须在无外层业务写事务时完成，实际决定/08投影各自持久后，再走既有最终本地版本CAS。不改通用store，不放宽真实并发断言；永久覆盖product/member/reply reader。此为已复现产品返工，不把b3候选82项、主控25项或浏览器通过当成修复版验收。
+
 期限显示使用当前有效配置和已有持久期限上限的较早值；不能保存更长值就延长既有建议、重新启用补历史建议或改变求购生命周期。公开反例明确为创建2h→缩到1h→再配2h，既有建议仍1h且到期不复活。主控批准在既有rules.save实际缩短followup_hours时，同一短存储事务调用arrivals具名薄方法，按精确route把未followed的已有建议expires_at收紧到已存上限与原求购时间+新小时的较早值；不扫描审计、不外部读源、不改求购/activation/动作。延长只作用后续新建议，相同值零副作用，已followed保处理历史。若实际08投影不足以只读表达候选状态，先将具体公开反例和最小必要字段交主控决定，不读取未验收树或为抢锁拆票。
 
 ## 完整产品锁预准
@@ -26,7 +28,7 @@ middle_platform/web/workbench/admin.js
 
 允许新增 `tests/test_workbench_connectivity_cross_day_suggestions.py`、`tests/test_workbench_cross_day_suggestions_ui.py`，精确相邻修改仅 `tests/test_workbench_wecom_group_arrivals.py`。现有库存变化后follow拒绝、权限、到期、跨午夜、重复和恢复阳性保留。其它测试先只读运行，具体兼容失败交主控；不批量放宽 fixture。
 
-说明仅 `docs/wecom-group-arrivals.md` 与本票 `evidence/17-cross-day-suggestions.md`，不占用并行09的 `docs/integrations.md`。rules仅窄扩上述save期限持久收紧接缝，不改14等待/回复/运输；business、API/remote/bridge/runtime/app、08产品及18推送文件默认只读。具体现有公开接缝不足时先最小扩锁。主控已重核新增rules与并行09所有文件含说明/测试不重叠，仍为完整票并行。
+说明仅 `docs/wecom-group-arrivals.md` 与本票 `evidence/17-cross-day-suggestions.md`，不占用并行09的 `docs/integrations.md`。rules仅窄扩上述save期限持久收紧和已实证的人工follow事务外复核接缝，不改14等待/回复/运输；business、API/remote/bridge/runtime/app、08产品及18推送文件默认只读。具体现有公开接缝不足时先最小扩锁。主控已重核新增rules与并行09所有文件含说明/测试不重叠，仍为完整票并行。
 
 ## 验证和交付
 

@@ -1,10 +1,12 @@
 # 14 首查等待、有效回复抑制与无匹配引用：完整准备合同
 
-此为主控准备，未授写锁、创建票树或指定实际开工SHA。沿用Run `run_9a35a14b3d78`及唯一总PR #10；01/03/04已独立验收，08须先取得实际已验收集成接力。正式主动引用协议缺项继续传递，不能凭本合同或替身成功关闭真实能力。
+主控已授本票完整写锁。沿用Run `run_9a35a14b3d78`及唯一总PR #10；01/03/04/08代码及17规则共享边界已独立验收集成。固定开工 `a15bd45032a520dbbc835511bc84207c12b04478` 已push精确读回（产品4433b206）；主控已创建并核对干净票树 `C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-14`、分支 `codex/connectivity-local-14`，复用原17 owner `/root/implement_17`。开工再次核HEAD/干净状态。与10完整5产品/测试/docs/seller-intake无交锁；无新远程Task/Dispatch。正式主动引用协议缺项继续传递，不能凭本合同或替身成功关闭真实能力。
 
 ## 必读和已作方法决定
 
 读取AGENTS、GLOSSARY、tracker、父spec、issues/14、CI决定、docs/integrations.md及最终01/03/04/08证据。只读准备在主控忽略的`runtime/14-local-preparation.md`与`runtime/channel-contract-preparation.md`；旧SHA及行号不能代替开工时源码。
+
+另读17-sol-acceptance；保留已验收人工follow事务外reader/最终纯本地CAS、期限收紧与原自动before_send事务及白名单双守卫，不回退已闭环P2。不得在本票把自动运输或等待的改动扩入17人工建议。
 
 正常规则参数/启停API、remote/bridge及标准full已有接线，复用而不重做。通过已有`group_rule_outbound`和明确的标准工厂装配接入一个具名SCRM原生引用边界；不新增runner、通用插件系统、独立发送队列或权限后台。源、占位、防重、控制起点和recovery继续复用已有契约。
 

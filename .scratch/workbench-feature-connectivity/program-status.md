@@ -51,7 +51,7 @@ Updated: 2026-12-05 07:29 Asia/Shanghai
 | 01 / 23 / 02 | 01、23、02已验收集成且解锁；02返工6af5b2c独立两轴/反例、481项测试及同版四层浏览器通过，已集成为ed4289e并复验/push读回；CI本轮经用户豁免 |
 | 03 | 原Worker返工`0676fd32ffc2551e39a7f4eda9ba283fb5d1ab25`已独立验收、串行集成41f96bd、接缝复验及push精确读回，完整锁释放。同Task `task_e106bc71f832` / Dispatch `ctx_984395a55594`，原P2闭环，CI豁免 |
 | 当前机器重核 | asus16 project setup仍ready/kind=git/hostId=local；laptop32本轮再次project setups返回remote_runtime_unavailable，04不换机不盲派。asus16默认schannel两次精确fetch握手失败，已用一次性OpenSSL且保持sslVerify=true完成a612精确fetch及全部预检；不改持久配置、不关闭TLS验证 |
-| 下一票准备与启动 | 09/17均从d9bf611精确接力，分别独立树connectivity-local-09/17及同名codex分支，owner /root/review_04_final与/root/implement_17，完整产品/测试/说明无交锁并行；06/20及11/13/14/16等按完整锁/业务依赖等待 |
+| 下一票准备与启动 | 09/17已验收解锁；10从e381ac23、14从a15bd450独立票树接力，分别复用owner /root/review_04_final与/root/implement_17，完整产品/测试/说明无交锁并行；06/20及11/13/16等按完整锁/业务依赖等待 |
 | 验收结果 | 仓库代码已验收集成12票（01、02、03、04、05、07、08、09、12、17、22、23）；整票完整关闭7/24（01、02、03、04、05、22、23），07/08/09/12/17正式依赖保留，不算整票关闭。整票失败0/跳过0/取消0，候选拒收及测试早期失败/重跑单列，不与票数混算 |
 
 ## 完整任务图与执行账本
@@ -73,7 +73,7 @@ Updated: 2026-12-05 07:29 Asia/Shanghai
 | 11 | buyer-access | 07 | laptop32 | 未开始，等前置验收 | — |
 | 12 | manual-group-notice | 无 | asus16交付、local修复验收 | 隔离代码已验收集成；正式11029响应/权限/路由证据阻塞，未整票关闭 | 原Task/Dispatch保留；最终产品集成daecad524… |
 | 13 | manual-targeted-message | 07,12 | asus16 | 未开始，等前置验收 | — |
-| 14 | first-lookup-quote | 01,03,04,08 | asus16 | 未开始，等前置验收 | — |
+| 14 | first-lookup-quote | 01,03,04,08 | local | 整票授锁接力，代码前置及17规则接缝已验收，正式引用外缺保留 | 基线a15bd450，树/分支connectivity-local-14，原17 owner /root/implement_17 |
 | 15 | matched-native-reply | 13,14 | asus16 | 未开始，等前置验收 | — |
 | 16 | followup-auto-pause | 01,02,04,08,12 | laptop32 | 未开始，等前置验收 | — |
 | 17 | cross-day-suggestions | 04,08 | local | 隔离代码已独立验收集成/push读回，完整代码锁释放；正式前置外缺传递 | 产品8ac5845、交付740ded24、集成4433b206；见17-sol-acceptance |
@@ -88,7 +88,7 @@ Updated: 2026-12-05 07:29 Asia/Shanghai
 
 ## 整票锁与调度合同
 
-- 当前锁：01、02、03、04、05、22、23及07/08/09/12/17隔离代码均已独立验收、集成复验和push精确读回，原完整写锁释放，正式缺项保持。10持dispatch/10完整5产品/具名测试及docs/seller-intake；17解锁后接14的完整native产品/具名测试/接入与SCRM说明，两票全范围无交锁。不能拆半票绕锁。只有Sol可修改本账本/正式票/dispatch。
+- 当前锁：01、02、03、04、05、22、23及07/08/09/12/17隔离代码均已独立验收、集成复验和push精确读回，原完整写锁释放，正式缺项保持。10持dispatch/10完整5产品/具名测试及docs/seller-intake；14持dispatch/14完整10产品/具名测试/docs/integrations与SCRM说明，两票全范围无交锁。不能拆半票绕锁。只有Sol可修改本账本/正式票/dispatch。
 - 01：工作台/中台运行、启动、状态及测试；不得改 SCRM 或交接结构/来源身份/recovery/原时间语义。
 - 23已交付：SCRM组件及交接专项测试；后续若新问题返工交原Dispatch并重新授全票锁，不允许迟到变更自动集成。
 - 每票一次性取得完整 UI/API/bridge/执行/测试文件锁；新增文件先交 Sol 决定。

@@ -24,6 +24,7 @@
 - `middle_platform/business.py`
 - `middle_platform/wecom_group_outbound.py`
 - `middle_platform/wecom_test_purchase_quote.py`
+- `middle_platform/posting_compliance.py`：21:47为已复现的多账号巡检暂停回归批准最小返工扩锁；只传递/复核02账号控制，不改巡检规则或接管20/21。完整指令见`02-rework-account-patrol.md`。
 
 现有测试：
 

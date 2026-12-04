@@ -1,6 +1,6 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-04 21:27 Asia/Shanghai
+Updated: 2026-12-04 21:49 Asia/Shanghai
 
 ## 恢复入口与授权
 
@@ -25,7 +25,7 @@ Updated: 2026-12-04 21:27 Asia/Shanghai
 | 可共享基线 | 首派固定`582912bc620f471688fa1adbfbab32ab2487c848`，已push并ls-remote读回；含最新正式main ecaabd2…，无原脏目录源码复制 |
 | 最新已验收产品集成 | `1f8d9d0a22f6d799051d645954b4d6351c1de90f`，含01＋23；已相邻复验和push读回。后续主控文档tip不改变该产品版本事实 |
 | laptop32 / asus16 | 两机实时预检通过：setup=ready/kind=git/hostId=local；后台身份、干净检出、精确SHA、项目imports、Git读与dry-run写已核实；默认Magpie provider/gateway在线，实际Worker已执行工具，launch均turnStart=observed |
-| 01 / 23 / 02 | 01与23均已验收集成且释放锁；02已实际派发asus16，ready/turnStart=observed，默认Codex及setup=skip；21:24批准仅巡检暂停恢复用例单文件扩锁，仍为当前唯一实施Worker |
+| 01 / 23 / 02 | 01与23已验收集成且解锁；02首交付0184999独立发现多账号巡检暂停P2，原Worker返工已reopened/ready，整票锁保留；Actions另受外部计费阻塞 |
 | 验收结果 | 01–24中已验收集成2票（01、23），未完成22票；整票失败0/跳过0/取消0。测试早期失败/重跑单列，不与票数混算 |
 
 ## 完整任务图与执行账本
@@ -35,7 +35,7 @@ Updated: 2026-12-04 21:27 Asia/Shanghai
 | 票 | 名称 | 业务前置 | 执行机 | 阶段 | Task / Dispatch / 提交 |
 | --- | --- | --- | --- | --- | --- |
 | 01 | runtime-readiness | 无 | laptop32 | 已验收集成，整票锁释放；25真实验证不计入 | `task_65d1f932e136` / `ctx_0887d0f6282d` / 交付`741356a…` / 集成`1f8d9d0a…` |
-| 02 | pause-resume | 无 | asus16 | 执行中，持完整UI/API/bridge/执行/测试锁；01锁已释放 | `task_f3d369c223f7` / `ctx_3434badd8a4c` / 基线`1f8d9d0a…` |
+| 02 | pause-resume | 无 | asus16 | 原Worker返工已reopened/ready，P2已复现；未集成，全锁保留，另有CI外部缺项 | 当前`task_16b5b8564b55` / `ctx_d6a50445b603`，followUpOf原`ctx_3434badd8a4c` / 首交付`0184999…` |
 | 03 | effective-reply-text | 无 | asus16 | 未开始 | — |
 | 04 | demand-lifecycle | 无 | laptop32 | 未开始，原工作只读审阅已记录；02共享整票锁等待 | — |
 | 05 | seller-intake | 无 | laptop32 | 未开始，原工作只读审阅已记录；02共享整票锁等待 | — |
@@ -62,7 +62,7 @@ Updated: 2026-12-04 21:27 Asia/Shanghai
 
 ## 整票锁与调度合同
 
-- 当前锁：仅02全票集合见`dispatch/02-pause-resume.md`，由`task_f3d369c223f7 / ctx_3434badd8a4c`持有。01、23全部写锁已释放，原Worker均settled，不再写入。只有Sol可修改本账本/正式票/dispatch。
+- 当前锁：仅02全票集合见`dispatch/02-pause-resume.md`，原`task_f3d369c223f7 / ctx_3434badd8a4c`已交付但未验收，原Worker返工attempt `task_16b5b8564b55 / ctx_d6a50445b603`继续持有全部锁，含最小posting_compliance扩锁。01、23全部写锁已释放，原Worker均settled，不再写入。只有Sol可修改本账本/正式票/dispatch。
 - 01：工作台/中台运行、启动、状态及测试；不得改 SCRM 或交接结构/来源身份/recovery/原时间语义。
 - 23已交付：SCRM组件及交接专项测试；后续若新问题返工交原Dispatch并重新授全票锁，不允许迟到变更自动集成。
 - 每票一次性取得完整 UI/API/bridge/执行/测试文件锁；新增文件先交 Sol 决定。
@@ -197,3 +197,14 @@ Updated: 2026-12-04 21:27 Asia/Shanghai
 - `orca orchestration reply --environment local --id msg_6930bdd3ab25 --body-file dispatch/02-scope-reply-posting-test.md --json`一次成功，回复消息`msg_b99c1bd996c4`，next要求处理其余来信。无其他本次新问题需答；历史已结算问题不重答、不重新激活。独立只读审查亦确认该范围合理，阳性载荷须指新事件，不能仅凭发送总数判断。
 - 按精确集成SHA `1f8d9d0a22f6d799051d645954b4d6351c1de90f`核实push CI `47330795416`已completed/success；Ubuntu/Windows × workbench/core四任务全部success，原in_progress跟踪闭环，证据同步01验收文件。未取日志测试计数，不以CI冒充本票02或真实业务验收。
 - 下一步：仅提交推送本次主控范围决定与脱敏状态；等待02原Worker完成修正并以原Dispatch交付唤醒。收到后自主独立验收、串行集成复验push及全图接力，不等待用户下一批授权，不消费式轮询邮箱。
+
+### 2026-12-04 21:47 02首交付独立验收不接纳，原Dispatch最小返工
+
+- 本机真实Sol caller/live和唯一Run再次核实，集成HEAD为`288a7cd020fcbc8db0c1a8ef60292542fa071e7c`且干净。原Worker以`msg_7c2929f2c4fb`回报首交付`refs/heads/connectivity-02-pause-resume@018499969cdaf89576f946d5c26b6204262502a0`；Sol正式远端读回、fetch、基线祖先、完整11文件范围和diff检查通过，未把worker_done当验收。
+- 两轴并行审固定差异：Standards 0阻断，Spec 1个P2；Sol用固定git archive快照、独立临时数据及全网络阻断自行复现。多账号同群使隐式_account为空，巡检只按group复核，暂停账号仍产生一次分类/violation；最终普通及原生提交均零，一般消息跨账号隔离正确。精确范围与反例见`evidence/02-sol-acceptance.md`。
+- 02不接纳、不集成、不解锁。只为02账号控制接缝批准增加`middle_platform/posting_compliance.py`，不变更巡检业务规则/权限/计数/运输，不接管20/21；新回归留原已授02专项。原巡检测试扩锁仍限一个已批准用例。返工指令`dispatch/02-rework-account-patrol.md`，准备通过原Dispatch让同一Worker继续。
+- Sol独立样本86 passed、0 failed/skipped/cancelled；Node24不接受照搬asus16的NODE_OPTIONS，清除后同SHA两份语法通过。原扩围矩阵在确认P2后仅停止已验证归属的本次进程，无最终统计、不虚报通过或用例取消数；旧版本浏览器不再重复，修复版再核。
+- 精确0184999 push CI `47345173687`四job均failure且无步骤；Windows workbench `145082856154`annotation确认为账户付款失败/spending limit致job未启动，日志对象404。是外部CI验证阻塞，不能标测试通过或误报产品断言失败；不盲重跑、不改workflow/付费设置。修复仍有实质可推进工作，整个程序不因该缺项提前结束。
+- 全图仍仅01/23已验收集成。02/03/04/05/07/12/20/22业务frontier不变；02保留共享整票锁。独立只读准备确认03与04仍争app.js/规则文件，不拆半票伪造并行。02修复收到后继续验收和重算接力；CI缺项如仍阻止必需门禁，准确列为外部缺项，不能放宽总程序完成标准。25仍不执行。
+- 21:47一次向原Dispatch发送返工handoff成功：Orca返回`delivery=reopened`、`followUpOf=ctx_3434badd8a4c`，当前Task `task_16b5b8564b55` / Dispatch `ctx_d6a50445b603`，原asus16工作树`connectivity-02-pause-resume`复用，state=ready、agent=codex。无重复Run/机器/工作树或模型覆盖。后续回执核对此返工attempt，旧0184999迟到消息不能自动集成。
+- 当前回合余事仅持久化/推送主控文档并更新唯一draft PR #10的真实进度；随后按Orca next结束回合，等待原Worker返工结果自动唤醒，不进行poll/check消费。不是程序结束，也不要求用户逐批批准；Actions账户计费缺项会准确保留。

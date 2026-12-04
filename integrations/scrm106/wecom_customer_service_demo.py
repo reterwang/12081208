@@ -26,6 +26,7 @@ from collections import OrderedDict
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
@@ -6978,6 +6979,17 @@ def trade_inbox_can_send():
             and AUTH_CONTROLLER.device_lease_authorized())
 
 
+def trade_inbox_draft_scope(route):
+    if not route or trade_inbox_local_read_only():
+        return ""
+    user = AUTH_CONTROLLER._user()
+    operator = user.get("id") or user.get("username")
+    if not operator:
+        return ""
+    identity = json.dumps((str(Path(DB_PATH).resolve()), operator, *route.coordinates, route.start_at))
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
 def trade_inbox_index(inbox):
     local = trade_inbox_local_read_only()
     client = None if local else trade_inbox_connected_client(inbox.route)
@@ -6986,8 +6998,9 @@ def trade_inbox_index(inbox):
     except ValueError:
         workbench_url = ""
     state = "online" if client else "offline" if inbox.route and not local else "unknown"
-    return {"groups": inbox.groups(), "wecom": {"state": state,
-                                              "can_send": bool(client and trade_inbox_can_send())},
+    draft_scope = trade_inbox_draft_scope(inbox.route)
+    return {"groups": inbox.groups(), "draft_scope": draft_scope, "wecom": {"state": state,
+                                              "can_send": bool(client and draft_scope and trade_inbox_can_send())},
             "workbench": middle_platform_bridge().trade_inbox_status(), "workbench_url": workbench_url,
             "reply_limits": trade_inbox_reply_limits()}
 
@@ -7052,7 +7065,7 @@ def trade_inbox_send_part(route, client_id, kind, content, suffix):
         else:
             result = weiling_exec_command(11030, {"conversation_id": route.group, "file": image["file_path"]},
                                           timeout=30, client_id=client_id, bound_only=True)
-    except (OSError, ValueError, TypeError):
+    except (HTTPException, OSError, ValueError, TypeError):
         result = None
     if MiddlePlatformExecutor._wecom_submitted(result):
         status, reason = "submitted", ""
@@ -7073,9 +7086,21 @@ def trade_inbox_send_part(route, client_id, kind, content, suffix):
     return status, reason
 
 
-def trade_inbox_reply(inbox, payload):
+def trade_inbox_reply(inbox, payload, cookie_header):
     inbox.group(payload.get("group"))
     parts = trade_inbox_reply_parts(payload)
+    draft_scope = payload.get("draft_scope")
+
+    def still_authorized():
+        return (AUTH_CONTROLLER.enabled and AUTH_CONTROLLER.browser_authorized(cookie_header)
+                and trade_inbox_can_send())
+
+    def same_target():
+        return bool(draft_scope and managed_trade_inbox_route() == inbox.route
+                    and trade_inbox_draft_scope(inbox.route) == draft_scope)
+
+    if not same_target():
+        raise TradeInboxError("reply_target_changed", 409)
     if not trade_inbox_can_send():
         raise TradeInboxError("reply_not_enabled", 409)
     if not TRADE_INBOX_REPLY_LOCK.acquire(blocking=False):
@@ -7085,16 +7110,18 @@ def trade_inbox_reply(inbox, payload):
         for kind, index, content, suffix in parts:
             if responses and responses[-1]["status"] != "submitted":
                 status, reason = "failed", "not_attempted"
+            elif not still_authorized() or not same_target():
+                status, reason = "failed", "not_attempted"
             else:
                 client = trade_inbox_connected_client(inbox.route, refresh=True)
                 if not client and not responses:
                     raise TradeInboxError("wecom_offline", 409)
-                if not client or not trade_inbox_can_send() or managed_trade_inbox_route() != inbox.route:
+                if not client or not still_authorized() or not same_target():
                     status, reason = "failed", "not_attempted"
                 else:
                     status, reason = trade_inbox_send_part(inbox.route, client, kind, content, suffix)
             responses.append({"kind": kind, "index": index, "status": status, "reason": reason})
-        return {"parts": responses}
+        return {"group": inbox.route.group, "parts": responses}
     finally:
         TRADE_INBOX_REPLY_LOCK.release()
 
@@ -23246,7 +23273,7 @@ class CallbackHandler(BaseHTTPRequestHandler):
                 inbox.mark_read(payload.get("group"), payload.get("through"))
                 self.write_json({"ok": True})
             else:
-                self.write_json(trade_inbox_reply(inbox, payload))
+                self.write_json(trade_inbox_reply(inbox, payload, self.headers.get("Cookie")))
         except TradeInboxError as exc:
             self.write_json({"error": str(exc)}, status=exc.status)
         except (ValueError, RecursionError):

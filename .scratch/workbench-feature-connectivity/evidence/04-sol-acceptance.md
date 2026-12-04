@@ -18,6 +18,15 @@
 
 ## 验证口径
 
-作者在c02报告核心111、目录137、相邻267及接缝242通过，另有1项Windows符号链接跳过；实际Orca浏览器1通过。以上保留为c02历史结果，不能代替返工后的最终版验收。最终精确SHA、必要回归、浏览器及push读回待补。
+作者在c02报告核心111、目录137、相邻267及接缝242通过，另有1项Windows符号链接跳过；实际Orca浏览器1通过。以上保留为c02历史结果，不能代替返工后的最终版验收。
+
+## 返工固定版
+
+- 新固定产品 `cd31a1ae7fac4244b46bdedf5804843a4f9c9028`，直属父提交c02。主控核对树干净，增量只有 `business.py`、`wecom_group_rules.py`、本票永久回归和条件说明，`git diff --check`通过。
+- 重排守卫统一覆盖无替换识别结果的所有分支；未登记批次正常暂停恢复保留。作者另经标准full公开HTTP复现已确认澄清消息可重复发送，同处修复禁止已确认消息及已有本机回声的提交消息换处理版本重放，原动作仍可只读核对。
+- CSV共享数量在全部认领排除后、最多三件展示截断前汇总。主控独立复现过修复中间版的四件各1台、总需4却empty反例；最终保留四台总量和三件展示，需求5仍不匹配。
+- 主控在cd31实际运行两个CSV永久用例：`test_csv_model_options_count_only_final_products_after_a_claim_excludes_repeated_posts` 与 `test_csv_model_options_total_is_not_limited_by_three_display_recommendations`，**2 passed，0 failed/skipped**，6.07秒。`node --check middle_platform/web/workbench/app.js`通过。全部离线、零真实外发。
+- 独立验收代理在cd31对原4个batch决定入口及自动生成issue递归入口逐一核实409：batch、demand、issue、actions、audit均不写入；继续运行仍只有原已完成事项、零发送。未登记批次公开pause/resume正常200，随后processed并生成一条正常澄清事项。前后SHA一致、树干净，限定审查无遗留可复现P1/P2。
+- 作者cd31最终核心135通过；业务/群规则/CSV221通过；实际Orca浏览器1通过、76未选中。另增跑原04派单外的 `test_workbench_controls.py` 后，接缝组122通过、4失败，均为旧跨G01/G02共用事项断言。本票明确按群归属，主控审阅后批准最小单文件测试扩锁：两个独立事项分别保留来源及原G01条件，G02继续工作；原暂停、额度、历史动作及无补发断言全部保留，不回退产品。该文件复验、最终证据提交及远端精确读回待补；产品仍固定cd31，不因此重复核心或同版浏览器。
 
 CI依用户明确决定豁免，未执行且不计通过；正式模型/目录/平台、受管部署及真实群独立验收没有执行。本轮不以合成证据宣称全部开启或正式就绪。

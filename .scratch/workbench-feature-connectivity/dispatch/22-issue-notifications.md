@@ -47,6 +47,6 @@ node --check middle_platform/web/workbench/app.js
 git diff --check
 ```
 
-实际Orca浏览器使用已核实工作区容器、票源码的独立回环服务器：`SCRM_ORCA_BROWSER_TEST=1`、`ORCA_BROWSER_WORKTREE=path:C:\Users\admin\orca\workspaces\自动化群运营系统\workbench-connectivity-sol`。先读当前browser指引；不focus、不抢前台、密码stdin、finally关闭测试页和fixture。不能使用会被fixture清除的 `SCRM_ORCA_BROWSER_WORKTREE`。
+实际Orca浏览器使用已核实工作区容器、票源码的独立回环服务器：本票新增用例采用不会被SCRM夹具清除的 `ORCA_CONNECTIVITY_NOTIFICATIONS_BROWSER=1`，容器用 `ORCA_BROWSER_WORKTREE=path:C:\Users\admin\orca\workspaces\自动化群运营系统\workbench-connectivity-sol`。先读当前browser指引；不focus、不抢前台、密码stdin、finally关闭测试页和fixture。不能使用会被fixture清除的 `SCRM_ORCA_BROWSER_WORKTREE`；已有独立SCRM组件浏览器开关仍只用于其原用例。
 
 证据记录精确基线、最终完整SHA、产品diff、真实命令、首次失败与修正、passed/failed/skipped分列及正式依赖缺项。只在票分支commit `[skip ci]`，不改主控正式票/状态/PR；最终交主控独立验收、串行集成和push精确读回后才释放整票锁。不自行抢下一票。

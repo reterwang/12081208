@@ -4,7 +4,7 @@
 
 ## 必读与完整范围
 
-读取根 AGENTS、GLOSSARY、tracker、docs/integrations.md、父 spec、issues/05-seller-intake.md、CI豁免决定及 `runtime/05-local-preparation.md`。原脏目录仅作经核对的方法参考，不reset/clean/switch、不整提交cherry-pick、不整包迁入。
+读取根 AGENTS、GLOSSARY、tracker、docs/integrations.md、父 spec、issues/05-seller-intake.md、CI豁免决定及 `.scratch/workbench-feature-connectivity/runtime/05-local-preparation.md`。原脏目录仅作经核对的方法参考，不reset/clean/switch、不整提交cherry-pick、不整包迁入。
 
 产品完整锁预准：
 

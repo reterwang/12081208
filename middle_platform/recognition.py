@@ -14,6 +14,7 @@ from .inbound import extract_source_links
 from .phone_catalog import TRADE_BRAND_PROMPT, normalize_name, trade_catalog_lookup
 from .purchase import (PURCHASE_INTENT_SCHEMA, PURCHASE_PROMPT, PURCHASE_RESULT_SCHEMA, REQUIREMENT_SCHEMA, PurchaseValidationError,
                        explicit_brand_in_text, validate_catalog_evidence)
+from .seller import SELLER_INTENT_SCHEMA, SELLER_PROMPT, seller_result
 
 
 INTENTS = frozenset({"buy", "revise", "cancel", "complete", "sell", "sold", "customer_service", "chat", "clarify"})
@@ -85,6 +86,9 @@ TOOLS = [
             "all_sold": {"type": "boolean"},
             **{key: value for key, value in PURCHASE_INTENT_SCHEMA["properties"].items()
                if key not in {"intent", "filters", "quantity", "reason"}},
+            **{key: value for key, value in SELLER_INTENT_SCHEMA["properties"].items()
+               if key not in {"intent", "filters", "quantity", "reason", "quoted_price", "product_ids", "source_links", "source_message_ids"}
+               and key not in PURCHASE_INTENT_SCHEMA["properties"]},
         }, "required": ["intent"], "additionalProperties": False}},
     }, ["intents"]),
 ]
@@ -147,11 +151,21 @@ def _purchase_trade_intent(raw_intent):
 def _catalog_trade_result(value, lookups, messages, context):
     if not context.get("catalog_required"):
         return value
+    seller = seller_result(value["intents"], model=context.get("recognition_model", ""),
+        catalog_sha256=context.get("catalog_sha256", ""), catalog_status=context.get("catalog_status", {}),
+        lookups=lookups, messages=messages)
+    sellers = {item["intent_index"]: item["effective_intent"] for item in seller.get("seller_intake", {}).get("items", [])
+               if "effective_intent" in item}
+    seller_originals = {item["intent_index"]: item["raw_intent"] for item in seller.get("seller_intake", {}).get("items", [])}
     source_text = "\n".join(str(message.get("text", "")) for message in messages)
-    source_models = [identity.get("model_name", "") for intent in value["intents"]
+    source_models = [identity.get("model_name", "") for intent in value["intents"] if intent.get("intent") == "buy"
                      for identity in intent.get("model_options", [intent])]
     effective, purchases, failures = [], [], []
     for index, intent in enumerate(value["intents"]):
+        if intent.get("intent") == "sell":
+            if index in sellers:
+                effective.append(sellers[index])
+            continue
         if intent.get("intent") != "buy" or intent.get("demand_id"):
             effective.append(intent)
             continue
@@ -168,25 +182,29 @@ def _catalog_trade_result(value, lookups, messages, context):
         except (ValueError, KeyError, TypeError):
             failures.append({"intent_index": index, "reason": "purchase_catalog_or_conditions_unverified", "intent": purchase})
     if not purchases:
-        return value
+        return seller
     intake = {"status": "needs_review" if failures else "recognized", "model": context.get("recognition_model", ""),
               "catalog_sha256": context.get("catalog_sha256", ""), "intents": purchases,
               "catalog_status": context.get("catalog_status", {}),
               "lookups": [{key: lookup[key] for key in ("query", "match_type", "total", "truncated", "brand_policy") if key in lookup}
-                          for lookup in lookups], "original_intents": value["intents"]}
+                          for lookup in lookups], "original_intents": [seller_originals.get(index, intent)
+                                                                     for index, intent in enumerate(value["intents"])]}
     if len(purchases) == 1:
         intake["intent"] = purchases[0]
     if failures:
         intake["failures"] = failures
-    return {"intents": effective, "purchase_intake": intake}
+    return {"intents": effective, "purchase_intake": intake,
+            **({"seller_intake": seller["seller_intake"]} if "seller_intake" in seller else {})}
 
 
-def validate_intents(value: dict) -> dict:
+def validate_intents(value: dict, *, defer_sellers: bool = False) -> dict:
     """Reject malformed model arguments before they reach business mutations."""
     if not isinstance(value, dict) or set(value) != {"intents"} or not isinstance(value["intents"], list) or len(value["intents"]) > 20:
         raise ValueError("invalid recognition result")
     allowed = {"intent", "demand_id", "publication_id", "filters", "target_filters", "quoted_price", "quantity", "product_ids", "text", "reason", "all_sold", "source_links", "source_message_ids"} | set(PURCHASE_INTENT_SCHEMA["properties"])
     for intent in value["intents"]:
+        if defer_sellers and isinstance(intent, dict) and intent.get("intent") == "sell":
+            continue
         if not isinstance(intent, dict) or set(intent) - allowed or intent.get("intent") not in INTENTS:
             raise ValueError("unknown trade intent")
         if intent["intent"] != "buy" and set(intent) & (set(PURCHASE_INTENT_SCHEMA["properties"]) - {"intent", "filters", "quantity", "reason"}):
@@ -260,7 +278,7 @@ class ControlledRecognizer:
         prompt, tool_spec = (GROUP_PURCHASE_PROMPT, GROUP_PURCHASE_TOOLS) if self.allow_no_purchase else (
             (PURCHASE_PROMPT, PURCHASE_TOOLS) if self.mode == "purchase" else (SYSTEM_PROMPT, TOOLS))
         if self.mode == "trade" and context.get("catalog_required"):
-            prompt += CATALOG_TRADE_PROMPT
+            prompt += CATALOG_TRADE_PROMPT + SELLER_PROMPT
         conversation = [
             {"role": "system", "content": prompt},
             {"role": "user", "content": content},
@@ -311,7 +329,8 @@ class ControlledRecognizer:
                                 return arguments
                             return validate_catalog_evidence(arguments, received_lookups,
                                                              "\n".join(str(message.get("text", "")) for message in messages))
-                        return _catalog_trade_result(validate_intents(arguments), received_lookups, messages, context)
+                        return _catalog_trade_result(validate_intents(arguments, defer_sellers=bool(context.get("catalog_required"))),
+                                                     received_lookups, messages, context)
                     if self.mode == "purchase":
                         if name != "lookup_phone_models" or not {"query"} <= set(arguments) <= {"query", "brand", "limit"}:
                             raise ValueError("only catalog lookups and finish are available in purchase mode")

@@ -108,6 +108,7 @@ function currentMatchStatus(entity) {
 
 function statusOf(entity, kind) {
   if (kind === 'batch' && isPurchasePreview()) return purchasePreviewStatus(entity);
+  if (kind === 'batch' && entity.seller_intake) return entity.seller_intake.status === 'needs_review' ? ['卖货提取待核对', 'warning'] : ['卖货提取已记录', 'neutral'];
   if (kind === 'batch' && entity.purchase_intake) return ['历史识别记录', 'neutral'];
   if (kind === 'action' && ['message', 'posting_reminder'].includes(entity.kind)) return messageSendStatus(entity).slice(0, 2);
   if (terminal.has(entity.state)) return [{ completed: '已结束', cancelled: '已取消', split: '已拆分', merged: '已合并', sold: '已售完' }[entity.state], 'neutral'];
@@ -255,6 +256,7 @@ function empty(title, message, action = '') {
 
 function issueTitle(issue) {
   if (isPostingComplianceIssue(issue)) return '核对群规违规发言';
+  if (issue.reason === 'seller_conditions_need_review') return '核对卖货提取与原帖';
   return ({ recognition_invalid: '求购条件存在歧义', purchase_conditions_need_review: '核对求购条件', matching_unavailable: '库存查询未完成', result_link_unavailable: '买家结果入口未生成', reference_missing: '货源缺少商品链接', reference_ambiguous: '确认商品关联', ambiguous_demand: '求购条件存在歧义', model_decision_error: '业务条件需要确认', action_unknown: '发送结果待核实', unknown_outcome: '核实动作执行结果' })[issue.reason] || (issue.kind === 'action' ? '核实动作执行结果' : issue.kind === 'publication' ? '确认商品关联' : '确认业务条件');
 }
 
@@ -359,6 +361,7 @@ const postEvidenceReasons = {
   shipment_history_uncovered: '缺少退款前的发货历史', original_status_unverified: '原帖是否撤回未核实',
   availability_unverified: '可售状态未核实', cancellation_not_rechecked: '取消订单不自动恢复推荐',
   wecom_group_not_active: '群未启用或该原帖来自上次启用，仅供回看',
+  multiple_products_need_review: '一帖包含多件商品，须逐件核对平台关联',
 };
 
 function postEvidenceBadges(post) {
@@ -395,6 +398,7 @@ function renderGroupProductPosts(posts) {
       <summary>${formatTime(post.occurred_at, true)} · ${escape(groupName(post.group_id))} · ${escape(merchantName(post.merchant_id))} · ${escape(post.message_id)} ${postEvidenceBadges(post)}</summary>
       <dl class="key-values"><div class="key-value"><dt>群 ID</dt><dd>${escape(post.group_id)}</dd></div><div class="key-value"><dt>卖家 ID</dt><dd>${escape(post.merchant_id)}</dd></div><div class="key-value"><dt>原消息 ID</dt><dd>${escape(post.message_id)}</dd></div><div class="key-value"><dt>原短链</dt><dd>${escape(post.short_link)}</dd></div></dl>
       <pre class="source-quote">${escape(post.text)}</pre>
+      ${post.seller_items ? renderSellerIntake({ ...post.seller_catalog, status: post.seller_status, items: post.seller_items, reasons: post.seller_reasons }) : ''}
       ${renderPostEvidence(post)}
     </details>`).join('') : empty('暂无已收录的商品原帖', '平台库存和其他群的消息不会出现在这里。')}
     ${rows.length > 20 ? `<div class="pagination"><span>每页 20 条 · 共 ${rows.length} 条</span><button data-action="business-page" data-page="${page - 1}" ${page === 0 ? 'disabled' : ''}>上一页</button><span class="current">${page + 1}</span><button data-action="business-page" data-page="${page + 1}" ${(page + 1) * 20 >= rows.length ? 'disabled' : ''}>下一页</button></div>` : ''}
@@ -426,7 +430,7 @@ function businessRow(item, kind) {
   const [status, tone] = statusOf(item, kind);
   const product = kind === 'publication' ? state.products.find(product => (item.product_ids || []).includes(product.id)) : null;
   const title = kind === 'action' ? item.payload?.followup ? '求购状态跟进' : item.kind === 'message' ? '求购结果入口通知' : '货源状态更新' : conditionTitle(item);
-  const summary = kind === 'publication' ? `可售 ${product?.quantity ?? '待核对'} 台 / 原价 ${product?.price ?? item.quoted_price ?? '待核对'}` : kind === 'action' ? '按当前条件与策略办理' : conditionSummary(item);
+  const summary = kind === 'publication' ? `可售 ${product?.quantity ?? '待核对'} 台 / 平台价 ${product?.price ?? '待核对'}${item.quoted_price != null ? ` · 自报报价 ${item.quoted_price}` : ''}` : kind === 'action' ? '按当前条件与策略办理' : conditionSummary(item);
   return `<tr><td><div class="primary-cell"><strong>${escape(title)}</strong><small>${escape(shortId(identifier(item)))} · ${escape(merchantName(item.merchant_id))} ${escape(item.merchant_id || '')} · ${kind === 'publication' ? `商品 ${escape((item.product_ids || []).join(' / ') || '待关联')}` : `条件 v${item.condition_version || 1}`}</small></div></td><td class="muted"><div class="primary-cell">${escape(summary)}${kind === 'demand' ? `<small>${escape(stockSource(item))}</small>` : ''}</div></td><td class="scope-cell">${escape(groupName(item.group_id))} · ${escape(accountId(item))}</td><td><span class="status-label ${tone}">${escape(status)}</span></td><td class="caption muted number">${formatTime(item.updated_at || item.created_at)}</td><td><button class="text-button" data-action="matter" data-kind="${kind}" data-id="${escape(identifier(item))}">查看详情</button></td></tr>`;
 }
 
@@ -816,19 +820,55 @@ function renderSourceRecognition(subject) {
   const sources = subject.source_batches || [];
   const original = sources.map(batch => {
     const intake = batch.purchase_intake;
+    const seller = batch.seller_intake;
     const intents = intake?.intents || (intake?.intent ? [intake.intent] : []);
-    return `<section class="detail-block"><h2>原始识别 · ${escape(shortId(batch.batch_id))}</h2>${intake ? `${intents.map(renderPurchaseIntakeFields).join('')}${renderPurchaseIntakeEvidence(intake)}` : `<pre class="source-quote">${escape(JSON.stringify(batch.original_recognition || {}, null, 2))}</pre>`}</section>`;
+    return `<section class="detail-block"><h2>原始识别 · ${escape(shortId(batch.batch_id))}</h2>${intake ? `${intents.map(renderPurchaseIntakeFields).join('')}${renderPurchaseIntakeEvidence(intake)}` : ''}${seller ? renderSellerIntake(seller) : ''}${!intake && !seller ? `<pre class="source-quote">${escape(JSON.stringify(batch.original_recognition || {}, null, 2))}</pre>` : ''}${seller ? `<h3>当前有效处理</h3><pre class="source-quote">${escape(JSON.stringify(batch.effective_recognition?.intents || [], null, 2))}</pre><p class="caption muted">待核提取保留原记录，不作为已核实库存；同批其他有效业务继续独立处理。</p>` : ''}</section>`;
   }).join('');
   const latest = [...(subject.evidence || [])].reverse().find(item => item.name === 'human_decision');
   return `${original}${latest ? `<section class="detail-block"><h2>最新人工决定</h2><p>${escape(latest.data?.operator || '')} · ${formatTime(latest.created_at)}</p><p class="source-quote">${escape(latest.data?.decision?.reason || '')}</p><p class="caption muted">当前生效条件与原始识别分别保留。</p></section>` : ''}`;
 }
 
+const sellerEvidenceReasons = {
+  product_link_missing: '缺少原商品链接', source_ambiguous: '原消息关联不唯一', source_unverified: '原消息或链接未核实',
+  model_unresolved: '机型未唯一确认', catalog_unavailable: '机型目录未载入', seller_schema_invalid: '卖货字段不完整或格式有误',
+  item_evidence_unverified: '逐件商品原话不足或关联不唯一', price_evidence_unverified: '报价与原话不一致或依据不足',
+  quantity_evidence_unverified: '数量与原话不一致或依据不足', attribute_evidence_unverified: '属性与原话不一致或依据不足',
+  condition_evidence_unverified: '机况原话未核实', recognition_ambiguous: '业务识别不明确',
+  seller_original_unverified: '原帖来源或发布身份未核实', multiple_products_need_review: '一帖包含多件商品，须逐件核对平台关联',
+};
+
+function renderSellerIntake(intake) {
+  const reasons = entries => (entries || []).map(reason => sellerEvidenceReasons[reason] || '提取依据待核对').join('；');
+  const attributes = { battery_health: '电池健康', original: '是否原机', location: '所在地', purchase_channel: '购买渠道', warranty_days: '保修天数' };
+  const reported = value => value && typeof value === 'object' && Object.hasOwn(value, 'invalid_number') ? `无效数字（${value.invalid_number}）` : value;
+  return `<section class="detail-block" data-seller-intake><div class="card-header"><h2>卖货自报提取</h2>${badge(intake.status === 'needs_review' ? '待核对' : '提取依据已核对', intake.status === 'needs_review' ? 'warning' : 'neutral')}</div>
+    <p class="caption muted">自报提取不代表已核实库存。实际可售数量、平台价格和订单分别核验。</p>
+    ${intake.reasons?.length ? `<p class="source-quote">${escape(reasons(intake.reasons))}</p>` : ''}
+    ${(intake.items || []).map((item, index) => {
+      const intent = item.raw_intent || {};
+      const filters = intent.filters || {};
+      const notes = Array.isArray(intent.condition_notes) ? intent.condition_notes : [];
+      const fields = [['机型原词', intent.model_name || filters.model], ['版本', intent.version], ['运行内存', intent.memory || filters.memory],
+        ['容量', filters.capacity], ['颜色', filters.color], ['成色', filters.condition], ['自报报价', intent.quoted_price], ['自报数量', intent.quantity]];
+      return `<article class="detail-block" data-seller-item><h3>商品 ${index + 1} · ${item.status === 'needs_review' ? '待核对' : '提取依据已核对'}</h3>
+        <dl class="key-values">${fields.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd class="source-quote">${escape(reported(value) ?? '未提取')}</dd></div>`).join('')}</dl>
+        <p class="source-quote">逐件原话：${escape(intent.item_text || item.source_text || '未记录')}</p>
+        <p class="source-quote">报价依据：${escape(intent.price_evidence || '未提供')} · 数量依据：${escape(intent.quantity_evidence || '未提供')}</p>
+        ${notes.length ? `<p class="source-quote">机况原话：${escape(notes.join('；'))}</p>` : ''}
+        ${Object.entries(intent.attributes || {}).map(([field, value]) => `<p class="source-quote">${escape(attributes[field] || '自报属性')}：${escape(value === true ? '是' : value === false ? '否' : reported(value))} · 原话 ${escape(intent.attribute_evidence?.[field] || '未提供')}</p>`).join('')}
+        <p class="caption source-quote">来源事件：${escape((item.source_message_ids || []).join(' / ') || '未唯一确认')}</p>
+        <p class="caption source-quote">原短链：${escape((item.source_links || []).join(' / ') || '未提供')}</p>
+        ${item.reasons?.length ? `<p class="source-quote">${escape(reasons(item.reasons))}</p>` : ''}
+        ${renderPurchaseIntakeEvidence({ ...intake, intent })}</article>`;
+    }).join('')}</section>`;
+}
+
 function renderPurchaseIntakeEvidence(intake) {
   const intent = intake.intent || {};
-  const confirmation = intent.model_confirmation;
+  const confirmation = intent.model_confirmation && typeof intent.model_confirmation === 'object' ? intent.model_confirmation : null;
   const confirmationKind = { typo: '错字纠正', homophone: '谐音核对', mixed_attributes: '属性拆分' }[confirmation?.kind];
-  const candidates = intent.model_candidates || [];
-  const lookups = intake.lookups || [];
+  const candidates = Array.isArray(intent.model_candidates) ? intent.model_candidates.filter(item => item && typeof item === 'object') : [];
+  const lookups = Array.isArray(intake.lookups) ? intake.lookups : [];
   if (!intake.model && !intake.catalog_sha256 && !intent.catalog_model_id && !confirmation && !candidates.length && !lookups.length) return '';
   return `<section class="detail-block"><h2>机型目录与识别依据</h2>
     ${intent.catalog_model_id ? `<p class="source-quote">标准目录编号：${escape(intent.catalog_model_id)}</p>` : ''}
@@ -1011,7 +1051,7 @@ function renderTrace() {
     ['05  动作提交', relevantActions.length ? relevantActions.map(action => `${action.action_key} · ${statusOf(action, 'action')[0]}`).join('\n') : '当前没有关联的已提交动作。'],
     ['06  结果核对', relevantActions.some(action => action.state === 'unknown') ? '仍有结果待核实。未证明未执行前，不自动重试。' : `${environment().synthetic ? '合成账本' : '执行账本'}状态与业务结束分别记录，接收方可见与交易完成须另行核实。`],
   ];
-  drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">运行链路</p><h1>为什么得到这个结果</h1><p class="caption muted">${escape(shortId(identifier(entity)))}</p></div><button class="text-button" data-action="close-drawer">关闭</button></header>${stages.map(([title, body]) => `<section class="trace-step"><h3>${title}</h3><p class="source-quote">${escape(body)}</p></section>`).join('')}<details class="technical-details"><summary>展开技术详情 · ${linkedEvidence.length} 条业务依据</summary><pre>${escape(JSON.stringify({ source_batches: entity.source_batches, evidence: linkedEvidence, actions: relevantActions }, null, 2))}</pre></details>${actionToInspect ? `<footer class="drawer-footer desktop-only"><span></span><button class="button primary" data-action="matter" data-kind="action" data-id="${escape(actionToInspect.action_key)}">去核实结果</button></footer>` : ''}`, '完整运行链路');
+  drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">运行链路</p><h1>为什么得到这个结果</h1><p class="caption muted">${escape(shortId(identifier(entity)))}</p></div><button class="text-button" data-action="close-drawer">关闭</button></header>${stages.map(([title, body]) => `<section class="trace-step"><h3>${title}</h3><p class="source-quote">${escape(body)}</p></section>`).join('')}${renderSourceRecognition(entity)}<details class="technical-details"><summary>展开技术详情 · ${linkedEvidence.length} 条业务依据</summary><pre>${escape(JSON.stringify({ source_batches: entity.source_batches, evidence: linkedEvidence, actions: relevantActions }, null, 2))}</pre></details>${actionToInspect ? `<footer class="drawer-footer desktop-only"><span></span><button class="button primary" data-action="matter" data-kind="action" data-id="${escape(actionToInspect.action_key)}">去核实结果</button></footer>` : ''}`, '完整运行链路');
 }
 
 function startOperation(type) {

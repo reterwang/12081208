@@ -1,6 +1,6 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-04 23:13 Asia/Shanghai
+Updated: 2026-12-04，03最终返工独立验收中，Asia/Shanghai
 
 ## 恢复入口与授权
 
@@ -27,7 +27,7 @@ Updated: 2026-12-04 23:13 Asia/Shanghai
 | 最新已验收产品集成 | `ed4289e54f690e996c2328b3fb641882c957e5fd`，含01＋23＋02；产品树与02最终快照一致，集成接缝5 passed，已push并精确读回。后续主控文档tip不改变该产品版本事实 |
 | laptop32 / asus16 | 两机实时预检通过：setup=ready/kind=git/hostId=local；后台身份、干净检出、精确SHA、项目imports、Git读与dry-run写已核实；默认Magpie provider/gateway在线，实际Worker已执行工具，launch均turnStart=observed |
 | 01 / 23 / 02 | 01、23、02已验收集成且解锁；02返工6af5b2c独立两轴/反例、481项测试及同版四层浏览器通过，已集成为ed4289e并复验/push读回；CI本轮经用户豁免 |
-| 03 | 首交付`232fad0…`独立516 pytest通过/1独立SCRM浏览器按需跳过，但双轴确证P2：无关配置更新阻断合法新到货。未接纳/集成/解锁；已同原Worker返工，当前Task `task_e106bc71f832` / Dispatch `ctx_984395a55594`，不等待CI |
+| 03 | 原Worker返工`0676fd32ffc2551e39a7f4eda9ba283fb5d1ab25`已读回远端精确SHA并独立archive，基线/首交付均为祖先；同Task `task_e106bc71f832` / Dispatch `ctx_984395a55594`。双轴审查与Sol必要测试/同版浏览器进行中，未集成/解锁，不等待CI |
 | 验收结果 | 01–24中已验收集成3票（01、02、23），未完成21票；整票失败0/跳过0/取消0。测试早期失败/重跑单列，不与票数混算 |
 
 ## 完整任务图与执行账本
@@ -38,7 +38,7 @@ Updated: 2026-12-04 23:13 Asia/Shanghai
 | --- | --- | --- | --- | --- | --- |
 | 01 | runtime-readiness | 无 | laptop32 | 已验收集成，整票锁释放；25真实验证不计入 | `task_65d1f932e136` / `ctx_0887d0f6282d` / 交付`741356a…` / 集成`1f8d9d0a…` |
 | 02 | pause-resume | 无 | asus16 | 已验收集成，整票锁释放；CI本轮经用户豁免 | `task_16b5b8564b55` / `ctx_d6a50445b603`，原`ctx_3434badd8a4c` / 返工`6af5b2c…` / 集成`ed4289e…` |
-| 03 | effective-reply-text | 无 | asus16 | 首交付P2不接纳，原Worker返工；完整锁保留，CI豁免 | `task_e106bc71f832` / `ctx_984395a55594`，原`ctx_21fa2e95e77a` / 未接纳`232fad0…` / 基线`ed4289e…` |
+| 03 | effective-reply-text | 无 | asus16 | 返工待Sol最终验收，完整锁保留，CI豁免 | `task_e106bc71f832` / `ctx_984395a55594`，原`ctx_21fa2e95e77a` / 返工`0676fd3…` / 基线`ed4289e…` |
 | 04 | demand-lifecycle | 无 | laptop32 | 未开始，原工作只读审阅已记录；与03整票app/rules锁冲突 | — |
 | 05 | seller-intake | 无 | laptop32 | 未开始，原工作只读审阅已记录；与03整票app.js锁冲突 | — |
 | 06 | image-recognition | 04,05 | laptop32 | 未开始，等前置验收 | — |

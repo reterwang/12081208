@@ -26,3 +26,20 @@
 - 标准规格轴的六个独立故障探针已通过：matched/empty继承全局后决定到提交间改配置拒旧正文、override不受无关全局变化影响、旧全局两字段迁移/版本、旧长正文及等旧默认覆盖、迁移后旧写409、库存/成员失效unknown；这些不覆盖上述新到货反例，不能以已绿矩阵抵消确证回归。
 - 规格轴另独立对照新到货：无配置变化1 transition/1隔离提交，仅改分群new_seller或empty继承时仅改全局matched，都在empty正文/模式不变时变unknown且0/0，旧首查action保持。两轴证据相互印证；不是正常403/CSRF或unknown输入被误当缺陷。
 - 一次`orca orchestration send --environment local --to dispatch:ctx_21fa2e95e77a --type handoff --body-file dispatch/03-rework-first-reply-freshness.md`成功，Orca `delivery=reopened`、`followUpOf=ctx_21fa2e95e77a`，当前返工Task `task_e106bc71f832` / Dispatch `ctx_984395a55594`、state=ready、agent=codex，仍原houndshark工作树。无重复Run、替代Worker、模型切换或旧提交重写；后续只接受本返工最终回执，旧232fad0迟到消息不自动集成。
+
+## 最终返工独立验收通过，待串行集成
+
+- 最终消息`msg_1506d9004e03`来自上述原Worker返工，交付`refs/heads/feat-03-effective-copy@0676fd32ffc2551e39a7f4eda9ba283fb5d1ab25`。Sol再次以正式远端`ls-remote`精确读回并核对Git对象，ed4289e固定基线及232fad0首交付均为祖先，累计/增量diff检查通过。累计11文件仍在授权范围，增量只有两产品、专项及Worker证据，不修改运输、到货、回执或主控文档。
+- 原P2根因已修复：公共业务资格不再比较旧首查文案版本；同一比较进入`WeComGroupReplies._gate()`，仍在原`_prepare()`准备前后各检查一次，并由既有`outbound.attempt()`的同一事务包围。动作键、占位、unknown不重试、01/02来源/暂停/未来起点/recovery语义均未改。
+- Sol从精确Git对象archive到独立忽略快照`runtime/connectivity-acceptance/03-0676fd3`，清业务环境覆盖后运行`pytest -q -rs tests/test_workbench_connectivity_reply_text.py .scratch/workbench-main-switch/test_local_reply_backend.py tests/test_workbench_wecom_group_replies.py tests/test_workbench_wecom_group_arrivals.py tests/test_workbench_wecom_group_arrival_push.py --junitxml=../03-0676fd3-specific.xml`：**127 passed、0 failed/skipped/cancelled**，174.95秒；包含最终21专项、真实样本渲染提交及首查/到货接缝。本机Node24.15.0两文件语法检查通过。首版已绿而本次产品未改变的其它矩阵不无意义全重跑，也不把首版516计作最终版新覆盖。
+- 两独立只读审查轴最终均无新增阻断。实现/事务轴5个独立禁网临时库探针全部通过，实际观察准备前后守卫使用同一非空SQLite连接；准备中改正文被第二次守卫以原key拒发，零调用、重启不补发；unknown改配置/重启仍只有原一次调用。规格/行为轴22个独立探针通过：旧配置/样本/unknown、matched/empty×继承/覆盖×拒发/不明原key、准备中改配置，以及同日/跨日新货对照。仅改分群new_seller、followup或全局无关分支不再阻断合法新到货；跨日仍只生成人工建议，重复入站/重启不增发，旧首查不变。两轴探针数与pytest数分开，不按重复场景累计。
+- Worker最终报告21专项通过；相邻首次528 passed、1 failed、1 skipped，唯一失败为回环`/internal/run`客户端3秒读取超时，未改任何产品/测试/超时值原样单跑端到端3 passed；其最终唯一覆盖550 passed、0 unresolved failures、1独立SCRM按需浏览器skipped、0 cancelled。此为Worker证据，不冒充Sol127项；首次超时和首交付P2事实均保留。
+
+## Sol最终版Connected浏览器与实际正文
+
+- Sol亲自使用Orca1.4.287、Electron45.4.1、Chromium156.0.8078.100，在上述0676精确快照启动独立回环connected UI1328→后端1327，全部配置、库、账号和事件合成。使用现有`ReplyHarness`实际样本链路，真实模型/普通发送器/业务端点被禁止，样本专用提交被捕获；仅允许回环HTTP，不占受管19483/19484/18082/18079。新helper只在忽略runtime，顶部USER_CONFIG及CLI覆盖；不是修改正式运行配置。
+- 实际正常页面登录、保存全局三个分支v1，matched保存分群覆盖、empty明确从旧覆盖切回继承；有效来源/已保存值/草稿分开可见。两个版本冲突分别经浏览器正常PUT得到HTTP409，全局与群草稿均保留、保存按钮禁用；只读eval核对textarea值，未注入JS代替写操作。载入最新值后全局v2、分群v3，保存/刷新前累计提交0，启用实例/起点未改变。
+- 两条新合法合成求购分别为`sol03-final-matched`与`sol03-final-empty`，不同获准合成商户。实际捕获恰好两条专用提交，正文逐字等于各自持久preview；matched为`group_override`/群v3，empty为`global_default`/全局v2/群v3，裸占位符为零。保留`source=sample-miniapp-json`、固定演练声明、至多三件可信样本明细、原求购引用、准确四维路由；两个回执均为submitted/not-delivered，不称收件人可见。
+- 规则页刷新实际读回两条事件、matched/已核实无匹配状态及“JSON样本·已提交·未验证送达”回执。页面重载后全局有效文案仍可读；最终捕获仍2条、普通发送0。仅关闭本次新建标签页和回环服务，合成证据留在忽略runtime，不动受管服务。SCRM独立浏览器未在本次重跑；14/18/19正式运输、正式平台和收件人验收不由本票替代。
+- 操作中一次旧浏览器ref失效，按技能重取snapshot；一次PowerShell内嵌引号使只读eval报语法错，改为正确引号后读回，两者均不是产品失败。两个409是有意反例，不计失败测试。CI继续经用户明确豁免、未触发/等待、不计通过。
+- **结论：0676最终返工开发整票独立验收通过，待Sol串行集成、产品树一致核对、01/02/03/23接缝复验及开发分支push精确读回后释放锁。** 25、main合并、部署与真实业务不扩权。

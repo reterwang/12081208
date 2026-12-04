@@ -1,6 +1,6 @@
 # 09 会员状态同步及同动作核对：完整接力合同
 
-这是主控准备合同，尚未授锁/建树。沿用原Run、唯一集成分支和总PR #10。主控在07所需代码已独立验收、08共享事件来源授权已集成后给出实际完整基线、树和票分支；业务前置不删除，正式依赖随代码接力保留，见`decision-code-dependencies-2026-12-05.md`。不能凭本派单或接口对象存在开工。
+主控已授本票完整写锁。沿用原Run、唯一集成分支和总PR #10；07/08所需代码已独立验收集成，完整接力基线 `d9bf61143202bdcf365aaaae39c37e1800a2fa7b` 已push精确远端读回（产品8f17ca65）。主控已创建并核对干净票树 `C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-09`、分支`codex/connectivity-local-09`，owner `/root/review_04_final`。本机续办，无新远程Task/Dispatch；原业务前置及正式依赖保留，见`decision-code-dependencies-2026-12-05.md`。开工再核HEAD与干净状态。
 
 读取根AGENTS、GLOSSARY、tracker、父spec、issues/09、CI决定、07/08最终验收和主控ignored `runtime/09-local-preparation.md`。现有动作核对已贯通正常API/remote/bridge/runtime，复用其权限、CSRF、expected_version、必填原因与公开页面；不新增会员任意改状态的入口、权限体系、动作队列或提供方加载器。
 
@@ -26,6 +26,8 @@ API/remote/bridge/server/config/store默认不扩锁。08已做两类独立机�
 5. 用现有不可变审计保留有限安全原始execute/inspect回执、实际来源/关联和判定历史，再更新当前动作结果。不把本地请求ID或受理当成平台效果已核实，不丢最初回执。
 6. 人工重试只在同动作明确未执行且提供方合同明确允许同键重试时开放，再核最新版本、原因、身份/权限和当前状态。消息的definitely_not_sent不能授权平台写入；unknown、重启或换key都不是重试许可。保留消息既有核对/重试旧契约，不顺带重做10报售语义。
 7. 正常动作列表/抽屉按payload.operation区分会员同步和货源变更，显示稳定目标、当前来源判断、提交/核实状态、原因及回执。GET只读，不核对或写入；现有核对按钮保持同动作和版本，不新增自由member/state写面板。
+
+主控开工方法收口：仅sync_membership采用具名membership_evidence及严格同动作execute/inspect合同，消息和mark_sold保留原合同交各票处理。源target、当前状态/权限、稳定source_change与同来源单调revision来自权威resolve；现有可信事件只作提示，不新增全入口必填字段，显式提示若存在则逐字段核对。仅同一明确source/target范围内比较revision，不把任意provider版本猜作数字、不以我方read_at造源时效。不同event包装同一权威变更只指向首批次原动作键。01full及test_trade_business的membership阳性可局部具名增强合成权威proof，保留原事件/流程与阳性目的，不给所有Backend默认补可信。
 
 ## 验证和交付
 

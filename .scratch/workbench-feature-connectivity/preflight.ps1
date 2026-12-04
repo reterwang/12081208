@@ -16,6 +16,7 @@ $USER_CONFIG = @{
     }
     PythonRelativePath = 'OrcaDevTools/AutomatedGroupOperations/venv/Scripts/python.exe'
     DryRunPush = $true
+    AllowConfiguredMagpieGateway = $true
 }
 
 $ErrorActionPreference = 'Stop'
@@ -60,11 +61,21 @@ try {
     $codexStatus = (& codex login status 2>&1 | Out-String)
     $codexExit = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
-    if ($codexExit -ne 0 -or $codexStatus -notmatch '(?i)logged in') { throw 'Codex login not verified' }
+    $agentReadiness = 'cli_login_verified'
+    if ($codexExit -ne 0 -or $codexStatus -notmatch '(?i)logged in') {
+        $configPath = Join-Path $env:USERPROFILE '.codex/config.toml'
+        $configText = Get-Content -LiteralPath $configPath -Raw
+        if (-not $USER_CONFIG.AllowConfiguredMagpieGateway -or $configText -notmatch '(?m)^model_provider\s*=\s*"magpie"') {
+            throw 'Neither Codex login nor configured Magpie provider verified'
+        }
+        $gateway = & magpie status --json | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $gateway.running -ne $true) { throw 'Configured Magpie gateway unavailable' }
+        $agentReadiness = 'configured_magpie_gateway_running_worker_turn_pending'
+    }
     $identity = & whoami
     $dirtyAfter = & git status --porcelain
     if ($LASTEXITCODE -ne 0 -or $dirtyAfter) { throw 'Checkout changed during preflight' }
-    Write-Output ('PREFLIGHT_OK target=' + $Target + ' user=' + $identity + ' machine=' + $env:COMPUTERNAME + ' sha=' + $resolved + ' python=' + $pythonVersion + ' node=' + $nodeVersion + ' codex_login=verified git_read=verified git_write=dry_run_verified checkout=clean')
+    Write-Output ('PREFLIGHT_OK target=' + $Target + ' user=' + $identity + ' machine=' + $env:COMPUTERNAME + ' sha=' + $resolved + ' python=' + $pythonVersion + ' node=' + $nodeVersion + ' agent=' + $agentReadiness + ' git_read=verified git_write=dry_run_verified checkout=clean')
 } catch {
     Write-Output ('PREFLIGHT_FAIL target=' + $Target + ' reason=' + $_.Exception.Message)
     exit 1

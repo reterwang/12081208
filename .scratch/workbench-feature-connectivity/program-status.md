@@ -1,13 +1,13 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-05 01:05 Asia/Shanghai
+Updated: 2026-12-05 01:36 Asia/Shanghai
 
 ## 当前接管点（覆盖下文历史调度状态）
 
 - 用户已要求“你直接接手过来吧”。当前Codex Desktop原对话接管01–24的主控、最终验收和唯一集成写入权；旧Sol已明确停止派工和写入，见[交接检查点](takeover-checkpoint.md)。不冒用旧sender，不创建重复Run或PR。
-- 沿用Run `run_9a35a14b3d78`、集成分支`codex/workbench-feature-connectivity`和总PR #10。已验收产品仍为01/02/03/23共4/24；接管基线为`d618ba022e093f6e0a867f163e2cb14b49533684`。
+- 沿用Run `run_9a35a14b3d78`、集成分支`codex/workbench-feature-connectivity`和总PR #10。完整验收仍为01/02/03/23共4/24；12隔离代码已验收集成、正式能力阻塞，不计整票关闭。接管基线为d618，最新产品集成为`daecad524e3297d70100292d06dfd86941fd55cd`。
 - 后续本机独立工单工作树实施，不等待laptop32恢复。04已授完整原派单范围，在`C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-04`、分支`codex/connectivity-local-04`从d618开工；执行者`/root/backend_coverage_audit`，不是新的Orca派单。
-- 12原Worker交付`e45aa33f3a51f803138c4722aaee7b6c61ef9506`尚未验收集成。新主控在`C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-12`、分支`codex/connectivity-local-12`修复已复现的目录撤权竞态，保留原Task/Dispatch及证据。12整票锁保留；04完整锁与其不重叠，其余票暂未授锁。
+- 12原Worker交付e45的目录撤权竞态及本机修复审查发现的双库锁反转已修正。最终修复`488a98d`、本票合并后`c909c66749556ca1d0d0f46f772136a0aab306da`，串行集成daecad；独立审查核对最终产品hash一致，108专项/相邻通过、实际Orca公告浏览器通过；同集成版公告/独立SCRM浏览器及接缝5通过、0跳过。见[evidence/12-sol-acceptance.md](evidence/12-sol-acceptance.md)。本票代码锁在开发分支push精确读回后释放，正式阻塞保留；04完整锁继续由本机执行者持有。
 - 11029正式响应、机器权限及路由证据仍缺；隔离开发通过与正式就绪分别记录，不能据合成回执关闭真实能力验收项。CI继续按用户决定豁免；25、main合并、受管部署及真实操作边界不变。
 
 ## 恢复入口与授权
@@ -49,7 +49,7 @@ Updated: 2026-12-05 01:05 Asia/Shanghai
 | 01 | runtime-readiness | 无 | laptop32 | 已验收集成，整票锁释放；25真实验证不计入 | `task_65d1f932e136` / `ctx_0887d0f6282d` / 交付`741356a…` / 集成`1f8d9d0a…` |
 | 02 | pause-resume | 无 | asus16 | 已验收集成，整票锁释放；CI本轮经用户豁免 | `task_16b5b8564b55` / `ctx_d6a50445b603`，原`ctx_3434badd8a4c` / 返工`6af5b2c…` / 集成`ed4289e…` |
 | 03 | effective-reply-text | 无 | asus16 | 已验收集成，整票锁释放；CI豁免 | `task_e106bc71f832` / `ctx_984395a55594`，原`ctx_21fa2e95e77a` / 返工`0676fd3…` / 集成`41f96bd…` |
-| 04 | demand-lifecycle | 无 | laptop32 | 完整派单及惰性复用资料已准备；当前指定机器不可达，未派发 | — |
+| 04 | demand-lifecycle | 无 | local | 已接管，本机独立工作树实施；已取得合并数量/异群取消/人工原因红测并修复，未验收集成 | codex/connectivity-local-04，基线d618 |
 | 05 | seller-intake | 无 | laptop32 | 未开始，原工作只读审阅已记录；等04先行和指定机器恢复 | — |
 | 06 | image-recognition | 04,05 | laptop32 | 未开始，等前置验收 | — |
 | 07 | platform-queries | 无 | laptop32 | 未开始，等待指定机器及前序整票调度；正式提供方契约缺项另记 | — |
@@ -57,7 +57,7 @@ Updated: 2026-12-05 01:05 Asia/Shanghai
 | 09 | membership-sync | 07 | laptop32 | 未开始，等前置验收 | — |
 | 10 | sold-reconciliation | 05,08 | laptop32 | 未开始，等前置验收 | — |
 | 11 | buyer-access | 07 | laptop32 | 未开始，等前置验收 | — |
-| 12 | manual-group-notice | 无 | asus16 | 执行中，已授完整锁；固定a612基线预检和真实启动通过 | `task_fb3e1b0822ba` / `ctx_8bd690023f82` / 开工`a612d989…`，实际分支待Worker读回 |
+| 12 | manual-group-notice | 无 | asus16交付、local修复验收 | 隔离代码已验收集成；正式11029响应/权限/路由证据阻塞，未整票关闭 | 原Task/Dispatch保留；最终产品集成daecad524… |
 | 13 | manual-targeted-message | 07,12 | asus16 | 未开始，等前置验收 | — |
 | 14 | first-lookup-quote | 01,03,04,08 | asus16 | 未开始，等前置验收 | — |
 | 15 | matched-native-reply | 13,14 | asus16 | 未开始，等前置验收 | — |

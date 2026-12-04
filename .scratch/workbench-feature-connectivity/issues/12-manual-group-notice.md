@@ -8,7 +8,7 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 原asus16 Worker已交付e45aa33f3a51f803138c4722aaee7b6c61ef9506，Task task_fb3e1b0822ba / Dispatch ctx_8bd690023f82保留；未验收、未集成。用户要求本机直接接管，新主控在codex/connectivity-local-12独立工作树修复已复现撤权竞态，正式11029契约缺项另记，不把合成成功当正式就绪。完整锁与交接见 ../program-status.md 顶部及 ../takeover-checkpoint.md。
+Execution: 原asus16交付e45及原Task task_fb3e1b0822ba / Dispatch ctx_8bd690023f82保留。本机已修复撤权竞态和双库锁反转，隔离代码独立验收并集成至daecad524e3297d70100292d06dfd86941fd55cd；108专项/相邻通过，实际Orca公告及同集成版公告/SCRM/接缝5通过，最终产品hash经独立审查核对。正式11029响应/当前机器权限及路由证据缺失，本票不整票关闭、不宣称正式可用，详细见 ../evidence/12-sol-acceptance.md 及 ../program-status.md 顶部。
 
 **规格覆盖：** US36–38、US47–49；T03、T14–15。
 
@@ -20,5 +20,7 @@ Execution: 原asus16 Worker已交付e45aa33f3a51f803138c4722aaee7b6c61ef9506，T
 - [ ] 提供方普通群文字协议或权限缺失时正式功能阻塞，真实提交及独立接收方验收留25；人工运输、占位与回执由13复用。
 
 ## Comments
+
+2026-12-05本机接管：产品事务改为初占位业务库→管理库、提交期间仅持白名单业务库、退出后管理库写回，保留网络前持久unknown与GET核对不补发。原撤权反例及独立公开入站/公告并发探针已闭环；慢通道可能触及既有30秒SQLite等待上限如实保留。正式缺项不使用替身勾掉；可审查默认关闭代码，不能按此开启规则或真实外发。
 
 2026-12-05：实际后台身份精确a612预检通过后一次正式派发，launch ready/input_accepted/turnStart=observed。整票持有6产品、3测试、2说明文档及本票证据锁，不占04文件；返回worker_done仍不自动关票或释放锁。11029普通文字不是11082设置群公告，不能扩整改/test_quote专用出口；双端独立占位、只读inspect、原始回执和仅group_notice边界按派单验收。现存资料未证明11029正式响应、当前账号群权限或送达，隔离成功不补足这些正式证据，也不授权真实提交或25。CI本轮豁免而非通过，必要审查/测试/同版浏览器不减少。

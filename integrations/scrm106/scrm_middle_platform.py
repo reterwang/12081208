@@ -681,9 +681,11 @@ class MiddlePlatformBridge:
             if row is None:
                 return None
             record = dict(zip((column[1] for column in connection.execute("PRAGMA table_info(middle_platform_source_outbox)")), row))
-            if trade_online_since is not None and (record["created_at"] <= trade_online_since or record["attempts"]):
+            if trade_online_since is not None:
                 payload = json.loads(record["payload_json"])
-                if payload.get("delivery_mode") != TRADE_RECOVERY_MODE:
+                recovery = (record["created_at"] <= trade_online_since or record["attempts"]
+                            or payload["occurred_at"] <= trade_online_since)
+                if recovery and payload.get("delivery_mode") != TRADE_RECOVERY_MODE:
                     payload["delivery_mode"] = TRADE_RECOVERY_MODE
                     record["payload_json"] = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
                     connection.execute("UPDATE middle_platform_source_outbox SET payload_json=? WHERE event_id=?",

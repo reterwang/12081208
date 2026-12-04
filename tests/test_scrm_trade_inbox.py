@@ -3,6 +3,7 @@ import io
 import json
 from contextlib import closing
 from email.message import Message
+from http.client import BadStatusLine
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -28,6 +29,7 @@ def inbox(wecom_workbench):
     patch.setitem(scrm.CONFIG, "MIDDLE_PLATFORM_WORKBENCH_URL", "https://fixture-workbench.invalid")
     patch.setattr(scrm.AUTH_CONTROLLER, "enabled", True)
     patch.setattr(scrm.AUTH_CONTROLLER, "browser_authorized", lambda cookie: cookie == COOKIE)
+    patch.setattr(scrm.AUTH_CONTROLLER, "_user", lambda: {"username": "fixture-operator"})
     patch.setattr(scrm.AUTH_CONTROLLER, "device_lease_authorized", lambda: True)
     probe = Mock(return_value={"user_id": ACCOUNT, "client_id": str(CLIENT)})
     patch.setattr(scrm, "probe_client", probe)
@@ -53,6 +55,9 @@ def listing(scrm, **parameters):
 
 
 def post(scrm, operation, body, **headers):
+    if operation == "reply" and "draft_scope" not in body:
+        index = json.loads(get(scrm, "/api/trade-inbox")[1])
+        body = {**body, "draft_scope": index.get("draft_scope")}
     return post_callback(scrm, body, path="/api/trade-inbox/" + operation, headers={"Cookie": COOKIE, **headers})
 
 
@@ -307,7 +312,8 @@ def test_managed_a_page_reads_original_clock_quote_and_scoped_media(inbox, tmp_p
     save_image.assert_called_once_with("inbox-image")
 
 
-def test_manual_reply_uses_only_bound_group_and_separates_partial_outcomes(inbox):
+@pytest.mark.parametrize("transport_error", [TimeoutError(), BadStatusLine("synthetic invalid status")])
+def test_manual_reply_uses_only_bound_group_and_separates_partial_outcomes(inbox, transport_error):
     case, patch, probe = inbox
     scrm = case.scrm
     observed = []
@@ -317,7 +323,7 @@ def test_manual_reply_uses_only_bound_group_and_separates_partial_outcomes(inbox
         observed.append((command, data))
         if command == 11030:
             assert Path(data["file"]).read_bytes() == IMG
-            raise TimeoutError()
+            raise transport_error
         return {"code": 200, "data": {"message_id": "submitted-not-delivered"}}
 
     patch.setattr(scrm, "weiling_exec_command", transport)
@@ -373,4 +379,31 @@ def test_unidentified_image_submission_uses_only_the_scoped_echo_descriptor(inbo
     assert transport.call_args.kwargs["client_id"] == CLIENT and transport.call_args.kwargs["bound_only"] is True
     sequence = json.loads(listing(scrm)[1])["messages"][0]["seq"]
     assert get(scrm, "/api/trade-inbox/media?" + urlencode({"group": GROUP, "message": sequence})) == (200, IMG)
+    transport.assert_called_once()
+
+
+def test_manual_reply_revalidates_view_scope_and_session_between_parts(inbox):
+    case, patch, _ = inbox
+    scrm = case.scrm
+    active_user = {"username": "fixture-operator"}
+    patch.setattr(scrm.AUTH_CONTROLLER, "_user", lambda: active_user)
+    draft_scope = json.loads(get(scrm, "/api/trade-inbox")[1]).get("draft_scope")
+    reply = {"group": GROUP, "draft_scope": draft_scope, "text": "fixture text",
+             "images": [{"base64": base64.b64encode(IMG).decode()}]}
+
+    def submit_then_expire(*_args, **_kwargs):
+        patch.setattr(scrm.AUTH_CONTROLLER, "browser_authorized", lambda _cookie: False)
+        return {"code": 200}
+
+    transport = Mock(side_effect=submit_then_expire)
+    patch.setattr(scrm, "weiling_exec_command", transport)
+    active_user["username"] = "another-operator"
+    assert post(scrm, "reply", reply) == (409, b'{"error": "reply_target_changed"}')
+    transport.assert_not_called()
+    active_user["username"] = "fixture-operator"
+    status, response = post(scrm, "reply", reply)
+    result = json.loads(response)
+    assert status == 200 and result["group"] == GROUP
+    assert [part["status"] for part in result["parts"]] == ["submitted", "failed"]
+    assert result["parts"][1]["reason"] == "not_attempted"
     transport.assert_called_once()

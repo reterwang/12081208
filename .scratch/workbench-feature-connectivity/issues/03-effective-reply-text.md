@@ -8,7 +8,7 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 原Worker返工`0676fd32ffc2551e39a7f4eda9ba283fb5d1ab25`已由Sol精确远端/SHA/祖先/范围核对、独立127 pytest、双轴27独立禁网探针、同版connected浏览器及两条实际样本正文捕获通过；P2已闭环，待串行集成复验及push读回后解锁。仍同asus16 Task `task_e106bc71f832` / Dispatch `ctx_984395a55594`、原工作树及分支，未接受首交付232fad0；首版P2/Worker首次回环超时记录保留。完整锁见原派单和返工文件，不等待CI。证据`../evidence/03-sol-acceptance.md`。
+Execution: 已验收集成并解锁。原Worker返工`0676fd32ffc2551e39a7f4eda9ba283fb5d1ab25`经Sol精确远端/SHA/祖先/范围核对、独立127 pytest、双轴27独立禁网探针、同版connected浏览器和两条实际样本正文捕获通过；串行集成`41f96bdbb0dde9cec9cf5a73b24eb3c9428138e8`，产品/测试树一致、01/02/03/23接缝16 passed、push精确读回后释放锁。仍同asus16 Task `task_e106bc71f832` / Dispatch `ctx_984395a55594`、原工作树及分支；首交付232fad0未被单独接受，P2/Worker首次回环超时记录保留。CI豁免不计通过。证据`../evidence/03-sol-acceptance.md`。
 
 **规格覆盖：** US04–08、US23、US30、US49；T02、T09。
 

@@ -1,6 +1,6 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-04，03最终返工独立验收中，Asia/Shanghai
+Updated: 2026-12-04 23:47 Asia/Shanghai
 
 ## 恢复入口与授权
 
@@ -24,11 +24,12 @@ Updated: 2026-12-04，03最终返工独立验收中，Asia/Shanghai
 | 项目规则与 skills | 已完整读取本机/原目录根AGENTS、tracker、triage、domain、接入边界、GLOSSARY、implement-spec、to-tickets、tdd及当前Orca指引 |
 | 正式工单 | 已完整审阅父规格、评审及25张草案；已发布issues/01–25，01–24 ready-for-agent、25 needs-info；历史草案原样保留 |
 | 可共享基线 | 首派固定`582912bc620f471688fa1adbfbab32ab2487c848`，已push并ls-remote读回；含最新正式main ecaabd2…，无原脏目录源码复制 |
-| 最新已验收产品集成 | `ed4289e54f690e996c2328b3fb641882c957e5fd`，含01＋23＋02；产品树与02最终快照一致，集成接缝5 passed，已push并精确读回。后续主控文档tip不改变该产品版本事实 |
+| 最新已验收产品集成 | `41f96bdbb0dde9cec9cf5a73b24eb3c9428138e8`，含01＋23＋02＋03；产品树/测试与03最终0676快照一致，01/02/03/23集成接缝16 passed，已push并精确读回。后续主控文档tip不改变该产品版本事实 |
 | laptop32 / asus16 | 两机实时预检通过：setup=ready/kind=git/hostId=local；后台身份、干净检出、精确SHA、项目imports、Git读与dry-run写已核实；默认Magpie provider/gateway在线，实际Worker已执行工具，launch均turnStart=observed |
 | 01 / 23 / 02 | 01、23、02已验收集成且解锁；02返工6af5b2c独立两轴/反例、481项测试及同版四层浏览器通过，已集成为ed4289e并复验/push读回；CI本轮经用户豁免 |
-| 03 | 原Worker返工`0676fd32ffc2551e39a7f4eda9ba283fb5d1ab25`已读回远端精确SHA并独立archive，基线/首交付均为祖先；同Task `task_e106bc71f832` / Dispatch `ctx_984395a55594`。双轴审查与Sol必要测试/同版浏览器进行中，未集成/解锁，不等待CI |
-| 验收结果 | 01–24中已验收集成3票（01、02、23），未完成21票；整票失败0/跳过0/取消0。测试早期失败/重跑单列，不与票数混算 |
+| 03 | 原Worker返工`0676fd32ffc2551e39a7f4eda9ba283fb5d1ab25`已独立验收、串行集成41f96bd、接缝复验及push精确读回，完整锁释放。同Task `task_e106bc71f832` / Dispatch `ctx_984395a55594`，原P2闭环，CI豁免 |
+| 当前机器重核 | asus16 project setup仍ready/kind=git/hostId=local；laptop32本次project setups返回remote_runtime_unavailable，不能据旧预检派04或擅自换机。继续准备04惰性资料及12完整独立票，不阻塞可用asus16接力 |
+| 验收结果 | 01–24中已验收集成4票（01、02、03、23），未完成20票；整票失败0/跳过0/取消0。测试早期失败/重跑单列，不与票数混算 |
 
 ## 完整任务图与执行账本
 
@@ -38,11 +39,11 @@ Updated: 2026-12-04，03最终返工独立验收中，Asia/Shanghai
 | --- | --- | --- | --- | --- | --- |
 | 01 | runtime-readiness | 无 | laptop32 | 已验收集成，整票锁释放；25真实验证不计入 | `task_65d1f932e136` / `ctx_0887d0f6282d` / 交付`741356a…` / 集成`1f8d9d0a…` |
 | 02 | pause-resume | 无 | asus16 | 已验收集成，整票锁释放；CI本轮经用户豁免 | `task_16b5b8564b55` / `ctx_d6a50445b603`，原`ctx_3434badd8a4c` / 返工`6af5b2c…` / 集成`ed4289e…` |
-| 03 | effective-reply-text | 无 | asus16 | 返工待Sol最终验收，完整锁保留，CI豁免 | `task_e106bc71f832` / `ctx_984395a55594`，原`ctx_21fa2e95e77a` / 返工`0676fd3…` / 基线`ed4289e…` |
-| 04 | demand-lifecycle | 无 | laptop32 | 未开始，原工作只读审阅已记录；与03整票app/rules锁冲突 | — |
-| 05 | seller-intake | 无 | laptop32 | 未开始，原工作只读审阅已记录；与03整票app.js锁冲突 | — |
+| 03 | effective-reply-text | 无 | asus16 | 已验收集成，整票锁释放；CI豁免 | `task_e106bc71f832` / `ctx_984395a55594`，原`ctx_21fa2e95e77a` / 返工`0676fd3…` / 集成`41f96bd…` |
+| 04 | demand-lifecycle | 无 | laptop32 | 准备完整派单及惰性复用资料；当前指定机器不可达，未派发 | — |
+| 05 | seller-intake | 无 | laptop32 | 未开始，原工作只读审阅已记录；等04先行和指定机器恢复 | — |
 | 06 | image-recognition | 04,05 | laptop32 | 未开始，等前置验收 | — |
-| 07 | platform-queries | 无 | laptop32 | 未开始，与03整票app.js锁冲突；正式提供方契约缺项另记 | — |
+| 07 | platform-queries | 无 | laptop32 | 未开始，等待指定机器及前序整票调度；正式提供方契约缺项另记 | — |
 | 08 | group-product-evidence | 07 | laptop32 | 未开始，等前置验收 | — |
 | 09 | membership-sync | 07 | laptop32 | 未开始，等前置验收 | — |
 | 10 | sold-reconciliation | 05,08 | laptop32 | 未开始，等前置验收 | — |
@@ -64,7 +65,7 @@ Updated: 2026-12-04，03最终返工独立验收中，Asia/Shanghai
 
 ## 整票锁与调度合同
 
-- 当前锁：01、02、23均已独立验收、集成复验和push精确读回，全部写锁释放，原Worker均settled不继续写入。03当前返工`task_e106bc71f832` / `ctx_984395a55594`复用原Worker/工作树，持`dispatch/03-effective-reply-text.md`完整集合及已批准`wecom_group_replies.py`单文件首查守卫扩锁（共7产品、8既有测试、预准新增1专项及本票证据），到独立验收/集成复验/push读回才释放。04争app/rules、05和07必争app.js，均整票调度等待，不沿用已释放的02锁。只有Sol可修改本账本/正式票/dispatch。
+- 当前锁：01、02、03、23均已独立验收、集成复验和push精确读回，全部写锁释放，原Worker均settled不继续写入。下一轮04候选10产品与12候选6产品完整不交锁；具体授锁须以正式派单和实际启动回执为准。04指定laptop32当前不可达，不据旧证据启动或换机；12可在asus16预检后完整先行。只有Sol可修改本账本/正式票/dispatch。
 - 01：工作台/中台运行、启动、状态及测试；不得改 SCRM 或交接结构/来源身份/recovery/原时间语义。
 - 23已交付：SCRM组件及交接专项测试；后续若新问题返工交原Dispatch并重新授全票锁，不允许迟到变更自动集成。
 - 每票一次性取得完整 UI/API/bridge/执行/测试文件锁；新增文件先交 Sol 决定。

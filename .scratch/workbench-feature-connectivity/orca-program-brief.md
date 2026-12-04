@@ -28,7 +28,7 @@
 
 在本工作树持久维护 `program-status.md`，至少记载：真实 Sol 会话、Run、集成分支和总 PR、精确基线、01–25票状态、依赖、整票写锁、执行机/Task/Dispatch、提交SHA、验收命令和结果、通过/失败/跳过/取消、外部阻塞、下一个可执行集合。每票验收及每次接力后更新。压缩上下文、唤醒或恢复时先读账本，从原 Run/Dispatch/Worker 继续，不另起重复程序。
 
-当前恢复点（2026-12-04 23:13）：同一Sol `orca_session_id:95f6226c-4953-4c48-ac08-5455275d463a` / Run `run_9a35a14b3d78` / 唯一总PR #10。01、02、23已验收集成且解锁，最新已验收产品`ed4289e54f690e996c2328b3fb641882c957e5fd`已推送读回；CI本轮经用户豁免而非通过。03首交付232fad0虽独立516 pytest通过/1独立SCRM浏览器按需跳过，但双轴确证无关配置变化阻断合法新到货P2，未接纳/集成/解锁。已同原asus16 Worker返工，当前Task `task_e106bc71f832` / Dispatch `ctx_984395a55594`、followUpOf `ctx_21fa2e95e77a`，原houndshark工作树及feat-03-effective-copy分支继续；完整锁与单文件首查守卫扩围见原派单及`dispatch/03-rework-first-reply-freshness.md`。当前3/24完成，04/05/07因03整票UI锁等待而非新增业务依赖。其后持续同Run自动接力；下文启动步骤是历史初始合同，不得据此重建Run或重派01/23。
+当前恢复点（2026-12-04 23:47）：同一Sol `orca_session_id:95f6226c-4953-4c48-ac08-5455275d463a` / Run `run_9a35a14b3d78` / 唯一总PR #10。01、02、03、23已验收集成且解锁，最新产品`41f96bdbb0dde9cec9cf5a73b24eb3c9428138e8`已push精确读回；CI经用户豁免而非通过。03原Worker最终0676已精确核对、Sol127 pytest/双轴27独立探针/同版connected浏览器及恰好两条实际样本正文通过，原P2闭环；产品/测试树一致、集成接缝16 passed，完整锁释放。当前4/24完成，下一优先04＋12完整无交锁候选；laptop32本次登记读取不可达，asus16 ready，不擅自换机。04原成果已只读精选为惰性资料，原目录其它写入者推进095b1df且仍脏，不整commit引入。后续实际派单/预检/Task/Dispatch以program-status为准，持续同Run自动接力；下文启动是历史合同，不重建Run/重派01/23。
 
 ## 版本与现有工作保护
 

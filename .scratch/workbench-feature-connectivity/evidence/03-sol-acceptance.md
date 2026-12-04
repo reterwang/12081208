@@ -43,3 +43,11 @@
 - 规则页刷新实际读回两条事件、matched/已核实无匹配状态及“JSON样本·已提交·未验证送达”回执。页面重载后全局有效文案仍可读；最终捕获仍2条、普通发送0。仅关闭本次新建标签页和回环服务，合成证据留在忽略runtime，不动受管服务。SCRM独立浏览器未在本次重跑；14/18/19正式运输、正式平台和收件人验收不由本票替代。
 - 操作中一次旧浏览器ref失效，按技能重取snapshot；一次PowerShell内嵌引号使只读eval报语法错，改为正确引号后读回，两者均不是产品失败。两个409是有意反例，不计失败测试。CI继续经用户明确豁免、未触发/等待、不计通过。
 - **结论：0676最终返工开发整票独立验收通过，待Sol串行集成、产品树一致核对、01/02/03/23接缝复验及开发分支push精确读回后释放锁。** 25、main合并、部署与真实业务不扩权。
+
+## 串行集成与锁释放
+
+- 主控验收记录提交b240f8a后，以`[skip ci]` merge消息串行集成0676，产生`41f96bdbb0dde9cec9cf5a73b24eb3c9428138e8`；无冲突/代补产品，`git diff --exit-code 0676fd3 HEAD -- middle_platform integrations tests .scratch/workbench-main-switch`通过，产品及测试精确一致。
+- 在真实集成工作树清业务环境执行01/02/03/23接缝：全局恢复、同群账号巡检、恢复后新到货引用旧求购、full重启来源/引用分离、connected运行线程通知、SCRM持久恢复，以及03新到货8参数和实际样本正文2参数，共**16 passed、0 failed/skipped/cancelled**，64.57秒。报告`runtime/connectivity-acceptance/03-integrated-targeted.xml`。
+- `git push origin HEAD:refs/heads/codex/workbench-feature-connectivity`成功，`git ls-remote`精确读回41f96bd；main仍ecaabd2未由本程序修改。03完整写锁正式释放，进度4/24；CI豁免而非通过。
+- 下一frontier为04/05/07/12/20/22，优先04＋12完整无交锁候选。laptop32本次项目登记读取返回`remote_runtime_unavailable`，asus16成功ready；不能凭旧预检派04或擅自换机，先继续可用机器上的12准备/预检。原脏目录其它写入者已推进095b1df，13份04源字节哈希未变；仅准备惰性精选文档，不整提交引入、不接管原工作。
+- 已尝试仅一次对最终Worker消息`msg_1506d9004e03`回复验收结果，Orca返回`terminal_not_found`且`effectsApplied=false`：原终端无live pane或durable mailbox，未送达；不盲重试、不为通知重开Task。正式验收结果和锁释放由本账本/工单/唯一总PR记录，不依赖这条通知成功。

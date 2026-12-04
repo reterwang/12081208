@@ -78,6 +78,18 @@
 
 ## 货盘、模型与调度
 
+### 平台查询与原链接核验回执
+
+标准 `full` 查货、真实 `TradeRecognizer` 的只读查货工具、卖家关联及买家结果重查使用本方归一化查询合同。普通买家查询保持 `all_authorized`：实际 `group_id`、`seller_id` 为空，查看者来自受信业务上下文；`preferred_group_id` 只决定优先排序与本群小计。卖家关联、报售复核和原链接解析仍显式限制卖家与群。模型只能提交查询条件或原文已有链接，不能指定查看者、群或卖家。打开已有结果时按实际查看者重新鉴权，并保留该结果原条件。
+
+适配器须明确返回 `products` 数组、`permission_checked=true`、`complete=true`，以及 `query_evidence` 中与本次实际参数完全一致的 `query`、可信 `source` 和完整 `coverage`。来源包含稳定 ID、`sample` / `synthetic` / `provider` 域，以及真实源版本或源观测时间；样本与合成域还须有库存数据集 ID。完整分页、全部机型分支及显式条件事实均须核实。合法完整空数组才是 `empty`；缺列表、权限、来源、覆盖、条件事实、未完成分页、分支失败或范围冲突都保留 `unknown`，不能套用无匹配文案。普通查询的数量不可靠仍可保留已知匹配，但不显示精确台数。
+
+`query_receipt` 记录本方实际条件、主体、范围、查询时间和已核实来源。页面显示实际来源域，不依缺省标志把合成库存称为平台库存；源观测时间缺失时保留 `null`，我方查询时间不代替源观测时间，也不据此虚构有效期。当前详情与运行链路可查看回执；不可变审计按条件或关联版本及安全回执构造稳定身份，后续修正、完整空集、价格冲突和重启不会覆盖已经保存的不同查询事实。
+
+原商品或合集只调用原链接解析器，核对原样链接、完整且唯一的原集合商品 ID、实际查看者、卖家、群、权限、在售状态、来源版本和 `reference_collection` 覆盖。缺项或解析未知时保留原消息待核，不降级为相似商品搜索。合法演练的 `example.local` 显示引用由既有适配器同步映射原链接证据；不会放宽其他来源的原链接绑定。
+
+`identity_mapping.basis=adapter_approved_mapping` 仅说明本次适配器批准了受信发送人与商户的映射，不证明正式身份认证。身份审定数据集与商品库存数据集分别属于各自来源，不能据库存数据集 ID 判定身份集相等。语义客户端的 `/v1/trade/*` 是本仓库约定，正式提供方、原生跳转地址及买家身份登录仍须按独立接入任务核实；合成回执不代表真实平台或真实群已验收，也不会开启外发或部署。
+
 ### 测试群 CSV 首查引用
 
 `TRADE_GROUP_TEST_INVENTORY_FILE` 指向本机私有 UTF-8 CSV，配合 `TRADE_WECOM_GROUP_MODE=test` 和同一白名单内的 `TRADE_POSTING_GROUP_ID`、`TRADE_POSTING_ACCOUNT_ID`、`TRADE_POSTING_BINDING_ID` 使用。CSV 只核实此群工作台已经收录的商品原帖：按原短链和稳定卖家 ID 对照，排除已被合规引用认领和不可售的商品，最多保留最新三个不同商品。必填列 `short_link,merchant_id,product_id,model,quantity,status`，可选 `brand,memory,capacity,condition,color,price`。`available` 需要正整数数量，`off_shelf`、`out_of_stock`、`pending_shipment`、`shipped` 数量填零；CSV 不产生真实订单或成交证据。缺行、读表异常、证据不足或库存未知不可当作无匹配。

@@ -1,5 +1,6 @@
 """Offline acceptance cases for the trade engine and durable state."""
 import copy
+import hashlib
 import json
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from middle_platform.business import TradeService
 from middle_platform.config import Settings
-from middle_platform.contracts import IntegrationUnavailable
+from middle_platform.contracts import IntegrationUnavailable, validate_filters
 from middle_platform.store import TradeConflict, TradeStore
 
 
@@ -65,7 +66,15 @@ class Backend:
         self.queries.append((viewer_id, dict(filters), seller_id, group_id))
         products = [copy.deepcopy(item) for item in self.products if item["group_id"] in self.permissions.get(viewer_id, set())
                     and (not seller_id or item["seller_id"] == seller_id) and (not group_id or item["group_id"] == group_id)]
-        return {"permission_checked": self.permission_checked, "quantity_reliable": self.quantity_reliable, "products": products}
+        version = hashlib.sha256(json.dumps(self.products, sort_keys=True).encode("utf-8")).hexdigest()
+        return {"permission_checked": self.permission_checked, "quantity_reliable": self.quantity_reliable, "products": products,
+                "complete": True, "synthetic": True, "data_source": "synthetic", "source": "offline-business-inventory",
+                "dataset_id": "business-test-inventory", "query_evidence": {
+                    "query": {"viewer_id": viewer_id, "filters": validate_filters(filters), "seller_id": seller_id, "group_id": group_id},
+                    "source": {"id": "offline-business-inventory", "domain": "synthetic", "dataset_id": "business-test-inventory",
+                               "version": "sha256:" + version, "observed_at": None},
+                    "coverage": {"complete": True, "basis": "full_enumeration"},
+                }}
 
     def product_link(self, product_ids, viewer_id):
         return "https://example.invalid/goods/" + ",".join(product_ids)
@@ -568,7 +577,7 @@ class TradeBusinessTests(unittest.TestCase):
         demand = self.buy()
         detail = self.service.detail("demand", demand["id"])
         check = detail["match_check"]
-        self.assertEqual(("checked", True, "platform", 1, 3),
+        self.assertEqual(("checked", True, "simulation", 1, 3),
                          (check["status"], check["permission_checked"], check["data_source"], check["count"], check["quantity"]))
         self.assertEqual(["p1"], [item["id"] for item in check["products"]])
         self.assertFalse(detail["result_id"])

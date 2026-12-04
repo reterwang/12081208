@@ -141,7 +141,12 @@ class LocalSampleInventoryBackend(ScopedInventoryBackend):
         products = [{**product, "source": SOURCE} for product in current._products
                     if product["status"] == "available" and product["quantity"] > 0 and exact_match(product, filters)]
         return {"products": products, "permission_checked": True, "quantity_reliable": True,
-                "complete": True, "source": SOURCE, **self._provenance()}
+                "complete": True, "source": SOURCE, **self._provenance(), "query_evidence": {
+                    "query": {"viewer_id": viewer_id, "filters": filters, "group_id": group_id, "seller_id": seller_id},
+                    "source": {"id": SOURCE, "domain": "sample", "dataset_id": self.dataset_id,
+                               "version": "sha256:" + self.expected_sha256, "observed_at": None},
+                    "coverage": {"complete": True, "basis": "full_enumeration"},
+                }}
 
     def summary(self):
         try:

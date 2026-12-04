@@ -54,8 +54,8 @@ class Harness:
         self.service.run({"events": []})
         return receipt
 
-    def demand(self):
-        demands = self.store.list("demand")
+    def demand(self, *, group=None):
+        demands = [demand for demand in self.store.list("demand") if group is None or demand["group_id"] == group]
         assert len(demands) == 1
         return demands[0]
 
@@ -145,28 +145,40 @@ def test_group_reply_prioritizes_local_quantity_and_retains_other_authorized_inv
 def test_current_group_and_private_replies_keep_independent_result_priority_and_original_origin(harness):
     harness.state.mutate({"products": mixed_goods()})
     identifiers = []
+    sources = {}
     for text, group in (("G01求购", "G01"), ("G02同条件继续", "G02"), ("私聊继续", "")):
-        harness.message(text, group=group)
-        identifiers.append(harness.demand()["result_id"])
-    demand = harness.demand()
+        sources[group] = harness.message(text, group=group)["batch_id"]
+        identifiers.append(harness.demand(group=group)["result_id"])
+    demand = harness.demand(group="G01")
+    assert len(harness.store.list("demand")) == 3
     assert len(set(identifiers)) == 3
     assert demand["condition_version"] == 1
     assert demand["group_id"] == demand["conversation_id"] == "G01"
-    assert len(demand["source_batch_ids"]) == 3
+    assert demand["source_batch_ids"] == [sources["G01"]]
+    assert len(harness.replies()) == 3
     expected_orders = (["LOCAL", "FOREIGN"], ["FOREIGN", "LOCAL"], ["FOREIGN", "LOCAL"])
     for identifier, group, expected, reply in zip(identifiers, ("G01", "G02", ""), expected_orders, harness.replies()):
+        demand = harness.demand(group=group)
+        assert demand["condition_version"] == 1 and demand["source"] == "buyer_request"
+        assert demand["group_id"] == group and demand["conversation_id"] == (group or "DM/M01")
+        assert demand["source_batch_ids"] == [sources[group]] and demand["last_batch_id"] == sources[group]
+        assert demand["filters"] == FILTERS and demand["match_count"] == 2 and demand["match_quantity"] == 5
         stored = harness.store.get("result", identifier)
         result = harness.service.results(identifier, "viewer:M01")
+        assert stored["demand_id"] == demand["id"] and stored["filters"] == FILTERS
         assert stored["preferred_group_id"] == result["preferred_group_id"] == group
         assert [item["id"] for item in result["products"]] == expected
+        assert result["quantity"] == 5
         assert stored["link"] in reply["text"]
         assert reply["group_id"] == group and reply["conversation_id"] == (group or "DM/M01")
+        assert [entry["demand_id"] for entry in reply["entries"]] == [demand["id"]]
         assert result["changed"] is False
     assert "本群符合条件的在售商品有 2 台" in harness.replies()[0]["text"]
     assert "本群符合条件的在售商品有 3 台" in harness.replies()[1]["text"]
     assert "本群" not in harness.replies()[2]["text"]
     assert "符合条件的在售商品有 5 台" in harness.replies()[2]["text"]
     assert demand["group_match_count"] == 0 and demand["group_match_quantity"] == 0
+    assert all(query["group_id"] == "" for query in harness.state.snapshot()["queries"])
     assert harness.store.list("issue") == []
 
 
@@ -229,9 +241,14 @@ def test_forwarded_result_reauthenticates_viewers_and_removes_revoked_or_sold_go
 @pytest.mark.parametrize("private_available", [True, False])
 def test_followup_keeps_origin_priority_and_uses_group_language_only_in_group(harness, private_available):
     harness.state.mutate({"products": mixed_goods()})
-    harness.message("G01求购")
-    harness.message("私聊继续", group="")
-    private_result = harness.demand()["result_id"]
+    original_source = harness.message("G01求购")["batch_id"]
+    private_source = harness.message("私聊继续", group="")["batch_id"]
+    private_demand = harness.demand(group="")
+    private_result = private_demand["result_id"]
+    pause_reason = "仅观察原G01事项的跟进，私聊新事项独立暂停"
+    paused = harness.service.decide("demand", private_demand["id"], {
+        "decision": "pause", "expected_version": private_demand["_version"], "reason": pause_reason}, "operator")
+    assert paused["human_paused"] is True and paused["human_pause_detail"] == pause_reason
     harness.state.mutate({"products": {"upsert": [product("NEW-LOCAL", stock="NEW-STOCK", quantity=1)]},
                           "private_channels": {"M01": "DM/M01" if private_available else ""}})
     harness.catalog()
@@ -240,7 +257,15 @@ def test_followup_keeps_origin_priority_and_uses_group_language_only_in_group(ha
     followups = [reply for reply in harness.replies() if reply["followup"]]
     assert len(followups) == 1
     reply = followups[0]
-    demand = harness.demand()
+    demand = harness.demand(group="G01")
+    private_demand = harness.demand(group="")
+    assert len(harness.store.list("demand")) == 2 and len(harness.replies()) == 3
+    assert demand["id"] != private_demand["id"]
+    assert demand["source_batch_ids"] == [original_source] and demand["last_batch_id"] == original_source
+    assert private_demand["source_batch_ids"] == [private_source] and private_demand["last_batch_id"] == private_source
+    assert private_demand["human_paused"] is True and private_demand["conversation_id"] == "DM/M01"
+    assert sum(private_demand["quota"].values()) == 0 and private_demand["unanswered"] == 0
+    assert [entry["demand_id"] for entry in reply["entries"]] == [demand["id"]]
     result = harness.service.results(demand["result_id"], "viewer:M01")
     assert harness.store.get("result", private_result)["preferred_group_id"] == ""
     assert result["preferred_group_id"] == "G01"
@@ -248,6 +273,7 @@ def test_followup_keeps_origin_priority_and_uses_group_language_only_in_group(ha
     assert demand["group_id"] == demand["conversation_id"] == "G01"
     assert demand["match_quantity"] == 6 and demand["group_match_quantity"] == 3
     assert sum(demand["quota"].values()) == 1 and demand["unanswered"] == 1
+    assert all(query["group_id"] == "" for query in harness.state.snapshot()["queries"])
     if private_available:
         assert reply["conversation_id"] == "DM/M01"
         assert "本群" not in reply["text"] and "符合条件的在售商品有 6 台" in reply["text"]
@@ -296,15 +322,21 @@ def test_switching_reply_group_cannot_create_followup_for_unchanged_conflicting_
     harness.state.mutate({"products": goods, "permissions": {"M03": ["G01", "G02"]}})
     harness.message("G01原始求购")
     original_tracking = copy.deepcopy(harness.demand()["current_matches"]["SHARED"])
+    tracking_by_group = {"G01": original_tracking}
     for text, group in (("G02同项继续", "G02"), ("私聊同项继续", "")):
         harness.message(text, group=group)
+        tracking_by_group[group] = copy.deepcopy(harness.demand(group=group)["current_matches"]["SHARED"])
         harness.catalog()
         harness.clock.advance(harness.settings.aggregate_seconds)
         harness.service.run({"events": []})
-        demand = harness.demand()
+        assert len(harness.store.list("demand")) == len(tracking_by_group)
         assert [reply for reply in harness.replies() if reply["followup"]] == []
-        assert sum(demand["quota"].values()) == 0 and demand["unanswered"] == 0
-        current_tracking = demand["current_matches"]["SHARED"]
-        assert current_tracking["fingerprint"] == original_tracking["fingerprint"]
-        assert current_tracking["token"] == original_tracking["token"]
+        for demand_group, initial_tracking in tracking_by_group.items():
+            demand = harness.demand(group=demand_group)
+            assert demand["group_id"] == demand_group and demand["conversation_id"] == (demand_group or "DM/M01")
+            assert len(demand["source_batch_ids"]) == 1 and demand["condition_version"] == 1
+            assert sum(demand["quota"].values()) == 0 and demand["unanswered"] == 0
+            current_tracking = demand["current_matches"]["SHARED"]
+            assert current_tracking["fingerprint"] == initial_tracking["fingerprint"]
+            assert current_tracking["token"] == initial_tracking["token"]
         assert harness.state.snapshot()["products"] == goods

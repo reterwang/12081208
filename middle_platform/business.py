@@ -11,7 +11,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .contracts import (FILTER_KEYS, STRUCTURED_CONDITION_KEYS, IntegrationUnavailable, exact_match,
-                        normalize_filters, query_goods_options, validate_filters, validate_snapshot)
+                        normalize_filters, query_goods_snapshot, query_unavailable, resolve_product_reference_snapshot,
+                        validate_filters, validate_snapshot)
 from .group_product_csv import GroupTestInventory
 from .inbound import is_wecom_recovery, select_source_references, source_message_evidence
 from .group_product_posts import GroupProductPosts
@@ -475,11 +476,30 @@ class TradeService:
             self.store.settle(action["action_key"], "confirmed", {"refreshed": demand is not None}, token=claimed["lease_token"])
 
     def _resolve(self, sender: str, group: str) -> dict:
-        member = self.backend.resolve_member(sender, group)
+        try:
+            member = self.backend.resolve_member(sender, group)
+        except (IntegrationUnavailable, OSError, ValueError, TypeError):
+            raise IntegrationUnavailable("approved merchant identity mapping is unavailable") from None
         if (not isinstance(member, dict) or not isinstance(member.get("merchant_id"), str)
-                or not member["merchant_id"].strip() or member.get("approved") is not True):
+                or not member["merchant_id"] or not member["merchant_id"].isprintable()
+                or any(character.isspace() for character in member["merchant_id"]) or member.get("approved") is not True):
             raise IntegrationUnavailable("approved merchant identity mapping is unavailable")
-        return member
+        expected = {"sender_id": sender, "wechat_id": sender, "group_id": group, "scope": self.store.scope}
+        if any(field in member and member[field] != value for field, value in expected.items()):
+            raise IntegrationUnavailable("merchant mapping conflicts with the trusted message context")
+        declared = member.get("data_source")
+        configured = getattr(self.backend, "data_source", None)
+        if declared is not None and not isinstance(declared, str):
+            raise IntegrationUnavailable("merchant mapping source is inconsistent")
+        domains = {"platform": "provider", "simulation": "synthetic"}
+        if (configured and declared and domains.get(declared, declared) != domains.get(configured, configured)
+                or member.get("synthetic") is True and declared not in (None, "synthetic", "simulation")):
+            raise IntegrationUnavailable("merchant mapping source is inconsistent")
+        mapping = {"basis": "adapter_approved_mapping", "sender_id": sender, "merchant_id": member["merchant_id"],
+                   "group_id": group, "scope": self.store.scope}
+        if declared in {"sample", "synthetic", "simulation", "platform", "provider"}:
+            mapping["data_source"] = declared
+        return {**member, "identity_mapping": mapping}
 
     def _cancel_group_batch(self, batch):
         with self.store.transaction():
@@ -513,7 +533,8 @@ class TradeService:
         member = self._resolve(batch["sender_id"], batch["group_id"])
         merchant = member["merchant_id"]
         claims = self.group_product_posts.evidence.observe_claims(batch, member)
-        batch = self.store.put("batch", batch["id"], {**batch, "state": "processing", "merchant_id": merchant})
+        batch = self.store.put("batch", batch["id"], {**batch, "state": "processing", "merchant_id": merchant,
+                                                   "identity_mapping": member["identity_mapping"]})
         if len(claims) == len(batch["events"]) and claims:
             self.store.put("batch", batch["id"], {**batch, "state": "processed"})
             return
@@ -869,20 +890,18 @@ class TradeService:
                        or self.store.scope != getattr(self.backend, "scope", None)
                        or not isinstance(dataset, str) or not dataset):
             raise PermissionError("sample inventory is outside the authorized scope or group")
-        snapshot = (query_goods_options(self.backend, demand["buyer_id"], demand["filters"])
-                    if STRUCTURED_CONDITION_KEYS & demand["filters"].keys()
-                    else self.backend.query_goods(demand["buyer_id"], demand["filters"]))
-        data_source = snapshot.get("data_source") if isinstance(snapshot, dict) else None
-        if sample != (data_source == "sample") or sample and snapshot.get("dataset_id") != dataset:
+        snapshot = query_goods_snapshot(self.backend, demand["buyer_id"], demand["filters"], queried_at=self.clock())
+        source = snapshot["query_receipt"]["source"]
+        if sample != (source["domain"] == "sample") or sample and source.get("dataset_id") != dataset:
             raise IntegrationUnavailable("sample inventory provenance could not be verified")
-        if sample or isinstance(snapshot, dict) and snapshot.get("synthetic") is True:
+        if source["domain"] in {"sample", "synthetic"}:
             products = snapshot.get("products")
             if not isinstance(products, list) or any(
                 not isinstance(product, dict) or not product.get("id") or not product.get("group_id")
                 or sample and product["group_id"] != group_id for product in products
             ):
                 raise IntegrationUnavailable("sample inventory did not return a complete scoped product list")
-        tracking = validate_snapshot(snapshot, demand["filters"])
+        tracking = snapshot
         prioritized = validate_snapshot(snapshot, demand["filters"], preferred_group_id=group_id) if group_id else tracking
         return {**prioritized, "tracking_products": tracking["products"]}
 
@@ -906,33 +925,38 @@ class TradeService:
                         reply_group_id = group or ""
                 return self._refresh_locked(current, initial=initial, request_key=request_key, conversation=conversation, reply_group_id=reply_group_id)
             except (IntegrationUnavailable, PermissionError, TimeoutError, ConnectionError, ValueError, TypeError) as exc:
+                checked_at = self.clock()
+                receipt = getattr(exc, "query_receipt", None) or query_unavailable({
+                    "viewer_id": current["buyer_id"], "filters": current["filters"], "group_id": "", "seller_id": "",
+                    "queried_at": checked_at}, "permission_denied" if isinstance(exc, PermissionError) else "invalid_snapshot").query_receipt
                 self.store.put("match_check", current["id"], {"status": "unavailable",
-                    "condition_version": current["condition_version"], "checked_at": self.clock()})
+                    "condition_version": current["condition_version"], "checked_at": checked_at,
+                    "preferred_group_id": current["group_id"] if reply_group_id is None else reply_group_id,
+                    "query_receipt": receipt})
                 self.store.put("demand", current["id"], {**current, "match_status": "unavailable",
                     "match_condition_version": current["condition_version"], "match_count": None,
                     "match_quantity": None, "group_match_count": None, "group_match_quantity": None,
                     "quantity_reliable": False})
-                self._issue("demand", current["id"], "matching_unavailable", str(exc), current)
+                self.store.audit("query:" + stable_id(current["id"], current["condition_version"], receipt),
+                    "matching_unavailable", current["group_id"], current["id"], "query_evidence",
+                    {"condition_version": current["condition_version"], "query_receipt": receipt})
+                self._issue("demand", current["id"], "matching_unavailable", "库存查询未完成：" + receipt["reason_code"], current)
 
     def _refresh_locked(self, demand: dict, *, initial: bool, request_key: str = "", conversation: str = "", reply_group_id: str | None = None) -> bool | None:
         preferred_group_id = demand["group_id"] if reply_group_id is None else reply_group_id
         snapshot = self._snapshot(demand, preferred_group_id=preferred_group_id)
-        sample = snapshot.get("data_source") == "sample"
-        if sample:
-            origin = {"data_source": "sample", "dataset_id": snapshot["dataset_id"]}
-            provenance = origin
-        elif snapshot.get("synthetic") is True:
-            origin = {"data_source": "simulation", "dataset_id": self.store.scope}
-            provenance = {**origin, "catalog_version": snapshot.get("catalog_version")}
-        else:
-            origin = {"data_source": "platform", "dataset_id": None}
-            provenance = origin
+        source = snapshot["query_receipt"]["source"]
+        sample = source["domain"] == "sample"
+        origin = {"data_source": {"sample": "sample", "synthetic": "simulation", "provider": "platform"}[source["domain"]],
+                  "dataset_id": source.get("dataset_id")}
+        provenance = {**origin, **({"catalog_version": snapshot.get("catalog_version")} if source["domain"] == "synthetic" else {})}
         checked_at = self.clock()
         self.store.put("match_check", demand["id"], {**provenance, "status": "checked", "permission_checked": True,
             "condition_version": demand["condition_version"], "checked_at": checked_at,
             "count": len(snapshot["products"]), "quantity": snapshot["quantity"], "quantity_reliable": snapshot["quantity_reliable"],
             "preferred_group_id": preferred_group_id, "group_count": snapshot["group_match_count"],
             "group_quantity": snapshot["group_match_quantity"],
+            "query_receipt": snapshot["query_receipt"],
             "model_queries": snapshot.get("model_queries", []),
             "products": [{key: row[key] for key in ("id", "stock_id", "model", "brand", "memory", "capacity", "color",
                 "condition", "price", "quantity", "seller_id", "group_id", "data_source", "dataset_id", "original",
@@ -961,9 +985,10 @@ class TradeService:
                                  "match_status": "checked", "match_condition_version": demand["condition_version"], "match_quantity": snapshot["quantity"],
                                  "match_count": len(snapshot["products"]), "quantity_reliable": snapshot["quantity_reliable"],
                                  "group_match_count": snapshot["group_match_count"], "group_match_quantity": snapshot["group_match_quantity"]})
-        self.store.audit("match:" + stable_id(demand["id"], checked_at, current), "matching_checked", demand["group_id"],
+        self.store.audit("match:" + stable_id(demand["id"], demand["condition_version"], snapshot["query_receipt"], current), "matching_checked", demand["group_id"],
                          demand["id"], "platform_snapshot", {**origin, "condition_version": demand["condition_version"],
-                             "quantity": snapshot["quantity"], "quantity_reliable": snapshot["quantity_reliable"]})
+                             "quantity": snapshot["quantity"], "quantity_reliable": snapshot["quantity_reliable"],
+                             "query_receipt": snapshot["query_receipt"], "model_queries": snapshot.get("model_queries", [])})
         if not plan_reply:
             return True
         if result is None:
@@ -1034,13 +1059,11 @@ class TradeService:
         viewer = self.backend.authenticate_viewer(viewer_credential)
         if not isinstance(viewer, str) or not viewer:
             raise PermissionError("viewer authentication is required")
-        inventory = (query_goods_options(self.backend, viewer, result["filters"])
-                     if STRUCTURED_CONDITION_KEYS & result["filters"].keys()
-                     else self.backend.query_goods(viewer, result["filters"]))
-        snapshot = validate_snapshot(inventory, result["filters"],
-                                     preferred_group_id=result.get("preferred_group_id", ""))
-        self.store.audit("click:" + stable_id(result_id, self.clock(), len(self.store.evidence())), "result_opened", "",
-                         result["demand_id"], "platform_authenticated", {"result_id": result_id, "condition_version": result["condition_version"]})
+        snapshot = query_goods_snapshot(self.backend, viewer, result["filters"], queried_at=self.clock(),
+                                        preferred_group_id=result.get("preferred_group_id", ""))
+        self.store.audit("click:" + stable_id(result_id, snapshot["query_receipt"]), "result_opened", "",
+                         result["demand_id"], "platform_authenticated", {"result_id": result_id,
+                             "condition_version": result["condition_version"], "query_receipt": snapshot["query_receipt"]})
         demand = self.store.get("demand", result["demand_id"])
         latest_demand = self.store.get("demand", demand["merged_into"]) if demand and demand.get("merged_into") else demand
         latest = self.store.get("result", latest_demand.get("result_id", "")) if latest_demand else None
@@ -1051,7 +1074,8 @@ class TradeService:
                 "latest_link": latest["link"] if latest else None,
                 "products": snapshot["products"], "quantity": snapshot["quantity"], "quantity_reliable": snapshot["quantity_reliable"],
                 "preferred_group_id": snapshot["preferred_group_id"], "group_match_count": snapshot["group_match_count"],
-                "group_match_quantity": snapshot["group_match_quantity"], "queried_at": self.clock()}
+                "group_match_quantity": snapshot["group_match_quantity"], "queried_at": self.clock(),
+                "permission_checked": True, "query_receipt": snapshot["query_receipt"]}
 
     def _publish_reference(self, intent: dict, filters: dict, batch: dict, key: str) -> None:
         sources = source_message_evidence([{"message_id": event["event_id"], **event["content"]} for event in batch["events"]])
@@ -1091,37 +1115,30 @@ class TradeService:
                                          "human_paused": False})
         return publication
 
+    def _audit_publication_query(self, publication: dict, receipts: dict, source: str) -> None:
+        proof = {"association_version": publication.get("association_version", 1), **receipts}
+        unknown = any(proof.get(field, {}).get("outcome") == "unknown" for field in ("query_receipt", "reference_query"))
+        self.store.audit("supply-query:" + stable_id(publication["id"], proof),
+                         "supply_query_unavailable" if unknown else "supply_query_checked",
+                         publication["group_id"], publication["id"], source, proof)
+
     def _resolve_reference_products(self, publication: dict) -> tuple[list[dict], bool, list[dict]]:
         products_by_id = {}
         reliable = True
         receipts = []
         for reference in publication["source_links"]:
-            resolved = self.backend.resolve_product_reference(reference, publication["merchant_id"],
-                                      seller_id=publication["merchant_id"], group_id=publication["group_id"])
-            if not isinstance(resolved, dict) or resolved.get("permission_checked") is not True or resolved.get("reference") != reference:
-                raise IntegrationUnavailable("product resolver did not verify the original reference and current permissions")
-            identifiers = resolved.get("product_ids")
-            products = resolved.get("products")
-            if (not isinstance(identifiers, list) or not identifiers or len(identifiers) > 100
-                    or any(not isinstance(identifier, str) or not identifier for identifier in identifiers)
-                    or len(set(identifiers)) != len(identifiers) or not isinstance(products, list)
-                    or len(products) != len(identifiers) or any(not isinstance(product, dict) for product in products)
-                    or {product.get("id") for product in products} != set(identifiers)):
-                raise IntegrationUnavailable("product resolver returned an incomplete reference scope")
-            if any(product.get("seller_id") != publication["merchant_id"] or product.get("group_id") != publication["group_id"]
-                   for product in products):
-                raise PermissionError("product reference belongs to another seller or group")
-            if any(not exact_match(product, {}) for product in products):
-                raise ValueError("product reference is no longer available for sale")
+            resolved = resolve_product_reference_snapshot(self.backend, reference, publication["merchant_id"],
+                seller_id=publication["merchant_id"], group_id=publication["group_id"], resolved_at=self.clock())
+            identifiers, products = resolved["product_ids"], resolved["products"]
+            if receipts and resolved["reference_receipt"]["source"] != receipts[0]["source"]:
+                raise IntegrationUnavailable("product references have conflicting sources or versions")
             for product in products:
                 prior = products_by_id.get(product["id"])
                 if prior and encode(prior) != encode(product):
                     raise IntegrationUnavailable("product resolver returned inconsistent catalog versions")
                 products_by_id[product["id"]] = product
             reliable = reliable and resolved.get("quantity_reliable") is True
-            receipts.append({"reference": reference, "product_ids": identifiers,
-                             "catalog_version": resolved.get("catalog_version"), "synthetic": resolved.get("synthetic") is True,
-                             "permission_checked": True, "resolved_at": self.clock()})
+            receipts.append(resolved["reference_receipt"])
         requested = publication["requested_product_ids"]
         if requested and not set(requested).issubset(products_by_id):
             raise ValueError("selected product identities are not contained in the original references")
@@ -1139,15 +1156,18 @@ class TradeService:
             return
         try:
             goods, reliable, receipts = self._resolve_reference_products(publication)
-        except PermissionError:
-            self._reference_problem(publication, "reference_denied", "原商品引用的卖家、群或当前权限未通过核验")
+        except (PermissionError, ValueError, TypeError, IntegrationUnavailable) as error:
+            reason, message = (("reference_denied", "原商品引用的卖家、群或当前权限未通过核验") if isinstance(error, PermissionError)
+                else ("reference_invalid", "原商品引用无效、不在售或商品范围无法核实") if isinstance(error, (ValueError, TypeError))
+                else ("reference_unavailable", "商品引用解析暂不可用，保留原消息待核实"))
+            self._audit_publication_query(publication, {"reference_query": {
+                "outcome": "unknown", "reason_code": reason, "references": publication["source_links"],
+                "viewer_id": publication["merchant_id"], "seller_id": publication["merchant_id"],
+                "group_id": publication["group_id"], "resolved_at": self.clock()}}, "platform_reference")
+            self._reference_problem(publication, reason, message)
             return
-        except (ValueError, TypeError):
-            self._reference_problem(publication, "reference_invalid", "原商品引用无效、不在售或商品范围无法核实")
-            return
-        except IntegrationUnavailable:
-            self._reference_problem(publication, "reference_unavailable", "商品引用解析暂不可用，保留原消息待核实")
-            return
+        publication = {**publication, "reference_receipts": receipts}
+        self._audit_publication_query(publication, {"reference_receipts": receipts}, "platform_reference")
         if len(goods) > 1 and not publication["requested_product_ids"]:
             self._reference_problem(publication, "reference_ambiguous", "合集含多件商品，须逐项明确选中的商品范围")
             return
@@ -1194,8 +1214,10 @@ class TradeService:
         for issue in self.store.list("issue"):
             if issue["kind"] == "publication" and issue["subject_id"] == publication["id"] and issue["state"] == "open":
                 self.store.put("issue", issue["id"], {**issue, "state": "resolved", "resolution": "original_reference_verified"})
-        self.store.audit("reference-linked:" + stable_id(linked["id"], publication["source_message_ids"]), "supply_linked",
-                         linked["group_id"], linked["id"], "platform_reference", {"source_message_ids": publication["source_message_ids"]})
+        self.store.audit("reference-linked:" + stable_id(linked["id"], publication.get("association_version", 1), receipts), "supply_linked",
+                         linked["group_id"], linked["id"], "platform_reference",
+                         {"association_version": publication.get("association_version", 1),
+                          "source_message_ids": publication["source_message_ids"], "reference_receipts": receipts})
 
     def _link_publication(self, publication: dict) -> None:
         if not self._entity_group_current(publication):
@@ -1208,8 +1230,10 @@ class TradeService:
         if publication.get("human_paused"):
             return
         try:
-            snapshot = validate_snapshot(self.backend.query_goods(publication["merchant_id"], publication["filters"],
-                                         seller_id=publication["merchant_id"], group_id=publication["group_id"]), publication["filters"])
+            snapshot = query_goods_snapshot(self.backend, publication["merchant_id"], publication["filters"],
+                                           seller_id=publication["merchant_id"], group_id=publication["group_id"], queried_at=self.clock())
+            publication = {**publication, "query_receipt": snapshot["query_receipt"]}
+            self._audit_publication_query(publication, {"query_receipt": snapshot["query_receipt"]}, "platform_snapshot")
             goods = [item for item in snapshot["products"] if item.get("seller_id") == publication["merchant_id"]]
             requested = publication["requested_product_ids"]
             if requested:
@@ -1235,8 +1259,13 @@ class TradeService:
             publication = self.store.put("publication", publication["id"], {**publication, "state": "linked", "product_ids": product_ids, "link": link})
             self._message("product:" + publication["id"] + ":" + str(publication.get("association_version", 1)), publication,
                           publication["conversation_id"], "对应在架货源已核对，查看详情：" + link, category="seller_link")
-            self.store.audit("linked:" + publication["id"], "supply_linked", publication["group_id"], publication["id"], "platform_snapshot")
+            self.store.audit("linked:" + stable_id(publication["id"], publication.get("association_version", 1), snapshot["query_receipt"]),
+                             "supply_linked", publication["group_id"], publication["id"], "platform_snapshot",
+                             {"association_version": publication.get("association_version", 1), "query_receipt": snapshot["query_receipt"]})
         except IntegrationUnavailable as exc:
+            if exc.query_receipt:
+                self.store.put("publication", publication["id"], {**publication, "query_receipt": exc.query_receipt})
+                self._audit_publication_query(publication, {"query_receipt": exc.query_receipt}, "platform_snapshot")
             self._issue("publication", publication["id"], "linking_unavailable", str(exc), publication)
 
     def _maintain_publications(self) -> None:
@@ -1269,8 +1298,8 @@ class TradeService:
         all_sold = intent.get("all_sold") is True
         if not all_sold and (quantity is None or len(product_ids) != 1):
             raise ValueError("partial sale requires one product and explicit quantity")
-        snapshot = validate_snapshot(self.backend.query_goods(batch["merchant_id"], publication["filters"], seller_id=batch["merchant_id"],
-                                     group_id=publication["group_id"]), publication["filters"])
+        snapshot = query_goods_snapshot(self.backend, batch["merchant_id"], publication["filters"], seller_id=batch["merchant_id"],
+                                        group_id=publication["group_id"], queried_at=self.clock())
         products = [item for item in snapshot["products"] if item["id"] in product_ids and item.get("seller_id") == batch["merchant_id"]]
         if {item["id"] for item in products} != set(product_ids):
             raise ValueError("sale references unavailable inventory")
@@ -1753,15 +1782,21 @@ class TradeService:
                         raise ValueError("invalid corrected publication price")
                     changes.update(source_links=links, source_message_ids=message_ids, quoted_price=price,
                                    quantity=self._quantity(body.get("quantity", entity["quantity"])), state="waiting_reference")
-                    self._resolve_reference_products({**entity, **changes})
+                    _goods, reliable, receipts = self._resolve_reference_products({**entity, **changes})
+                    changes.update(reference_receipts=receipts, quantity_reliable=reliable)
                 else:
-                    snapshot = validate_snapshot(self.backend.query_goods(entity["merchant_id"], filters, seller_id=entity["merchant_id"],
-                                                 group_id=entity["group_id"]), filters)
+                    snapshot = query_goods_snapshot(self.backend, entity["merchant_id"], filters, seller_id=entity["merchant_id"],
+                                                    group_id=entity["group_id"], queried_at=self.clock())
                     allowed = {item["id"] for item in snapshot["products"] if item.get("seller_id") == entity["merchant_id"]}
                     if not set(product_ids).issubset(allowed):
                         raise ValueError("product association is not supported by authoritative seller inventory")
+                    changes["query_receipt"] = snapshot["query_receipt"]
                     changes["state"] = "waiting_listing"
                 result = self.store.put(kind, identifier, {**entity, **changes}, expected_version=version)
+                self._audit_publication_query(result,
+                    {"reference_receipts": result["reference_receipts"]} if entity.get("reference_required")
+                    else {"query_receipt": result["query_receipt"]},
+                    "platform_reference" if entity.get("reference_required") else "platform_snapshot")
             elif kind == "issue" and decision in {"resume", "continue", "correct", "cancel", "complete", "retry", "associate"}:
                 target_kind = entity["kind"]
                 target_id = entity["subject_id"]
@@ -2006,6 +2041,7 @@ class TradeService:
             sources.append({"batch_id": batch["id"], "events": batch["events"],
                             "original_recognition": recognition,
                             "effective_recognition": batch.get("recognition", {}),
+                            **({"identity_mapping": batch["identity_mapping"]} if batch.get("identity_mapping") else {}),
                             **({"purchase_intake": intake} if intake else {}),
                             **({"seller_intake": seller} if seller else {})})
         return sources

@@ -8,7 +8,7 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 从07已独立验收集成并push精确读回的9cebdd67d680f449c099e0dccd130fbbdae9e206开始隔离实施。独立树connectivity-local-08、分支codex/connectivity-local-08，执行者/root/review_04_final，完整10产品及明确测试/说明锁见../dispatch/08-group-product-evidence.md。正式提供方及订单覆盖外缺继续传递，不据此关闭07整票；本机续办，无新远程Task/Dispatch。
+Execution: 隔离代码已独立验收集成并push精确读回，完整代码锁释放。产品7127488、交付097fc67fa71ce9e5a2e9214449ebdcac97d2e2a4，集成8f17ca654b0e7a971bf118f9d2e734bd380286a9；独立32项、作者185/14项、实际浏览器1项及集成3项分别通过，见../evidence/08-sol-acceptance.md。正式原帖关联、订单/认领覆盖及源观测外缺继续传递，不整票关闭；无新远程Task/Dispatch。
 
 **规格覆盖：** US12–13、US20–21、US43–44、US49；T03、T08、T11。
 

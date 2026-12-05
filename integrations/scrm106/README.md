@@ -77,13 +77,15 @@
 
 请求先持久保存原动作与 unknown 占位，再做最后技术/身份复核。相同请求编号关键字段变化返回409；中断或重启后只读原结果，不重选当前成员。即使当前 reader 或 verifier 已撤销，原请求 GET 和同键原动作仍只读既有回执。结果保存有限脱敏原始数据，只有独立的 `11069` verifier 核实受理才标 `submitted`，HTTP 200 或通用 code 不算受理，`receiver_visible` 始终为 false。正式当前名册/许可、`11069` 回包合同与独立收件人效果仍待核实；隔离合成测试不能说明已正式启用。
 
-## 首查无匹配原生引用机器入口
+## 首查原生引用与有匹配组合机器入口
 
-`/v1/channel/wecom-group-native` 为独立回环机器入口，默认关闭，本机只读收件箱拒绝访问。`POST` 仅接收工作台已核实无匹配首次回复的 `first_lookup_empty` 用途，要求 `native_quote`、空 mentions、精确四维路由、持久求购原文、实际判定版本和原动作预期 `contract={source,domain,version}`；不会开放到货、新卖家、巡检或 @ 加引用。鉴权 `GET` 只读取该用途能力或原动作键的持久回执。入口拒绝浏览器来源头、Cookie、非回环请求和不明认证头。
+`/v1/channel/wecom-group-native` 为独立回环机器入口，默认关闭，本机只读收件箱拒绝访问。`first_lookup_empty` 要求 `native_quote`、空 mentions、精确四维路由、持久求购原文、实际判定版本和原动作预期 `contract={source,domain,version}`；`first_lookup_matched` 则另行授权同条 `native_mention_and_quote`，单人 @ 持久求购的买家并引用对应卖家完整原帖。各用途分别校验，不授权到货或巡检。鉴权 `GET` 只读取指定用途能力或原动作键的持久回执。入口拒绝浏览器来源头、Cookie、非回环请求和不明认证头。
 
 另获授权后，部署侧使用 `MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_ENABLED=true`、`MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_GROUP` 及绝对私有文件 `MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_KEY_FILE`。群须与现有 continuous 路由完全相等；独立机器密钥为 32–256 个 ASCII 可见非空白字符，不能复用入站、通用执行、样本、人工公告或操作员凭据。当前绑定、在线客户端、设备租约、`send_mode=live`、会话起点以及本 SCRM 持久原始 `11041` 和中台已接受原文都须通过核对；未完成交接的晚到原生引用会阻止提交。
 
 `WECOM_NATIVE_QUOTE_SENDER`、`WECOM_NATIVE_QUOTE_VERIFIER` 和 `WECOM_NATIVE_QUOTE_CONTRACT` 默认均为 `None`。具名工厂显式读取三个当前值，不把首次创建对象时的旧快照当作仍获授权。占位前和第二次来源/会话核对后、实际调用 sender 前，当前 sender/verifier 必须可用且完整合同严格等于原预期；变化或撤销时零提供方调用。真实提供方主动引用命令、源消息命名空间、请求及受理证据尚缺，缺任一项时能力和提交返回 `native_quote_provider_contract_unverified`；没有可直接开启的真实发送实现。仓内样本命令与回调材料不能替代正式合同，不猜 opcode，也不使用 HTTP 200 或通用成功码判定受理。明确合成 provider 的合同标 `synthetic`，真实可见性仍为未核实。
+
+有匹配用途还须显式开启 `MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_MATCHED_ENABLED=true`，对应中台 `TRADE_WECOM_MATCHED_NATIVE_ENABLED=true`。组合专用 `WECOM_NATIVE_MATCHED_SENDER`、`WECOM_NATIVE_MATCHED_VERIFIER`、`WECOM_NATIVE_MATCHED_CONTRACT`、`WECOM_NATIVE_MATCHED_TARGET_READER` 均默认 `None`，不复用 quote 或人工单独 @ 的槽。沿同一四字段 wire 和 action 六字段，matched decision 严格增加目标六字段及五字段稳定 proof；运输合同不混入目标 proof。target reader 使用 `{route,roster,mentions}` 技术证据，双读当前完整成员和可 @ 权限，绑定实际入群代次及中台预期 proof。两份原始 `11041` 和 accepted outbox 分别证明卖家原帖与求购买家，目标 member 必须等于持久求购 sender；晚到回复交接检查包含求购原帖，不能只检查卖家引用。中台仍负责批准业务身份、完整映射查重、白名单代次和当前条件；SCRM 不把客户端自报商户当成独立业务认证。组合原动作 GET 不重新读取当前目标，不要求恢复当前 reader/provider，结果不明或重启不换目标重提。正式组合 provider 契约尚缺时继续准确未就绪，不猜组合 opcode。
 
 SCRM 保存一次完整动作和 unknown 占位；相同动作键变更路由、原文、正文、版本、用途或合同任一字段返回冲突，断连、异常、失败及重启都不重发。占位后发现合同变化记录 `not_sent/native_quote_contract_changed`。GET 原回执按原保存合同读回，无需重建动作、恢复旧绑定或重新装配当前提供方。回执只保留有限字段并拒绝机器密钥进入回执编号；`submitted` 仅表示由明确 verifier 核实提供方受理，不证明原群收件人可见。工作台配置、版本回看与端到端合成验收见[已核实无匹配的具名机器引用](../../docs/integrations.md#已核实无匹配的具名机器引用)。
 

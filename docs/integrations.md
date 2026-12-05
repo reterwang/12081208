@@ -116,13 +116,19 @@ connected 工作台「业务中心 → 本群商品原帖」允许管理员或�
 
 ### 首次查货回复
 
-同一业务运行入口在 04 判定后检查首次回复。全局允许提交、工作台未暂停且路由规则同次启用，并且已装配相应用途的通道时才可提交。判定记录同时保存 `first_reply_gate`（启用实例、工作窗口、当时门禁和对应文案）；无此记录或旧启用无实例标识不补发，判定时或逐条准备时静默也不补发。离线 `OfflineWeComChannel`（`group_rule_outbound`，无网络实现）保留匹配取最新三件不同商品、各发一个单人原生 @ 加卖家原帖引用的演练能力，引用保留全部原文及其中短链。具名 `ScrmWeComGroupChannel` 的 `first_lookup_empty` 用途接通已核实无匹配的首次回复：原生引用该次求购，采用当前有效无匹配文案及版本，mention 列表为空；另行许可的新卖家用途见下文，两者不互授权。匹配结果仍正常查货和回看，正式 @ 加引用推荐须由后续独立任务接通。不生成收到通知或额外链接，不使用人工通道替代。每个动作再核对最新入站引用、需求和可售规格；无匹配也重查覆盖和原帖。
+同一业务运行入口在 04 判定后检查首次回复。全局允许提交、工作台未暂停且路由规则同次启用，并且已装配相应用途的通道时才可提交。判定记录同时保存 `first_reply_gate`（启用实例、工作窗口、当时门禁和对应文案）；无此记录或旧启用无实例标识不补发，判定时或逐条准备时静默也不补发。离线 `OfflineWeComChannel`（`group_rule_outbound`，无网络实现）保留原有演练能力。具名 `ScrmWeComGroupChannel` 的 `first_lookup_empty` 用途接通已核实无匹配的首次回复：原生引用该次求购，采用当前有效无匹配文案及版本，mention 列表为空。独立 `first_lookup_matched` 用途支持同条单人原生 @ 买家与卖家完整原帖引用；首次持久计划前重读本群当前可信匹配，按发布时间和原事件 ID 倒序、商品去重，最多冻结三件。判定后计划前的新帖参与选择，计划后不换帖或补齐整批。各用途独立许可，不生成收到通知或额外链接，不使用人工通道替代。每个动作在能力、目标与来源读取前后复核当前求购、条件、剩余量、晚到回复、文案和原商品可推荐证据；无匹配也重查覆盖和原帖。
 
 07/08 可复用 `WeComGroupOutbound.native_action` 与 `attempt`：调用方以动作种类、精确路由、业务来源和目标构造稳定 `outbound_key`，从最外层事务之外调用 `attempt`；其 `prepare` 在与入站共享的写事务中校验各自业务授权及原生来源，传入 `native_action`，然后在同一事务中提交替身。能力须精确回显四维路由并显式给出 `native_quote` 或 `native_mention_and_quote`；单人 @ 要求路由名录中唯一当前、已核实、可 @ 的本群原生 ID（与指定发送人 ID 一致），只引用可不传 @ 目标。引用的事件 ID 必须由该路由和原生消息 ID 推导；调用方仍须使用可信入站或原帖补齐并核对发送人、原文。占位在提交前独立持久化；中断或不明回执不重试。替身回执须回显完整动作语义和路由，且提供有限格式的回执 ID；只保留可核对字段。群规则回看可见 `first_reply` 的未发、失败、待核实或已提交状态与独立动作；已提交不是已送达。本契约仅用合成数据验证。
 
 ### 已核实无匹配的具名机器引用
 
 标准 `create_app(settings, trade_adapters=...)` 工厂在显式配置后装配上述具名通道，不要求预构造 service，不接受同时注入另一个 `group_rule_outbound`。默认关闭，配置、保存和读取页面均不会探测或发送。部署侧配置如下，启用与受管实例更新须另行授权：
+
+有匹配组合另外要求中台 `TRADE_WECOM_MATCHED_NATIVE_ENABLED=true`、SCRM `MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_MATCHED_ENABLED=true`。标准工厂显式接收 `native_target_reader`，构造时传给通道，并与 `TradeService` 使用同一实际 backend 和 clock；不借人工群发送的操作员授权。reader 沿人工定向的本方 `{route, roster, mentions}` 只读技术证据合同，完整名单逐成员通过同一 backend 做两轮严格业务映射，已知但未批准的重复映射也阻断。两次技术读取、排序后的两轮映射须稳定；只更新观测时间或名单顺序不改变目标。买家本人必须仍有批准业务映射和唯一当前可 @ 成员，卖家原帖作者可与买家不同。最后查货读取后仍核对完整目标，并在最后目标 / 业务读取后只读比较本地原帖、不可变来源、08稳定商品证据及相关已接受潜在认领，避免以新的外部重查循环互相遮掉变化。时间前进或仅刷新证据观测时间不视为商品变化；新到准确引用 `1` 或引用无法排除原帖的认领文字保守拒发，不自行写成成交。已核实无引用与已核实其它商品原帖引用不作为当前商品原帖认领；现有 SCRM 对裸 `1` 得到的 `unavailable` 不等于已核实无引用。
+
+组合沿原四字段 wire 与六字段 action，只在 matched decision 加 `target={merchant_id,member_id,membership_id,target_epoch,target_revision,target_proof}`，proof 含 `roster_source,mentions_source,identity_source,roster_digest,mentions_digest`。运输 `contract` 独立保存。SCRM 的 `WECOM_NATIVE_MATCHED_SENDER/VERIFIER/CONTRACT/TARGET_READER` 默认均为 `None`；单独 quote、人工单独 @ 或其他用途成功不能提供组合许可。SCRM 独立复核当前技术成员、入群代次和可 @ 权限，并把目标绑定同路由已持久接受的求购原生 sender，同时核卖家原帖全文和求购晚到引用交接。SCRM 技术 reader 不替代中台业务身份与白名单代次核对。
+
+正常规则页按冻结次序读回求购、商品/卖家原帖、买家/原生成员、实际正文及版本、用途、来源和有限回执。未建动作的冻结项显示 `plan_not_completed`；逐件 submitted/failed/unknown 分别保留。重启或不明只对原动作 GET，不重新读目标后 POST，也不补发整批。正式组合请求、消息命名空间、提供方受理 verifier、当前成员来源和独立收件可见性仍须另行核实；合成合同不会变成正式已就绪。隔离专项为 `tests/test_workbench_connectivity_matched_native_reply.py` 与 `tests/test_workbench_matched_native_reply_ui.py`；实际 Orca 浏览器用显式 `ORCA_CONNECTIVITY_MATCHED_REPLY_BROWSER=1` 和已核实的 `ORCA_BROWSER_WORKTREE`，使用临时库、随机回环和 finally 清理。
 
 | 端 | 配置 | 约束 |
 | --- | --- | --- |

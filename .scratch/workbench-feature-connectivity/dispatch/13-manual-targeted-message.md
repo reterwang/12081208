@@ -38,6 +38,8 @@ target_revision覆盖四维route、epoch、完整成员/代次及已知映射、
 
 实施期间作者公开配对 `13-red-late-mapping.xml` 为1P/1F：最终prepare尾technical读取期间撤销原目标业务批准/升级映射版本，技术投影不变时原实现仍提交一次11069。Sol据此批准有限顺序：technical首读→完整mapping轮1→technical尾读→完整mapping轮2→比较完整stable mapping投影→当前epoch/原目标绑定。两轮各自每成员仅一次同backend.resolve_member及同一局部归一，均保留已知负向和全名单查重；不raw后再调用TradeService._resolve，不加循环/重试/通用快照框架。末轮要在本阶段其它technical/availability读后完成，单纯observed_at前进不视为改映射；SCRM继续只独立核技术/许可。原红例、精确相位命中、撤销/变更阻断及不变阳性须分列，不能靠注入未命中假绿。该项仍在原七产品内，不改变正式来源/权限边界。
 
+固定993948a独立公开配对又确认名单顺序造成假失效：完整成员/代次、映射、来源版本与technical digest均相同，仅尾读将roster返回顺序逆转，GET失去可发版本，prepare拒绝原动作；同序阳性均正常。作者自查与独立Spec结论一致。Sol批准仅将两轮完整stable mapping投影分别按member_id规范排序后比较，保留所有负向、来源及逐成员一次读取检查；不弱化任何稳定内容变化的拒绝。新增GET与最终prepare的同集合不同顺序阳性，保留993红例，修后固定新SHA并完成增量审查及最终同产品浏览器。
+
 预览返回服务端不透明 `target_revision`，覆盖完整route、当前epoch、唯一商户→成员/入群代次及所核来源/权限版本。定向提交只接受稳定merchant和这一预览版本，不接受native成员ID/at_list、quote、私聊目标或客户端权限。初次GET未核明不发版本。映射、成员、epoch或可@变化必须拒绝旧预览并要求重新核对，不能静默换成新成员；提交前及可能读源期间变化后再核。版本复用现有hash/存储手段，不建立新版本服务。
 
 12已有请求编号只能代表同一动作。定向记录绑定原商户、唯一技术目标/入群代次、目标版本、正文、operator和四维route。相同request_id重投先检查已有记录，不能重选当前成员后执行；任一关键字段变化为冲突。GET回执只核原动作，不按当前名录重新构造发送；unknown、已提交和中断保留一次占位，不换目标/换键补发。

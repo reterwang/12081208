@@ -67,13 +67,24 @@ class ReplyRoutingTests(unittest.TestCase):
         second = self.message("G02继续同项", original, group="G02", conversation="G02")
         third = self.message("私聊改最高价2900", {"intent": "revise", "demand_id": demand["id"], "filters": {"price_max": 2900}},
                              group="", conversation="DM/M01")
-        current = self.store.get("demand", demand["id"])
-        self.assertEqual(1, len(self.store.list("demand")))
-        self.assertEqual([first["batch_id"], second["batch_id"], third["batch_id"]], current["source_batch_ids"])
+        demands = self.store.list("demand")
+        self.assertEqual(2, len(demands))
+        by_group = {item["group_id"]: item for item in demands}
+        self.assertEqual({"G01", "G02"}, set(by_group))
+        current, other = by_group["G01"], by_group["G02"]
+        self.assertEqual(demand["id"], current["id"])
+        self.assertNotEqual(current["id"], other["id"])
+        self.assertEqual([first["batch_id"], third["batch_id"]], current["source_batch_ids"])
         self.assertEqual(2, current["condition_version"])
         self.assertEqual(2900, current["filters"]["price_max"])
+        self.assertEqual(5, current["quantity"])
         self.assertEqual("G01", current["group_id"])
         self.assertEqual("G01", current["conversation_id"])
+        self.assertEqual([second["batch_id"]], other["source_batch_ids"])
+        self.assertEqual(1, other["condition_version"])
+        self.assertEqual(3000, other["filters"]["price_max"])
+        self.assertEqual(5, other["quantity"])
+        self.assertEqual("G02", other["conversation_id"])
         self.assertEqual(3, len(self.state.snapshot()["inbox"]))
         for index, (conversation, group) in enumerate((("G01", "G01"), ("G02", "G02"), ("DM/M01", ""))):
             inbox = self.state.snapshot()["inbox"][index]
@@ -83,6 +94,7 @@ class ReplyRoutingTests(unittest.TestCase):
             self.assertEqual(group, action["group_id"])
             self.assertEqual("confirmed", action["state"])
             self.assertEqual(1 if index < 2 else 2, inbox["payload"]["entries"][0]["condition_version"])
+            self.assertEqual((current, other, current)[index]["id"], inbox["payload"]["entries"][0]["demand_id"])
         self.assertFalse(self.store.list("issue"))
         self.assertFalse(self.store.actions(("executing", "unknown")))
         self.state.mutate({"products": [product(price=2800)], "private_channels": {"M01": ""}})
@@ -91,23 +103,65 @@ class ReplyRoutingTests(unittest.TestCase):
         self.clock.advance(self.settings.aggregate_seconds)
         self.service.run({"events": []})
         proactive = [item for item in self.state.snapshot()["inbox"] if item["payload"]["followup"]]
-        self.assertEqual(1, len(proactive))
-        self.assertEqual("G01", proactive[0]["payload"]["conversation_id"])
-        self.assertEqual("G01", proactive[0]["payload"]["group_id"])
+        self.assertEqual(2, len(proactive))
+        self.assertEqual({"G01", "G02"}, {item["payload"]["group_id"] for item in proactive})
+        for item in proactive:
+            payload = item["payload"]
+            self.assertEqual(payload["group_id"], payload["conversation_id"])
+            self.assertEqual([by_group[payload["group_id"]]["id"]],
+                             [entry["demand_id"] for entry in payload["entries"]])
+        for item in demands:
+            matches = self.store.get("demand", item["id"])["current_matches"]
+            self.assertEqual({"S01"}, set(matches))
+            self.assertEqual(3, matches["S01"]["quantity"])
 
     def test_group_revision_routes_to_current_batch_and_preserves_original_group(self):
-        self.message("G01初始", {"intent": "buy", "filters": {"model": "iPhone 15 Pro"}, "quantity": 5})
+        first = self.message("G01初始", {"intent": "buy", "filters": {"model": "iPhone 15 Pro"}, "quantity": 5})
         demand = self.store.list("demand")[0]
-        self.message("G02改为七台", {"intent": "buy", "demand_id": demand["id"], "quantity": 7},
-                     group="G02", conversation="G02")
+        replies = self.state.snapshot()["inbox"]
+        rejected = self.message("G02改为七台", {"intent": "buy", "demand_id": demand["id"], "quantity": 7},
+                                group="G02", conversation="G02")
         current = self.store.get("demand", demand["id"])
-        last = self.state.snapshot()["inbox"][-1]
-        self.assertEqual(7, current["quantity"])
-        self.assertEqual(2, current["condition_version"])
+        self.assertEqual(5, current["quantity"])
+        self.assertEqual(1, current["condition_version"])
+        self.assertEqual(demand["filters"], current["filters"])
+        self.assertEqual([first["batch_id"]], current["source_batch_ids"])
         self.assertEqual("G01", current["group_id"])
-        self.assertEqual("G02", last["payload"]["conversation_id"])
-        self.assertEqual("G02", last["payload"]["group_id"])
-        self.assertFalse(self.store.list("issue"))
+        self.assertEqual("G01", current["conversation_id"])
+        batch = self.store.get("batch", rejected["batch_id"])
+        self.assertEqual("processed", batch["state"])
+        intent_key = f"intent:{batch['id']}:{batch.get('recognition_revision', 0)}:0"
+        self.assertEqual({"review_required": True}, self.store.event(intent_key))
+        self.assertEqual(replies, self.state.snapshot()["inbox"])
+        issues = self.store.list("issue")
+        self.assertTrue(any(issue["kind"] == "batch" and issue["subject_id"] == rejected["batch_id"]
+                            and issue["reason"] == "intent_0" for issue in issues))
+        second = self.message("G02初始", {"intent": "buy", "filters": demand["filters"], "quantity": 5},
+                              group="G02", conversation="G02")
+        demands = self.store.list("demand")
+        self.assertEqual(2, len(demands))
+        other = next(item for item in demands if item["group_id"] == "G02")
+        self.assertNotEqual(demand["id"], other["id"])
+        third = self.message("G02本群改为七台", {"intent": "buy", "demand_id": other["id"], "quantity": 7},
+                             group="G02", conversation="G02")
+        updated = self.store.get("demand", other["id"])
+        self.assertEqual(7, updated["quantity"])
+        self.assertEqual(2, updated["condition_version"])
+        self.assertEqual(demand["filters"], updated["filters"])
+        self.assertEqual([second["batch_id"], third["batch_id"]], updated["source_batch_ids"])
+        self.assertEqual("G02", updated["group_id"])
+        self.assertEqual("G02", updated["conversation_id"])
+        for index, reply in enumerate(self.state.snapshot()["inbox"][len(replies):]):
+            self.assertEqual("G02", reply["payload"]["conversation_id"])
+            self.assertEqual("G02", reply["payload"]["group_id"])
+            self.assertEqual(other["id"], reply["payload"]["entries"][0]["demand_id"])
+            self.assertEqual(index + 1, reply["payload"]["entries"][0]["condition_version"])
+            self.assertEqual("confirmed", self.store.action(reply["action_key"])["state"])
+        self.assertEqual(len(replies) + 2, len(self.state.snapshot()["inbox"]))
+        self.assertEqual(issues, self.store.list("issue"))
+        unchanged = self.store.get("demand", demand["id"])
+        for field in ("quantity", "condition_version", "filters", "source_batch_ids", "group_id", "conversation_id"):
+            self.assertEqual(current[field], unchanged[field])
 
     def test_permission_error_requires_inspection_then_manual_retry_without_automatic_resend(self):
         key = "forbidden-send"

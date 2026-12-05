@@ -292,7 +292,7 @@ def test_connected_full_runtime_runs_scrm_batch_maintenance_and_notification_onc
         assert runtime["assets_match"] is True
         assert runtime["runners"]["business_poll"]["thread_alive"] is True
         assert runtime["runners"]["notifications"]["last_finished_at"]
-        assert runtime["modules"]["patrol"]["missing"] == ["roster"]
+        assert runtime["modules"]["patrol"]["missing"] == ["roster", "posting_product_evidence"]
         assert runtime["modules"]["batches"]["last_counts"]["completed"] >= 0
 
         available = False

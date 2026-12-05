@@ -81,7 +81,7 @@
 
 POST 精确包含 `scope/account_id/binding_id/group_id/kind/action_key/merchant_id/text/entries`。每 entry 为 `demand_id/condition_version/sources`，版本须严格正整数；每 source 为 `event_id/sha256`。来源覆盖聚合中每一事项当前实际来源批次的全部事件，保留原动作键及完整 payload。摘要为完整已持久 payload 的 UTF-8 `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)`，前置 `automatic_group_followup/source-v1` 和一个 NUL 字节后计算 SHA-256。两端先拒 `delivery_mode`，不删字段或改写原文以求摘要一致。单来源完整规范字节限 1 MiB、容器深度限 32；本票只支持 `content.media=[]` 的文字，图片明确 `automatic_followup_image_source_unverified`，等待独立图片来源验收。
 
-每动作 1–100 entries、每 entry 1–100 sources，正文最多 2000 字符，实际 POST UTF-8 JSON 最多 32768 字节。任一超限整动作明确阻塞，不截断、拆分或换键。中台检查当前原动作、条件、剩余量、来源、路由代次、窗口、pending 和上级控制；首次本地快照贯穿原有能力及来源读取，末次外部读取后在与入站共用的事务内比较纯本地快照并提交。已接受但尚待处理的当前路由输入和无法限定路由的货盘变化会阻断旧正文，当前路由原帖、认领及订单证据变化也须重新处理；无关他群普通输入不冻结本群。SCRM 用 accepted/duplicate outbox、原 messages/raw 和当前 client 独立核来源，在最后身份 probe 后重做本地尾核，待处理输入不能被原来源证明掩盖。
+每动作 1–100 entries、每 entry 1–100 sources，正文最多 2000 字符，实际 POST UTF-8 JSON 最多 32768 字节。任一超限整动作明确阻塞，不截断、拆分或换键。中台检查当前原动作、条件、剩余量、来源、路由代次、窗口、pending 和上级控制；首次本地快照贯穿原有能力及来源读取，末次外部读取后在与入站共用的事务内比较纯本地快照并提交。白名单尾核只比较当前四维路由的分类及代次，控制只包含全局、当前账号及当前群；他群暂停或白名单撤销不会阻塞本群合法跟进。已接受但尚待处理的当前路由输入和无法限定路由的货盘变化会阻断旧正文，当前路由原帖、认领及订单证据变化也须重新处理；无关他群普通输入不冻结本群。SCRM 用 accepted/duplicate outbox、原 messages/raw 和当前 client 独立核来源，在最后身份 probe 后重做本地尾核，待处理输入不能被原来源证明掩盖。
 
 两端先持久保存原动作与 `unknown` 占位再调用一次 `11029`。中断、`unknown` 或 `submitted` 后只以原键 GET 核对，不重新 POST；GET 能力仅路由与 kind，GET 原回执另带 action_key，历史读取不要求当前来源或 verifier 已恢复，仍须独立认证。回执须严格回显完整动作语义，保留有限白名单字段，始终 `receiver_visible=false`。`submitted` 只表示已核实受理，正式通道权限、正式受理合同及独立收件效果仍未验收。只有原动作成功 settle 且有明确未执行证据时，沿原 reservation 释放一次额度；矛盾的 `unknown/submitted + definitely_not_sent` 不释放。
 

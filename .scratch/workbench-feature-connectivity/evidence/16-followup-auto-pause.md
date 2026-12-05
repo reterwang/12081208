@@ -59,6 +59,20 @@ Chrome 实际完成正常登录，在策略表单保存 1 分钟聚合、日额�
 
 新增工件为本票树 `runtime/connectivity-acceptance/16-local-tail-{red,green}.xml` 与 `16-spec-review-author-recheck.xml`，协调树 `runtime/connectivity-acceptance/16-disabled-credential-{red,green,probe-green}.{log,xml}`。红测与首候选证据均保留；最终产品、测试、helper 和文档由主控逐路径固定，不自行提交或推送。
 
+## 追加 P2：跨群控制隔离
+
+主控固定第一轮返修与全部测试为 `ecb4863528bc0907c0be1744df4ab1dd84d1ea12`，但独立复审又确认他群暂停会误挡本群，故该候选仍未接受。其全专项 168P、37 项接缝及实际 Chrome 是该候选的历史验证，不覆盖本次追加返修，也不能清除此缺陷。
+
+独立探针 `workbench-connectivity-sol/runtime/16-spec-final-epoch-probe.py::test_other_group_public_control_during_final_read_does_not_stop_current_followup` 在 ecb 上为 1P / 1F、8.54s；作者先复验得到相同 1P / 1F、9.57s。另一群的公开 controls 暂停返回 200 后，本群动作却以 `automatic_followup_control_changed` 持久阻塞。根因为本地快照比较全 management controls；整行白名单还会因无关路由分类变化及全局版本更新产生相同误挡。
+
+本次产品仅改 `middle_platform/workbench_group_send.py::_local_state`：复用现有 `_scope_controls(group_id, account_id)`，保留 global、当前 account、当前 group；从既有白名单模块取 `route_key`，纯本地读取当前 route 的 selection 与 epoch，不带全局 `_version`，不调用会外读的 `whitelist.epoch()`。原 pending、业务条件、证据、最后尾核事务及既有锁均未改变。
+
+永久公开回归将原暂停配对扩展为八项：capability / 最后 route read × pause / whitelist off × 当前群 / 另一群。两个群先正常保存为 production，另一群用认证入站建立目录；变更使用登录态及 CSRF 调用正常 bridge API，均断言 200。capability 仍进行真实合成 SCRM GET，在其返回前的同线程 availability 边界调用公开变更，保留原 dispatch 锁；最后 route 分支在持久占位后的第二次读源中注入变更。未释放或替换业务锁，未把 SCRM 服务线程的锁等待当作产品结果。八项在 ecb 上先红 4F / 4P、29.17s：他群两个变更在两个时点都误挡，本群四个正确阻断对照继续通过。
+
+返修后 `pytest -q -rs tests/test_workbench_connectivity_followup.py -k 'final_route_read_cannot or catalog_accepted or new_related'` 为 18P / 73.60s、0F/0S；八项当前/他群控制及白名单配对全绿，原十项 catalog 与相关新 condition/claim 入站保护也保持。上述原独立他群控制探针复验 2P / 9.56s。永久 connectivity 文件现为 28 项，本次限定回归没有冒称重跑全部文件或此前 168P、接缝和 Chrome。
+
+本次工件为 `runtime/connectivity-acceptance/16-route-control-original-{red,green}.xml` 与 `16-route-control-permanent-{red,green}.xml`。只读同行复核确认投影结构及八项公开成功变更位置，无写入或另跑测试。产品、测试及两份文档冻结交主控固定和复审；作者未自行提交或推送。
+
 ## 相邻回归与基线失败
 
 `pytest -q tests/test_workbench_runtime.py tests/test_workbench_controls.py tests/test_workbench_shared_controls.py` 为 76P / 3F、127.25s。以下三项用 ignored `runtime/16-controls-baseline-probe.py` 在独立进程中从 `git show c67…` 内存加载原 business/runtime，又复现相同 3F / 4.56s；未改旧测试或修无关业务：

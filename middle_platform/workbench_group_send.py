@@ -513,9 +513,11 @@ class AutomaticGroupFollowupMessenger:
         return before
 
     def _local_state(self, wire):
-        from .wecom_group_whitelist import WHITELIST_KIND
+        from .wecom_group_whitelist import WHITELIST_KIND, route_key
         control = self.service._execution_control
         with self.store.transaction():
+            whitelist = self.store.get(WHITELIST_KIND, "current") or {}
+            route = route_key({field: wire[field] for field in ADDRESS})
             demands = [self.store.get("demand", entry["demand_id"]) for entry in wire["entries"]]
             batches = [self.service._source_batch(demand) for demand in demands]
             related = [batch for batch in self.store.list("batch") if any(
@@ -535,8 +537,10 @@ class AutomaticGroupFollowupMessenger:
                         if batch["state"] in {"waiting", "processing", "blocked"}],
                     "originals": originals, "evidence": evidence,
                     "sources": [self.store.event_record(source["event_id"]) for entry in wire["entries"] for source in entry["sources"]],
-                    "whitelist": self.store.get(WHITELIST_KIND, "current"), "hold": self.store.get("action_hold", wire["action_key"]),
-                    "controls": control.management.list("control") if control is not None else [],
+                    "whitelist": {"selection": whitelist.get("selections", {}).get(route),
+                                  "epoch": whitelist.get("epochs", {}).get(route)},
+                    "hold": self.store.get("action_hold", wire["action_key"]),
+                    "controls": control._scope_controls(wire["group_id"], wire["account_id"]) if control is not None else [],
                     "policy": control.management.get("policy", "current") if control is not None else None,
                     "settings": self.service.settings}
 

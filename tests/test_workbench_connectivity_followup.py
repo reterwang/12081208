@@ -325,34 +325,71 @@ def test_standard_followup_readiness_reports_independent_switch_and_configuratio
     assert case.requests == [] and case.machine.calls == []
 
 
-@pytest.mark.parametrize("pause_during_final_read", [False, True])
-def test_final_route_read_cannot_send_after_public_group_control_changes(connected_followup, pause_during_final_read):
+@pytest.mark.parametrize("phase", ["capability", "final_route"])
+@pytest.mark.parametrize("change", ["pause", "whitelist"])
+@pytest.mark.parametrize("same_route", [False, True])
+def test_final_route_read_cannot_send_after_public_group_control_changes(connected_followup, phase, change, same_route):
     case = connected_followup
+    other_group = "R:independent-followup-group"
+    case.routes.append({"route": {**case.machine.target, "group_id": other_group}, "name": "独立合成群"})
+    current = case.client.get("/api/workbench/wecom-group-whitelist").json
+    saved = case.client.put("/api/workbench/wecom-group-whitelist", headers=case.csrf,
+        json=submission(current, {GROUP: "production", other_group: "production"}))
+    assert saved.status_code == 200, saved.text
+    case.clock.advance(1)
+    response = case.application.test_client().post("/api/events", json={**case.machine.target,
+        "group_id": other_group, "conversation_id": other_group,
+        "event_id": wecom_event_id(BINDING, ACCOUNT, other_group, "independent-control-group-input"),
+        "message_id": "independent-control-group-input", "type": "wechat.message", "direction": "in",
+        "sender_id": "independent-other-group-member", "occurred_at": case.clock(),
+        "content": {"text": "独立群普通交流", "media": []}},
+        headers={"Authorization": "Bearer " + case.source.trade.credentials["api"].read_text(encoding="utf-8")})
+    assert response.status_code == 202 and response.json["accepted"] is True
     backend_client = case.application.test_client()
     logged_in = backend_client.post("/api/session", json={"username": case.settings.operator_id,
         "password": case.source.trade.credentials["operator"].read_text(encoding="utf-8")})
     assert logged_in.status_code == 200
     csrf = {"X-CSRF-Token": logged_in.json["csrf"]}
-    original = case.service.group_whitelist.reader
-    reads = []
     decisions = []
 
-    def read_routes():
-        rows = original()
-        if case.service.store.list(AUTOMATIC_FOLLOWUP_ENTITY):
-            reads.append(len(reads) + 1)
-            if len(reads) == 2 and pause_during_final_read:
-                response = backend_client.post("/api/workbench/bridge/controls", headers=csrf,
-                    json={"scope_type": "group", "scope_id": GROUP, "paused": True, "reason": "末次来源读取期间暂停"})
-                assert response.status_code == 200, response.text
-                decisions.append(response.json)
-        return rows
+    def change_group():
+        group = GROUP if same_route else other_group
+        if change == "pause":
+            response = backend_client.post("/api/workbench/bridge/controls", headers=csrf,
+                json={"scope_type": "group", "scope_id": group, "paused": True, "reason": "外部读取期间公开暂停指定群"})
+        else:
+            response = backend_client.put("/api/workbench/bridge/wecom-group-whitelist", headers=csrf,
+                json=submission(saved.json, {group: "off"}))
+        assert response.status_code == 200, response.text
+        decisions.append(response.json)
 
-    case.patch.setattr(case.service.group_whitelist, "reader", read_routes)
+    if phase == "capability":
+        original = case.service.messenger.channel.availability
+
+        def read_capability(target):
+            reason = original(target)
+            assert reason is None
+            change_group()
+            return reason
+
+        case.patch.setattr(case.service.messenger.channel, "availability", read_capability)
+    else:
+        original = case.service.group_whitelist.reader
+        reads = []
+
+        def read_routes():
+            rows = original()
+            if case.service.store.list(AUTOMATIC_FOLLOWUP_ENTITY):
+                reads.append(len(reads) + 1)
+                if len(reads) == 2:
+                    change_group()
+            return rows
+
+        case.patch.setattr(case.service.group_whitelist, "reader", read_routes)
     action = case.due()
-    assert len(reads) >= 2
-    if pause_during_final_read:
-        assert len(decisions) == 1
+    assert len(decisions) == 1
+    assert any(method == "GET" for method, _path in case.requests)
+    if same_route:
         assert case.machine.calls == [] and not any(method == "POST" for method, _path in case.requests)
         assert action["state"] == "blocked" and action["outcome"]["definitely_not_sent"] is True
         demand, = case.state()["demands"]

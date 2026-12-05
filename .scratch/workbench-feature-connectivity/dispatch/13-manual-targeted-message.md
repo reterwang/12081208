@@ -1,6 +1,6 @@
 # 13 人工单商户原生@：完整接力准备合同
 
-主控准备，尚未授锁、建树或指定开工SHA。沿用Run `run_9a35a14b3d78`、唯一集成分支及总PR #10。07、12隔离代码已经独立验收集成，正式提供方和11029缺项继续保留；开工须再取得主控指定的已push精确基线、完整文件锁和本票方法。
+主控整票接力授权。固定开工SHA `aa43258036731ec291d520ad09db3f86ebcae3cf` 已独立验收集成/push精确读回，07、12及19代码验收保持。独立树 `C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-13`、分支 `codex/connectivity-local-13`，复用原19 owner `/root/implement_17`；以下完整产品/测试/说明锁一次授予，19锁已释放。沿用Run `run_9a35a14b3d78`、唯一集成分支及总PR #10，无新远程Task/Dispatch。正式提供方和11029缺项继续保留，不新增19业务前置，也不删除本票应做的目标接线。
 
 ## 必须阅读及方法
 
@@ -8,7 +8,7 @@
 
 在现有人工运输模块增加具名定向operation和SCRM机器路径，默认关闭。定向两端使用独立enable、operator/完整route授权和机器凭据文件；与公告、入站、操作员、测试引用及其它通道凭据区分。共享实现代码不等于共享授权，不新增通用执行器、权限后台或发送队列。
 
-Sol标准装配决定（仍为准备，不授执行锁）：固定0db源码的trade_adapters整体传给TradeService，后者没有人工目标reader参数，不能往此字典塞额外键或构造后改manager冒充装配。仅在标准 `server.create_app` 新增显式 `manual_target_reader=None`，通过现有register_workbench_bridge及MiddlePlatformWorkbench传入人工目标证据组合器；仍在本票人工运输模块内归一，不给TradeService增加业务职责。SCRM在现有机器执行器中独立显式reader再核。未装配或来源不全默认不可用；正式来源合同不明时只用明确合成边界验证本方完整链。必要最小产品锁仅在原6文件之外增加server.py，不机械扩business/contracts/posting_roster。事实补充见主控ignored `runtime/13-method-followup.md`，最终开工仍须19释放锁、主控指定精确SHA及一次完整授锁。
+Sol标准装配决定：trade_adapters整体传给TradeService，后者没有人工目标reader参数，不能往此字典塞额外键或构造后改manager冒充装配。仅在标准 `server.create_app` 新增显式 `manual_target_reader=None`，通过现有register_workbench_bridge及MiddlePlatformWorkbench传入人工目标证据组合器；仍在本票人工运输模块内归一，不给TradeService增加业务职责。SCRM在现有机器执行器中独立显式reader再核。未装配或来源不全默认不可用；正式来源合同不明时只用明确合成边界验证本方完整链。必要最小产品锁仅在原6文件之外增加server.py，不机械扩business/contracts/posting_roster。事实补充见主控ignored `runtime/13-method-followup.md`、`runtime/13-target-proof-design-check.md`，旧行号须按指定开工SHA核实。
 
 ## 完整产品锁预准
 

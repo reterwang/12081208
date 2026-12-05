@@ -17,12 +17,20 @@ middle_platform/recognition.py
 middle_platform/purchase.py
 middle_platform/seller.py
 middle_platform/business.py
+middle_platform/group_product_posts.py
+middle_platform/wecom_group_rules.py
 middle_platform/runtime_readiness.py
 middle_platform/web/workbench/app.js
 middle_platform/web/workbench/admin.js
 ```
 
 新测试允许`tests/test_workbench_connectivity_images.py`与`tests/test_workbench_images_ui.py`；必要相邻可补`tests/test_wecom_workbench_ingress.py`、`tests/test_trade_media.py`及`integrations/scrm106/test_scrm_message_media.py`。说明仅`docs/integrations.md`、`integrations/scrm106/README.md`、`evidence/06-image-recognition.md`。其它文件只读；media.py、config.py、server.py或桥接确有断点时，先将公开反例和最小扩锁交Sol，不能机械扩围。
+
+Sol已核两个具体业务断点，以上仅增加 `group_product_posts.py` 与 `wecom_group_rules.py`，不代表提前授锁。前者原 `_original` 无条件拒media，正常collector直接阻断05原帖；后者原 `purchase_source` 拒media/空text，正常接管后只能留unknown。只允许凭本批已持久、完整且逐图绑定的视觉证据放行业务来源，保留accepted payload、四维route、原生ID/原时间、启用起点、当前成员/商户归属、无引用及人工决定保护；不能删media、补写人工text、换event或旁路正常collector。细节依据见主控ignored `runtime/06-after-seller-preflight.md`、`runtime/06-minimal-scope-review.md`。
+
+入站 `isolate_purchase_source` 在batch识别持久化之前调用，不能要求此时已有视觉证据。该处只按可信原生身份和有界媒体描述符做待核分批，不登记求购、不读取图片、不授业务执行。识别后由同批持久recognition/intake的逐图投影进入现有04/05目录与逐件校验；应用绑定event/native ID、图序、descriptor数量、SHA/MIME及实际调用元数据，模型只提出有限提取材料，不能用自报verified获得来源权力。保留重复digest的图序/计数，不能跨event、批次、图片或商品拼接依据；原文与图像提取分开，图中URL不升级为原帖执行链接。
+
+既有巡检（20票）对图片 `unsupported_content` 的review保持待核，不改 `posting_compliance.py`、不伪造allowed或清除violation。未配置巡检时沿原None分支进入正常05候选；已配置但图片尚不可判合规时保留提取证据及明确待核，不能提升为recommendable。06接通业务识别/来源/回看，不扩大15/19或SCRM原生图片引用合同；机器当前拒media的保护保持，不能把OCR当quote.text、清media或降级普通消息伪造外发成功。
 
 ## 必须行为
 

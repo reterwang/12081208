@@ -46,6 +46,16 @@ e172至f706固定增量已核：13/15/18未新增媒体装配方法，原11文�
 6. 运行状态按真实装载和执行区分媒体交接、图片可读、视觉配置与不可用原因。视觉字段非空、文本模型兼容回退和历史模型名都不证明正式视觉就绪；无须新runner或暴露凭据编辑。
 7. 复用01/02/23的四维授权、启动起点、暂停、防重与recovery只补入站。重复回调、断连恢复和重启均不重复业务候选、平台动作或消息；错误图片不吞同批其它独立可核实业务。
 
+## 首固定候选独立审查返修
+
+首固定产品 `a104512f30340b31f27a7d306206f85e0d352c68` 尚未验收。主控固定archive核心111P/1skip（Windows真实symlink创建受限，未计通过）；作者同产品实际Orca页面1P及必要相邻215P/1skip分别留证，不累计为修正版最终结果。两轴已发现以下必须闭环的具体断点，由原owner同分支返修，不释放完整锁。
+
+1. 独立SCRM发布只包含本组件，现 `materialize_wecom_image` 动态导入仓根 `middle_platform.media` 在独立运行时不可用，且本组件requirements缺Pillow。Sol最小扩锁仅新增 `integrations/scrm106/scrm_image_materialization.py` 和 `integrations/scrm106/requirements.txt`，其余范围不扩。采用本组件具名、仅落盘职责的有界原图物化helper；显式授权的绝对root/scope/hash、静态PNG/JPEG解码、3MiB/1600万像素及既有链接/reparse/替换防护不变；不复制整个中台包，不用私有resolver方法作为跨组件依赖。中台原ScopedImageResolver保持全部独立二次核验不改。Pillow精确版本沿现中台12.0.0。新增脚本/模块的主要参数放顶部具名配置；原USER_CONFIG和命令行覆盖约束保留。用只包含组件模块/依赖、移除仓根导入路径的隔离子进程证明原失败及正常物化，并以同root的中台resolver核对字节/描述符；必要相邻测试仅原具名文件，不能让仓根sys.path掩盖。失败写入及临时资源清理、重入和同digest复用须明确。
+2. Spec独立两例已复现：模型逐图提案均为readable，但文字与图、或两张图分别明确同一15Pro为256G/2台及512G/3台，现仍processed并登记前者。不能仅靠模型自报conflict或找到任一支持材料就放行。沿既有逐件验证增加应用对同一商品可比明示字段的冲突核对，包含规格、数量、报价/属性；保留人工文字和每图独立材料，既不能跨件拼接，也不能选择一份丢弃其它明确矛盾。不同商品、同digest多图和无矛盾补充仍保留正常阳性；不能要求每份材料重复全部字段或用全图片默认待核绕过。未解决冲突以原batch安全原因待核，零业务写入/外发，独立文字分支不受吞并。独立探针 `runtime/connectivity-acceptance/06-spec-a104512/test_readable_conflicts.py` 为复现入口；永久例补在本票已授测试中，并覆盖卖货同件报价/数量矛盾及不同商品阳性。复杂自然语言判断仍由有界模型提案，不另造识别器/模型调用；应用只核有限已提取、可比较依据，不把readable等同无冲突。
+3. Standards另以实际Windows junction证明scope预检后、os.open前换父目录会先向授权root外写76字节，事后resolver拒绝已太迟。物化helper必须在写入前锁定目录身份并保持至最终发布：Windows可用具名CreateFileW目录handle（打开reparse本身并检查属性、不共享DELETE/WRITE），逐级持有授权root与scope及可替换祖先；POSIX使用逐级O_DIRECTORY/O_NOFOLLOW与dir_fd定位，不能再通过可替换完整字符串路径创建。执行者若发现该最小机制不成立，先交Sol复核，不以事后检查代替零越界写入。临时文件仅在已固定目录创建，完整写入及安全校验后以不覆盖未知existing的原子方式发布最终digest名；同合法digest复用须核内容。写入9/76字节后OSError已复现当前残片永久阻断重试，须finally只清本次确知创建的临时文件/残片，不能删除或覆盖未知existing。补实际junction竞态、短写失败后重试与已有正确/错误目标的永久例；不减原媒体reader防护。
+
+修正版先固定产品及永久测试SHA，两轴增量审查和主控对应反例/必要接缝通过后再交最终说明；同最终产品实际页面验证不能以a104历史结果代替。CI及正式权限/部署/真实效果边界保持。
+
 ## 验证与交付
 
 按父spec已授权的公开测试边界逐条红绿。复用wecom_workbench的CallbackHandler/原文outbox来源及04/05的标准full夹具；只替换外部原图下载、模型HTTP等依赖，不用预制Recognizer或create_app(service=...)作为主成功证明。

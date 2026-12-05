@@ -1,10 +1,10 @@
 # 06 主控独立验收：可信图片进入业务识别
 
-Updated: 2026-12-05 13:40 Asia/Shanghai
+Updated: 2026-12-05 14:04 Asia/Shanghai
 
 ## 当前结论
 
-06已整票授锁并由唯一owner开始，尚未交固定产品，不计验收通过、集成或正式开启。19票代码集成/7票整票关闭数不变。沿用Run `run_9a35a14b3d78`、唯一集成分支和总PR #10，无新远程Task/Dispatch。CI经用户明确豁免，不查询/触发/重跑/等待，豁免不计通过。
+06首固定产品a104已push原票分支并有同产品实际页面回执；主控独立核心通过，但两轴发现独立SCRM部署依赖和readable提案内容冲突两项P1，交原owner返修，尚未验收集成或正式开启。19票代码集成/7票整票关闭数不变。沿用Run `run_9a35a14b3d78`、唯一集成分支和总PR #10，无新远程Task/Dispatch。CI经用户明确豁免，不查询/触发/重跑/等待，豁免不计通过。
 
 ## 精确基线与完整范围
 
@@ -25,3 +25,23 @@ Updated: 2026-12-05 13:40 Asia/Shanghai
 ## 实施首红回执
 
 13:39收到原owner回报：`06-primary-red-01.xml` 为1F/5.93秒；真实CallbackHandler的11042图片入站返回正常200，原文已保存，但原稳定event在source outbox中0行，公开断点符合预期。未预落中台媒体或直POST制造起点。该阶段为作者首红回执，主控尚未独立执行固定候选，不计验收通过。唯一内部执行者`image_source_handoff`负责两SCRM文件及具名相邻测试；owner继续11锁内标准视觉循环和04/05接缝，无扩围。
+
+13:50作者回报source首绿1P，相邻51P/1F，源子执行已结束；业务、逐material和页面仍在实施，未固定产品。这些是作者阶段结果，非主控验收。UI三文件随后按已批准完整文件独占交一个内部执行者，固定候选前结束释放双轴槽，完整11产品锁及唯一owner不变。
+
+13:53主控核协调products/tests相对精确f706全diff为空，清环境后独立运行既有`test_wecom_callback_reaches_same_workbench_as_one_purchase`，**1F/2.91秒**，确在source_batches旧完整字典期望处失败；原owner指出该预期漏已验收identity_mapping。工件为`runtime/connectivity-acceptance/06-f706-baseline-source-batches.xml/.log`。允许仅已授该相邻测试中补准确完整投影和身份断言，不删除输入、松字典或改身份逻辑。主控先以另一个`test_wecom_posting_evidence_distinguishes_group_echo_from_quote`误查，结果**1P/2.34秒**（06-f706-baseline-ingress-mapping.xml）；该阳性不代替真正失败或06最终验收，已向owner更正node。
+
+作者`06-business-matrix-01.xml`首轮**17P/0F/0E/0S，34.351秒**已由主控解析XML及全部node；包含真实PNG求购/JPEG多商品、逐图材料、跨图/跨商品拼接、矛盾/错源/缺图/重复digest/图内URL，以及resolver/vision/过滤/长度/预算/提供方失败仍保留独立文字、recovery/重启。尚未固定产品，不能把此阶段结果当最终验收。原生图片来源拒发及实际同源码页面仍待完成。
+
+Sol确认回看位置：下载/物化前的失败留SCRM原会话/媒体交接页面的安全状态与原因，不制造空media的connected批次；成功完整交接后resolver/vision等失败由原connected批次/issue回看。需要真实页面入口而非仅DB/私有方法，沿已授demo文件最小显示，不扩中台事件协议。正式媒体/视觉权限仍外缺。
+
+## 首固定候选a104的独立验收
+
+root核a104精确唯一parent=f706，13文件实际范围和diff检查通过；由git archive创建只读固定源码 `runtime/connectivity-acceptance/06-a104512-sol`。清全部真实运行配置继承、使用隔离venv及禁缓存后，执行本票业务/UI、wecom ingress及trade_media：**111P/0F/1skip，64.84秒**；工件 `06-a104512-sol-core.xml/.log`。唯一skip为Windows真实symlink创建不可用，不计通过；其它模拟reparse/替换防护正常。
+
+作者同精确a104回报actual Orca页面 **1P/62.38秒**，覆盖正常买卖图片、原batch/issue/demand/runtime回看及SCRM/dashboard缺root安全原因，journal业务仅GET，临时资源finally清理。作者必要相邻 **215P/1skip/28.89秒**，与root独立结果分列，未跨阶段累计。实际工件仍待root核原件。a104及票远端精确一致由作者回报，root最终交付另行精确核验。
+
+Standards发现独立组件只发布本目录，a104物化却动态导入middle_platform.media且组件requirements无Pillow；仓根夹具掩盖独立运行失败。Spec以正常回调/full公开链独立复现 **2F/5秒**：caption_image和image_image逐图均readable，但同商品256G/2台与512G/3台矛盾仍登记前者；原永久conflict例只依赖模型自报。探针及XML为 `runtime/connectivity-acceptance/06-spec-a104512/test_readable_conflicts.py` 与 `06-spec-readable-conflicts-a104512.xml`，历史失败保留。
+
+Sol已在dispatch/06冻结最小返修方法：仅扩本组件具名物化helper及requirements，核心resolver不改；沿逐件材料验证增加有限明示字段冲突拒绝，保不同商品/互补材料阳性，永久公开反例及最终同产品页面重新验证。原owner继续原分支，无重派/解锁；正式缺项不因合成通过关闭。
+
+Standards后续实测再发现两项P2：预检scope后、创建前替换Windows junction，完整76字节PNG已写到授权root外，事后验证失败未清外部文件；以及独占最终digest文件写入9/76字节后OSError残留，后续合法同图永久失败。探针以固定a104方法和resolver、临时目录/无网络执行，原件由审查者安全清理。主控已明确写前固定目录身份、受控临时文件完整校验再原子不覆盖发布、仅清本次自建残片的方法，保持原最小扩锁，不另改media.py。

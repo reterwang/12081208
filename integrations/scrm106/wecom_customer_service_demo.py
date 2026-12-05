@@ -927,6 +927,10 @@ WECOM_NATIVE_SESSION = WeComQuoteSession()
 WECOM_NATIVE_QUOTE_SENDER = None
 WECOM_NATIVE_QUOTE_VERIFIER = None
 WECOM_NATIVE_QUOTE_CONTRACT = None
+WECOM_NATIVE_MATCHED_SENDER = None
+WECOM_NATIVE_MATCHED_VERIFIER = None
+WECOM_NATIVE_MATCHED_CONTRACT = None
+WECOM_NATIVE_MATCHED_TARGET_READER = None
 REVIEW_SEND_LOCK = threading.RLock()
 WELING_START_LOCK = threading.Lock()
 _WELING_SEND_START_ATTEMPTED = False
@@ -7266,7 +7270,11 @@ def native_group_quote_executor():
 
     return NativeGroupQuote(db_connect, lambda: db_connect(mode="ro"), identity, probe, CONFIG_LOCK,
         provider=lambda: {"sender": WECOM_NATIVE_QUOTE_SENDER, "verifier": WECOM_NATIVE_QUOTE_VERIFIER,
-            "contract": WECOM_NATIVE_QUOTE_CONTRACT}, clock=now_ts)
+            "contract": WECOM_NATIVE_QUOTE_CONTRACT},
+        matched_provider=lambda: {"sender": WECOM_NATIVE_MATCHED_SENDER, "verifier": WECOM_NATIVE_MATCHED_VERIFIER,
+            "contract": WECOM_NATIVE_MATCHED_CONTRACT},
+        target_reader=lambda route: WECOM_NATIVE_MATCHED_TARGET_READER(route)
+            if callable(WECOM_NATIVE_MATCHED_TARGET_READER) else None, clock=now_ts)
 
 
 def personal_directory_scope() -> tuple[str, str]:

@@ -1,6 +1,6 @@
 """First-result orchestration for current WeCom purchase sources only."""
 
-from .wecom_group_channel import PURPOSE, TRANSPORT, ScrmWeComGroupChannel
+from .wecom_group_channel import MATCHED_PURPOSE, PURPOSE, TRANSPORT, ScrmWeComGroupChannel
 from .wecom_group_outbound import WeComGroupOutbound, outbound_key
 from .wecom_group_rules import _coordinates, route_key
 
@@ -26,8 +26,9 @@ class WeComGroupReplies:
                 "enabled": self.trade.settings.send_enabled is True and self._workbench_allowed(row),
                 "offline": self.outbound.channel is not None}
         if type(self.outbound.channel) is ScrmWeComGroupChannel:
-            proof = self.outbound.channel.capabilities(route) if state == "empty" and gate["enabled"] else {}
-            gate.update(offline=False, transport=TRANSPORT, channel_ready=proof.get("purposes") == [PURPOSE],
+            purpose = MATCHED_PURPOSE if state == "matched" else PURPOSE
+            proof = self.outbound.channel.capabilities(route, purpose) if gate["enabled"] else {}
+            gate.update(offline=False, transport=TRANSPORT, channel_ready=proof.get("purposes") == [purpose],
                 channel_reason=proof.get("reason", "native_quote_purpose_not_supported"), contract=proof.get("contract"))
         return gate
 
@@ -43,13 +44,16 @@ class WeComGroupReplies:
         if not plan or plan["route"] != _coordinates(row):
             return None
         actions = []
+        planned = {item["id"]: item for item in plan.get("actions", [])}
         for key in plan["action_keys"]:
             action = self.store.get(self.outbound.kind, key)
+            if action is None and key in planned:
+                action = {**planned[key], "route": plan["route"], "status": "not_sent", "reason": "plan_not_completed"}
             if action and action["route"] == plan["route"]:
                 actions.append({field: action[field] for field in ("id", "status", "reason", "target_event_id",
                     "product_id", "operation", "mention_member_ids", "quoted_message_id", "reserved_at",
                     "attempted_at", "receipt_id", "purpose", "transport", "contract", "quote", "text", "reply_text",
-                    "decision", "receiver_visible") if field in action})
+                    "decision", "receiver_visible", "purchase_event_id", "buyer_id", "merchant_id") if field in action})
         statuses = {action["status"] for action in actions}
         reasons = {action["reason"] for action in actions}
         if len(actions) < len(plan["action_keys"]):
@@ -89,19 +93,39 @@ class WeComGroupReplies:
                 if row["state"] == "empty":
                     destinations[None] = event_id
                 else:
-                    ordered = sorted(row["matches"], key=lambda post: (post["occurred_at"], post["event_id"]), reverse=True)
+                    reason = self._gate(row)
+                    state, _, matches = self.rules._lookup(row, row["filters"], row["quantity"]) if not reason else (None, None, [])
+                    reason = reason or self._gate(row)
+                    if not reason and state != "matched":
+                        reason = "lookup_result_changed"
+                    ordered = sorted(matches if not reason else [], key=lambda post: (post["occurred_at"], post["event_id"]), reverse=True)
                     for post in ordered:
                         destinations.setdefault(post["product_id"], post["event_id"])
                         if len(destinations) == 3:
                             break
             actions = [(outbound_key(self.kind, route_key(route), event_id, product_id, target), product_id, target)
                        for product_id, target in destinations.items()]
-            self.store.put(self.kind, event_id, {"route": route, "decision": row["state"],
+            planned = []
+            for key, product_id, target in actions:
+                accepted = self.store.event_record(target)
+                source = accepted["payload"] if accepted else None
+                planned.append({"id": key, "purchase_event_id": event_id, "buyer_id": row["sender_id"],
+                    "merchant_id": row["merchant_id"], "product_id": product_id, "target_event_id": target,
+                    "text": gate["text"], "reply_text": gate.get("reply_text"),
+                    "operation": "native_mention_and_quote" if product_id is not None else "native_quote",
+                    **({"purpose": MATCHED_PURPOSE if product_id is not None else PURPOSE,
+                        "transport": TRANSPORT, "contract": gate.get("contract"), "receiver_visible": False}
+                        if type(self.outbound.channel) is ScrmWeComGroupChannel else {}),
+                    **({"quote": {**{field: source[field] for field in ("event_id", "message_id", "sender_id")},
+                        "text": source["content"].get("text")}} if source else {})})
+            self.store.put(self.kind, event_id, {"route": route, "decision": row["state"], "actions": planned,
                 "action_keys": [key for key, _, _ in actions], "reason": reason or "native_target_unverified"},
                 expected_version=0)
         for key, product_id, target in actions:
             identity = {"route": route, "purchase_event_id": event_id,
-                "target_event_id": target, "product_id": product_id, "reply_text": gate.get("reply_text")}
+                "target_event_id": target, "product_id": product_id, "reply_text": gate.get("reply_text"),
+                "buyer_id": row["sender_id"], "merchant_id": row["merchant_id"]}
+            initial_reason = None
             if type(self.outbound.channel) is ScrmWeComGroupChannel:
                 accepted = self.store.event_record(target)
                 source = accepted["payload"] if accepted else None
@@ -111,12 +135,15 @@ class WeComGroupReplies:
                                   "text": source["content"].get("text")},
                         "text": gate["text"], "purpose": PURPOSE, "decision": self._native_decision(row),
                         "contract": gate.get("contract")}
-                    identity.update(action=action, quote=action["quote"], text=action["text"], purpose=PURPOSE,
-                        decision=action["decision"], contract=action["contract"], transport=TRANSPORT,
-                        operation=action["operation"], mention_member_ids=[], quoted_message_id=action["quote"]["message_id"],
-                        receiver_visible=False)
+                    if row["state"] == "matched":
+                        action, initial_reason = self._prepare(row, key, product_id, target)
+                    if action:
+                        identity.update(action=action, quote=action["quote"], text=action["text"], purpose=action["purpose"],
+                            decision=action["decision"], contract=action["contract"], transport=TRANSPORT,
+                            operation=action["operation"], mention_member_ids=action["mention_member_ids"],
+                            quoted_message_id=action["quote"]["message_id"], receiver_visible=False)
             self.outbound.attempt(key, identity,
-                lambda: self._prepare(row, key, product_id, target))
+                lambda: (None, initial_reason) if initial_reason else self._prepare(row, key, product_id, target))
 
     @staticmethod
     def _native_decision(row):
@@ -177,11 +204,24 @@ class WeComGroupReplies:
             return None, "native_quote_unverified"
         native = type(self.outbound.channel) is ScrmWeComGroupChannel
         action, reason = self.outbound.native_action(key=key, route=route, quote={**source, "text": text},
-            text=row["first_reply_gate"]["text"], merchant=None if native else row["merchant_id"], sender=row["sender_id"],
-            mention=product_id is not None, purpose=PURPOSE if native and row["state"] == "empty" else None,
-            decision=self._native_decision(row) if native else None)
+            text=row["first_reply_gate"]["text"], merchant=row["merchant_id"] if product_id is not None or not native else None,
+            sender=row["sender_id"], mention=product_id is not None,
+            purpose=(MATCHED_PURPOSE if row["state"] == "matched" else PURPOSE) if native else None,
+            decision=self._native_decision(row) if native else None,
+            target_epoch=self.trade.group_whitelist.epoch(route) if native and product_id is not None else None)
         if action is None:
             return None, reason
+        if native and action["contract"] != row["first_reply_gate"].get("contract"):
+            return None, "native_quote_contract_changed"
         if reason := self._gate(row):
             return None, reason
+        if product_id is not None:
+            verdict, _, current_matches = self.rules._lookup(row, row["filters"], row["quantity"])
+            if verdict != "matched" or not any(post["product_id"] == product_id and post["event_id"] == target
+                    and post["message_id"] == source["message_id"] and post["text"] == text for post in current_matches):
+                return None, "product_original_no_longer_recommendable"
+            if reason := self._gate(row):
+                return None, reason
+            if native and action["decision"]["target"]["target_epoch"] != (self.trade.group_whitelist.epoch(route) or {}).get("id"):
+                return None, "native_matched_target_changed"
         return action, None

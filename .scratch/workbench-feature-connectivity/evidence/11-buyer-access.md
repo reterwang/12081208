@@ -6,7 +6,7 @@
 - 独立票树：`C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-11`，分支 `codex/connectivity-local-11`。
 - 首轮产品及永久测试固定提交：`bc11f1e0062f2188c4e721328b1526708cf2f2ac`。
 - 独立 Spec 发现刷新误绑定查看者后的最终产品提交：`c42e6050c0673eb36b836e8e954a7de580a5af5b`，只在首轮上修改 goods.js 的一行 viewer 选择和新增两项 UI 永久配对。原报告保留。
-- 实际浏览器永久 helper 提交：`524e73443280fb1521ea51947ad8d098f31198e3`，含 A 同页点击「刷新货源」后复制实际地址交给 B 的步骤；产品与 `c42e605` 完全一致。
+- 首次实际浏览器永久 helper 提交：`524e73443280fb1521ea51947ad8d098f31198e3`，含 A 同页点击「刷新货源」后复制实际地址交给 B 的步骤；产品与 `c42e605` 完全一致。Standards 异常清理返工后的最终 helper 为 `c4b418f635d8d2639af32de37897ad18984caa0a`，见下方独立记录。
 - 产品仅 6 份：`business.py`、`workbench.py`、`workbench_api.py`、`workbench_bridge.py`、`web/workbench/app.js`、`web/workbench/goods.js`。没有改 `goods.html`、contracts、server、remote、配置或存储实现。
 - 新增永久后端/UI测试；旧测试只精确修改 `tests/test_workbench_connected_api.py` 三处买家合同断言。浏览器 helper 与本说明在后续提交，产品相对 `c42e605` 零变化。
 - 说明为 `docs/buyer-access.md`；未改并行 14 的 `docs/integrations.md`，未写主控状态或其它工单。
@@ -89,6 +89,24 @@ P2 返工的浏览器前置记录 `11-buyer-browser-refreshed-forwarding.xml` �
 最终 `11-buyer-browser-final.xml` 为 **1P / 86.17s**（JUnit suite 86.173s），使用 `524e734` 的永久 helper、`c42e605` 的最终产品。A 已认证后实际同页点击「刷新货源」，再从正常浏览器 snapshot 取得 `http://127.0.0.1:6804/results/43aaa10beaf085962ffa07b3fc2f7b4d908e9a5d`，无自动 `viewer_id`；把该实际刷新地址交给外部提供方认证 B，B 正常按本人其他获准群看到原条件结果。其余商品/返回/最新生成入口、未知清空、恢复及撤销清空步骤也通过。
 
 最终工件在 `runtime/connectivity-acceptance/11-buyer-browser-final/`：日志 59 条操作、0 error，receipt 明确保留 `forwarded_refreshed_browser_url`，cleanup 与三张 PNG 已保存。自建页 `8ea840da-dcdc-4fd5-a2e2-9bf794342078`、`e866493e-9add-4fb9-9b22-0ad933adb7db` 均关闭，服务线程 false，6804 已无 listener，工作树 tab 列表为空，外发为 0。没有用 canonical 保存地址替代该新阳性，也没有放宽原显式 selected 的冲突拒绝。
+
+## Standards 夹具清理边界返工
+
+产品两轴审查及前述实际浏览器证据保留。独立 Standards 随后发现永久 helper 在建立 server、启动线程之后才读取必需 `ORCA_BROWSER_WORKTREE` 和创建证据目录，且这些步骤位于 try 之前；前置环境/目录异常会绕过资源释放。原 finally 在第一个 tab close 失败时也会跳过其余自建页。正常路径通过不能证明这两条异常路径已正确清理。
+
+仅在本票测试文件作最小返工，固定 helper SHA 为 `c4b418f635d8d2639af32de37897ad18984caa0a`，产品相对 `c42e605` 零变化。环境及目录先完成预检，server/线程取得和启动都纳入 try；关闭各页分别捕获错误，仍继续尝试其余页、shutdown、server_close 和线程等待。未成功启动的线程不调用会等待 serve_forever 的 shutdown；服务关闭和日志写入的错误也保留。清理有错误时用 BaseExceptionGroup 同时保留原业务异常和清理异常，不把失败吞为成功；cleanup 记录实际已关闭/失败页和有限错误类型。
+
+确定性验证只替换该测试 helper 对宿主资源/Orca CLI 的边界，不访问真实浏览器或后台资源：
+
+- `test_buyer_browser_preflight_failure_starts_no_resources` 两参数分别验证缺必需环境与目录被文件阻断；两者都须在 server/thread 工厂调用前失败，启动数为 0。
+- `test_buyer_browser_thread_start_failure_still_closes_the_created_server` 验证 server 已取得、线程启动异常时仍关闭 socket，且不向未启动线程调用 shutdown/join。
+- `test_buyer_browser_first_close_failure_still_closes_other_page_and_service` 注入原浏览器流程失败和第一个 close 失败，验证另一页仍关闭、服务 shutdown/close、线程 join，最终异常组同时保留原流程和 close 错误，cleanup 明确记录失败页。
+
+`11-red-browser-cleanup-faults.xml` **4F / 1.70s**，分别实际暴露过早 server 调用、线程启动失败后未关闭 socket、以及只尝试关闭第一页。最小修正后 `11-green-browser-cleanup-faults.xml` **4P / 1.13s**，40 deselected。未为夹具清理改动机械重跑 70 项产品矩阵；成功实际浏览器路径另存 final-cleanup 报告，原 final 工件不覆盖。
+
+使用固定 `c4b418f` 再次实际运行同一浏览器节点，`11-buyer-browser-final-cleanup.xml` 为 **1P / 86.92s**。独立目录 `runtime/connectivity-acceptance/11-buyer-browser-final-cleanup/` 保存 59 步、0 error 的日志、receipt、cleanup 及 3 张 PNG。A 同页刷新后的实际地址为 `http://127.0.0.1:11844/results/43aaa10beaf085962ffa07b3fc2f7b4d908e9a5d`，随后 B 认证、本人范围、实际商品/返回/最新条件、未知与撤销清空均通过，外发为 0。
+
+清理实读：`b1b19a57-4549-4c75-9cde-fdcc918330a0` 与 `c3ae221c-9e57-4aa6-8977-8d2ce26db89b` 两页均关闭；`failed_page_ids=[]`、`cleanup_errors=[]`、`server_thread_alive=false`；11844 无 listener，工作树 tab 列表为空。没有覆盖先前 final 的 1P / 86.17s 或其它历史报告。该返工只有 helper/故障测试与本票 evidence，六份产品仍与 `c42e605` 完全相同，等待主控 Standards 增量复审及指定精确协调 tip。
 
 ## 交付边界
 

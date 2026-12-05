@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import socket
-from threading import Event, Thread, local
+from threading import Event, Thread, current_thread, local
 import urllib.request
 from urllib.parse import urlsplit
 
@@ -179,6 +179,49 @@ class PatrolCase:
         return result.json
 
 
+class FinalSourcePatrolCase(PatrolCase):
+    def __init__(self, directory, stack, *, block_catalog=False, retire_route=False):
+        self.block_catalog, self.retire_route = block_catalog, retire_route
+        self.catalog_armed = self.await_final_roster = False
+        self.await_final_catalog = False
+        self.final_catalog_epoch = None
+        self.catalog_entered, self.catalog_release = Event(), Event()
+        self.final_roster_reads = 0
+        super().__init__(directory, stack)
+        stack.callback(self.catalog_release.set)
+
+    @property
+    def routes(self):
+        if self.await_final_catalog:
+            self.await_final_catalog = False
+            self.final_catalog_epoch = self.service.posting.roster.local_epoch(self.route)
+        if self.catalog_armed and current_thread().name == "patrol-final-source":
+            self.catalog_armed = False
+            self.catalog_entered.set()
+            assert self.catalog_release.wait(5), "test did not release the final trusted catalog read"
+        return self.configured_routes
+
+    @routes.setter
+    def routes(self, entries):
+        self.configured_routes = entries
+
+    def classify(self, text):
+        result = super().classify(text)
+        self.await_final_roster = True
+        return result
+
+    def read_members(self, route):
+        result = super().read_members(route)
+        if self.await_final_roster:
+            self.await_final_roster = False
+            self.final_roster_reads += 1
+            if self.retire_route:
+                self.configured_routes[:] = [entry for entry in self.configured_routes if entry["route"] != self.route]
+            self.catalog_armed = self.block_catalog
+            self.await_final_catalog = True
+        return result
+
+
 @pytest.fixture
 def patrol_case(tmp_path):
     with ExitStack() as stack:
@@ -235,7 +278,7 @@ def test_connected_revocation_completes_before_classifier_and_prevents_late_find
             result.append(client.put(CONTROLS_PATH, headers=csrf, json=disable))
             result.append(client.get(CONTROLS_PATH))
         elif mutation_kind == "reconfirm":
-            result.append(client.put(MEMBERS_PATH, headers=csrf, json=confirmation(roster, ())))
+            result.append(client.put(MEMBERS_PATH, headers=csrf, json=confirmation(roster)))
             result.append(client.get(MEMBERS_PATH, query_string={"group_id": ROUTE["group_id"]}))
         else:
             result.append(client.put(WHITELIST_PATH, headers=csrf, json={"expected_version": whitelist["version"],
@@ -266,8 +309,105 @@ def test_connected_revocation_completes_before_classifier_and_prevents_late_find
         previous = roster if mutation_kind == "reconfirm" else whitelist
         assert result[0].json["version"] == previous["version"] + 1
         assert result[1].json["version"] == result[0].json["version"]
+        if mutation_kind == "reconfirm":
+            assert result[0].json["members"] == roster["members"]
+            assert result[0].json["confirmed_at"] > roster["confirmed_at"]
     assert case.store.list("posting_record") == case.store.list("issue") == []
     assert not [action for action in case.store.actions() if action["kind"] == "posting_reminder"]
+
+
+def test_connected_disable_finishes_while_final_trusted_catalog_read_is_blocked(tmp_path):
+    with ExitStack() as stack:
+        case = FinalSourcePatrolCase(tmp_path, stack, block_catalog=True)
+        case.enable()
+        disable = case.control_payload(False)
+        client = case.frontend.test_client()
+        csrf = login(client)
+        case.ingest(case.event())
+        case.clock.advance(2)
+        errors, responses = [], []
+
+        def run():
+            try:
+                case.run()
+            except BaseException as error:
+                errors.append(error)
+
+        def revoke():
+            try:
+                responses.append(client.put(CONTROLS_PATH, headers=csrf, json=disable))
+                responses.append(client.get(CONTROLS_PATH))
+            except BaseException as error:
+                errors.append(error)
+
+        runner = Thread(target=run, name="patrol-final-source", daemon=True)
+        runner.start()
+        assert case.catalog_entered.wait(2), "normal run did not reach the final trusted catalog read"
+        assert case.final_roster_reads == 1
+        mutation = Thread(target=revoke, daemon=True)
+        mutation.start()
+        mutation.join(timeout=0.8)
+        completed_before_release = not mutation.is_alive()
+        case.catalog_release.set()
+        runner.join(timeout=4)
+        mutation.join(timeout=4)
+        assert not runner.is_alive() and not mutation.is_alive()
+        assert errors == []
+        assert completed_before_release, "public disable or GET waited for the final external catalog read"
+        assert responses[0].status_code == 200, responses[0].text
+        assert responses[0].json["version"] == disable["expected_version"] + 1
+        assert responses[1].status_code == 200, responses[1].text
+        saved = next(row for row in responses[1].json["routes"] if row["route"] == case.route)
+        assert not saved["patrol"]["enabled"] and saved["version"] == responses[0].json["version"]
+        assert case.store.list("posting_record") == case.store.list("issue") == []
+        assert not [action for action in case.store.actions() if action["kind"] == "posting_reminder"]
+
+
+@pytest.mark.parametrize("retire_route", [False, True], ids=["route_current", "route_retired"])
+def test_final_roster_read_rechecks_trusted_route_before_committing_finding(tmp_path, retire_route):
+    with ExitStack() as stack:
+        case = FinalSourcePatrolCase(tmp_path, stack, retire_route=retire_route)
+        case.enable()
+        epoch = case.service.posting.roster.local_epoch(case.route)
+        case.ingest(case.event())
+        case.clock.advance(2)
+        case.run()
+        assert case.final_roster_reads == 1
+        assert case.final_catalog_epoch == epoch
+        readback = case.client.get(CONTROLS_PATH)
+        assert readback.status_code == 200, readback.text
+        assert any(row["route"] == case.route for row in readback.json["routes"]) is not retire_route
+        records, issues = case.store.list("posting_record"), case.store.list("issue")
+        if retire_route:
+            assert records == issues == []
+        else:
+            record, = records
+            issue, = issues
+            assert record["state"] == "violation" and record["issue_id"] == issue["id"]
+        assert not [action for action in case.store.actions() if action["kind"] == "posting_reminder"]
+
+
+def test_connected_same_roster_reconfirmation_updates_version_time_and_audit(patrol_case):
+    case = patrol_case
+    original = case.snapshot_roster()
+    original_audits = [entry for entry in case.store.evidence() if entry["name"] == "posting_roster_confirmed"]
+    case.clock.advance(2)
+    payload = confirmation(original)
+    result = case.client.put(MEMBERS_PATH, headers=case.csrf, json=payload)
+    assert result.status_code == 200, result.text
+    renewed = result.json
+    assert renewed["roster_revision"] == original["roster_revision"]
+    assert renewed["members"] == original["members"]
+    assert renewed["version"] == original["version"] + 1
+    assert renewed["confirmed_at"] == int(case.clock()) > original["confirmed_at"]
+    assert case.snapshot_roster() == {**renewed, "routes": original["routes"]}
+    audits = [entry for entry in case.store.evidence() if entry["name"] == "posting_roster_confirmed"]
+    assert len(audits) == len(original_audits) + 1
+    assert audits[-1]["data"]["version"] == renewed["version"]
+    assert audits[-1]["data"]["operator"] == case.settings.operator_id + "/admin"
+    assert case.client.put(MEMBERS_PATH, headers=case.csrf, json=payload).status_code == 409
+    assert case.snapshot_roster() == {**renewed, "routes": original["routes"]}
+    assert [entry for entry in case.store.evidence() if entry["name"] == "posting_roster_confirmed"] == audits
 
 
 def test_default_off_confirmation_restart_and_explicit_group_activation_are_independent(patrol_case):

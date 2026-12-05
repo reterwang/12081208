@@ -169,8 +169,8 @@ class PostingRoster:
             saved = self._saved(route)
             if expected_version != (saved["_version"] if saved else 0):
                 raise TradeConflict("patrol roster changed after confirmation")
-            if (not saved or saved["memberships"] != memberships or saved["employee_ids"] != employee_ids
-                    or self.trade.group_whitelist.managed and saved.get("route_epoch") != epoch):
+            if (self.trade.group_whitelist.managed or not saved or saved["memberships"] != memberships
+                    or saved["employee_ids"] != employee_ids):
                 saved = self.store.put(ROSTER_KIND, identifier, {"route": route, "memberships": memberships,
                     "employee_ids": employee_ids, "confirmed_at": int(self.trade.clock()),
                     **({"route_epoch": epoch} if self.trade.group_whitelist.managed else {})}, expected_version=expected_version)

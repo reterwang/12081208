@@ -83,7 +83,7 @@ class GroupPostingCompliance:
         if self.trade.group_whitelist.managed:
             if not all(valid_id(event.get(field)) for field in ROUTE_FIELDS):
                 return False
-            if not (self._source_local(event) if local else self.trade.wecom_source_current(event)):
+            if not (self._source_local(event) if local else self._source_current(event)):
                 return False
             group, account, binding = (event[field] for field in ("group_id", "account_id", "binding_id"))
         else:
@@ -207,6 +207,19 @@ class GroupPostingCompliance:
         return bool(epoch and source and source["payload"] == event and source["result"].get("wecom_epoch") == epoch["id"]
                     and event["occurred_at"] > epoch["started_at"]
                     and (expected_epoch is None or epoch == expected_epoch))
+
+    def _source_current(self, event, *, expected_epoch=None):
+        if event.get("type") == "wechat.message" and event.get("conversation_id") != event.get("group_id"):
+            return False
+        occurred = event.get("occurred_at")
+        if type(occurred) not in (int, float) or not 0 < occurred <= self.clock() + 5:
+            return False
+        route = {field: event.get(field) for field in ROUTE_FIELDS}
+        if not any(entry["route"] == route for entry in self.roster.routes()):
+            return False
+        epoch = self.roster.local_epoch(route)
+        return bool(epoch and (expected_epoch is None or epoch["id"] == expected_epoch)
+                    and self._source_local(event, expected_epoch=epoch))
 
     def _gate_current(self, payload, event):
         if not self.trade.group_whitelist.managed:
@@ -360,6 +373,13 @@ class GroupPostingCompliance:
         event = self._check_source(action)
         return event is not None and self._event_allowed(event)
 
+    def _check_batch_current(self, batch):
+        if not self.trade.group_whitelist.managed:
+            return self.trade.group_work_current(batch)
+        source = next(iter(batch["events"]), None)
+        return bool(source and batch.get("wecom_epoch") and source.get("group_id") == batch.get("group_id")
+                    and self._source_current(source, expected_epoch=batch["wecom_epoch"]))
+
     def _check(self, action):
         identifier, payload = action["subject"], action["payload"]
         event = self._check_source(action)
@@ -379,9 +399,11 @@ class GroupPostingCompliance:
             return role
         result = self._judge(event, merchant, roster_version) if role == "merchant" else None
         record = {key: event[key] for key in ("event_id", "group_id", "binding_id", "account_id", "sender_id", "occurred_at")}
-        if not self.trade.wecom_source_current(event):
+        if not managed and not self.trade.wecom_source_current(event):
             return
         if identity is not None and self.roster.identity(event, roster_version) != identity:
+            return
+        if managed and not self._source_current(event):
             return
         with self.store.transaction():
             if (self.store.get("posting_record", identifier) or not self._source_local(event)
@@ -418,7 +440,7 @@ class GroupPostingCompliance:
         batch = self.store.get("batch", action["payload"]["batch_id"])
         source = self._check_source(action)
         if (not self.settings.posting_compliance_enabled or action["payload"]["activation"] != self.activation
-                or not batch or not self.trade.group_work_current(batch)
+                or not batch or not self._check_batch_current(batch)
                 or source is None or not self._gate_current(action["payload"], source)):
             with self.store.transaction():
                 if self.store.action(key)["state"] == "queued":

@@ -5,7 +5,10 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from threading import Thread
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from werkzeug.serving import make_server
@@ -56,16 +59,12 @@ assert.ok(!page.includes('新卖家首台未成交提醒（离线）'));
 
 
 def exercise_new_seller_browser(case, directory):
-    case.patch.setattr("werkzeug.serving.get_sockaddr", lambda host, port, family: (host, port))
-    server = make_server("127.0.0.1", 0, case.frontend_app, threaded=True)
-    assert server.server_port not in {19483, 19484, 18082, 18079}
-    thread = Thread(target=lambda: server.serve_forever(poll_interval=0.02), daemon=True)
-    thread.start()
-    origin = f"http://127.0.0.1:{server.server_port}"
     environment = {key: value for key, value in os.environ.items() if key not in {"ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE"}}
+    selector = os.environ["ORCA_BROWSER_WORKTREE"]
     artifacts = Path(os.environ.get("ORCA_NEW_SELLER_EVIDENCE_DIR", directory / "browser-evidence"))
     artifacts.mkdir(parents=True, exist_ok=True)
     page, journal, receipt = None, [], {}
+    server, thread, origin = None, None, None
 
     def browser(*arguments, stdin=None):
         command = ["orca", *arguments, "--environment", "local", "--json"]
@@ -100,7 +99,13 @@ def exercise_new_seller_browser(case, directory):
         shutil.copyfile(path, artifacts / name)
 
     try:
-        page = browser("tab", "create", "--worktree", os.environ["ORCA_BROWSER_WORKTREE"],
+        case.patch.setattr("werkzeug.serving.get_sockaddr", lambda host, port, family: (host, port))
+        server = make_server("127.0.0.1", 0, case.frontend_app, threaded=True)
+        assert server.server_port not in {19483, 19484, 18082, 18079}
+        thread = Thread(target=lambda: server.serve_forever(poll_interval=0.02), daemon=True)
+        thread.start()
+        origin = f"http://127.0.0.1:{server.server_port}"
+        page = browser("tab", "create", "--worktree", selector,
                        "--url", origin + "/#policies")["browserPageId"]
         browser("snapshot", "--interactive")
         browser("wait", "--selector", '#login-form input[name="username"]')
@@ -159,16 +164,48 @@ def exercise_new_seller_browser(case, directory):
             ordinary_sends=0, provider_domain="synthetic", receiver_visible=False, settings_version=1,
             window={"first_day": 4, "last_day": 10}, reply_source="group_override", restart_persisted=True)
     finally:
+        primary_error = sys.exc_info()[1]
+        cleanup_errors = []
         try:
             if page:
                 browser("tab", "close", "--page", page)
                 receipt["closed"] = True
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=5)
+        except BaseException as error:
+            cleanup_errors.append(error)
+        try:
+            if server is not None and thread is not None and thread.is_alive():
+                server.shutdown()
+        except BaseException as error:
+            cleanup_errors.append(error)
+        try:
+            if server is not None:
+                server.server_close()
+        except BaseException as error:
+            cleanup_errors.append(error)
+        try:
+            if thread is not None and thread.ident is not None:
+                thread.join(timeout=5)
+                if thread.is_alive():
+                    raise RuntimeError("new seller browser server did not stop")
+        except BaseException as error:
+            cleanup_errors.append(error)
+        try:
             (artifacts / "new-seller-browser-log.json").write_text(json.dumps(journal, ensure_ascii=False, indent=2), encoding="utf-8")
+        except BaseException as error:
+            cleanup_errors.append(error)
+        try:
             (artifacts / "new-seller-browser-receipt.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+        except BaseException as error:
+            cleanup_errors.append(error)
+        try:
+            (artifacts / "new-seller-browser-cleanup.json").write_text(json.dumps({"closed": receipt.get("closed", False),
+                "page_id": page, "origin": origin, "server_thread_alive": thread.is_alive() if thread is not None else False,
+                "cleanup_errors": [type(error).__name__ for error in cleanup_errors]}, indent=2), encoding="utf-8")
+        except BaseException as error:
+            cleanup_errors.append(error)
+        if cleanup_errors:
+            raise BaseExceptionGroup("new seller browser cleanup failed",
+                ([primary_error] if primary_error is not None else []) + cleanup_errors) from None
 
 
 @pytest.mark.skipif(os.environ.get("ORCA_CONNECTIVITY_NEW_SELLER_BROWSER") != "1", reason="explicit isolated Orca browser acceptance")
@@ -178,3 +215,74 @@ def test_actual_connected_new_seller_browser(wecom_workbench, tmp_path):
     with native_http(native) as origin:
         case = NewSellerCase(source, patch, tmp_path, native, origin)
         exercise_new_seller_browser(case, tmp_path)
+
+
+@pytest.mark.parametrize("failure", ["missing-worktree", "blocked-artifacts"])
+def test_new_seller_browser_preflight_starts_no_resources(monkeypatch, tmp_path, failure):
+    server_factory, thread_factory = Mock(), Mock()
+    monkeypatch.setattr(sys.modules[__name__], "make_server", server_factory)
+    monkeypatch.setattr(sys.modules[__name__], "Thread", thread_factory)
+    case = SimpleNamespace(patch=monkeypatch, frontend_app=object())
+    if failure == "missing-worktree":
+        monkeypatch.delenv("ORCA_BROWSER_WORKTREE", raising=False)
+        expected = KeyError
+    else:
+        monkeypatch.setenv("ORCA_BROWSER_WORKTREE", "path:synthetic-cleanup-test")
+        blocker = tmp_path / "blocker"
+        blocker.write_text("not a directory", encoding="utf-8")
+        monkeypatch.setenv("ORCA_NEW_SELLER_EVIDENCE_DIR", str(blocker))
+        expected = FileExistsError
+    with pytest.raises(expected):
+        exercise_new_seller_browser(case, tmp_path)
+    server_factory.assert_not_called()
+    thread_factory.assert_not_called()
+
+
+def test_new_seller_browser_thread_start_failure_closes_the_created_socket(monkeypatch, tmp_path):
+    monkeypatch.setenv("ORCA_BROWSER_WORKTREE", "path:synthetic-cleanup-test")
+    monkeypatch.setenv("ORCA_NEW_SELLER_EVIDENCE_DIR", str(tmp_path / "artifacts"))
+    server, thread = Mock(server_port=19866), Mock(ident=None)
+    thread.is_alive.return_value = False
+    thread.start.side_effect = RuntimeError("synthetic thread start failure")
+    monkeypatch.setattr(sys.modules[__name__], "make_server", Mock(return_value=server))
+    monkeypatch.setattr(sys.modules[__name__], "Thread", Mock(return_value=thread))
+    case = SimpleNamespace(patch=monkeypatch, frontend_app=object())
+    with pytest.raises(RuntimeError, match="synthetic thread start failure"):
+        exercise_new_seller_browser(case, tmp_path)
+    server.server_close.assert_called_once_with()
+    server.shutdown.assert_not_called()
+    thread.join.assert_not_called()
+
+
+def test_new_seller_browser_close_failure_still_stops_service_and_preserves_body_error(monkeypatch, tmp_path):
+    monkeypatch.setenv("ORCA_BROWSER_WORKTREE", "path:synthetic-cleanup-test")
+    artifacts = tmp_path / "artifacts"
+    monkeypatch.setenv("ORCA_NEW_SELLER_EVIDENCE_DIR", str(artifacts))
+    server, thread = Mock(server_port=19866), Mock(ident=1)
+    thread.is_alive.return_value = True
+    server.shutdown.side_effect = lambda: setattr(thread.is_alive, "return_value", False)
+    monkeypatch.setattr(sys.modules[__name__], "make_server", Mock(return_value=server))
+    monkeypatch.setattr(sys.modules[__name__], "Thread", Mock(return_value=thread))
+    commands = []
+
+    def cli(command, **options):
+        commands.append(command[1:3])
+        if command[1:3] == ["tab", "create"]:
+            result = {"browserPageId": "new-seller-page"}
+        elif command[1:3] == ["tab", "close"]:
+            return subprocess.CompletedProcess(command, 1, json.dumps({"ok": False, "error": "synthetic close failure"}), "")
+        else:
+            raise RuntimeError("synthetic browser body failure")
+        return subprocess.CompletedProcess(command, 0, json.dumps({"ok": True, "result": result}), "")
+
+    monkeypatch.setattr(subprocess, "run", cli)
+    with pytest.raises(BaseExceptionGroup) as caught:
+        exercise_new_seller_browser(SimpleNamespace(patch=monkeypatch, frontend_app=object()), tmp_path)
+    assert commands[-1] == ["tab", "close"]
+    server.shutdown.assert_called_once_with()
+    server.server_close.assert_called_once_with()
+    thread.join.assert_called_once_with(timeout=5)
+    assert any(isinstance(error, RuntimeError) and str(error) == "synthetic browser body failure" for error in caught.value.exceptions)
+    assert any(isinstance(error, AssertionError) and "synthetic close failure" in str(error) for error in caught.value.exceptions)
+    cleanup = json.loads((artifacts / "new-seller-browser-cleanup.json").read_text(encoding="utf-8"))
+    assert cleanup["server_thread_alive"] is False and cleanup["closed"] is False

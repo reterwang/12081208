@@ -34,7 +34,7 @@ KINDS = frozenset({"demand", "publication", "batch", "issue", "action"})
 
 
 def create_app(settings: Settings | None = None, *, service=None, autoloop=None, dispatcher=None, notifications=None,
-               trade_adapters=None, runtime_profile=None) -> Flask:
+               trade_adapters=None, runtime_profile=None, manual_target_reader=None) -> Flask:
     """Dependency injection keeps acceptance independent of customer systems."""
     settings = settings or Settings.from_env()
     full = settings.runtime_mode == "full"
@@ -385,7 +385,8 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
             raise IntegrationUnavailable("orchestrator unavailable") from None
 
     from .workbench_bridge import register_workbench_bridge
-    register_workbench_bridge(application, service, settings, require, body, run_lock, queue_notifications)
+    register_workbench_bridge(application, service, settings, require, body, run_lock, queue_notifications,
+                              manual_target_reader=manual_target_reader)
     application.extensions["workbench_bridge"].runtime_readiness = runtime
 
     if sandbox is not None:

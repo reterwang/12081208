@@ -70,6 +70,9 @@ class Settings:
     manual_group_notice_enabled: bool = False
     manual_group_notice_url: str = ""
     manual_group_notice_key_file: str = ""
+    manual_group_targeted_enabled: bool = False
+    manual_group_targeted_url: str = ""
+    manual_group_targeted_key_file: str = ""
     api_key_file: str = ""
     catalog_key_file: str = ""
     membership_key_file: str = ""
@@ -146,6 +149,8 @@ class Settings:
             raise ValueError("invalid WeCom test purchase quote switch")
         if type(self.manual_group_notice_enabled) is not bool:
             raise ValueError("invalid manual WeCom group notice switch")
+        if type(self.manual_group_targeted_enabled) is not bool:
+            raise ValueError("invalid manual WeCom targeted group switch")
         if type(self.wecom_group_native_enabled) is not bool:
             raise ValueError("invalid WeCom native group quote switch")
         if type(self.wecom_new_seller_native_enabled) is not bool:
@@ -203,7 +208,7 @@ class Settings:
             value = environment[variable]
             if field in {"send_enabled", "reply_planning_enabled", "background_enabled", "feishu_enabled", "sandbox_enabled",
                          "publication_links_required", "posting_compliance_enabled", "posting_reminders_enabled",
-                         "wecom_test_quote_enabled", "manual_group_notice_enabled", "wecom_group_native_enabled",
+                         "wecom_test_quote_enabled", "manual_group_notice_enabled", "manual_group_targeted_enabled", "wecom_group_native_enabled",
                          "wecom_new_seller_native_enabled"}:
                 if value.lower() not in {"true", "false", "1", "0"}:
                     raise ValueError("invalid boolean configuration: " + variable)

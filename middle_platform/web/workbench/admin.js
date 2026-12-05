@@ -44,7 +44,14 @@ const GROUP_SEND_REASONS = {
   manual_notice_unverified_channel_result: "通道原始结果无法确认提交状态",
   manual_notice_delivery_unverified: "通道确认提交，未核实收件人可见",
   manual_notice_channel_rejected: "通道明确拒绝请求",
+  manual_targeted_reader_missing: "未装配独立的当前成员与原生 @ 权限来源",
+  manual_targeted_target_unverified: "当前完整名册或原生 @ 权限未核实",
+  manual_targeted_mapping_unverified: "完整名册中存在未核实的业务身份映射",
+  manual_targeted_mapping_ambiguous: "同一商户存在重复成员映射，无法确定唯一目标",
+  manual_targeted_target_changed: "目标或依据已变化，请刷新并重新核对",
+  manual_targeted_no_verified_merchant: "当前没有唯一获准且可原生 @ 的商户",
 };
+const groupSendReason = (reason) => GROUP_SEND_REASONS[reason] || GROUP_SEND_REASONS[String(reason).replace("manual_targeted_", "manual_notice_")]?.replaceAll("公告", "定向消息").replaceAll("普通群文字", "单人原生 @") || reason;
 const PATROL_MEMBERS_PATH = "/api/workbench/wecom-patrol-members";
 const GROUP_WHITELIST_PATH = "/api/workbench/wecom-group-whitelist";
 const GROUP_WHITELIST_LABELS = {off: "不参与", test: "测试群", production: "正式群"};
@@ -958,6 +965,16 @@ const groupSendKey = (target) => JSON.stringify(GROUP_SEND_ADDRESS.map((field) =
 const emptyGroupSend = () => ({kind: "group_notice", target: "", merchant_id: "", merchant_query: "", text: ""});
 const GROUP_SEND_PLACEHOLDER = {value: "", label: "请选择"};
 const groupSendTarget = (store) => list(store.snapshot?.targets).find((item) => groupSendKey(item) === store.draft.target);
+const groupSendKinds = (store, target = null) => target?.operations || (store.snapshot?.operations
+  ? Object.keys(GROUP_SEND_KINDS).filter((kind) => store.snapshot.operations[kind]?.available)
+  : store.snapshot?.channel === "wecom_manual_notice" ? ["group_notice"] : Object.keys(GROUP_SEND_KINDS));
+
+function groupSendTargetEvidence(ctx, member) {
+  if (!member?.evidence) return "";
+  const evidence = member.evidence;
+  const sources = [["业务身份", evidence.identity_source], ["当前完整名册", evidence.roster_source], ["原生 @ 权限", evidence.mentions_source]];
+  return `<div class="admin-group-send-target-evidence"><strong>已核目标 ${escape(ctx, member.merchant_id)}</strong><p>入群代次 ${escape(ctx, evidence.membership_id)}</p>${sources.map(([label, source]) => `<p>${label} · ${source?.domain === "synthetic" ? "合成来源" : "提供方来源"} · ${escape(ctx, source?.id)} · ${escape(ctx, source?.version)} · 源观测 ${time(ctx, source?.observed_at)}</p>`).join("")}<p class="muted">目标依据版本 ${escape(ctx, member.target_revision)}</p></div>`;
+}
 
 function groupSendMerchantOptions(ctx, target, query) {
   const search = query.trim().toLowerCase();
@@ -996,37 +1013,41 @@ function renderGroupSends(ctx) {
   const options = list(snapshot?.targets);
   const target = groupSendTarget(store);
   const connected = snapshot?.channel === "wecom_manual_notice" || (!snapshot?.available && ctx.state?.mode === "connected");
-  const targeted = !connected && draft.kind === "targeted_group_message" && target;
+  const targeted = draft.kind === "targeted_group_message" && target;
+  const selectedMember = list(target?.members).find((member) => member.merchant_id === draft.merchant_id);
+  const kinds = groupSendKinds(store, target);
   const merchantOptions = targeted ? groupSendMerchantOptions(ctx, target, draft.merchant_query) : [];
   const locked = Boolean(active || reading || sending || readError);
   const attributes = `data-action="admin-input" data-draft="group-send" required${locked ? " disabled" : ""}`;
   const status = sending ? "提交中…" : active ? (GROUP_SEND_STATES[active.status] || "待核实") : "未提交";
   const rows = list(snapshot?.records).map((record) => [
     `${escape(ctx, record.group_name || record.group_id)}<span class="admin-cell-meta">${escape(ctx, record.group_id)} · ${escape(ctx, record.account_id)} / ${escape(ctx, record.binding_id)} · ${escape(ctx, record.scope)}</span>`,
-    `${escape(ctx, GROUP_SEND_KINDS[record.kind])}<span class="admin-cell-meta">${escape(ctx, record.merchant_id || "无 @ 对象")}</span>`,
+    `${escape(ctx, GROUP_SEND_KINDS[record.kind])}<span class="admin-cell-meta">${escape(ctx, record.merchant_id || "无 @ 对象")}${record.member_id ? ` · 实际成员 ${escape(ctx, record.member_id)} · 入群代次 ${escape(ctx, record.membership_id)}` : ""}</span>`,
     `${escape(ctx, record.operator)}<span class="admin-cell-meta">${time(ctx, record.created_at)}</span>`,
     escape(ctx, record.text), escape(ctx, GROUP_SEND_STATES[record.status] || "待核实"),
-    `${escape(ctx, record.receipt?.submission_id || GROUP_SEND_REASONS[record.receipt?.reason] || record.receipt?.reason || "无可核对回执编号")}<span class="admin-cell-meta">动作 ${escape(ctx, record.request_id)} · ${escape(ctx, record.receipt?.channel || "来源未核实")}</span>${record.receipt?.result_at ? `<span class="admin-cell-meta">通道结果 ${time(ctx, record.receipt.result_at)}</span>` : ""}${record.receipt?.raw_result != null ? `<details><summary>原始通道结果（脱敏）</summary><pre>${escape(ctx, JSON.stringify(record.receipt.raw_result, null, 2))}</pre></details>` : ""}`,
+    `${escape(ctx, record.receipt?.submission_id || groupSendReason(record.receipt?.reason) || "无可核对回执编号")}<span class="admin-cell-meta">动作 ${escape(ctx, record.request_id)} · ${escape(ctx, record.receipt?.channel || "来源未核实")}</span>${record.receipt?.result_at ? `<span class="admin-cell-meta">通道结果 ${time(ctx, record.receipt.result_at)}</span>` : ""}${record.receipt?.raw_result != null ? `<details><summary>原始通道结果（脱敏）</summary><pre>${escape(ctx, JSON.stringify(record.receipt.raw_result, null, 2))}</pre></details>` : ""}`,
   ]);
   return `<section class="card admin-policy-card admin-group-send" aria-labelledby="admin-group-send-title">
-    <div class="admin-card-heading"><div><h2 id="admin-group-send-title">人工群消息</h2><p class="muted">${connected ? "企微 SCRM 人工通道只支持普通群公告，不带 @ 或引用。" : snapshot?.available ? "离线 SCRM 替身，仅供演练。" : "读取授权群后显示当前通道。"}无需求购或原帖，不发送私聊；提交不代表实际送达。</p></div>
+    <div class="admin-card-heading"><div><h2 id="admin-group-send-title">人工群消息</h2><p class="muted">${connected ? "企微 SCRM 的群公告与单商户原生 @ 分别授权。" : snapshot?.available ? "离线 SCRM 替身，仅供演练。" : "读取授权群后显示当前通道。"}无需求购或原帖，不发送私聊；提交不代表实际送达。</p></div>
     ${button(ctx, snapshot ? "刷新回执与名录" : "读取授权群与回执", "admin-group-send-read", {disabled: reading || sending, disabledReason: "正在处理请求"})}</div>
     ${reading ? '<p role="status">正在读取授权群与回执…</p>' : ""}
     ${readError ? notice(ctx, readError, "warning") : ""}
-    ${snapshot?.available === false ? notice(ctx, `${snapshot.configured ? "已配置，当前不可用" : "当前不可用"}：${GROUP_SEND_REASONS[snapshot.reason] || snapshot.reason || "未启用人工公告通道"}。`) : ""}
+    ${snapshot?.operations ? Object.entries(snapshot.operations).map(([kind, operation]) => `<p>${escape(ctx, GROUP_SEND_KINDS[kind])}：${operation.available ? "可用" : `${operation.configured ? "已配置，当前不可用" : "不可用"} · ${escape(ctx, groupSendReason(operation.reason))}`}</p>`).join("") : ""}
+    ${snapshot?.available === false ? notice(ctx, `${snapshot.configured ? "已配置，当前不可用" : "当前不可用"}：${groupSendReason(snapshot.reason) || "未启用人工消息通道"}。`) : ""}
     ${snapshot?.available && !options.length ? notice(ctx, "当前身份没有获准的发送群。") : ""}
     ${targeted ? `${field(ctx, "按商户名称查找", "merchant_query", draft.merchant_query, {type: "search", autocomplete: "off", disabled: locked, draft: "group-send"})}
       <span class="admin-field-hint" role="status" data-group-send-search-feedback>${groupSendSearchFeedback(merchantOptions)}</span>` : ""}
     ${options.length || active ? `<form class="admin-group-send-form">
       <div class="admin-field-grid">
         ${select(ctx, "授权群", "target", [GROUP_SEND_PLACEHOLDER, ...options.map((item) => ({value: groupSendKey(item), label: `${item.name} · ${item.group_id} · ${item.account_id} / ${item.binding_id}`}))], draft.target, attributes)}
-        ${select(ctx, "动作", "kind", Object.entries(GROUP_SEND_KINDS).filter(([value]) => !connected || value === "group_notice").map(([value, label]) => ({value, label})), connected ? "group_notice" : draft.kind, attributes)}
+        ${select(ctx, "动作", "kind", Object.entries(GROUP_SEND_KINDS).filter(([value]) => kinds.includes(value) || active && value === draft.kind).map(([value, label]) => ({value, label})), draft.kind, attributes)}
         ${targeted ? select(ctx, "已核实商户登记 ID", "merchant_id", [GROUP_SEND_PLACEHOLDER, ...merchantOptions], draft.merchant_id, attributes) : ""}
       </div>
+      ${targeted ? groupSendTargetEvidence(ctx, selectedMember) : ""}
       <label class="field admin-field"><span>消息文案</span><textarea name="text" rows="3" maxlength="2000" ${attributes}>\n${escape(ctx, draft.text)}</textarea></label>
       <p role="status">${status}${active ? ` · 动作 ${escape(ctx, active.request_id)}` : ""}</p>
       ${submitError ? notice(ctx, submitError, "warning") : ""}
-      <div class="actions">${button(ctx, connected ? "提交群公告" : "提交到离线替身", "admin-group-send-submit", {className: "primary", disabled: locked || !target, disabledReason: "请核对回执或选择授权群"})}
+      <div class="actions">${button(ctx, connected ? targeted ? "提交单商户原生 @" : "提交群公告" : "提交到离线替身", "admin-group-send-submit", {className: "primary", disabled: locked || !target || !kinds.includes(draft.kind), disabledReason: "请核对回执或选择获准的群及动作"})}
       ${active?.recorded ? button(ctx, "另建动作", "admin-group-send-new", {disabled: reading || sending, disabledReason: "正在处理请求"}) : ""}</div>
     </form>` : ""}
     ${snapshot ? table(ctx, ["目标群 / 接收账号 / 绑定 / 作用域", "动作 / 商户", "操作人", "文案", "状态", "通道回执"], rows, "暂无本账号的提交记录") : ""}
@@ -1040,7 +1061,8 @@ async function readGroupSends(ctx, store) {
   ctx.render();
   try {
     store.snapshot = await ctx.api(GROUP_SEND_PATH);
-    if (store.snapshot.channel === "wecom_manual_notice") store.draft.kind = "group_notice";
+    const kinds = groupSendKinds(store, groupSendTarget(store));
+    if (!store.active && kinds.length && !kinds.includes(store.draft.kind)) store.draft.kind = kinds[0];
     const found = list(store.snapshot?.records).find((item) => item.request_id === store.active?.request_id);
     if (found) {
       store.active = {request_id: found.request_id, status: found.status, recorded: true};
@@ -1060,8 +1082,8 @@ async function submitGroupSend(ctx, element, store) {
   const {draft} = store;
   const target = groupSendTarget(store);
   const text = draft.text.trim();
-  if (store.snapshot?.channel === "wecom_manual_notice") draft.kind = "group_notice";
-  if (!target || !text || !Object.hasOwn(GROUP_SEND_KINDS, draft.kind)
+  const member = list(target?.members).find((item) => item.merchant_id === draft.merchant_id);
+  if (!target || !text || !groupSendKinds(store, target).includes(draft.kind)
       || draft.kind === "targeted_group_message" && !groupSendMerchantOptions(ctx, target, draft.merchant_query).some((item) => item.value === draft.merchant_id)) {
     store.submitError = "请选择有效的授权群和定向对象，并填写非空文案。";
     ctx.render();
@@ -1070,7 +1092,8 @@ async function submitGroupSend(ctx, element, store) {
   const requestId = crypto.randomUUID();
   const body = {...Object.fromEntries(GROUP_SEND_ADDRESS.map((field) => [field, target[field]])),
     request_id: requestId, kind: draft.kind, text,
-    ...(draft.kind === "targeted_group_message" ? {merchant_id: draft.merchant_id} : {})};
+    ...(draft.kind === "targeted_group_message" ? {merchant_id: draft.merchant_id,
+      ...(store.snapshot?.operations ? {target_revision: member.target_revision} : {})} : {})};
   store.active = {request_id: requestId};
   try {
     saveGroupSend(store);
@@ -1649,6 +1672,10 @@ function updateDraft(ctx, element) {
     if (["kind", "target"].includes(element.name)) {
       store.draft.merchant_id = "";
       store.draft.merchant_query = "";
+      const kinds = groupSendKinds(store, groupSendTarget(store));
+      if (kinds.length && !kinds.includes(store.draft.kind)) store.draft.kind = kinds[0];
+      ctx.render();
+    } else if (element.name === "merchant_id") {
       ctx.render();
     } else if (element.name === "merchant_query") {
       const options = groupSendMerchantOptions(ctx, groupSendTarget(store), value);

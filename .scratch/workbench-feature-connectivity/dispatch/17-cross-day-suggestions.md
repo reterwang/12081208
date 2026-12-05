@@ -1,5 +1,7 @@
 # 17 跨日建议与人工跟进：完整接力准备合同
 
+当前结果：返修产品8ac5845、最终交付740ded24已独立验收，串行集成4433b2064b623dc308418aec8fc080d3a881bc92后5项接缝通过并push精确读回，完整代码锁释放。正式前置外缺保留，见 `../evidence/17-sol-acceptance.md`；下文为原开工与返工合同历史。
+
 主控已授本票完整写锁。沿用 Run `run_9a35a14b3d78`、唯一集成分支及总 PR #10；04/08所需代码已独立验收集成，完整接力基线 `d9bf61143202bdcf365aaaae39c37e1800a2fa7b` 已push精确远端读回（产品8f17ca65）。主控已创建并核对干净票树 `C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-17`、分支`codex/connectivity-local-17`，owner `/root/implement_17`。本机续办，无新远程Task/Dispatch；正式平台/订单外缺继续传递。准备笔记 `runtime/17-19-local-preparation.md` 的静态风险不算已复现失败。开工再核HEAD与干净状态。
 
 ## 方法与最小范围

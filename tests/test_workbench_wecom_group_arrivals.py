@@ -68,8 +68,9 @@ def test_cross_midnight_suggests_immediately_even_outside_work_hours(case):
     assert followed["followed_at"] == case.clock()
     case.clock.advance(12 * 3600)
     case.start(reminders=False)
-    assert follow(case, item).json == followed
-    assert suggestions(case) == [followed]
+    expected = {**followed, "eligibility": {"state": "expired", "reasons": ["suggestion_expired"]}}
+    assert follow(case, item).json == expected
+    assert suggestions(case) == [expected]
     assert case.service.store.get("demand", empty["demand_id"]) == demand
     assert not case.messenger.sends and not case.backend.executions
 
@@ -231,7 +232,9 @@ def test_follow_requires_current_evidence_and_authorized_saved_route(case):
     item, = suggestions(case)
     case.availability = "off_shelf"
     assert follow(case, item).status_code == 409
-    assert suggestions(case)[0]["state"] == "pending"
+    current, = suggestions(case)
+    assert current["state"] == "needs_review"
+    assert "conflicting_observation" in current["eligibility"]["reasons"]
     demand = case.service.store.get("demand", empty["demand_id"])
     case.service.store.put("demand", demand["id"], {**demand, "state": "completed"})
     assert suggestions(case)[0]["state"] == "inactive"

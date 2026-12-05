@@ -1,9 +1,10 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-05 21:43 Asia/Shanghai
+Updated: 2026-12-05 22:32 Asia/Shanghai
 
 ## 当前接管点（覆盖下文历史调度状态）
 
+- 20首固定候选bf905c6已核完整19文件及parent f47，主控必要矩阵175P含actual headless Chrome；另正常connected同集合确认1F/1P，以及规格轴末次目录阻塞公开关闭、末次名册读撤可信route仍写违规两P2（2F）均已确认。原owner原锁最小返修，同集合作者15P分列，最终外读修正及新固定SHA待收；不接受、集成或解锁bf。Standards硬违反0、两项非阻断smell不扩重构。当前仍20票代码集成/7票整票关闭；06强阻塞冻结，21→24按可验范围自主接力，不用Orca或查询CI，25边界不变。详见`evidence/20-sol-acceptance.md`。
 - 16最终24f6445已独立验收，3个P2闭合；最终主控30P含actual headless、Spec6P及Standards增量通过，历史ecb168P/37P分列。唯一串行集成f47d613194c1f310b5b351a757f897fa120c75e2后5P、Node/diff和push精确读回通过，完整16锁释放。代码集成20票/整票关闭7票；正式自动用途/11029/08图片及25外缺保留。20从f47本机完整授锁接力，06冻结，21/24继续按独立可验范围推进，不使用Orca或查询CI。
 - 16第二固定候选ecb已逐12路径blob核对、主控168P（含实际headless Chrome）及37P接缝、Node/diff和Standards增量通过，原两P2由Spec独立4P闭合；另发现公开他群pause=200仍把本群合法跟进永久blocked的P2（1P/1F，8.54秒），已交原owner将全局controls/白名单快照缩为本动作相关投影，保留末核与pending保护。尚未接受或集成ecb，票数仍19/7；06继续冻结，20→21→24准备及CI豁免不变。
 - 16首固定产品`6ec333351ded8b1b73f62d3886e1cd96707889a4`已独立核对13文件hash、核心71P/86.95秒及Node通过，Standards无硬违反；Spec公开配对2P/2F确认末次能力读取期间新accepted货盘仍发旧文案、关闭自动用途缺失key拖停入站两个P2，已交原owner原范围返修。作者2P实际headless保留为首候选事实，不覆盖P2；未接受/集成或增加19票代码/7票整票关闭数量。详见`evidence/16-sol-acceptance.md`。20/21继续只读准备，等16完整锁释放；06强阻塞仍冻结。

@@ -14,6 +14,8 @@ f706只读增量及Sol核实：标准server的整次service.run与bridge名册�
 
 落盘及提醒前对同一冻结身份作本地末核；任何外部读取后若来源或控制变化，不能用先前检查覆盖。关闭巡检不读取名册或通道来决定是否允许关闭。首红须经正常connected公开请求，以事件闩阻塞classifier，期间完成关停并读回版本后再放行，确认零新违规/issue/reminder；另以员工重确认及公开白名单撤群配对。仅直调store/改替身状态或404断言不能代替这个并发接缝。准备证据见ignored runtime/20-after-18-preflight.md，以上为方法预准，仍未授实施锁。
 
+bf905c6固定候选独立反例后的Sol最小修正决定：managed巡检检查路径的可信目录读取复用`PostingRoster.routes()`并保持在写事务外，不通过`TradeService.wecom_source_current/group_work_current`间接包住外读；先完成最终identity/名册外读，再核最后目录中的精确route，落盘短事务只核既有本地来源、巡检代次和名册版本。末次目录外读阻塞时正常connected关闭及GET必须在放行前完成；末次名册读导致可信route撤去时不能新增确定违规或issue。原owner原范围返修，不扩business/store/whitelist，不把此可修缺陷当正式外缺跳过。
+
 ## 完整写锁预准
 
 ```text

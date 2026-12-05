@@ -8,7 +8,7 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 未开始；用户已授权实施，业务前置未验收不派发；整票锁以 ../program-status.md 为准。
+Execution: 未开始；15已独立验收集成，20正在本机整票实施。待20固定代码独立验收、集成及push精确读回后，本机独立树接力，不用Orca。06强阻塞冻结，不阻本票合成正常链；21独立用途/正式协议及25效果缺项分别保留。完整Owner、SHA与整票锁以dispatch/21及../program-status.md为准。
 
 **规格覆盖：** US06、US31、US34–35、US47–49；T02–03、T13、T15。
 

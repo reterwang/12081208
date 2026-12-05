@@ -1,6 +1,6 @@
 # 16 普通跟进与自动暂停：本机独立验收
 
-状态：返修中，尚未接受、集成或增加已验收票数。用户已要求不用Orca，并先跳过06图片物化强阻塞；本票合法普通文字继续完成，图片来源保留具名阻塞。正式11029受理合同、自动用途机器权限和独立收件效果仍未核实，CI按本程序决定豁免。
+状态：隔离代码已独立验收、串行集成并push精确读回，完整16锁释放。用户已要求不用Orca，并先跳过06图片物化强阻塞；本票合法普通文字已完成，图片来源保留具名阻塞。正式11029受理合同、自动用途机器权限和独立收件效果仍未核实，CI按本程序决定豁免。本轮代码集成数增至20，整票关闭数仍7。
 
 ## 固定产品与首次独立检查
 
@@ -29,3 +29,13 @@
 Spec继续公开核实出新增P2：末次route读取期间，另一个授权群通过正常bridge controls成功暂停（200）后，当前群合法跟进被`automatic_followup_control_changed`永久blocked；未暂停对照submitted。`runtime/16-spec-final-epoch-probe.py`及`16-spec-final-other-group-control-confirmed.xml/.log`为1 passed/1 failed、8.54秒。首轮探针目标群未进目录、没有实际成功pause，属于无效夹具，独立保留、不充当问题证据。
 
 根因为本地基线比较包含全部management controls与全白名单实体；首次基线贯穿后，无关群变更被错误当作本动作变化。已交原owner在原锁内最小改为相关global/account/group controls及当前route的selection/epoch纯本地投影，保留相关pending/末核及相关群撤权拒发。新增公开成对回归后再固定提交、复验；ecb仍未接受、集成或释放16锁，19票代码与7票整票关闭不变。
+
+## 最终接纳与集成
+
+最终产品/测试/说明为`24f6445650ac7592b9ba8dbc03c43b0d227b2459`，直属父ecb；主控核对4路径blob、增量范围和干净树。产品仅当前route的selection/epoch与相关global/account/group controls投影，pending、业务和事务POST锁未变。
+
+- 主控同最终产品：28个connected公开链测试及Node/真实headless页面共30 passed，114.50秒，0 failed/errors/skipped，`runtime/connectivity-acceptance/16-sol-scoped-final-24f.xml/.log`。包括当前群/他群、pause/白名单、capability/末route两时点8个永久配对，原catalog/condition/claim保护和真实no_response页面恢复。
+- Spec独立原他群pause两例及最初四例6 passed、19.11秒；三个P2全部闭合，无新增确定问题。Standards最后4文件增量0硬违反、0新增实质判断；历史可选P3保留。报告`runtime/16-{spec,standards}-scoped-final-review.md`，全部历史失败仍在。
+- ecb的168P/37P只作为前一候选完整矩阵，末次仅上述受影响范围重验，不把旧矩阵伪称最终24f全量，也不无理由重复未变SCRM鉴权。两份Node及diff检查通过。
+- 票分支`codex/connectivity-local-16`普通push并精确读回24f；主控唯一串行merge为`f47d613194c1f310b5b351a757f897fa120c75e2`，产品、SCRM、tests、docs与24f逐树零差异。集成后正常阈值/直接恢复、unknown/submitted原键重启和01/04标准full接缝5 passed、24.59秒；Node/diff通过。
+- 开发集成分支push成功，`git ls-remote`精确读回f47；至此释放16完整锁，从该固定已验收源码立即整票接20。不合main、不部署、不更新受管实例。正式自动用途、11029回执、08覆盖/图片和25收件效果仍列缺项，不能据此开启真实规则。

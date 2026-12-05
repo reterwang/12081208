@@ -2,7 +2,7 @@
 
 当前用户决定：停止Orca，直接本机实施；06强阻塞冻结且锁已释放，16验收后本机接20。实际浏览器使用本机Playwright headless及本机具名测试开关，绝不调用Orca。未核实的正式名册/商品链接判据保留外缺，合成完整链继续；遇强阻塞先记录、继续其它独立项。新增只读核查提醒：classifier前后的外部名册/目录读取不能置于store写事务中，以免虽绕开run_lock仍挡住公开关闭；前台call_runtime及RemoteRuntime完整HTTP锁是否继续阻塞控制须通过真实connected并发测试核实，不能仅直打bridge或静态推断为通过。所有锁调整仅限本票稳定managed控制入口，保留其它接口既有保护。
 
-此为主控准备合同，未授产品锁或创建票树。沿用Run `run_9a35a14b3d78`和唯一总PR #10；主控在当前整票验收集成、push读回后指定独立树、票分支和实际完整基线SHA。不得从准备状态自行开工或伪造Orca Task/Dispatch。
+2026-12-05 21:43本机正式接力：16最终24f已独立验收并唯一集成f47d613194c1f310b5b351a757f897fa120c75e2，集成5P/Node/diff及push精确读回完成。20固定基线为该f47，独立树`C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-20`、分支`codex/connectivity-local-20`，完整owner为本机`/root/followup_prepare`；主控一次授予下述全部产品/具名测试/说明锁，建树HEAD/clean核实后开工。内部可分配不重叠文件，仍由owner负责完整票，主控独立验收后才释放。旧Run仅追溯，唯一总PR #10不变，不调用Orca、不伪造Task/Dispatch。执行者不自行commit/push，冻结路径和blob后由主控固定提交。
 
 ## 必读与方法
 

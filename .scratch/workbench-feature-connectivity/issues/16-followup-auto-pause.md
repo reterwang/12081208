@@ -6,11 +6,9 @@
 
 Status: ready-for-agent
 
-Execution: 本机直接实施中，基线c67c8e18c4439dd42030372731748ce38115ddd6，connectivity-local-16；唯一owner /root/followup_prepare。用户停止Orca且要求强阻塞暂放，06原树冻结不集成；普通文字跟进继续，图片和正式提供方缺项保留。完整授权范围见dispatch/16，主控独立验收前不算通过。
+Execution: 本机普通文字隔离代码已独立验收集成f47d613194c1f310b5b351a757f897fa120c75e2并push精确读回，完整锁释放。最终票SHA24f6445650ac7592b9ba8dbc03c43b0d227b2459，三个P2均闭合；主控最终30P含真实headless页面、独立Spec6P及集成5P，前候选168P/37P分列。证据见../evidence/16-sol-acceptance.md；图片、正式自动用途/受理合同/08覆盖与25收件效果仍缺，不计整票关闭。
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
-
-Execution: 未开始；用户已授权实施，业务前置未验收不派发；整票锁以 ../program-status.md 为准。
 
 **规格覆盖：** US04–08、US19–21、US24–25、US47–49；T02–03、T05、T10、T15。
 

@@ -8,7 +8,7 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 未开始；用户已授权实施，派发及整票锁以 ../program-status.md 为准。
+Execution: 2026-12-05 21:43从已验收并push精确读回的f47d613194c1f310b5b351a757f897fa120c75e2本机整票接力；connectivity-local-20、codex/connectivity-local-20，完整owner /root/followup_prepare。按dispatch/20一次授全部产品/具名测试/说明锁，建树HEAD/clean核实后实施；不用Orca，CI豁免。正式名册、链接判据及21通道缺项分列，不阻本方合成巡检闭环，也不因此开启真实规则。
 
 **规格覆盖：** US04–08、US31–33、US35、US49；T02–03、T13。
 

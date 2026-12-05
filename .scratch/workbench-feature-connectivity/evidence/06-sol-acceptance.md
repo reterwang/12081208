@@ -4,6 +4,10 @@ Updated: 2026-12-05 14:04 Asia/Shanghai
 
 ## 当前结论
 
+2026-12-05新聊天直接本机接管，用户明确停止使用Orca并要求强阻塞先跳过。06当前冻结、释放执行锁以推进16；原a104及四文件未提交返修留在原06树，未集成，不计整票通过。当前新增独立冲突/文字分支专项14P/25.93秒，工件`06-direct-conflicts-initial.xml`。组件物化现3F/1P、1.74秒（`06-materialization-red.xml/.log`）；独立组件部署、junction与短写问题尚未闭环。最小Win32探针固定9级目录后可阻止目录替换，临时完整写成功，但保持锁时os.link/绝对FileRenameInfo发布WinError32，相对handle发布WinError87，见`06-materialization-win32-publish-blocked.log`。未新建helper、未改依赖/调用，不进入另一轮底层研究。恢复此票须先解决该机制并重取最终正常链与页面证据；历史Orca页面回执不当本轮新证据。
+
+本轮独立审查在正常短临时路径再次发现当前未提交冲突返修仍有3个公开反例：续图省略完整型号的两种写法仍建立原256G/2台需求；单图并列15Pro/16Pro两独立求购反而都被阻。互补图文、复选规格及缺source IDs三项阳性通过。工件`06-readable-review-probe-shortpath.xml`为3F/3P、7.17秒，原probe在ignored runtime；更早长路径6F只是fixture路径失败，不计产品结论。随06冻结保留，后续恢复时须修复并重新验证，当前不阻16。
+
 06首固定产品a104已push原票分支并有同产品实际页面回执；主控独立核心通过，但两轴发现独立SCRM部署依赖和readable提案内容冲突两项P1，交原owner返修，尚未验收集成或正式开启。19票代码集成/7票整票关闭数不变。沿用Run `run_9a35a14b3d78`、唯一集成分支和总PR #10，无新远程Task/Dispatch。CI经用户明确豁免，不查询/触发/重跑/等待，豁免不计通过。
 
 ## 精确基线与完整范围

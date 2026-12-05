@@ -1,5 +1,7 @@
 # 16 普通跟进与无回应暂停：完整接力准备合同
 
+当前接续决定：用户要求停止Orca、直接本机接手及强阻塞先跳过。06物化强阻塞冻结并释放执行锁，原票树及未提交返修不动；16可从协调已提交tip独立本机树开工，具体SHA由主控记录。图片来源未经06验收，保留明确阻塞，不影响普通文字正常成功路径。浏览器改用本机Playwright无界面Chrome，新增具名`tests/workbench_browser.py`及`CONNECTIVITY_FOLLOWUP_BROWSER=1`，不调用Orca。独立自动用途key双向碰撞拒绝允许在SCRM现有各机器入口统一校验，必要时最小扩`integrations/scrm106/scrm_wecom_group_native.py`、`scrm_wecom_test_quote.py`、`scrm_middle_platform.py`现有authorize及对应具名测试；不创建通用权限平台。主控审查后提交推送，内部执行者不自行commit/push。
+
 主控准备，尚未授锁、建树或指定开工 SHA。沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10；01/02/04/08/12所需代码先独立验收、集成、push精确读回。正式11029回执/权限及08覆盖外缺继续传递，不增加13/15组合能力业务前置。
 
 读取根AGENTS、GLOSSARY、tracker、父spec、issues/16、CI决定、前置最终验收，以及主控忽略 `runtime/16-local-preparation.md`。按最终08重核managed需求分流，不能凭旧笔记认定已经可跟进或把群规则独占的求购重复交给普通跟进。

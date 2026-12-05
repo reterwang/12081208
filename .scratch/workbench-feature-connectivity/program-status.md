@@ -4,6 +4,9 @@ Updated: 2026-12-05 13:40 Asia/Shanghai
 
 ## 当前接管点（覆盖下文历史调度状态）
 
+- 06按用户“遇强阻塞先跳过”暂放且释放本轮执行锁：组件反例3F/1P、1.74秒，Windows目录handle可固定祖先但原子发布仍WinError32/87；未放宽防护、未新增helper或改依赖。06首候选a104及原四文件返修留原树，不集成、不算通过。冲突专项本机14P/25.93秒另列，不覆盖物化失败。接下来从协调干净已提交基线直接实施16，合法文字跟进正常验证，图片来源缺口继续明确阻塞；之后20→21，24按实际可验范围记录06及正式依赖阻塞，不宣称全量完成。
+- 2026-12-05 当前聊天01a24616接续01a2403d；用户明确“先不要 orca 你直接接手吧”。后续本机直接实施与验收，不调用Orca派工、信箱或浏览器；保留原Run/PR追溯，不冒用旧sender。用户要求遇强阻塞先记录并跳过，优先完成其余可执行票；保留06现有四文件未提交返修，内部具名执行仅处理组件物化与依赖，其余冲突返修由主控验收。19票祖先已逐一现场核实，17已集成不重做；CI豁免与25独立授权边界不变。
+- 06首固定产品a104已push原票分支；主控固定archive核心111P/1skip，作者同产品实际页面1P和必要相邻215P/1skip分列。两轴发现独立SCRM打包依赖/可辨认图文冲突两P1，以及Windows junction越界写/短写残片两P2，原owner正在d14合同限定范围返修。仅扩本组件物化helper及Pillow依赖，核心resolver保持独立复核；新固定产品、增量两轴及同产品页面未通过前不集成/解锁。19票代码集成/7票整票关闭数不变，16→20→21→24自动接力及CI豁免保持。
 - 18最终交付7244（双parents7598/c6ad、15作者/9协调文件逐项一致、精确远端已核）已唯一串行集成 `f7067a8144b3998886e3fe21389000eebdf12472`；集成后5P/13.161秒、Node/diff及push精确读回通过，18完整锁释放。现19票代码集成/7票整票关闭，正式arrival/组合/成员/08覆盖及25外缺保留。06于13:29从f706整票接力，独立connectivity-local-06已建且HEAD/clean核实，唯一owner /root/prepare06_resume，完整11产品/具名测试/说明授锁；16/20共享整文件锁等待，21待20，24最后，不等用户逐批命令。
 - 18固定产品cdb/说明7598已两轴通过，主控固定archive182P及02/03接缝10P、Spec独立5P分别通过；最终同产品浏览器4P=2Node+2actual、7图/两份收据和95条全ok/零残留已主控核实。waiting开窗逐件及旧trigger字段歧义已明确收口，正式arrival用途/组合/成员/08覆盖与25外缺保留。当前待原owner合指定协调tip并原分支推送交付，未集成/解锁，18票代码集成/7票整票关闭数不变。06完整准备已复核，16新增真实no_response重复恢复/两处quota遗漏已列原锁最小修复，均未提前实施；18集成后完整接06。
 - 18从已验收并push精确读回的e172整票接力，12:38授完整10产品/具名测试/说明锁，独立connectivity-local-18，原owner /root/implement_17。Sol已冻结same_day_arrival独立purpose/双端默认关闭开关/SCRM四独立None槽、strict六字段decision及三角色来源/最终纯DB与本地投影末核；不改replies/rules/08/13。建树HEAD/clean核实后开工，06/16/20完整共享锁等待，21待20，24最后；18未验收前18票代码/7票整票关闭数不变。
@@ -81,7 +84,7 @@ Updated: 2026-12-05 13:40 Asia/Shanghai
 | 03 | effective-reply-text | 无 | asus16 | 已验收集成，整票锁释放；CI豁免 | `task_e106bc71f832` / `ctx_984395a55594`，原`ctx_21fa2e95e77a` / 返工`0676fd3…` / 集成`41f96bd…` |
 | 04 | demand-lifecycle | 无 | local | 已独立验收集成，push精确读回，整票锁释放；CI豁免 | 交付1485d915…，产品cd31a1ae…，集成50936960…；最终证据见04-sol-acceptance |
 | 05 | seller-intake | 无 | local | 已独立验收集成、push精确读回，完整锁释放 | 最终交付9a6ea352…，产品32ee8a5a…，集成baf2e603…，证据更正ad9c9435…；见05-sol-acceptance |
-| 06 | image-recognition | 04,05 | local | 已从f706整票授锁开工；真实11042首红1F/5.93秒，尚未交固定候选 | 基线f7067a81，connectivity-local-06，owner /root/prepare06_resume；dispatch/06完整方法已冻结 |
+| 06 | image-recognition | 04,05 | local | 强阻塞暂放、锁释放；a104未集成，四文件返修保留 | 组件反例3F/1P；目录固定后原子发布WinError32/87；见06-sol-acceptance当前交接 |
 | 07 | platform-queries | 无 | local | 隔离代码已验收集成/push读回并解锁；正式提供方缺项保留，未整票关闭 | 产品f421ead、交付c924a078、集成9cebdd67；见07-sol-acceptance |
 | 08 | group-product-evidence | 07 | local | 隔离代码已独立验收集成/push读回并解锁，正式缺项保留 | 产品7127488、交付097fc67f、集成8f17ca65；见08-sol-acceptance，无新远程Task/Dispatch |
 | 09 | membership-sync | 07 | local | 隔离代码已独立验收集成/push读回，完整代码锁释放；正式外缺保留 | 产品6fbbfbf、交付1b581a77、集成3d7746a4；见09-sol-acceptance |

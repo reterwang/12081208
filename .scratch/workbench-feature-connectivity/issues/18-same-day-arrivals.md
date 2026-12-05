@@ -8,7 +8,7 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 未开始；用户已授权实施，业务前置未验收不派发；整票锁以 ../program-status.md 为准。
+Execution: 15隔离代码前置已独立验收、集成后6项接缝及push精确读回；从e1727eb270e24d64064ae2595229702b8f97260b整票接力。主控于2026-12-05 12:38授dispatch/18完整10产品/具名测试/说明锁，独立树/分支connectivity-local-18，复用owner /root/implement_17，建树HEAD/clean现场核实后开工。purpose/双端开关/四槽及strict六字段decision、三来源/最终纯本地末核已由Sol冻结，无新远程Task/Dispatch。正式组合、arrival用途/成员及08覆盖外缺继续传递，不计正式开启。
 
 **规格覆盖：** US19–23、US26、US47–49；T02–03、T11、T15。
 

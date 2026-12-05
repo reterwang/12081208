@@ -1,6 +1,6 @@
 # 18 同日到货一次推送：完整接力准备合同
 
-主控核对准备，未授锁、建树或指定开工 SHA；沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10。15代码须先独立验收、集成、push精确读回。读取根AGENTS、GLOSSARY、tracker、父spec、issues/18、CI决定、03/08/15最终证据，以及主控忽略 `runtime/15-18-21-local-preparation.md`；17若已验收，消费其只读投影，不取可变票树。
+主控已于2026-12-05 12:38完整授锁。15最终产品a67及说明15a1已独立验收，串行集成 `e1727eb270e24d64064ae2595229702b8f97260b` 后6项接缝、Node/diff、push精确读回通过。18从该精确已验收基线开工，独立树/分支 `connectivity-local-18`，复用owner `/root/implement_17`；建树HEAD/clean须现场核实后才写产品，不追后续协调文档tip。沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10，无新远程Task/Dispatch。读取协调树本合同及根AGENTS、GLOSSARY、tracker、父spec、issues/18、CI决定、03/08/15最终证据，以及主控忽略 `runtime/15-18-21-local-preparation.md`、`runtime/18-after-15-preflight.md`。17已验收，只消费固定基线中的只读投影，不取可变票树。
 
 ## 已确定的方法
 
@@ -14,7 +14,21 @@
 
 保留稳定route+到货事件+买家+商品键及先持久unknown占位。部分submitted/failed/unknown、not_sent与plan_not_completed逐件保留，不重发整批。页面显示原empty事实、触发帖、各商品/原帖/买家目标、实际正文依据及有限回执/来源；submitted仅受理，不能一律写offline或送达。GET不外部查源、不写证据/动作，不延长既有期限或改求购完成量。
 
-## 完整产品锁预准
+## Sol 冻结：独立用途、动作与三来源
+
+机器用途和decision.kind均精确为 `same_day_arrival`，operation为 `native_mention_and_quote`。不借首查matched用途。中台增加严格布尔 `Settings.wecom_arrival_native_enabled`、环境量 `TRADE_WECOM_ARRIVAL_NATIVE_ENABLED`，默认False且依赖既有native总开关；SCRM独立 `MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_ARRIVAL_ENABLED=true`。SCRM四槽 `WECOM_NATIVE_ARRIVAL_SENDER`、`WECOM_NATIVE_ARRIVAL_VERIFIER`、`WECOM_NATIVE_ARRIVAL_CONTRACT`、`WECOM_NATIVE_ARRIVAL_TARGET_READER` 均默认None，构造期显式传入本用途；缺项不得回落matched/empty/new_seller。中台沿既有显式native_target_reader及同backend/clock装配，不增另一工厂或runner。
+
+顶层仍精确 `{purpose, action, decision, contract}`，action仍原六字段；仅本用途的decision精确六字段 `kind, purchase_event_id, arrival_event_id, condition_version, reply_text_version, target`。condition_version严格正整数、拒bool；两个来源event_id分别校验且与action.quote中的选中卖家帖保持不同角色。reply_text_version沿03的 `{group, global}` 严格形状，target沿15六字段及五字段proof，单一mention精确等于该买家member_id。transition_id、原可信empty版本、followup activation/期限与当前完整正文依据保留在中台已有持久plan/identity，不增加机器端无从独立验证的自报字段；不把整体settings_version塞入arrival wire或绑入原empty事实。
+
+使用本票自身purchase_followup/_live/_automatic门禁，不调用绑定首查的replies._gate/_native_decision。沿 `effective_reply_text(route, 'matched')` 和共享renderer形成完整来源/适用版本/实际正文，持久后只比较对本票实际生效的依据；保留无关new_seller/其它分支变化后的合法empty→matched阳性。首次计划在attempt前冻结完整action、逐件原帖/商品/顺序和合同，outbound沿原精确动作比较，不补位或换键。
+
+中台在原outbound范围最小核三种来源：买家purchase、首次归因arrival trigger、各选中quote；trigger A与quote B合法可不同。arrival的identity.trigger只对arrival_event_id的原始accepted事件逐字段比对，不套旧trigger=quote断言；其它用途保留原逻辑。逐件最终lookup后分别捕获trigger与选中商品的 `trade.group_replies._local_product_projection(route, event_id)`，完成完整target及本票gate/epoch后最后纯本地比较，不再加交替外部lookup/target，也不改replies/08/13。原帖及accepted claim变化拒绝原动作，未知引用保守不发但不标成交。
+
+SCRM以本用途reader核技术完整名单/可@，target.member_id绑定同route持久purchase原sender；purchase、arrival trigger和选中quote各自沿raw/messages/outbox/当前session核对，原帖可以复用相同源，禁止跨角色替代。可核实purchase早于arrival且同一北京时间自然日、当前未跨日；业务首次empty→matched仍仅由中台已持久事实决定。末technical/identity/probe/provider之后紧邻sender以纯DB再核三来源及pending回复，不重开reader尾窗。14/15/19原用途形状和已持久同键优先读回/重启GET-only保持。
+
+waiting只在其它资格及本arrival用途/组合/成员完整就绪时进入；缺本用途立即not_sent，后来补许可不重建旧计划。capture维持不外部调用，计划和静默分支使用正常具名能力检查；readiness按purchase_followup启用routes独立观测本用途，不能消费首查contract冒作arrival就绪。页面显示真实transport/contract及逐件有限回执，submitted只表示受理。
+
+## 完整产品锁
 
 ```text
 middle_platform/wecom_group_arrival_push.py
@@ -29,7 +43,7 @@ integrations/scrm106/scrm_wecom_group_native.py
 integrations/scrm106/wecom_customer_service_demo.py
 ```
 
-按15最终代码删去无须写的项；rules/business、API/remote/bridge/runtime/app和08/13其它产品默认只读。与17/19/21共享整文件锁时整票串行，具体公开断点先申请精确扩锁。
+上述10产品及下列具名测试/说明完整锁仅授本owner，按15最终代码删去无须写的项；rules/business、replies、API/remote/bridge/runtime/app和08/13其它产品默认只读。06/16/20按完整共享锁等待，不拆半票并行；具体公开断点先申请精确扩锁。
 
 新增 `tests/test_workbench_connectivity_same_day_arrivals.py`、`tests/test_workbench_same_day_arrivals_ui.py`；精确相邻可改 `tests/test_workbench_wecom_group_arrival_push.py`、`tests/test_workbench_connectivity_reply_text.py`、`tests/test_scrm_wecom_group_native.py`。说明限 `docs/wecom-group-arrivals.md`、必要 `docs/integrations.md`、本票 `evidence/18-same-day-arrivals.md`。
 

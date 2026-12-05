@@ -6,6 +6,8 @@
 
 Status: ready-for-agent
 
+Execution: 本机直接实施中，基线c67c8e18c4439dd42030372731748ce38115ddd6，connectivity-local-16；唯一owner /root/followup_prepare。用户停止Orca且要求强阻塞暂放，06原树冻结不集成；普通文字跟进继续，图片和正式提供方缺项保留。完整授权范围见dispatch/16，主控独立验收前不算通过。
+
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
 Execution: 未开始；用户已授权实施，业务前置未验收不派发；整票锁以 ../program-status.md 为准。

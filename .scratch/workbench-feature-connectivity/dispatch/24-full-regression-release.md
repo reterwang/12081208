@@ -1,5 +1,9 @@
 # 24 同版全量隔离验收与交付演练：完整准备合同
 
+当前用户决定覆盖旧调度：不用Orca，采用本机独立树/Playwright headless；06强阻塞保留原树且不计通过，先完成16→20→21，再对可验范围执行24并准确报告06/正式依赖阻塞，不能宣称01–24全量完成。主控已在c67本机重跑下述四个旧测试，仍4F/6.90秒，工件`runtime/connectivity-acceptance/24-stale-tests-current-baseline.xml`；均落在已列04合同不一致处，未改产品或测试，不算16新增回归。24按下文已授权的四个具名测试精准更新，不能删用例或放宽跨群/合并数量语义。
+
+16必要相邻另暴露既有`tests/test_workbench_shared_controls.py::test_sale_reservation_uses_final_action_key_and_validated_snapshot_before_queue`；主控在未改产品的c67独立复现1F/1.38秒，`runtime/connectivity-acceptance/24-sale-shared-baseline.xml`。该旧Backend没有10已验收的独立写权限/权威回执信息，当前未产生reservation。24先用10真实合同和具名合成提供方核查最小夹具修正；未经核实不得直接把断言改为零、删除该阳性或放宽产品写权限，也不把这项旧失败算为16回归。
+
 主控准备，尚未授锁、创建票树或指定开工SHA。沿用Run `run_9a35a14b3d78`、唯一集成分支及总PR #10。01–23本方所需代码必须全部独立验收、串行集成、必要接缝通过及push精确读回，才指定唯一拟交付源码。前票正式提供方/权限/覆盖缺项继续保留，不以一份缺项清单代替本票应该完成的隔离成功路径。
 
 读取根AGENTS/GLOSSARY、父spec全部T01–T20、issues/24与25、CI决定、各票最终主控验收、program-status和external-dependencies。主控忽略准备为 `runtime/24-local-preparation.md`、`runtime/frontier-after-08.md`、`runtime/24-upgrade-preflight.md`；它们是各自固定旧版的准备，实际测试nodeid、产品与资源hash必须在开工SHA重核。

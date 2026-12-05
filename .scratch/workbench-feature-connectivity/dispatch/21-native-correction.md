@@ -28,6 +28,8 @@ Sol本机预检补充：当前outbound.attempt在第二段store写事务内执�
 
 误报并发最小扩锁预准：正常connected链有API runtime.lock、Remote整次HTTP锁、bridge run_lock及manager继承decide锁；21需保证预检期间正常误报操作能完成。仅稳定managed且非synthetic的`kind=issue/decision=mark_false_positive`在API及Remote沿20隔离认证会话避长锁；bridge须以`require_operator`取得原字符串actor，并沿`require_reason(require_object(payload))`校验，在同一短store事务中重读真实issue.reason等于`group_posting_violation`后嵌套调用原`service.decide`，重读原issue/record及双版本CAS。非巡检分支必须先退出该store事务，再取得原manager/run锁，避免store→run_lock倒序；其它decision及legacy/synthetic沿原锁。原巡检决定本就不自动run或queue通知。不得增加通用无锁decide或扩workbench_runtime/business。公开误报已返回并读回新版本后再放行预检，必须零provider提交。该三文件扩围仅为21并发接缝，仍等20最终集成后授完整票锁。
 
+实施期读回细化：误报正常HTTP POST返回持久新issue的`state=resolved/resolution=mark_false_positive`、原reason、真实actor及增版结果，并以原双版本再次正常POST得到409，可作为放行预检前的公开提交/CAS读回；保持真实认证和CSRF，不能mock响应或仅内读。放行后再GET state核原posting记录版本/原因/审计、计数扣除和零provider提交。不为此另扩detail无锁分支，其他detail/read长锁保持原语义；该验证仍须证明误报先提交完成，随后放行外部预检不产生发送。
+
 correction的技术作者目标为精确`member_id/membership_id/target_epoch/target_revision/target_proof`；proof只含`roster_source/mentions_source/roster_digest/mentions_digest`，没有业务merchant或identity_source。新增局部`member_target`只沿已有technical来源双读，作者唯一且严格等于quote原作者；普通matched/arrival仍保留原商户目标严格形状，不能将merchant改成可选。SCRM按独立用途核精确原帖/全文、技术身份、固定正文及仅两个确定违规reason。20授权快照/decision最终字段须在其实际集成SHA重核后由Sol定稿。只读报告为主控忽略的`runtime/21-direct-preparation.md`，不把本准备计为21实施或测试通过。
 
 Sol基于已验收70de的最终合同：复用20 `_source_current`作事务外可信完整route读取，`_source_local`、`_gate_current`和`roster.identity_current`为末次纯本地守卫；身份外读使用`roster.identity`，之后仍须最后目录核验。原check的`patrol_gate={route,route_epoch:{id,started_at},activation_id}`、`roster_version`及`roster_membership_id`保持。stage只有在当时巡检和独立提醒均有效且原消息晚于两者起点时冻结提醒代次；后开提醒、读取/保存或重启不能给旧check追加资格。记录与outer动作保留同一冻结提醒代次，关闭再开必须使旧资格失效。

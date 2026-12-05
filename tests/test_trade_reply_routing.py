@@ -134,31 +134,42 @@ class ReplyRoutingTests(unittest.TestCase):
         self.assertEqual(1, len(self.state.snapshot()["inbox"]))
 
     def test_backend_value_error_settles_unknown_until_inspected_and_manually_retried(self):
-        key = "unreliable-stock-sale"
-        self.state.mutate({"products": [product()], "quantity_reliable": False, "faults": {"inspect": "unknown"}})
-        execute = Mock(wraps=self.state.backend.execute)
+        self.state.mutate({"products": [product(seller="M01")], "faults": {"inspect": "unknown"}})
+        self.message("本人上新", {"intent": "sell", "product_ids": ["P01"]})
+        original_execute = self.state.backend.execute
+
+        def unknown_after_attempt(operation, payload, action_key):
+            original_execute(operation, payload, action_key)
+            raise ValueError("synthetic interruption after a persisted nonexecution attempt")
+
+        self.state.mutate({"faults": {"execute": {"next": "unknown", "apply": False}, "inspect": "unknown"}})
+        execute = Mock(side_effect=unknown_after_attempt)
         self.state.backend.execute = execute
-        self.store.put("publication", "publication-01", {"merchant_id": "M03", "group_id": "G01",
-                                                       "product_ids": ["P01"], "state": "linked"})
-        self.store.queue(key, "backend", "publication-01", {"operation": "mark_sold", "merchant_id": "M03",
-                         "group_id": "G01", "publication_id": "publication-01", "product_ids": ["P01"],
-                         "all_sold": False, "sale_quantity": 1}, group_id="G01", merchant_id="M03")
-        self.service.run({"events": []})
+        self.message("本人售出一台", {"intent": "sold", "product_ids": ["P01"], "quantity": 1})
+        action = next(item for item in self.store.actions() if item["kind"] == "backend")
+        key = action["action_key"]
         self.assert_unknown_action(key)
         self.service.run({"events": []})
         self.assertEqual(1, execute.call_count)
         self.assertEqual(3, self.state.snapshot()["products"][0]["quantity"])
-        self.state.mutate({"quantity_reliable": True, "faults": {"inspect": "not_executed"}})
+        self.state.mutate({"faults": {"inspect": "not_executed"}})
         self.service.run({"events": []})
         self.assertEqual("blocked", self.store.action(key)["state"])
         self.assertTrue(self.store.action(key)["outcome"]["definitely_not_executed"])
         self.assertEqual(1, execute.call_count)
-        self.retry(key)
+        self.service.decide("action", key, {"decision": "retry", "expected_version": self.store.action(key)["_version"],
+                            "reason": "同动作核实未执行后原键续办"}, "operator")
+        execute.side_effect = original_execute
         self.service.run({"events": []})
         self.assertEqual(2, execute.call_count)
         self.assertEqual("confirmed", self.store.action(key)["state"])
         self.assertEqual(2, self.state.snapshot()["products"][0]["quantity"])
-        self.assertEqual("partially_sold", self.store.get("publication", "publication-01")["state"])
+        self.assertEqual("partially_sold", self.store.get("publication", action["payload"]["publication_id"])["state"])
+
+        self.state.mutate({"quantity_reliable": False})
+        self.message("库存不可靠时另报售", {"intent": "sold", "product_ids": ["P01"], "quantity": 1})
+        self.assertEqual(2, execute.call_count)
+        self.assertEqual(2, self.state.snapshot()["products"][0]["quantity"])
 
     def test_value_error_after_send_effect_remains_uncertain_and_reconciles_once(self):
         key = "effect-before-value-error"

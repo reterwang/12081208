@@ -1,10 +1,16 @@
 # 14 首查等待、有效回复抑制与无匹配引用：完整准备合同
 
-此为主控准备，未授写锁、创建票树或指定实际开工SHA。沿用Run `run_9a35a14b3d78`及唯一总PR #10；01/03/04已独立验收，08须先取得实际已验收集成接力。正式主动引用协议缺项继续传递，不能凭本合同或替身成功关闭真实能力。
+主控已授本票完整写锁。沿用Run `run_9a35a14b3d78`及唯一总PR #10；01/03/04/08代码及17规则共享边界已独立验收集成。固定开工 `a15bd45032a520dbbc835511bc84207c12b04478` 已push精确读回（产品4433b206）；主控已创建并核对干净票树 `C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-14`、分支 `codex/connectivity-local-14`，复用原17 owner `/root/implement_17`。开工再次核HEAD/干净状态。与10完整5产品/测试/docs/seller-intake无交锁；无新远程Task/Dispatch。正式主动引用协议缺项继续传递，不能凭本合同或替身成功关闭真实能力。
 
 ## 必读和已作方法决定
 
 读取AGENTS、GLOSSARY、tracker、父spec、issues/14、CI决定、docs/integrations.md及最终01/03/04/08证据。只读准备在主控忽略的`runtime/14-local-preparation.md`与`runtime/channel-contract-preparation.md`；旧SHA及行号不能代替开工时源码。
+
+另读17-sol-acceptance；保留已验收人工follow事务外reader/最终纯本地CAS、期限收紧与原自动before_send事务及白名单双守卫，不回退已闭环P2。不得在本票把自动运输或等待的改动扩入17人工建议。
+
+2026-12-05中断收口：主控已核原outbound.attempt先独立占位、后在submit事务末保存action；外部已执行后进程中断会使后事务回滚，留下缺原动作的unknown。允许仅本票具名native分支在独立占位时，持久保存由原已接收求购、判定gate及contract导出的完整预期action，准备本身不外发。已有key先读原占位，后续同入站事务内prepare逐字段等于保存预期，仍保留原双guard、source/current及submit同锁；冲突零POST。不扩通用store/队列，不开放其它用途。重启只GET保存的原action核实，不能从新lookup/新名录重造目标或POST补发。须以具名合成SCRM外部已提交后不被Exception吞掉的中断使中台事务回滚，公开验证重启原unknown/action保留、仅GET核回及POST/效果一次，保留修前红例。
+
+2026-12-05独立Spec返工：候选dca产品/61说明尚未验收。公开正常链反例已证实最后capabilities后、POST前切换SCRM合同会按新source/version调用sender，而中台旧合同动作仅在回执阶段降为unknown。原owner在本票锁内最小修正：具名POST携带原占位预期contract的完整source/domain/version，两端严格验证；SCRM占位前、第二次当前来源/会话核验后及sender调用前都须与预期相同，不得先执行再以回执拒绝补救。首次冲突零provider调用，已持久原动作继续只读GET核对；不因换合同重造动作/重发，旧回执仍按保存的原合同读回。永久配对覆盖source/domain/version变化、占位后变化及原合同阳性，保留本次原红证据。新产品必须另冻SHA，经独立增量复审和固定反例绿验收后才可集成；不机械重跑未受影响矩阵或CI。
 
 正常规则参数/启停API、remote/bridge及标准full已有接线，复用而不重做。通过已有`group_rule_outbound`和明确的标准工厂装配接入一个具名SCRM原生引用边界；不新增runner、通用插件系统、独立发送队列或权限后台。源、占位、防重、控制起点和recovery继续复用已有契约。
 

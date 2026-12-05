@@ -16,6 +16,8 @@
 
 报售准备与派发前沿用07实际限定卖家/群的查询和08原帖当前性，复核权限、商品集合、数量可靠/正整数、不超库存、all_sold与显式数量、预期版本及已保存reservation。缺源/关联/版本或排队后变化零execute；保留原受管来源时效、recovery不补写、暂停只收集、full起点和共享stock保护。认领始终只是claim，收录/认领/卖货提取均不直接mark_sold；卖家报售记录明确 `source=seller_report, platform_order=false`。
 
+2026-12-05写权限方法收口：07的permission_checked仅证明读货盘，不能推导mark_sold写权限。允许在本票contracts/business及既授runtime范围消费同次snapshot显式sale_permission事实，默认缺失即拒绝：核同权威source、scope/本人卖家/原群、operation=mark_sold、明确allowed/current、精确商品集合和不为空且与实际商品对应的expected_versions。沿既有四维route进一步核对已有上下文，不新造正式端点、权限服务或猜提供方协议；只在本票具名合成adapter显式提供，不批量增强所有旧Backend。准备、派发前与人工retry重核当前资格；inspect核原动作效果，不能因实际执行自然改变库存版本就永远拒绝原动作确认。补读权限true但写缺/false、错主体/群/商品/版本及排队撤权的公开零execute配对。内部快照不证明正式提供方原子版本/写权限契约已就绪，正式缺项继续保留。
+
 ## 完整产品锁预准
 
 ```text
@@ -28,7 +30,13 @@ middle_platform/web/workbench/app.js
 
 09已修共享部分时仅作必要兼容，不重复重构。新增测试 `tests/test_workbench_connectivity_sold_reconciliation.py`、`tests/test_workbench_sold_reconciliation_ui.py`；精确相邻修改限 `tests/test_trade_inbound_references.py`、`tests/test_trade_reply_routing.py`、`tests/test_workbench_bridge.py`。说明仅现有 `docs/seller-intake.md` 的本人报售/原帖锚点及状态核对段和本票 `evidence/10-sold-reconciliation.md`；不写并行14的docs/integrations.md。其它测试只读选必要回归，具体旧fixture冲突/公共证据缺口交主控最小扩锁，不能批量填verified/complete。
 
+2026-12-05具名测试兼容扩锁：作者实际运行09相邻UI得19 passed、1 failed，唯一失败 `tests/test_workbench_membership_sync_ui.py::test_other_action_types_retain_their_existing_proof_and_inspection_controls[backend-proof1]`，原仅definitely_not_executed的mark_sold证明仍预期可retry。09当时明确保留旧mark_sold合同，本票现在应收紧。仅允许该backend参数采用10严格同动作/目标/当前attempt及原键重试许可proof，并增加原弱proof拒绝配对；message参数和全部会员阳性/负向保持。不扩其它09测试，不放宽本票校验。完整原失败工件实际位置及结果须记作者证据，不能把green命名文件当通过。
+
 默认不锁store/server/config/API/remote、08原帖产品或SCRM运输。09的同动作合同若需要本票合成backend补关联，先报具体失败和精确sandbox文件；不放宽正式校验，不把所有旧confirmed当可信。
+
+2026-12-05必要旧报售实际13 failed、32 deselected（`10-existing-sale-first.xml`，主控已解析）后窄扩：允许 `middle_platform/sandbox_state.py` 仅SandboxBackend.query_goods/execute/inspect及mark_sold专用归一helper，另含 `_validate_execute` 的mark_sold预期版本核验。sale_permission来自该合成state实际scope、本人群权限和精确商品/版本；回执按实际同动作/payload/持久效果归一，已有entry核operation与payload关联。不改SandboxState通用_perform/_inspect/_receipt、member或messenger，不给其它Backend补默认可信，不发明正式provider。
+
+仅补 `tests/test_trade_business.py::TradeBusinessTests::test_seller_partial_sale_is_sourced_and_cannot_touch_others` 具名阳性的本票显式adapter，保留原越权与seller_report断言，不修改全局Backend默认。既授 `tests/test_trade_reply_routing.py::ReplyRoutingTests::test_backend_value_error_settles_unknown_until_inspected_and_manually_retried` 改为正常公开业务准备合法sale后注入execute的ValueError，保留unknown→原动作未执行核实→同键人工retry；不直接调私有_sold，不以手工无proofqueue绕门禁，原不可靠库存另保零execute拒绝。bridge具名旧预留缺batch_id只能安全读取，不伪造来源。此为精确兼容范围，不授权全沙盒或其它旧测试重构。
 
 ## 状态回执、核对和重试
 
@@ -45,3 +53,5 @@ unknown/submitted/中断不重复execute，GET不隐式inspect或写平台。人
 配对覆盖部分及全部报售、错作者/群/原帖、显式publication/product冲突、多件/歧义、单claim零execute、排队后库存/数量/版本/归属变化、共享stock、坏回执/错目标和消息未发证明拒重试；合法未执行同键retry阳性保留。只跑专项及必要旧报售/桥接/09共享回执、05原帖零写接缝，不机械重跑全仓或12全矩阵。最终同产品实际Orca浏览器使用 `ORCA_CONNECTIVITY_SOLD_BROWSER=1` 和核实的 `ORCA_BROWSER_WORKTREE`，正常页面核原帖关联、未知/核实与安全历史；随机回环、临时库、密码stdin，finally关自建页/服务，不focus、不碰受管端口。
 
 交独立票分支commit/push、完整基线/产品/交付SHA、精确远端读回、全范围、首次红例/修正、真实测试分列和正式外缺。CI豁免不查/触发/重跑/等待，提交带 `[skip ci]`；不合main、不部署、不启真实规则、不读正式凭据/库、不真实写平台或外发。正式provider报售含义、原子版本/权限、部分操作、幂等/inspect/重试合同及真实效果另留缺项。主控独立验收、串行集成、必要接缝/push读回后解锁。
+
+2026-12-05固定候选与测试纠正：产品/永久测试冻结为 `80f9837408bc07faebeb73f30cb9ce7812f0d19b`，完整12文件均在上述授权范围。主控固定archive独立65 passed、1 failed，147.86秒；作者同一矩阵65 passed、1 failed，失败均为 `test_effect_before_timeout_is_inspected_after_restart_without_executing_again`。实际确认、效果和execute各一次断言已通过，冻结合成时间使两条audit按随机ID次序返回。仅允许该用例重启前推进合成时钟1秒；随后暴露的尾断言 `{}` 与既有Timeout捕获后安全归一 `{"state":"unknown"}` 不符，也仅精确纠正该断言并保留首次unknown/未关联与最终confirmed证明。两次原失败XML保留。产品不变，新增浏览器测试及说明可另提交；产品若再变必须重新冻结、独立验收。主控尚未集成或解锁。

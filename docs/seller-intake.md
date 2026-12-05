@@ -47,7 +47,19 @@
 
 重复原生事件不新增候选、待办或动作；重启保留原文、提取和决定。断连补同步只补入站，仍受既有恢复事件禁自动外发的约束。
 
-本人售出沿用既有稳定卖家、同群和唯一事项约束。显式 `publication_id` 与 `product_ids` 必须属于同一发布事项，暂停收集分支同样校验；另一件商品即使属于同卖家同群，也不能因此扣减。新增报售状态执行与平台读回不属于本接线。
+## 本人报售与状态核对
+
+本人报售复用既有 `mark_sold` 动作。05 的正常卖货仍只收录原帖，不创建发布记录或写平台。合法报售到达时，须由原文短链或已有发布记录唯一关联本人、同群、同账号和绑定的持久原帖，并由当前原帖证据核实唯一商品；随后只查询本人在该群的实际库存。显式 `publication_id` 失败不回退另一个原帖；显式 `product_ids` 与原帖冲突、另一商品即使属于同卖家同群、同短链存在多个原帖或一帖多件待核时，均不能扣减。
+
+仅通过核验的原帖可形成稳定的本地报售关联锚点。它保留原帖事件、原消息、批次、短链、四维路由和关联版本，重复入站或重启不另建一份；界面明确 `source=seller_report`、`platform_order=false`。锚点不能作为新建平台商品或订单的证明，也不提供恢复发布等普通发布操作。聊天中的独立认领 `1` 只作认领证据，不触发报售。
+
+库存的 `permission_checked=true` 只证明读权限。报售还要求同一次库存快照显式提供内部 `sale_permission` 合同：操作为 `mark_sold`，当前允许，本人卖家、范围、原群和已有原路由一致，精确列出商品及对应库存版本，并与查询回执来自同一权威来源。缺写权限、数量不可靠、超出库存、商品版本不明或原帖关联不足时不提交。准备、派发前和人工重试均重新核验当前资格、数量、库存版本及预留；原帖证据的关联 revision 不充当库存 CAS 版本。
+
+执行提交与自动、人工核对共用严格回执校验：须对应原动作键、范围、卖家、群、精确商品、报售数量、全部售出标记、预期版本及当前尝试，并具有可信来源、权限核验和实际效果证明。只返回 `confirmed` 字样、接受提交、错动作或目标、超时、部分或冲突均不能把整笔投影为成功。执行与每次核对的有限安全回执分别追加到历史，凭据和任意提供方载荷不展示。
+
+结果未知或已提交时不重新执行；GET、展开和刷新只读。只有同动作核对明确未执行、明确允许沿原键重试且关联及当前尝试核验成功后，才开放人工重试，并再次核当前权限和库存。消息的「确定未发出」不能授权平台报售重试。操作沿用角色、CSRF、当前版本及必填原因；409 刷新后保留草稿，不自动重新提交。
+
+运营可在「运行记录 → 动作与回执 → 卖家报售」查看原帖、精确商品、数量和旧库存快照、写权限依据、提交前复核、同动作核实及安全历史；锚点详情可打开原动作。界面不提供任意商品、卖家或数量的平台写入面板。
 
 ## 运行依赖与验证
 
@@ -58,8 +70,13 @@
 ```text
 python -m pytest -q -rs tests/test_seller_intake.py tests/test_workbench_connectivity_seller_intake.py tests/test_workbench_seller_intake_ui.py
 python -m pytest -q -rs tests/test_trade_inbound_references.py tests/test_workbench_group_product_posts.py tests/test_workbench_group_product_evidence.py tests/test_posting_publication.py
+python -m pytest -q -rs tests/test_workbench_connectivity_sold_reconciliation.py tests/test_workbench_sold_reconciliation_ui.py
 ```
 
 `tests/test_workbench_connectivity_seller_intake.py` 使用合成 SCRM 持久回调，经标准 `create_app(..., trade_adapters={..., "clock": clock})` 装配实际 `TradeRecognizer` 和目录，再到 connected 工作台。不在构造后补装 recognizer 或目录；真实网络与平台执行被阻断。
 
 需运行实际 Orca 页面检查时，在已核对的独立浏览器容器中设置 `ORCA_CONNECTIVITY_SELLER_BROWSER=1`，并明确 `ORCA_BROWSER_WORKTREE`。测试仅启动票源码的临时回环服务，排除受管端口，后台操作页签，密码经 stdin，最后关闭自己的页签与服务。五类批次及原帖卡片检查为成功多帖、一帖多件、缺链接、无效数字和总价待核。具体版本、命令、真实结果与正式缺项见[05 接线证据](../.scratch/workbench-feature-connectivity/evidence/05-seller-intake.md)。
+
+报售的实际页面专项使用 `ORCA_CONNECTIVITY_SOLD_BROWSER=1`、明确的 `ORCA_BROWSER_WORKTREE` 及可选 `ORCA_SOLD_EVIDENCE_DIR`；正常登录后从记录打开未知报售，填写原因核实同一动作，再重启并从列表重开读取历史，最后关闭自建页签与随机回环服务。报告与截图见[10 报售证据](../.scratch/workbench-feature-connectivity/evidence/10-sold-reconciliation.md)。
+
+合成权限、库存和页面验收不证明正式提供方已经支持报售。正式报售含义、原子版本比较与写权限、部分操作及共享库存处理、幂等保留、同动作核对和原键重试合同仍须由提供方材料核实；缺失时真实写入保持阻塞，受管更新与真实平台操作另行授权。

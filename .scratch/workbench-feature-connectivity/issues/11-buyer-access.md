@@ -8,7 +8,9 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 未开始；用户已授权实施，业务前置未验收不派发；整票锁以 ../program-status.md 为准。
+Execution: 整票已授锁；固定开工23648a52b1066867379654d548914158224b5921已push精确读回，独立树/分支connectivity-local-11，复用原10 owner /root/review_04_final。完整方法/范围见../dispatch/11-buyer-access.md；与14无交锁，正式认证/链接依赖保留，无新远程Task/Dispatch。
+
+Review: 固定bc11f1e候选主控独立70项通过，实际Orca浏览器1项/55步0error与三图已核；独立Spec随后证实正常刷新自动把本人A写入复制地址，阻止有权B按本人权限重查，为P2返工。仅修goods身份参数来源并保留主动显式selected冲突拒绝，另冻产品SHA增量复审；未集成、未解锁、未计代码验收。正式provider认证/链接合同仍外缺。
 
 **规格覆盖：** US43、US45、US49；T03、T08、T17。
 

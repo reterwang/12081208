@@ -848,6 +848,11 @@ class WorkbenchRuntime:
                 self._audit("action_inspected", actor, {"reason": reason, "outcome": result["outcome"]},
                             subject=identifier, group=action["group_id"])
                 return result
+            if action["kind"] == "backend" and action["payload"].get("operation") == "mark_sold":
+                result = self.service.inspect_sold_action(action)
+                self._audit("action_inspected", actor, {"reason": reason, "outcome": result["outcome"]},
+                            subject=identifier, group=action["group_id"])
+                return result
             adapter = self.service.messenger if action["kind"] == "message" else self.service.backend
             outcome = adapter.inspect(action)
             if outcome.get("state") == "confirmed":

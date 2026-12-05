@@ -1,6 +1,6 @@
 # 11 买家本人认证与受限页面：完整接力准备合同
 
-主控方法决定，尚未授锁、建树或指定开工SHA。沿用Run `run_9a35a14b3d78`、唯一集成分支与总PR #10。07本方查询已验收；开工只消费后续主控指定的已push精确版本，正式提供方认证/链接合同仍保留外缺。读取根AGENTS、GLOSSARY、tracker、父spec、issues/11、07验收、CI决定及主控忽略 `runtime/11-local-preparation.md`、`runtime/11-auth-decision-preflight.md`。
+主控已授本票完整锁。沿用Run `run_9a35a14b3d78`、唯一集成分支与总PR #10，复用原10 owner `/root/review_04_final`。固定开工 `23648a52b1066867379654d548914158224b5921` 已独立验收集成并push精确读回，主控创建并核对干净独立票树 `C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-11`、分支 `codex/connectivity-local-11`。07及10所需代码已验收，正式提供方认证/链接合同继续外缺；与14完整产品/测试/说明无交锁，11与13共享bridge须串行。开工再次核HEAD/干净状态，不追latest或借原Desktop脏树。读取根AGENTS、GLOSSARY、tracker、父spec、issues/11、07及10最终验收、CI决定及主控忽略 `runtime/11-local-preparation.md`、`runtime/11-auth-decision-preflight.md`。无新远程Task/Dispatch。
 
 ## 已确定的最小认证方法
 
@@ -17,6 +17,8 @@
 正常工作台按钮使用业务实际保存的已核实生成URL，不能只凭result_id把提供方URL重建成本地路径。普通goods页的结果/商品/返回/最新条件链接保持已核实的origin及路径合同，不能把任意外部同形URL悄悄本地化。仅明确合成环境可使用其受控回环fixture地址；正式HTTPS/允许范围按提供方实际证据，不猜域名/TTL/结束即撤销。
 
 同一次访问的页面确认主体和实际查询主体须一致。若bridge先认证、service.results再次认证，应检查两者一致或安全复用已核实主体，同时保留直接service/API入口自身认证；不能简单删掉直接入口保护。保留有权B打开A转发结果时按B本人权限重查、原结果原条件不变、all_authorized与preferred群优先。不得一律要求viewer等于原买家或一律按原群过滤。
+
+2026-12-05独立Spec返工：bc11固定候选首次本人A访问后，正常刷新会把展示用authenticatedViewer自动写为URL及请求的viewer_id=A，B打开该正常复制地址被误作显式A冲突。普通刷新后复制浏览器地址同样属于上述转发合同，不能仅保证持久canonical链接。仅修原正常goods页：无原明确selected时，connected认证展示主体不得反写成URL或请求的身份条件；实际查询仍由后端认证，不放松主动显式selected冲突拒绝。保留显式mode=simulation及既有部署sandbox的演练路径；07库存source.domain=synthetic不能开启身份选择。补A首次→刷新→复制实际地址给B按B权限/旧条件重查及显式冲突反例，新产品另冻SHA独立增量复审；原70项与实际浏览器1项通过不抹去，也不冒称修后全矩阵。
 
 消费07同一query_receipt/权限/来源/覆盖合同。只有可信完整empty显示确无匹配，缺权限/列表/覆盖、身份变化及查询失败明确拒绝/unknown，清除先前商品。正常页展示实际核实身份、来源/条件/范围及源观测缺项；凭据不出现在DOM、错误或证据。认证失败没有simulation/公开回退。
 

@@ -549,6 +549,111 @@ def membership_receipt(raw, action, *, phase, now):
     return outcome
 
 
+def sale_versions(products):
+    versions = {}
+    for product in products:
+        version = product.get("version")
+        if not (type(version) is int and version >= 0 or isinstance(version, str)
+                and 1 <= len(version) <= 200 and version.isprintable()):
+            raise IntegrationUnavailable("sale inventory requires an authoritative product version")
+        versions[product["id"]] = version
+    return versions
+
+
+def sale_permission_snapshot(snapshot, products, target, *, route=None):
+    permission = snapshot.get("sale_permission")
+    source = snapshot["query_receipt"]["source"]
+    versions = sale_versions(products)
+    declared = permission.get("source") if isinstance(permission, dict) else None
+    safe_source = (_safe_source(declared) if isinstance(declared, dict)
+                   and isinstance(declared.get("domain"), str) else None)
+    grants = permission.get("expected_versions") if isinstance(permission, dict) else None
+    identifiers = permission.get("product_ids") if isinstance(permission, dict) else None
+    if (not isinstance(permission, dict) or permission.get("operation") != "mark_sold"
+            or permission.get("allowed") is not True or permission.get("current") is not True
+            or any(permission.get(field) != value for field, value in target.items())
+            or route is not None and permission.get("route") != route
+            or safe_source != source or source.get("domain") not in {"synthetic", "provider"}
+            or not isinstance(grants, dict) or not isinstance(identifiers, list)
+            or any(not isinstance(identifier, str) for identifier in identifiers)
+            or len(set(identifiers)) != len(identifiers) or set(identifiers) != set(grants)
+            or not versions or any(grants.get(identifier) != version for identifier, version in versions.items())):
+        raise IntegrationUnavailable("current sale write permission, source, scope or expected versions are unverified")
+    if sale_versions([{"id": identifier, "version": grants[identifier]} for identifier in versions]) != versions:
+        raise IntegrationUnavailable("sale write permission has no exact versioned product grant")
+    return {"operation": "mark_sold", **target, "allowed": True, "current": True,
+            "product_ids": sorted(versions), "expected_versions": versions, "source": source,
+            **({"route": dict(route)} if route is not None else {})}
+
+
+def sold_receipt(raw, action, *, phase, now):
+    receipt = {}
+    if isinstance(raw, dict):
+        for field, choices in (("state", {"unknown", "submitted", "confirmed", "blocked", "failed", "partial", "conflict"}),
+                               ("operation", {"mark_sold", "sync_membership"})):
+            if isinstance(raw.get(field), str) and raw[field] in choices:
+                receipt[field] = raw[field]
+        for field in ("action_key", "receipt_id", "scope", "merchant_id", "group_id"):
+            value = raw.get(field)
+            if isinstance(value, str) and 1 <= len(value) <= 200 and value.isprintable():
+                receipt[field] = value
+        for field in ("all_sold", "permission_checked", "effect_verified", "definitely_not_executed", "same_key_retry_allowed"):
+            if type(raw.get(field)) is bool:
+                receipt[field] = raw[field]
+        if type(raw.get("attempt")) is int and raw["attempt"] > 0:
+            receipt["attempt"] = raw["attempt"]
+        if "sale_quantity" in raw and (raw["sale_quantity"] is None or type(raw["sale_quantity"]) is int and raw["sale_quantity"] > 0):
+            receipt["sale_quantity"] = raw.get("sale_quantity")
+        identifiers = raw.get("product_ids")
+        if (isinstance(identifiers, list) and 1 <= len(identifiers) <= 100
+                and all(isinstance(identifier, str) and 1 <= len(identifier) <= 200 and identifier.isprintable()
+                        for identifier in identifiers) and len(set(identifiers)) == len(identifiers)):
+            receipt["product_ids"] = list(identifiers)
+        versions = raw.get("expected_versions")
+        if isinstance(versions, dict) and set(versions) == set(receipt.get("product_ids", [])):
+            try:
+                receipt["expected_versions"] = sale_versions([{"id": identifier, "version": version}
+                                                              for identifier, version in versions.items()])
+            except IntegrationUnavailable:
+                pass
+        source = raw.get("source")
+        if isinstance(source, dict) and isinstance(source.get("domain"), str):
+            safe = _safe_source(source)
+            if safe is not None:
+                receipt["source"] = safe
+    payload = action["payload"]
+    inventory = (payload.get("sale_evidence") or {}).get("inventory") or {}
+    proof = inventory.get("query_receipt") or {}
+    expected_source = proof.get("source") or {}
+    source = receipt.get("source") or {}
+    associated = bool(proof and receipt.get("operation") == "mark_sold"
+        and "sale_quantity" in receipt
+        and receipt.get("action_key") == action["action_key"] and receipt.get("scope") == payload.get("scope")
+        and all(receipt.get(field) == payload.get(field) for field in
+                ("merchant_id", "group_id", "sale_quantity", "all_sold", "expected_versions"))
+        and set(receipt.get("product_ids", [])) == set(payload["product_ids"])
+        and receipt.get("attempt") == action["attempts"] and receipt.get("receipt_id")
+        and receipt.get("permission_checked") is True
+        and source.get("domain") in {"synthetic", "provider"}
+        and all(source.get(field) == expected_source.get(field) for field in ("id", "domain", "dataset_id"))
+        and type(source.get("observed_at")) in {int, float}
+        and proof.get("queried_at", float("inf")) <= source["observed_at"] <= now)
+    outcome = {"state": "unknown", "reason": "sold_receipt_unverified", "phase": phase,
+               "association_verified": associated, "receipt": receipt}
+    if associated:
+        if receipt.get("state") == "confirmed" and receipt.get("effect_verified") is True:
+            outcome.update(state="confirmed", reason="sold_effect_verified")
+        elif phase == "inspect" and receipt.get("state") == "blocked" and receipt.get("definitely_not_executed") is True:
+            outcome.update(state="blocked", reason="sold_not_executed", definitely_not_executed=True,
+                           same_key_retry_allowed=receipt.get("same_key_retry_allowed") is True,
+                           proof_basis="same_action_inspection")
+        elif receipt.get("state") in {"unknown", "submitted"}:
+            outcome.update(state=receipt["state"], reason="sold_effect_unknown")
+        elif receipt.get("state") in {"partial", "conflict"}:
+            outcome["reason"] = "sold_" + receipt["state"] + "_requires_review"
+    return outcome
+
+
 def _query_receipt(snapshot, filters, context):
     evidence = snapshot.get("query_evidence")
     if not isinstance(evidence, dict):

@@ -65,6 +65,7 @@ function formatTime(timestamp, full = false) {
 
 function identifier(entity) { return entity?.id || entity?.action_key || ''; }
 function isMembershipAction(action) { return action.kind === 'backend' && action.payload?.operation === 'sync_membership'; }
+function isSoldAction(action) { return action.kind === 'backend' && action.payload?.operation === 'mark_sold'; }
 function shortId(value) { return String(value || '—').length > 22 ? `${String(value).slice(0, 18)}…` : String(value || '—'); }
 function groupName(groupId) { return state.directory.groups.find(group => group.id === groupId)?.name || groupId || '私聊'; }
 function merchantName(merchantId) { return state.directory.merchants.find(merchant => merchant.id === merchantId)?.name || merchantId || '—'; }
@@ -112,6 +113,7 @@ function statusOf(entity, kind) {
   if (kind === 'batch' && entity.seller_intake) return entity.seller_intake.status === 'needs_review' ? ['卖货提取待核对', 'warning'] : ['卖货提取已记录', 'neutral'];
   if (kind === 'batch' && entity.purchase_intake) return ['历史识别记录', 'neutral'];
   if (kind === 'action' && ['message', 'posting_reminder'].includes(entity.kind)) return messageSendStatus(entity).slice(0, 2);
+  if (kind === 'publication' && entity.seller_report_anchor === true) return [entity.state === 'sold' ? '卖家已报告售完' : entity.state === 'partially_sold' ? '卖家已报告部分售出' : '报售关联已记录', 'neutral'];
   if (terminal.has(entity.state)) return [{ completed: '已结束', cancelled: '已取消', split: '已拆分', merged: '已合并', sold: '已售完' }[entity.state], 'neutral'];
   if (['unknown', 'submitted', 'executing'].includes(entity.state)) return [entity.state === 'unknown' ? '结果待核实' : entity.state === 'submitted' ? '已提交' : '执行中', 'warning'];
   if (entity.human_paused) return ['待人工确认', 'warning'];
@@ -466,8 +468,9 @@ function renderBusiness() {
 function businessRow(item, kind) {
   const [status, tone] = statusOf(item, kind);
   const product = kind === 'publication' ? state.products.find(product => (item.product_ids || []).includes(product.id)) : null;
-  const title = kind === 'action' ? item.payload?.followup ? '求购状态跟进' : item.kind === 'message' ? '求购结果入口通知' : '货源状态更新' : conditionTitle(item);
-  const summary = kind === 'publication' ? `可售 ${product?.quantity ?? '待核对'} 台 / 平台价 ${product?.price ?? '待核对'}${item.quoted_price != null ? ` · 自报报价 ${item.quoted_price}` : ''}` : kind === 'action' ? '按当前条件与策略办理' : conditionSummary(item);
+  const anchor = kind === 'publication' && item.seller_report_anchor === true;
+  const title = anchor ? '卖家报售关联' : kind === 'action' ? isSoldAction(item) ? '卖家报售' : item.payload?.followup ? '求购状态跟进' : item.kind === 'message' ? '求购结果入口通知' : '货源状态更新' : conditionTitle(item);
+  const summary = anchor ? '本地原帖关联 · 不作为平台订单成交证明' : kind === 'publication' ? `可售 ${product?.quantity ?? '待核对'} 台 / 平台价 ${product?.price ?? '待核对'}${item.quoted_price != null ? ` · 自报报价 ${item.quoted_price}` : ''}` : kind === 'action' ? '按当前条件与策略办理' : conditionSummary(item);
   return `<tr><td><div class="primary-cell"><strong>${escape(title)}</strong><small>${escape(shortId(identifier(item)))} · ${escape(merchantName(item.merchant_id))} ${escape(item.merchant_id || '')} · ${kind === 'publication' ? `商品 ${escape((item.product_ids || []).join(' / ') || '待关联')}` : `条件 v${item.condition_version || 1}`}</small></div></td><td class="muted"><div class="primary-cell">${escape(summary)}${kind === 'demand' ? `<small>${escape(stockSource(item))}</small>` : ''}</div></td><td class="scope-cell">${escape(groupName(item.group_id))} · ${escape(accountId(item))}</td><td><span class="status-label ${tone}">${escape(status)}</span></td><td class="caption muted number">${formatTime(item.updated_at || item.created_at)}</td><td><button class="text-button" data-action="matter" data-kind="${kind}" data-id="${escape(identifier(item))}">查看详情</button></td></tr>`;
 }
 
@@ -571,8 +574,8 @@ function records() {
   const messages = state.messages.map(item => ({ type: 'message', typeName: ['out', 'outbound'].includes(item.direction) ? currentEnvironment.synthetic ? '出站合成消息' : '出站消息' : '入站消息', title: item.text, meta: item.id, at: item.at, group_id: item.group_id, state: '已记录', kind: 'message', id: item.id, raw: item }));
   const batches = state.batches.map(item => ({ type: 'batch', typeName: '识别批次', title: isPurchasePreview() ? '企微求购识别预览' : item.human_paused ? '条件缺少参照，转人工确认' : currentEnvironment.connected ? '原中台业务识别' : '有限场景规则处理', meta: `${item.id} · ${item.events?.length || 0} 条原文`, at: item.updated_at, group_id: item.group_id, state: statusOf(item, 'batch')[0], kind: 'batch', id: item.id, raw: item }));
   const actionTitles = { message: '求购结果 / 状态通知', backend: '货源变更动作', posting_check: '检查群规发言', posting_reminder: '群规违规提醒' };
-  const actions = state.actions.map(item => ({ type: 'action', typeName: '动作与回执', title: isMembershipAction(item) ? '会员状态同步' : actionTitles[item.kind] || '业务处理', meta: `${item.action_key} · ${item.kind}`, at: item.updated_at, group_id: item.group_id, state: statusOf(item, 'action')[0], kind: 'action', id: item.action_key, raw: item }));
-  const labels = { human_decision: '人工决定', human_decision_required: '转人工确认', demand_created: '求购已记录', demand_revised: '求购条件更新', match_changed: '匹配结果已更新', supply_published: '货源已关联', seller_report_sale: '卖家报告售出', result_opened: '买家打开了结果入口' };
+  const actions = state.actions.map(item => ({ type: 'action', typeName: '动作与回执', title: isMembershipAction(item) ? '会员状态同步' : isSoldAction(item) ? '卖家报售' : actionTitles[item.kind] || '业务处理', meta: `${item.action_key} · ${item.kind}`, at: item.updated_at, group_id: item.group_id, state: statusOf(item, 'action')[0], kind: 'action', id: item.action_key, raw: item }));
+  const labels = { human_decision: '人工决定', human_decision_required: '转人工确认', demand_created: '求购已记录', demand_revised: '求购条件更新', match_changed: '匹配结果已更新', supply_published: '货源已关联', seller_report_sale: '卖家报告售出', sold_preflight: '报售提交前复核', sold_receipt: '卖家报售回执', result_opened: '买家打开了结果入口' };
   const evidence = state.evidence.map(item => ({ type: item.source === 'operator' || /policy|control|directory/.test(item.name) ? 'audit' : 'evidence', typeName: item.source === 'operator' ? '人工审计' : '业务依据', title: labels[item.name] || item.name, meta: `${item.subject || ''} · ${item.source || (currentEnvironment.connected ? '原中台记录' : '本地规则')}`, at: item.created_at, group_id: item.group_id, state: '已记录', kind: 'evidence', id: item.event_key, raw: item }));
   return [...messages, ...batches, ...actions, ...evidence].sort((first, second) => (second.at || 0) - (first.at || 0));
 }
@@ -999,6 +1002,7 @@ function renderDrawer() {
   if (selected.mode === 'correct') { renderCorrection(); return; }
   if (selected.mode === 'trace') { renderTrace(); return; }
   const { subject, subjectKind: kind, detail } = selected;
+  if (kind === 'publication' && subject.seller_report_anchor === true) { renderSoldAnchorDrawer(subject); return; }
   const [status, tone] = statusOf(subject, kind);
   const kindName = { demand: '求购事项', publication: '货源事项', issue: '人工待办', action: '动作与回执', batch: '识别批次' }[kind] || '业务事项';
   if (kind === 'action') { renderActionDrawer(); return; }
@@ -1171,20 +1175,22 @@ function renderMembershipActionDrawer(action) {
     <details class="technical-details"><summary>展开技术详情</summary><pre>${escape(JSON.stringify(action, null, 2))}</pre></details>`, '会员状态同步与回执');
 }
 
-function askMembershipInspection() {
+function askGuardedInspection() {
   const reviewed = selected;
   const action = reviewed.subject;
   if (!['submitted', 'unknown', 'blocked'].includes(action.state) || !Number.isInteger(action._version)) throw new Error('当前动作不满足核对条件，请刷新后再核对');
+  const actionLabel = isSoldAction(action) ? '卖家报售' : '会员同步';
+  const draftKey = isSoldAction(action) ? 'soldInspectionReason' : 'membershipInspectionReason';
   const requestSession = session;
   const isCurrent = () => requestSession === session && session?.authenticated && selected === reviewed;
   const draft = (ui.drafts[action.action_key] ||= {});
-  openModal({ title: '核对同一会员同步动作', subtitle: `${action.action_key} · 当前动作 v${action._version}`,
-    body: `<p class="muted">只读核对原动作的执行效果，不重新提交会员同步。结果不明时继续保持待核实。</p><label class="field">核对原因（必填）<textarea name="reason" required>${escape(draft.membershipInspectionReason || '')}</textarea></label>`,
+  openModal({ title: `核对同一${actionLabel}动作`, subtitle: `${action.action_key} · 当前动作 v${action._version}`,
+    body: `<p class="muted">只读核对原动作的执行效果，不重新提交${actionLabel}。结果不明时继续保持待核实。</p><label class="field">核对原因（必填）<textarea name="reason" required>${escape(draft[draftKey] || '')}</textarea></label>`,
     onSubmit: async data => {
       const reason = String(data.reason || '').trim();
       if (!reason) throw new Error('请填写核对原因');
       if (!isCurrent()) throw new Error('当前动作已变化，请重新打开并核对');
-      draft.membershipInspectionReason = reason;
+      draft[draftKey] = reason;
       try {
         await api(`${detailUrl('action', action.action_key)}/inspect`, { method: 'POST', body: { expected_version: action._version, reason } });
       } catch (error) {
@@ -1196,17 +1202,142 @@ function askMembershipInspection() {
         return;
       }
       if (!isCurrent()) return;
-      delete draft.membershipInspectionReason;
+      delete draft[draftKey];
       closeModal();
       await refresh();
-      if (isCurrent() && await showMatter(reviewed.kind, reviewed.id)) toast('同一会员同步动作已核对，请以当前结果为准');
+      if (isCurrent() && await showMatter(reviewed.kind, reviewed.id)) toast(`同一${actionLabel}动作已核对，请以当前结果为准`);
     } });
+}
+
+function soldResultLabel(value) {
+  return { queued: '等待报售提交', executing: '报售提交中', submitted: '已提交，效果待核实',
+    unknown: '报售结果待核实', blocked: '报售已阻塞', confirmed: '同动作效果已核实',
+    cancelled: '报售已取消', failed: '报售失败', partial: '部分效果待核实', conflict: '报售结果存在冲突' }[value] || '报售结果待核实';
+}
+
+function soldReason(value) {
+  const reasons = { sold_effect_verified: '已核实本动作的卖家报售效果', sold_not_executed: '已核实本动作未执行',
+    sold_effect_unknown: '报售效果仍待核实', sold_receipt_unverified: '回执或同动作关联尚未核实',
+    sold_authority_changed: '当前原帖、身份或权限已变化，原回执不作为效果核实依据',
+    sold_partial_requires_review: '提供方报告部分效果，保留原范围等待核实', sold_conflict_requires_review: '提供方报告冲突，保留原范围等待核实',
+    sold_changed_before_execution: '提交前来源、库存或权限已变化，原动作未提交',
+    sold_preflight_unverified: '提交前的来源、库存或权限未核实', sold_submitted: '已提交，尚未核实报售效果' };
+  return `${reasons[value] || '按保留的原因继续核对'}${value ? ` · ${value}` : ''}`;
+}
+
+function soldRetryAllowed(action) {
+  const proof = action.outcome || {};
+  return action.state === 'blocked' && proof.phase === 'inspect' && proof.definitely_not_executed === true &&
+    proof.same_key_retry_allowed === true && proof.association_verified === true && proof.proof_basis === 'same_action_inspection';
+}
+
+function renderSoldFields(fields) {
+  return `<dl class="key-values">${fields.map(([label, value]) => `<div class="key-value"><dt>${escape(label)}</dt><dd class="source-quote">${escape(value ?? '未提供')}</dd></div>`).join('')}</dl>`;
+}
+
+function renderSoldVersions(versions) {
+  if (!versions || typeof versions !== 'object' || Array.isArray(versions)) return '<p class="muted">预期库存版本未提供。</p>';
+  const fields = Object.entries(versions).filter(([, value]) => ['string', 'number'].includes(typeof value));
+  return fields.length ? renderSoldFields(fields) : '<p class="muted">预期库存版本未提供。</p>';
+}
+
+function renderSoldInventory(inventory = {}) {
+  const products = Array.isArray(inventory.products) ? inventory.products.filter(item => item && typeof item === 'object') : [];
+  return `${renderSoldFields([['库存数量依据', inventory.quantity_reliable === true ? '台数已核实' : '台数未核实'],
+    ['库存权限核对', inventory.permission_checked === true ? '已核对' : '未核实']])}
+    ${products.map(product => `<article class="detail-block">${renderSoldFields([['精确商品', product.id], ['共享库存', product.stock_id],
+      ['库存卖家', product.seller_id], ['库存群', product.group_id], ['复核时可售', inventory.quantity_reliable === true && Number.isInteger(product.quantity) ? `${product.quantity} 台` : '台数未核实'],
+      ['库存状态', product.status], ['库存版本', product.version]])}</article>`).join('') || '<p class="muted">尚无可核对的库存快照。</p>'}
+    ${renderQueryReceipt(inventory.query_receipt)}`;
+}
+
+function safeSoldReceipt(receipt) {
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return {};
+  const safe = Object.fromEntries(['state', 'reason', 'action_key', 'operation', 'scope', 'publication_id', 'merchant_id', 'group_id',
+    'sale_quantity', 'all_sold', 'source', 'attempt', 'receipt_id', 'permission_checked', 'effect_verified',
+    'definitely_not_executed', 'same_key_retry_allowed', 'proof_basis'].filter(key =>
+    ['string', 'number', 'boolean'].includes(typeof receipt[key]) || receipt[key] === null).map(key => [key, receipt[key]]));
+  if (Array.isArray(receipt.product_ids)) safe.product_ids = receipt.product_ids.filter(value => typeof value === 'string');
+  if (receipt.expected_versions && typeof receipt.expected_versions === 'object' && !Array.isArray(receipt.expected_versions)) {
+    safe.expected_versions = Object.fromEntries(Object.entries(receipt.expected_versions).filter(([, value]) => ['string', 'number'].includes(typeof value)));
+  }
+  if (receipt.source && typeof receipt.source === 'object' && !Array.isArray(receipt.source)) {
+    safe.source = Object.fromEntries(['id', 'domain', 'dataset_id', 'version', 'observed_at'].filter(key =>
+      ['string', 'number'].includes(typeof receipt.source[key])).map(key => [key, receipt.source[key]]));
+  }
+  return safe;
+}
+
+function renderSoldActionDrawer(action) {
+  const payload = action.payload || {};
+  const source = payload.sale_evidence || {};
+  const permission = source.sale_permission || {};
+  const route = source.original_route || {};
+  const proof = action.outcome || {};
+  const entries = Array.isArray(action.evidence) ? action.evidence : [];
+  const preflight = entries.filter(item => item.name === 'sold_preflight').at(-1)?.data;
+  const receipts = entries.filter(item => item.name === 'sold_receipt');
+  const inspectAllowed = ['submitted', 'unknown', 'blocked'].includes(action.state) && Number.isInteger(action._version);
+  const retryAllowed = soldRetryAllowed(action);
+  drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">动作与回执</p><h1>卖家报售</h1><p class="caption source-quote">${escape(action.action_key)} · 当前动作 v${escape(action._version ?? '未提供')}</p></div><button class="text-button" data-action="close-drawer">关闭</button></header>
+    <section class="detail-block"><h2>卖家原话报售</h2><p>source=${escape(payload.source || '未提供')} · platform_order=false · 卖家报售记录不作为平台订单成交证明。</p>
+      ${renderSoldFields([['卖家', payload.merchant_id], ['本群', payload.group_id], ['范围', payload.scope],
+        ['精确商品', (payload.product_ids || []).join(' / ')], ['报售数量', Number.isInteger(payload.sale_quantity) ? `${payload.sale_quantity} 台` : '未指定'],
+        ['报售范围', payload.all_sold === true ? '全部报售' : payload.all_sold === false ? '部分报售' : '未核实'],
+        ['报售事件', (payload.event_ids || []).join(' / ')], ['报售批次', payload.batch_id]])}</section>
+    <section class="detail-block"><h2>原帖关联</h2>${renderSoldFields([['本地报售关联', payload.publication_id], ['原帖事件', source.original_event_id],
+      ['原消息', source.original_message_id], ['原帖批次', source.original_batch_id], ['原短链', source.short_link],
+      ['关联版本', source.association_revision], ['原帖范围', route.scope], ['原帖账号', route.account_id],
+      ['原帖绑定', route.binding_id], ['原帖群', route.group_id]])}<p class="caption muted">关联锚点保留原帖，不创建平台商品或订单。</p></section>
+    <section class="detail-block"><h2>预期库存版本</h2>${renderSoldVersions(payload.expected_versions)}</section>
+    <section class="detail-block"><h2>原报售写权限依据</h2>${renderSoldFields([
+      ['写权限', permission.allowed === true && permission.current === true && permission.operation === 'mark_sold' ? '写权限已核实' : '写权限未核实'],
+      ['写操作', permission.operation], ['权限范围', permission.scope], ['授权卖家', permission.seller_id],
+      ['授权群', permission.group_id], ['授权商品', (permission.product_ids || []).join(' / ')]])}
+      <p class="caption muted">此处保留当次明确写授权；读取库存的权限不能代替报售写权限。</p></section>
+    <section class="detail-block"><h2>原库存核对快照</h2>${renderSoldInventory(source.inventory)}<p class="caption muted">显示当次读取的库存依据；查看或刷新不重新读取平台库存，不从待核报售推算当前剩余量。</p></section>
+    <section class="detail-block"><h2>提交前复核</h2>${preflight?.state === 'verified' ? renderSoldInventory(preflight.evidence) : `<p>${escape(preflight ? soldReason(preflight.reason) : '尚无提交前复核记录')}</p>`}</section>
+    <section class="detail-block warning"><h2>同动作核实结果</h2>${badge(soldResultLabel(action.state), action.state === 'confirmed' ? 'success' : 'warning')}
+      ${renderSoldFields([['最近阶段', proof.phase === 'inspect' ? '同动作只读核对' : proof.phase === 'execute' ? '执行提交' : '尚未提交'],
+        ['关联校验', proof.association_verified === true ? '本动作与目标关联已核实' : '关联未核实'],
+        ['原因', soldReason(proof.reason)], ['更新时间', formatTime(action.updated_at, true)]])}
+      <p class="caption muted">已提交、超时与未知结果均不证明未执行；核对只读取原动作，不重复提交报售。</p></section>
+    <section class="detail-block"><h2>回执历史 · ${receipts.length} 条</h2>${receipts.length ? receipts.map(item => {
+      const entry = item.data || {};
+      const receipt = safeSoldReceipt(entry.receipt);
+      const judgment = entry.judgment || {};
+      return `<article class="detail-block"><h3>${entry.phase === 'inspect' ? '同动作只读核对' : '执行提交'} · 尝试 ${escape(entry.attempt ?? '未提供')}</h3>
+        ${renderSoldFields([['回执编号', receipt.receipt_id], ['原回执状态', receipt.state], ['动作键', receipt.action_key],
+          ['判定结果', soldResultLabel(judgment.state)], ['原因', soldReason(judgment.reason)],
+          ['关联校验', judgment.association_verified === true ? '本动作与目标关联已核实' : '关联未核实'],
+          ['记录时间', formatTime(item.created_at, true)]])}<details><summary>安全原回执</summary><pre>${escape(JSON.stringify(receipt, null, 2))}</pre></details></article>`;
+    }).join('') : '<p class="muted">尚无执行或核对回执。</p>'}</section>
+    <div class="notice"><p>每次执行与核对分别留存，后续核实不覆盖最初回执。合成库存与回执不表示正式提供方已验收。</p></div>
+    ${session.role === 'reply_admin' ? '' : `<div class="actions desktop-only"><button class="button primary" data-action="inspect-action" ${inspectAllowed ? '' : 'disabled'}>核对同一卖家报售动作</button>${retryAllowed ? '<button class="button secondary" data-action="retry-action">确认未执行，使用原动作键重新办理</button>' : '<button class="button secondary" disabled>尚不满足同键重试条件</button>'}</div>`}`, '卖家报售与回执');
+}
+
+function renderSoldAnchorDrawer(anchor) {
+  const route = anchor.original_route || {};
+  const actions = linkedActions(anchor).filter(isSoldAction);
+  drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">本地原帖关联</p><h1>卖家报售关联</h1><p class="caption source-quote">${escape(anchor.id)}</p></div><button class="text-button" data-action="close-drawer">关闭</button></header>
+    <section class="detail-block"><p>source=${escape(anchor.source || '未提供')} · platform_order=false · 本地关联保留卖家原帖，不创建平台商品或订单。</p>
+      ${renderSoldFields([['卖家', anchor.merchant_id], ['本群', anchor.group_id], ['精确商品', (anchor.product_ids || []).join(' / ')],
+        ['原帖事件', (anchor.source_message_ids || []).join(' / ')], ['原消息', (anchor.source_native_message_ids || []).join(' / ')],
+        ['原帖批次', anchor.batch_id], ['原短链', (anchor.source_links || []).join(' / ')], ['原帖关联版本', anchor.association_version],
+        ['原帖范围', route.scope], ['原帖账号', route.account_id], ['原帖绑定', route.binding_id], ['原帖群', route.group_id]])}</section>
+    <section class="detail-block"><h2>原帖与来源</h2>${sourceContent(anchor)}</section>
+    <section class="detail-block"><h2>卖家报售动作与回执</h2>${actions.length ? actions.map(action => `<article class="detail-block">
+      ${badge(soldResultLabel(action.state), action.state === 'confirmed' ? 'success' : 'warning')}
+      <p class="caption source-quote">${escape(action.action_key)} · ${formatTime(action.updated_at, true)}</p>
+      <button class="text-button" data-action="matter" data-kind="action" data-id="${escape(action.action_key)}">查看报售来源与同动作回执</button></article>`).join('') : '<p class="muted">当前快照未提供关联报售动作，请刷新后核对。</p>'}</section>
+    <div class="notice"><p>此关联仅供回看原帖及报售结果。执行核对和受控续办请打开原报售动作。</p></div>`, '卖家报售关联');
 }
 
 function renderActionDrawer() {
   const ledger = environment().synthetic ? '合成账本' : '执行账本';
   const action = selected.subject;
   if (isMembershipAction(action)) { renderMembershipActionDrawer(action); return; }
+  if (isSoldAction(action)) { renderSoldActionDrawer(action); return; }
   const proof = action.outcome || {};
   const retryAllowed = ['message', 'backend'].includes(action.kind) && action.state === 'blocked' && (proof.definitely_not_sent === true || proof.definitely_not_executed === true);
   const inspectAllowed = ['message', 'backend'].includes(action.kind) && ['submitted', 'unknown', 'blocked'].includes(action.state);
@@ -1341,23 +1472,26 @@ function askMatterDecision(decision) {
   const reviewed = selected;
   const requestSession = session;
   const membershipRetry = decision === 'retry' && isMembershipAction(subject);
+  const soldRetry = decision === 'retry' && isSoldAction(subject);
+  const guardedRetry = membershipRetry || soldRetry;
   const isCurrent = () => selected === reviewed && session === requestSession && session?.authenticated;
-  const retryMessage = membershipRetry ? '已核实原动作未执行且允许同键重试；重新办理仍使用原动作键，提交前再次核对当前身份、权限和权威会员状态。' : '仅在账本已证明未执行时允许重新排队，仍受额度与时段限制。';
+  const retryMessage = membershipRetry ? '已核实原动作未执行且允许同键重试；重新办理仍使用原动作键，提交前再次核对当前身份、权限和权威会员状态。'
+    : soldRetry ? '已核实同一卖家报售动作未执行且允许同键重试；重新办理仍使用原动作键，提交前再次核对原帖关联、库存、数量、版本和权限。' : '仅在账本已证明未执行时允许重新排队，仍受额度与时段限制。';
   const title = { pause: '暂停这个事项', resume: '按最新状态重新判断', complete: '结束这条求购', retry: '确认未执行，重新办理' }[decision];
   openModal({ title, subtitle: `${shortId(identifier(subject))} · 当前版本已载入`, body: `<div class="notice ${decision === 'resume' ? '' : 'warning'}"><p>${decision === 'resume' ? '恢复后按最新条件、库存、权限和策略重新判断。上层暂停仍然生效，不集中补发旧消息。' : decision === 'complete' ? '结束后停止继续匹配和跟进，保留历史和旧结果入口。' : decision === 'retry' ? retryMessage : '仅暂停当前事项的自动动作，入站消息仍然保留。'}</p></div><label class="field">决定原因（必填）<textarea name="reason" required></textarea></label>`, onSubmit: async data => {
-    const reason = membershipRetry ? String(data.reason || '').trim() : data.reason;
-    if (membershipRetry && !reason) throw new Error('请填写决定原因');
-    if (membershipRetry && (!isCurrent() || !membershipRetryAllowed(subject))) throw new Error('当前动作或重试证明已变化，请重新打开并核对');
+    const reason = guardedRetry ? String(data.reason || '').trim() : data.reason;
+    if (guardedRetry && !reason) throw new Error('请填写决定原因');
+    if (guardedRetry && (!isCurrent() || !(soldRetry ? soldRetryAllowed(subject) : membershipRetryAllowed(subject)))) throw new Error('当前动作或重试证明已变化，请重新打开并核对');
     try {
       await submitDecision(decision, { reason });
-      if (membershipRetry && !isCurrent()) return;
+      if (guardedRetry && !isCurrent()) return;
       closeModal();
       await refresh();
-      if (membershipRetry && !isCurrent()) return;
+      if (guardedRetry && !isCurrent()) return;
       await showMatter(selected.kind, selected.id);
       toast('决定已保存，当前状态已重新核对');
     } catch (error) {
-      if (membershipRetry && !isCurrent()) return;
+      if (guardedRetry && !isCurrent()) return;
       if (error.status === 409) conflict(error, async () => { await refresh(); await showMatter(selected.kind, selected.id); });
       else throw error;
     }
@@ -1533,10 +1667,11 @@ async function handleAction(action, element, event) {
   else if (action === 'complete') { askMatterDecision('complete'); }
   else if (action === 'retry-action') {
     if (isMembershipAction(selected.subject) && !membershipRetryAllowed(selected.subject)) throw new Error('尚无本动作明确未执行且允许同键重试的核对证明');
+    if (isSoldAction(selected.subject) && !soldRetryAllowed(selected.subject)) throw new Error('尚无本动作明确未执行且允许同键重试的核对证明');
     askMatterDecision('retry');
   }
   else if (action === 'inspect-action') {
-    if (isMembershipAction(selected.subject)) { askMembershipInspection(); return true; }
+    if (isMembershipAction(selected.subject) || isSoldAction(selected.subject)) { askGuardedInspection(); return true; }
     openModal({ title: environment().synthetic ? '核对合成账本' : '核对执行账本', subtitle: '读取这个动作保留的执行效果与回执。', body: '<p class="muted">核对结果仍不明确时，动作继续保持待核实。</p><label class="field">核对原因（必填）<textarea name="reason" required></textarea></label>', onSubmit: async data => { await api(`${detailUrl('action', selected.subject.action_key)}/inspect`, { method: 'POST', body: { expected_version: selected.subject._version, reason: data.reason } }); closeModal(); await refresh(); await showMatter(selected.kind, selected.id); toast('账本已重新核对，请以当前结果为准'); } });
   }
   else if (action === 'split' || action === 'merge') { startOperation(action); }
@@ -1550,7 +1685,7 @@ async function handleAction(action, element, event) {
   else if (action === 'notification-issue') { await openNotificationIssue(element.dataset.id, element.dataset.version ? Number(element.dataset.version) : null); }
   else if (action === 'record-detail') {
     if (['action', 'batch', 'demand', 'publication'].includes(element.dataset.kind)) {
-      if (await showMatter(element.dataset.kind, element.dataset.id) && !isMembershipAction(selected.subject)) { selected.mode = 'trace'; renderDrawer(); }
+      if (await showMatter(element.dataset.kind, element.dataset.id) && !isMembershipAction(selected.subject) && !isSoldAction(selected.subject) && selected.subject.seller_report_anchor !== true) { selected.mode = 'trace'; renderDrawer(); }
     }
     else {
       const record = records().find(item => item.id === element.dataset.id);

@@ -1,6 +1,6 @@
 # 13 人工单商户原生@：完整接力准备合同
 
-主控准备，尚未授锁、建树或指定开工SHA。沿用Run `run_9a35a14b3d78`、唯一集成分支及总PR #10。07、12隔离代码已经独立验收集成，正式提供方和11029缺项继续保留；开工须再取得主控指定的已push精确基线、完整文件锁和本票方法。
+主控整票接力授权。固定开工SHA `aa43258036731ec291d520ad09db3f86ebcae3cf` 已独立验收集成/push精确读回，07、12及19代码验收保持。独立树 `C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-13`、分支 `codex/connectivity-local-13`，复用原19 owner `/root/implement_17`；以下完整产品/测试/说明锁一次授予，19锁已释放。沿用Run `run_9a35a14b3d78`、唯一集成分支及总PR #10，无新远程Task/Dispatch。正式提供方和11029缺项继续保留，不新增19业务前置，也不删除本票应做的目标接线。
 
 ## 必须阅读及方法
 
@@ -8,7 +8,7 @@
 
 在现有人工运输模块增加具名定向operation和SCRM机器路径，默认关闭。定向两端使用独立enable、operator/完整route授权和机器凭据文件；与公告、入站、操作员、测试引用及其它通道凭据区分。共享实现代码不等于共享授权，不新增通用执行器、权限后台或发送队列。
 
-Sol标准装配决定（仍为准备，不授执行锁）：固定0db源码的trade_adapters整体传给TradeService，后者没有人工目标reader参数，不能往此字典塞额外键或构造后改manager冒充装配。仅在标准 `server.create_app` 新增显式 `manual_target_reader=None`，通过现有register_workbench_bridge及MiddlePlatformWorkbench传入人工目标证据组合器；仍在本票人工运输模块内归一，不给TradeService增加业务职责。SCRM在现有机器执行器中独立显式reader再核。未装配或来源不全默认不可用；正式来源合同不明时只用明确合成边界验证本方完整链。必要最小产品锁仅在原6文件之外增加server.py，不机械扩business/contracts/posting_roster。事实补充见主控ignored `runtime/13-method-followup.md`，最终开工仍须19释放锁、主控指定精确SHA及一次完整授锁。
+Sol标准装配决定：trade_adapters整体传给TradeService，后者没有人工目标reader参数，不能往此字典塞额外键或构造后改manager冒充装配。仅在标准 `server.create_app` 新增显式 `manual_target_reader=None`，通过现有register_workbench_bridge及MiddlePlatformWorkbench传入人工目标证据组合器；仍在本票人工运输模块内归一，不给TradeService增加业务职责。SCRM在现有机器执行器中独立显式reader再核。未装配或来源不全默认不可用；正式来源合同不明时只用明确合成边界验证本方完整链。必要最小产品锁仅在原6文件之外增加server.py，不机械扩business/contracts/posting_roster。事实补充见主控ignored `runtime/13-method-followup.md`、`runtime/13-target-proof-design-check.md`，旧行号须按指定开工SHA核实。
 
 ## 完整产品锁预准
 
@@ -36,9 +36,15 @@ approved=True必须给稳定非空merchant_id。approved=False有合法merchant_
 
 target_revision覆盖四维route、epoch、完整成员/代次及已知映射、选择的唯一目标和各source的稳定id/domain/version（synthetic含dataset_id）；observed_at单独留证，不将每读变化的时间混入版本。中台正常预览和交接前各做必要新一轮复核。SCRM独立reader只重核当前完整技术名单、原成员/代次、可@许可及对应稳定来源/版本子投影，不调用贸易backend或重算含商户映射的整个revision；业务批准由中台最后复核并绑定原action。只传有限目标proof及必要稳定digest，不搬整份名单或原始提供方数据。相同版本/目标但真实源观测时间更新仍为阳性，权限/成员/映射或稳定投影变化必须拒绝。
 
+实施期间作者公开配对 `13-red-late-mapping.xml` 为1P/1F：最终prepare尾technical读取期间撤销原目标业务批准/升级映射版本，技术投影不变时原实现仍提交一次11069。Sol据此批准有限顺序：technical首读→完整mapping轮1→technical尾读→完整mapping轮2→比较完整stable mapping投影→当前epoch/原目标绑定。两轮各自每成员仅一次同backend.resolve_member及同一局部归一，均保留已知负向和全名单查重；不raw后再调用TradeService._resolve，不加循环/重试/通用快照框架。末轮要在本阶段其它technical/availability读后完成，单纯observed_at前进不视为改映射；SCRM继续只独立核技术/许可。原红例、精确相位命中、撤销/变更阻断及不变阳性须分列，不能靠注入未命中假绿。该项仍在原七产品内，不改变正式来源/权限边界。
+
+固定993948a独立公开配对又确认名单顺序造成假失效：完整成员/代次、映射、来源版本与technical digest均相同，仅尾读将roster返回顺序逆转，GET失去可发版本，prepare拒绝原动作；同序阳性均正常。作者自查与独立Spec结论一致。Sol批准仅将两轮完整stable mapping投影分别按member_id规范排序后比较，保留所有负向、来源及逐成员一次读取检查；不弱化任何稳定内容变化的拒绝。新增GET与最终prepare的同集合不同顺序阳性，保留993红例，修后固定新SHA并完成增量审查及最终同产品浏览器。
+
 预览返回服务端不透明 `target_revision`，覆盖完整route、当前epoch、唯一商户→成员/入群代次及所核来源/权限版本。定向提交只接受稳定merchant和这一预览版本，不接受native成员ID/at_list、quote、私聊目标或客户端权限。初次GET未核明不发版本。映射、成员、epoch或可@变化必须拒绝旧预览并要求重新核对，不能静默换成新成员；提交前及可能读源期间变化后再核。版本复用现有hash/存储手段，不建立新版本服务。
 
 12已有请求编号只能代表同一动作。定向记录绑定原商户、唯一技术目标/入群代次、目标版本、正文、operator和四维route。相同request_id重投先检查已有记录，不能重选当前成员后执行；任一关键字段变化为冲突。GET回执只核原动作，不按当前名录重新构造发送；unknown、已提交和中断保留一次占位，不换目标/换键补发。
+
+Sol前置拒绝决定：仅已经确认未建立本次占位、未向SCRM交接且不是已有request记录的定向配置/目标缺项或旧preview不可授权，采用既有人工运输的受控403拒绝，使正常页面能够重新核对预览。保留原同键关键字段冲突409、占位后及HTTP不明unknown；不全捕获503/409，不放宽通用UI未知恢复。作者公开配对 `13-red-stale-preview-status.xml` 的2F及修正/重新预览阳性须保留，无记录/零provider必须明确，不能以状态码替代实际未提交证明。
 
 SCRM对其独立授权、当前绑定/客户端、同一完整route和当前唯一可@技术成员再核，最外部请求仅本地资料已确认的 `11069 {conversation_id, content, at_list:[唯一成员]}`。原生@无需求购/引用；自动开关/静默不是人工授权，沿用12人工范围及控制边界。不能为凑共用native_action虚构quote，不能拆条或私聊兜底。
 

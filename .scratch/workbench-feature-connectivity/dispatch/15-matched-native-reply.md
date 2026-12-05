@@ -2,7 +2,7 @@
 
 主控方法决定，尚未授锁、建树或指定开工 SHA。沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10。13/14所需代码须先独立验收、集成并 push 精确读回；正式成员映射、组合契约及08覆盖外缺继续传递，不能据准备合同开工。
 
-读取根 AGENTS、GLOSSARY、tracker、父 spec、issues/15、CI决定、08/13/14最终验收，以及主控忽略笔记 `runtime/15-18-21-local-preparation.md`。只消费开工时指定的已验收代码，不从其它票可变树取实现。
+读取根 AGENTS、GLOSSARY、tracker、父 spec、issues/15、CI决定、08/13/14最终验收，以及主控忽略笔记 `runtime/15-18-21-local-preparation.md`、`runtime/15-target-wiring-preflight.md`。后者固定aa43258核对19后的具体装配/两份proof接缝，仍非13最终API。只消费开工时指定的已验收代码，不从其它票可变树取实现。
 
 ## 已确定的方法
 
@@ -11,6 +11,12 @@
 “最新最多三件”在**首次持久计划之前**按当前可信本群 matched 结果排序、按商品去重，选择最多三件并冻结原帖/商品/顺序。判定后计划前的新帖必须参与这次选择；首次持久计划后不重新选帖、换键或补足整批。逐条提交仍核对被冻结目标当前可推荐、条件/剩余量/原帖/认领/订单、当前成员/route/epoch/暂停/晚到有效回复；失效的原目标不提交，也不拿新帖替代。
 
 买家与卖家可以不同，保留普通 merchant 模式的本人业务映射与唯一当前可 @ 技术成员；不能改用 member-only 绕过业务权限。引用保持卖家完整原文与原短链，平台全局库存不变成本群原帖，claim虽非成交仍排除推荐。双端分别核对当前绑定/client、用途、operation、原帖和目标。
+
+Sol目标装配决定：在既有server工厂增加显式 `native_target_reader=None`，使用与13相同的本方 `{route, roster, mentions}` 只读证据合同，但保持自动用途与人工operator授权独立。构造具名native channel时显式提供该reader、同一个 `adapters['backend']` 及与TradeService一致的构造期clock；不把新键塞入TradeService的trade_adapters，不借manual manager或构造后换对象。完整route/当前epoch与业务资格仍由既有trade/whitelist守卫，channel仅核自己负责的当前技术/可@及本方有限目标proof。复用13最终实际纯归一入口；函数/API须在13固定版重核，不能按准备笔记虚构接口，也不为未来消费者要求13先泛化。
+
+已固定核对13排序产品92b7f585及其d7同产品快照的实际入口：中台 `workbench_group_send.target_technical_evidence(value, route, now)` 返回完整members、permissions及stable技术投影；`normalize_target_mapping(raw, route, member_id, backend_source, now)` 保留严格approved/merchant及source，配合 `stable_target_source(value)`、`target_digest(value)` 构造有限稳定投影。15只读复用这些纯函数，在自己的自动消费者中执行必要完整两轮及按member_id排序比较；不调用含人工operator/manager/白名单读取的ConnectedGroupSends._targets，也不复制或改动该类来授自动权限。SCRM同组件的 `scrm_manual_group_send._technical_target(value, route, now)` 返回members、permissions及stable技术子投影，可由native执行器只读调用；它不读取业务backend或借用人工许可。以上入口所属13文件保持只读，不为导入改名、抽模块或新增公共框架；正式授锁前仍核13最终集成对象的这些入口未变。
+
+在具名native分支加入当前roster时，运输capability/contract与目标proof必须分别保存；现outbound会把capability变量覆写成roster后再取contract，直接放开mentions会丢失原运输合同。保持原三字段预期contract绑定和14/19的GET-only，不要求技术名单携带运输contract，不因名单时间更新换动作；名单、权限或业务映射稳定修订变化仍拒绝原目标。新增matched用途、operation及许可独立默认关闭，不能借13单@权限自动开放组合。
 
 同一有效 renderer 用于预览/计划/实际正文，保存并比较03实际来源及适用版本。prepare 在 capability/roster/源读取前后都检查当前业务授权，读期间撤权、换成员、晚到回复或文案变化阻断原动作。保留14独立持久 unknown 占位、原业务键、同入站事务与中断恢复防重，不创建另一队列/runner/权限后台。
 

@@ -53,3 +53,5 @@ unknown/submitted/中断不重复execute，GET不隐式inspect或写平台。人
 配对覆盖部分及全部报售、错作者/群/原帖、显式publication/product冲突、多件/歧义、单claim零execute、排队后库存/数量/版本/归属变化、共享stock、坏回执/错目标和消息未发证明拒重试；合法未执行同键retry阳性保留。只跑专项及必要旧报售/桥接/09共享回执、05原帖零写接缝，不机械重跑全仓或12全矩阵。最终同产品实际Orca浏览器使用 `ORCA_CONNECTIVITY_SOLD_BROWSER=1` 和核实的 `ORCA_BROWSER_WORKTREE`，正常页面核原帖关联、未知/核实与安全历史；随机回环、临时库、密码stdin，finally关自建页/服务，不focus、不碰受管端口。
 
 交独立票分支commit/push、完整基线/产品/交付SHA、精确远端读回、全范围、首次红例/修正、真实测试分列和正式外缺。CI豁免不查/触发/重跑/等待，提交带 `[skip ci]`；不合main、不部署、不启真实规则、不读正式凭据/库、不真实写平台或外发。正式provider报售含义、原子版本/权限、部分操作、幂等/inspect/重试合同及真实效果另留缺项。主控独立验收、串行集成、必要接缝/push读回后解锁。
+
+2026-12-05固定候选与测试纠正：产品/永久测试冻结为 `80f9837408bc07faebeb73f30cb9ce7812f0d19b`，完整12文件均在上述授权范围。主控固定archive独立65 passed、1 failed，147.86秒；作者同一矩阵65 passed、1 failed，失败均为 `test_effect_before_timeout_is_inspected_after_restart_without_executing_again`。实际确认、效果和execute各一次断言已通过，冻结合成时间使两条audit按随机ID次序返回。仅允许该用例重启前推进合成时钟1秒；随后暴露的尾断言 `{}` 与既有Timeout捕获后安全归一 `{"state":"unknown"}` 不符，也仅精确纠正该断言并保留首次unknown/未关联与最终confirmed证明。两次原失败XML保留。产品不变，新增浏览器测试及说明可另提交；产品若再变必须重新冻结、独立验收。主控尚未集成或解锁。

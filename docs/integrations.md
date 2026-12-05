@@ -101,19 +101,27 @@ POST 精确包含 `scope/account_id/binding_id/group_id/kind/action_key/merchant
 
 - `posting_roster_reader(route)` 是部署侧注入的只读名单来源，须返回同一四维 `route` 和当前已核实的 `members`，每人提供 `member_id`、本次入群身份 `membership_id`、`nickname`、`current=true`、`verified=true`。昵称只展示；重入须换 `membership_id`。客户端目录或已观察发言人不能作为名单。未启用名单适配器时保留原有已认证商户巡检路径，不将未知成员默认作商户；使用适配器时，只有当前仍是已确认入群身份、未勾选员工的成员才按巡检商户处理。新加入、重入或名单来源不可用时待核。
 - `posting_product_reader(route, event_id, links)` 是部署侧注入的只读链接判据，回显同一路由、原消息 `event_id`、候选 `links`，以 `status=verified_product_link` 或 `status=no_product_link` 给出经核验结论。不明链接、无法可靠解析的引用或读源失败按待核，不根据域名猜测真实性。明确缺合规商品链接或夹带无关引流的商品帖留证、不收录为本群在架；机况字段不完整或抽取失败不单独作违规。通过巡检仍须满足原有入盘来源、卖家权限与商品核验，不自动入盘。
-- `posting_outbound` 仅支持显式注入 `OfflineWeComChannel`。商品帖整改只用路由完全匹配的 `native_mention_and_quote`：渠道名单中须唯一核对当前、已验证、可 `@` 的原发帖人；引用保留同群原生消息 ID、原发帖人和原文，固定正文为「老板，这条商品帖不满足我们的要求，请重新发送。」能力或证据缺失时只登记，不改发普通消息；其他明确违规仍用通用群规提醒。
+- `posting_outbound` 在受管模式使用标准工厂构造的同一具名 `ScrmWeComGroupChannel`，不允许另注入通道替换。原有非受管离线演练保留显式 `OfflineWeComChannel`。商品帖整改只用路由完全匹配的 `native_mention_and_quote`：渠道名单中须唯一核对当前、已验证、可 `@` 的原发帖人；引用保留同群原生消息 ID、原发帖人和原文，固定正文为「老板，这条商品帖不满足我们的要求，请重新发送。」能力或证据缺失时只登记，不改发普通消息。
 
 `TRADE_POSTING_COMPLIANCE_ENABLED`（巡检）与 `TRADE_POSTING_REMINDERS_ENABLED`（提醒）独立且都默认关闭。受管模式下二者是部署上限；白名单、读取或确认员工均不启用巡检。管理员在「账号与群 → 逐群巡检与整改提醒」通过 `GET/PUT /api/workbench/wecom-patrol-controls` 明确操作完整四维路由。写入仅接受 `route`、`expected_version`、`route_epoch`（当前授权代次 ID）、`target=patrol|reminders` 和布尔 `enabled`，启用代次、时间和操作者由服务端保存。同值保存不换代；关闭巡检同时关闭提醒，再次开启不恢复提醒。关停不读取名册或发送能力，来源临时故障也可关停。
 
 受管巡检消息必须晚于当前进程及本群启用点；队列冻结路由、白名单代次、巡检代次、名册版本和本次入群身份。分类后重读外部证据，最终短事务核对本地代次及版本；分类期间关停、重确认或撤群后不再迟到记录违规、待办或提醒。撤群再启用后旧员工确认失效，相同员工集合重新确认也增加版本；新增或重新入群只令相应成员待核。
 
-当前正式原生整改能力属于独立的21票，尚未交付。提醒入口保留固定正文预览「老板，这条商品帖不满足我们的要求，请重新发送。」，启用返回 `503` 和 `reason=patrol_native_correction_21_missing`，已保存状态不变；受管巡检独立运行且不排提醒。人工公告、普通发送开关及离线通道均不能满足该能力。原有非受管单群巡检语义保留。同一路由的合批中若存在明确违规，不额外自动发送来源不明的客服答复或澄清，正常求购仍单独处理。
+受管商品帖整改使用独立 `posting_publication_correction` 用途；还要求中台 `TRADE_WECOM_CORRECTION_NATIVE_ENABLED=true`、SCRM `MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_CORRECTION_ENABLED=true` 以及独立的 `WECOM_NATIVE_CORRECTION_SENDER/VERIFIER/CONTRACT/TARGET_READER`。这些开关默认关闭，四槽默认 `None`。独立 native 配置或 reader 缺失时启用仍返回 `503`，保留 `patrol_native_correction_21_missing`；具名机器用途/提供方合同缺失也拒绝启用，已保存状态保持不变。合成具名合同可验证正常链路，readiness 仍列正式 `posting_publication_correction_contract` 缺项，不能据此宣称正式通道已就绪。普通发送开关、人工公告及其它原生用途不能代填该许可，整改也不要求开启 `TRADE_SEND_ENABLED`。
+
+只对 `publication_link_missing`、`publication_unrelated_promotion` 两个确定商品违规排整改。原作者不需要业务 merchant 映射，也不要求违规商品先满足在架推荐条件；巡检身份不授予交易权限。技术 reader 只沿当前完整 roster 与 mentions 双读，目标精确五字段为 `member_id,membership_id,target_epoch,target_revision,target_proof`，proof 只有 `roster_source,mentions_source,roster_digest,mentions_digest`。普通 matched/arrival 仍要求原业务商户目标，不能省略 merchant。
+
+提醒资格在原消息入站时冻结，只有当时巡检与独立提醒均有效且消息晚于两者起点才具备资格。后开提醒、保存、读取或重启不为旧检查追加资格；关闭再开令原代次失效。服务端 decision 精确六字段为 `kind,source_event_id,violation_reason,record_version,authorization,target`；authorization 精确保存原 `route_epoch,patrol_activation_id,reminder_activation_id,roster_version,membership_id,process_activation`。技术 target 必须等于 quote 原作者，membership 与 epoch 必须等于原授权快照。SCRM 独立复核精确持久原文、当前绑定/client、作者及可 @ 身份、独立用途与提供方合同，不读取求购引用等待条件。
+
+中台在 `attempt` 之外完成原生能力、技术目标、巡检身份和最后可信目录外读，再以完整固定动作进入短事务；事务内只核本地来源、巡检/提醒代次、原记录未处置及版本、outer lease、暂停与进程身份。capability/technical/最后目录预检期间，正常 connected 关停、重确认、撤群及巡检误报可以先完成；释放预检后末核拒发。仅受管非 synthetic 的巡检 issue `mark_false_positive` 沿短事务原双版本 CAS，其他事项与决定保持原调度锁；POST 已进入原子提交事务后仍按原串行顺序判定。
+
+保留 `posting-check:<event_id>` 和 `posting-reminder:<event_id>` 两个业务键，inner 原生键从固定用途、完整 route 和原业务键派生，不加入时间、代次或 client。先消费旧业务键 inner 占位；已有 submitted/failed/unknown/not_sent 不能因新哈希绕过。回调重复、并发运行或重启不重提，未知只按原动作 GET 核对。页面保留固定预览、原帖/作者、实际固定正文、四维 route、outer/inner 键、组合操作与有限回执/实际来源；submitted 不称送达。正常合批保留独立合法求购，明确违规不额外自动发送来源不明的客服答复或澄清。专项 `tests/test_workbench_connectivity_native_correction.py`、`tests/test_workbench_native_correction_ui.py`；实际本机 Chrome 用 `CONNECTIVITY_CORRECTION_BROWSER=1` 和 `tests/workbench_browser.py` 的 headless 助手，只用随机回环和临时库。
 
 标准本机启动支持 `middle_platform.run_business.USER_CONFIG.wecom_members_config_file` 和覆盖它的 `--wecom-members-config-file`。未填写时不读取名册来源，也不猜账号、端口或文件。配置文件须为绝对路径，内容为显式有限 JSON 数组，每项有完整 `route`、`endpoint`（数字回环 HTTP 的 `/ExecCommand`）、正数 `client_id`、绝对 `registry_db` 和 `runtime_state_file`；路由须匹配当前 scope，重复路由拒绝。可选 `cache_seconds` 为0至10秒、`timeout` 大于0且不超过30秒，其余分页限制见产品模块顶部 `USER_CONFIG`。启动只校验配置，实际读取时以只读 SQLite 和运行身份验证绑定，核对11035前后账号及11040完整分页、唯一成员和原生入群时间；失败清除旧缓存。通过标准 `create_app(settings, trade_adapters={"posting_roster_reader": reader})` 装配，不导入 scratch。具名读取器的存在不等于真实访问获准；商品链接正式判据仍须独立注入并核实。
 
 在「运行记录 → 群规巡检」可按群、稳定发言人 ID、北京时间日期筛选判定和次数。`GET /api/workbench/state` 的 `posting_compliance.violation_counts` 按 `group_id`、`sender_id`、原消息北京时间日期 `date` 汇总 `count`；重复事件、待核或误报不增次数，提醒状态不影响次数，原记录保留。人工记录处置不等于执行处罚。
 
-默认离线测试使用合成事件、成员、链接证据和替身，并不提供本期真实群名单读取或整改发送适配器。真实成员读取、开启外发和接收端验收须另行授权；替身回执已提交不等于收件人可见。
+默认离线测试使用合成事件、成员、链接证据和替身；具名整改通道仍缺正式提供方合同与真实成员读取实现。真实成员读取、开启外发和接收端验收须另行授权；替身回执已提交不等于收件人可见。
 
 ## 企微授权群规则与求购判定（离线）
 
@@ -149,7 +157,7 @@ connected 工作台「业务中心 → 本群商品原帖」允许管理员或�
 
 ### 已核实无匹配的具名机器引用
 
-标准 `create_app(settings, trade_adapters=...)` 工厂在显式配置后装配上述具名通道，不要求预构造 service，不接受同时注入另一个 `group_rule_outbound`。默认关闭，配置、保存和读取页面均不会探测或发送。部署侧配置如下，启用与受管实例更新须另行授权：
+标准 `create_app(settings, trade_adapters=...)` 工厂在显式配置后装配上述具名通道，不要求预构造 service，不接受同时注入另一个 `group_rule_outbound` 或 `posting_outbound`。默认关闭，配置、保存和读取页面均不会发送；巡检控制页可只读核实整改能力。部署侧配置如下，启用与受管实例更新须另行授权：
 
 有匹配组合另外要求中台 `TRADE_WECOM_MATCHED_NATIVE_ENABLED=true`、SCRM `MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_MATCHED_ENABLED=true`。标准工厂显式接收 `native_target_reader`，构造时传给通道，并与 `TradeService` 使用同一实际 backend 和 clock；不借人工群发送的操作员授权。reader 沿人工定向的本方 `{route, roster, mentions}` 只读技术证据合同，完整名单逐成员通过同一 backend 做两轮严格业务映射，已知但未批准的重复映射也阻断。两次技术读取、排序后的两轮映射须稳定；只更新观测时间或名单顺序不改变目标。买家本人必须仍有批准业务映射和唯一当前可 @ 成员，卖家原帖作者可与买家不同。最后查货读取后仍核对完整目标，并在最后目标 / 业务读取后只读比较本地原帖、不可变来源、08稳定商品证据及相关已接受潜在认领，避免以新的外部重查循环互相遮掉变化。时间前进或仅刷新证据观测时间不视为商品变化；新到准确引用 `1` 或引用无法排除原帖的认领文字保守拒发，不自行写成成交。已核实无引用与已核实其它商品原帖引用不作为当前商品原帖认领；现有 SCRM 对裸 `1` 得到的 `unavailable` 不等于已核实无引用。
 

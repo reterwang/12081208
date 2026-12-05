@@ -24,6 +24,9 @@ PREFIX = "MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_"
 TOKEN = "synthetic-independent-first-lookup-native-quote-machine-token"
 CONTRACT = {"source": "synthetic-native-provider", "domain": "synthetic", "version": "fixture-v1"}
 ARRIVAL_CONTRACT = {"source": "synthetic-arrival-provider", "domain": "synthetic", "version": "arrival-v1"}
+CORRECTION_CONTRACT = {"source": "synthetic-correction-provider", "domain": "synthetic", "version": "correction-v1"}
+CORRECTION_PURPOSE = "posting_publication_correction"
+CORRECTION_TEXT = "老板，这条商品帖不满足我们的要求，请重新发送。"
 CONNECT = socket.socket.connect
 
 
@@ -212,6 +215,328 @@ class ArrivalNativeHarness(NativeHarness):
 @pytest.fixture
 def arrival_native(wecom_workbench, tmp_path):
     return ArrivalNativeHarness(*wecom_workbench, tmp_path)
+
+
+class CorrectionNativeHarness(NativeHarness):
+    def __init__(self, source, patch, directory):
+        super().__init__(source, patch, directory)
+        patch.setenv(PREFIX + "CORRECTION_ENABLED", "true")
+        patch.setattr(self.scrm, "WECOM_NATIVE_CORRECTION_SENDER", self.send_provider, raising=False)
+        patch.setattr(self.scrm, "WECOM_NATIVE_CORRECTION_VERIFIER", self.verify_provider, raising=False)
+        patch.setattr(self.scrm, "WECOM_NATIVE_CORRECTION_CONTRACT", CORRECTION_CONTRACT, raising=False)
+        patch.setattr(self.scrm, "WECOM_NATIVE_CORRECTION_TARGET_READER", self.technical, raising=False)
+        self.technical_reads = []
+        self.technical_hook = None
+        self.target = {"member_id": "fixture-seller", "membership_id": "membership:fixture-seller",
+            "target_epoch": "correction-epoch", "target_revision": "d" * 64,
+            "target_proof": {"roster_source": self.proof_source("current-roster"),
+                "mentions_source": self.proof_source("mention-permissions"),
+                "roster_digest": "06be5e006650743e2f74f36a5138150109232d39b3f0b5572df4e3205006b47b",
+                "mentions_digest": "3086a4e4867c92abe1c241dd4b875de9ed8939da65c21b6a6efc9ea512689767"}}
+
+    @staticmethod
+    def proof_source(identity):
+        return {"id": identity, "domain": "synthetic", "version": "correction-v1", "dataset_id": identity + "-dataset"}
+
+    technical = ArrivalNativeHarness.technical
+    post_original = ArrivalNativeHarness.post_original
+    pending_reply = ArrivalNativeHarness.pending_reply
+
+    def send_provider(self, session, request):
+        self.calls.append(copy.deepcopy(request))
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return {"request": copy.deepcopy(request), "client_id": session[0],
+            "contract": copy.deepcopy(self.scrm.WECOM_NATIVE_CORRECTION_CONTRACT),
+            "status": self.outcome, "receipt_id": "correction-receipt:" + request["action"]["action_key"]}
+
+    def verify_provider(self, raw, session, request):
+        if (isinstance(raw, dict) and raw.get("request") == request and raw.get("client_id") == session[0]
+                and raw.get("contract") == self.scrm.WECOM_NATIVE_CORRECTION_CONTRACT):
+            return raw
+
+    def correction(self):
+        quote = self.post_original("971005", "出售手机，请到外部群扫码购买")
+        return {"purpose": CORRECTION_PURPOSE, "contract": copy.deepcopy(CORRECTION_CONTRACT),
+            "action": {"action_key": "e" * 64, "route": self.route, "operation": "native_mention_and_quote",
+                "mention_member_ids": [quote["sender_id"]], "quote": quote, "text": CORRECTION_TEXT},
+            "decision": {"kind": CORRECTION_PURPOSE, "source_event_id": quote["event_id"],
+                "violation_reason": "publication_link_missing", "record_version": 1,
+                "authorization": {"route_epoch": "correction-epoch", "patrol_activation_id": "patrol-activation",
+                    "reminder_activation_id": "reminder-activation", "roster_version": 1,
+                    "membership_id": "membership:fixture-seller", "process_activation": "process-activation"},
+                "target": copy.deepcopy(self.target)}}
+
+
+@pytest.fixture
+def correction_native(wecom_workbench, tmp_path):
+    return CorrectionNativeHarness(*wecom_workbench, tmp_path)
+
+
+def test_posting_correction_is_separate_member_only_native_combination(correction_native):
+    request = correction_native.correction()
+    assert correction_native.capabilities(purpose=CORRECTION_PURPOSE, operation="native_mention_and_quote") == (200, {
+        "route": correction_native.route, "operations": ["native_mention_and_quote"], "purposes": [CORRECTION_PURPOSE],
+        "transport": "scrm_wecom_native", "contract": CORRECTION_CONTRACT, "receiver_visible": False})
+    status, receipt = correction_native.request("POST", request)
+    assert status == 200 and receipt["status"] == "submitted" and receipt["receiver_visible"] is False
+    assert receipt["request"] == request and correction_native.calls == [request]
+    assert "merchant_id" not in request["decision"]["target"]
+    assert "identity_source" not in request["decision"]["target"]["target_proof"]
+    correction_native.patch.setenv(PREFIX + "CORRECTION_ENABLED", "false")
+    correction_native.patch.setattr(correction_native.scrm, "WECOM_NATIVE_CORRECTION_SENDER", None)
+    correction_native.patch.setattr(correction_native.scrm, "WECOM_NATIVE_CORRECTION_TARGET_READER", None)
+    correction_native.set_state(binding_id="rebound")
+    assert correction_native.inspect(request) == correction_native.request("POST", request) == (200, receipt)
+    assert len(correction_native.calls) == 1
+
+
+@pytest.mark.parametrize("missing", ["sender", "verifier", "contract"])
+def test_posting_correction_revoked_provider_during_final_target_read_never_submits(correction_native, missing):
+    request = correction_native.correction()
+
+    def revoke():
+        if len(correction_native.technical_reads) == 4:
+            assert correction_native.inspect(request)[1]["status"] == "unknown"
+            correction_native.patch.setattr(correction_native.scrm, "WECOM_NATIVE_CORRECTION_" + missing.upper(), None)
+
+    correction_native.technical_hook = revoke
+    status, receipt = correction_native.request("POST", request)
+    assert status == 200 and receipt["status"] == "not_sent"
+    assert receipt["reason"] == "native_quote_provider_contract_unverified" and correction_native.calls == []
+    assert correction_native.inspect(request) == correction_native.request("POST", request) == (200, receipt)
+
+
+@pytest.mark.parametrize("surface", ["capabilities", "submission"])
+@pytest.mark.parametrize("change", ["purpose", "binding", "client", "lease"])
+def test_posting_correction_final_technical_read_cannot_bypass_current_identity_or_purpose(correction_native, surface, change):
+    request = correction_native.correction()
+    final_read = 1 if surface == "capabilities" else 4
+
+    def revoke():
+        if len(correction_native.technical_reads) != final_read:
+            return
+        if change == "purpose":
+            correction_native.patch.setenv(PREFIX + "CORRECTION_ENABLED", "false")
+        elif change == "binding":
+            correction_native.set_state(binding_id="rebound")
+        elif change == "client":
+            correction_native.set_state(client_id=CLIENT + 1)
+        else:
+            correction_native.patch.setattr(correction_native.scrm.AUTH_CONTROLLER, "device_lease_authorized", lambda: False)
+
+    correction_native.technical_hook = revoke
+    if surface == "capabilities":
+        status, result = correction_native.capabilities(purpose=CORRECTION_PURPOSE, operation="native_mention_and_quote")
+        assert status == 403 and "error" in result
+    else:
+        status, receipt = correction_native.request("POST", request)
+        assert status == 200 and receipt["status"] == "not_sent"
+        assert correction_native.inspect(request) == correction_native.request("POST", request) == (200, receipt)
+    assert correction_native.calls == []
+
+
+@pytest.mark.parametrize("path,value", [
+    (("decision", "kind"), "matched"),
+    (("decision", "source_event_id"), "different-event"),
+    (("decision", "violation_reason"), "publication_link_unknown"),
+    (("decision", "record_version"), True),
+    (("decision", "record_version"), 0),
+    (("decision", "reply_text_version"), {"group": 0, "global": 0}),
+    (("decision", "authorization"), None),
+    (("decision", "authorization", "extra"), "unexpected"),
+    (("decision", "authorization", "route_epoch"), True),
+    (("decision", "authorization", "patrol_activation_id"), []),
+    (("decision", "authorization", "reminder_activation_id"), ""),
+    (("decision", "authorization", "roster_version"), True),
+    (("decision", "authorization", "roster_version"), 0),
+    (("decision", "authorization", "membership_id"), None),
+    (("decision", "authorization", "process_activation"), "space is invalid"),
+    (("decision", "target"), None),
+    (("decision", "target", "merchant_id"), "business-identity-is-not-this-purpose"),
+    (("decision", "target", "member_id"), "fixture-buyer"),
+    (("decision", "target", "membership_id"), "different-membership"),
+    (("decision", "target", "target_epoch"), "different-epoch"),
+    (("decision", "target", "target_revision"), True),
+    (("decision", "target", "target_proof", "identity_source"), {"id": "business"}),
+    (("decision", "target", "target_proof", "roster_digest"), "invalid"),
+    (("decision", "target", "target_proof", "mentions_source"), {"id": "unverified"}),
+    (("action", "mention_member_ids"), ["fixture-seller", "fixture-buyer"]),
+    (("action", "mention_member_ids"), []),
+    (("action", "operation"), "native_quote"),
+    (("action", "text"), "老板，这条商品帖不满足要求，请重新发送。"),
+    (("action", "text"), CORRECTION_TEXT + " "),
+])
+def test_posting_correction_wire_requires_exact_decision_authorization_and_member_target(correction_native, path, value):
+    request = correction_native.correction()
+    target = request
+    for field in path[:-1]:
+        target = target[field]
+    target[path[-1]] = value
+    assert correction_native.request("POST", request) == (400, {"error": "native_quote_invalid_fields"})
+    assert correction_native.inspect(request) == (404, {"error": "native_quote_not_found"})
+    assert correction_native.calls == []
+
+
+@pytest.mark.parametrize("reason", ["publication_link_missing", "publication_unrelated_promotion"])
+def test_posting_correction_only_uses_its_original_not_business_eligibility_or_pending_purchase_reply(correction_native, reason):
+    request = correction_native.correction()
+    request["decision"]["violation_reason"] = reason
+    correction_native.pending_reply(request["action"]["quote"]["message_id"], sender="fixture-buyer")
+    status, receipt = correction_native.request("POST", request)
+    assert status == 200 and receipt["status"] == "submitted" and correction_native.calls == [request]
+
+
+@pytest.mark.parametrize("missing", ["permission", "sender", "verifier", "contract", "target_reader"])
+def test_posting_correction_permission_and_four_slots_are_independent(correction_native, missing):
+    request = correction_native.correction()
+    for purpose in ("MATCHED", "ARRIVAL"):
+        correction_native.patch.setenv(PREFIX + purpose + "_ENABLED", "true")
+        for field, value in {"SENDER": correction_native.send_provider, "VERIFIER": correction_native.verify_provider,
+                "CONTRACT": CORRECTION_CONTRACT, "TARGET_READER": correction_native.technical}.items():
+            correction_native.patch.setattr(correction_native.scrm, "WECOM_NATIVE_" + purpose + "_" + field, value)
+    if missing == "permission":
+        correction_native.patch.setenv(PREFIX + "CORRECTION_ENABLED", "false")
+        expected = (403, {"error": "native_quote_purpose_not_supported"})
+    else:
+        correction_native.patch.setattr(correction_native.scrm, "WECOM_NATIVE_CORRECTION_" + missing.upper(), None)
+        expected = (503, {"error": "native_correction_target_reader_missing" if missing == "target_reader"
+            else "native_quote_provider_contract_unverified"})
+    assert correction_native.capabilities(purpose=CORRECTION_PURPOSE, operation="native_mention_and_quote") == expected
+    assert correction_native.request("POST", request) == expected
+    assert correction_native.inspect(request)[0] == 404 and correction_native.calls == []
+
+
+@pytest.mark.parametrize("change", ["membership", "mentionable", "member_missing", "duplicate_member", "wrong_route"])
+def test_posting_correction_current_technical_author_is_rechecked_after_reservation(correction_native, change):
+    request = correction_native.correction()
+
+    def technical(route):
+        value = correction_native.technical(route)
+        if len(correction_native.technical_reads) == 4:
+            if change == "membership":
+                value["roster"]["members"][1]["membership_id"] = "rejoined-author"
+                value["mentions"]["members"][1]["membership_id"] = "rejoined-author"
+            elif change == "mentionable":
+                value["mentions"]["members"][1]["mentionable"] = False
+            elif change == "member_missing":
+                value["roster"]["members"].pop()
+                value["mentions"]["members"].pop()
+            elif change == "duplicate_member":
+                value["roster"]["members"].append(copy.deepcopy(value["roster"]["members"][1]))
+            else:
+                value["route"]["group_id"] = "R:other"
+        return value
+
+    correction_native.patch.setattr(correction_native.scrm, "WECOM_NATIVE_CORRECTION_TARGET_READER", technical)
+    status, receipt = correction_native.request("POST", request)
+    assert status == 200 and receipt["status"] == "not_sent"
+    assert receipt["reason"] in ("native_correction_target_changed", "native_correction_target_unverified")
+    assert correction_native.inspect(request) == correction_native.request("POST", request) == (200, receipt)
+    assert correction_native.calls == []
+
+
+@pytest.mark.parametrize("change", ["purpose", "binding", "client", "lease", "source_text", "source_recovery", "source_status"])
+def test_posting_correction_pure_local_tail_follows_final_external_provider(correction_native, change):
+    request = correction_native.correction()
+    original = correction_native.scrm.native_group_quote_executor()
+    changed = []
+
+    def provider():
+        value = original.correction_provider()
+        if len(correction_native.technical_reads) == 4:
+            assert correction_native.inspect(request)[1]["status"] == "unknown"
+            changed.append(True)
+            if change == "purpose":
+                correction_native.patch.setenv(PREFIX + "CORRECTION_ENABLED", "false")
+            elif change == "binding":
+                correction_native.set_state(binding_id="rebound")
+            elif change == "client":
+                correction_native.set_state(client_id=CLIENT + 1)
+            elif change == "lease":
+                correction_native.patch.setattr(correction_native.scrm.AUTH_CONTROLLER, "device_lease_authorized", lambda: False)
+            else:
+                with closing(correction_native.scrm.db_connect()) as connection, connection:
+                    if change == "source_text":
+                        row = connection.execute("SELECT raw_json FROM messages WHERE message_id='971005'").fetchone()
+                        raw = json.loads(row[0])
+                        raw["data"]["content"] = "changed-after-provider"
+                        connection.execute("UPDATE messages SET raw_json=? WHERE message_id='971005'", (json.dumps(raw),))
+                    elif change == "source_recovery":
+                        row = connection.execute("SELECT payload_json FROM middle_platform_source_outbox WHERE event_id=?",
+                            (request["decision"]["source_event_id"],)).fetchone()
+                        payload = json.loads(row[0])
+                        payload["delivery_mode"] = "recovery"
+                        connection.execute("UPDATE middle_platform_source_outbox SET payload_json=? WHERE event_id=?",
+                            (json.dumps(payload), request["decision"]["source_event_id"]))
+                    else:
+                        connection.execute("UPDATE middle_platform_source_outbox SET status='pending' WHERE event_id=?",
+                            (request["decision"]["source_event_id"],))
+        return value
+
+    executor = type(original)(correction_native.scrm.db_connect, lambda: correction_native.scrm.db_connect(mode="ro"),
+        original.identity, original.probe, correction_native.scrm.CONFIG_LOCK,
+        correction_provider=provider, correction_target_reader=original.correction_target_reader,
+        clock=correction_native.source.trade.clock)
+    correction_native.patch.setattr(correction_native.scrm, "native_group_quote_executor", lambda: executor)
+    status, receipt = correction_native.request("POST", request)
+    assert changed == [True] and status == 200 and receipt["status"] == "not_sent"
+    assert correction_native.inspect(request) == correction_native.request("POST", request) == (200, receipt)
+    assert correction_native.calls == []
+
+
+@pytest.mark.parametrize("outcome", ["wrong_author", "wrong_original", "wrong_text", "wrong_authorization", "wrong_client",
+    "wrong_contract", "secret", "timeout", "failed", "interrupt"])
+def test_posting_correction_finite_receipt_requires_exact_action_and_never_retries(correction_native, outcome):
+    request = correction_native.correction()
+
+    def sender(session, body):
+        raw = correction_native.send_provider(session, body)
+        if outcome == "wrong_author":
+            raw["request"]["action"]["quote"]["sender_id"] = "fixture-buyer"
+        elif outcome == "wrong_original":
+            raw["request"]["action"]["quote"]["text"] = "different-original"
+        elif outcome == "wrong_text":
+            raw["request"]["action"]["text"] = "different-reminder"
+        elif outcome == "wrong_authorization":
+            raw["request"]["decision"]["authorization"]["roster_version"] = 2
+        elif outcome == "wrong_client":
+            raw["client_id"] = CLIENT + 1
+        elif outcome == "wrong_contract":
+            raw["contract"]["version"] = "different-version"
+        elif outcome == "secret":
+            raw["receipt_id"] = TOKEN
+        return raw
+
+    correction_native.patch.setattr(correction_native.scrm, "WECOM_NATIVE_CORRECTION_SENDER", sender)
+    correction_native.patch.setattr(correction_native.scrm, "WECOM_NATIVE_CORRECTION_VERIFIER", lambda raw, *_arguments: raw)
+    if outcome in ("timeout", "interrupt", "failed"):
+        correction_native.outcome = {"timeout": TimeoutError(), "interrupt": KeyboardInterrupt(), "failed": "failed"}[outcome]
+    if outcome == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            correction_native.request("POST", request)
+        status, receipt = correction_native.inspect(request)
+        assert receipt["result_at"] is None
+    else:
+        status, receipt = correction_native.request("POST", request)
+    assert status == 200 and receipt["status"] == ("failed" if outcome == "failed" else "unknown")
+    assert receipt["receiver_visible"] is False and TOKEN not in str(receipt)
+    correction_native.patch.setenv(PREFIX + "CORRECTION_ENABLED", "false")
+    correction_native.patch.setattr(correction_native.scrm, "WECOM_NATIVE_CORRECTION_SENDER", None)
+    correction_native.set_state(binding_id="rebound")
+    assert correction_native.inspect(request) == correction_native.request("POST", request) == (200, receipt)
+    assert len(correction_native.calls) == 1
+
+
+@pytest.mark.parametrize("domain", ["synthetic", "provider_verified"])
+def test_posting_correction_preserves_declared_finite_contract_without_a_delivery_claim(correction_native, domain):
+    request = correction_native.correction()
+    contract = {**CORRECTION_CONTRACT, "domain": domain}
+    request["contract"] = contract
+    correction_native.patch.setattr(correction_native.scrm, "WECOM_NATIVE_CORRECTION_CONTRACT", contract)
+    status, receipt = correction_native.request("POST", request)
+    assert status == 200 and receipt["status"] == "submitted"
+    assert receipt["contract"] == contract and receipt["receiver_visible"] is False
 
 
 def test_same_day_arrival_native_uses_distinct_persistent_trigger_and_selected_quote(arrival_native):

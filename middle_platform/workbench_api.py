@@ -194,9 +194,11 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
         return payload
 
     def call_runtime(name, *arguments):
-        if (getattr(runtime, "concurrent_patrol_controls", False) and name in {
+        patrol_decision = (name == "decide" and arguments[0] == "issue" and isinstance(arguments[2], dict)
+                           and arguments[2].get("decision") == "mark_false_positive")
+        if (getattr(runtime, "concurrent_patrol_controls", False) and (patrol_decision or name in {
                 "posting_roster", "confirm_posting_roster", "posting_controls", "save_posting_control",
-                "wecom_group_whitelist", "save_wecom_group_whitelist"}):
+                "wecom_group_whitelist", "save_wecom_group_whitelist"})):
             return jsonify(getattr(runtime, name)(*arguments))
         with runtime.lock:
             return jsonify(getattr(runtime, name)(*arguments))

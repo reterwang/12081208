@@ -567,6 +567,14 @@ def register_workbench_bridge(application, service, settings, require, body, run
     def bridge_decide(kind, identifier):
         payload = body()
         operator = actor(payload)
+        if (not manager.synthetic and service.group_whitelist.managed and kind == "issue"
+                and payload.get("decision") == "mark_false_positive"):
+            operator_id = require_operator(operator)
+            require_reason(require_object(payload))
+            with service.store.transaction():
+                issue = service.store.get("issue", identifier)
+                if issue is not None and issue.get("reason") == ISSUE_REASON:
+                    return jsonify(service.decide(kind, identifier, payload, operator_id))
         with run_lock:
             result = manager.decide(kind, identifier, payload, operator)
             if kind != "issue" or result.get("reason") != ISSUE_REASON:

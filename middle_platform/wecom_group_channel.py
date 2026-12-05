@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from .contracts import IntegrationUnavailable
-from .workbench_group_send import (normalize_target_mapping, stable_target_source, target_digest,
+from .workbench_group_send import (identifier, normalize_target_mapping, stable_target_source, target_digest,
                                    target_technical_evidence)
 
 
@@ -18,6 +18,7 @@ PURPOSE = "first_lookup_empty"
 NEW_SELLER_PURPOSE = "new_seller"
 MATCHED_PURPOSE = "first_lookup_matched"
 ARRIVAL_PURPOSE = "same_day_arrival"
+CORRECTION_PURPOSE = "posting_publication_correction"
 TRANSPORT = "scrm_wecom_native"
 ACTION_FIELDS = ("action_key", "route", "operation", "mention_member_ids", "quote", "text")
 
@@ -65,6 +66,25 @@ class ScrmWeComGroupChannel:
                 "technical": current["stable"], "mappings": mappings, "merchant_id": merchant,
                 "member_id": sender, "membership_id": membership}),
             "target_proof": {**current["stable"], "identity_source": targets[0]["source"]}}
+
+    def member_target(self, route, sender, epoch):
+        try:
+            technical = self._technical(route)
+            current = self._technical(route)
+        except IntegrationUnavailable as problem:
+            reason = ("native_correction_target_reader_missing" if str(problem) == "native_matched_target_reader_missing"
+                      else "native_correction_target_unverified")
+            raise IntegrationUnavailable(reason) from None
+        if current["stable"] != technical["stable"]:
+            raise IntegrationUnavailable("native_correction_target_changed")
+        if (not isinstance(epoch, dict) or not identifier(epoch.get("id")) or not identifier(sender)
+                or sender not in current["members"]
+                or current["permissions"].get(sender, {}).get("mentionable") is not True):
+            raise IntegrationUnavailable("native_correction_target_unverified")
+        membership = current["members"][sender]["membership_id"]
+        return {"member_id": sender, "membership_id": membership, "target_epoch": epoch["id"],
+            "target_revision": target_digest({"route": route, "epoch": epoch, "technical": current["stable"],
+                "member_id": sender, "membership_id": membership}), "target_proof": current["stable"]}
 
     def configuration(self):
         settings = self.settings
@@ -118,11 +138,12 @@ class ScrmWeComGroupChannel:
 
     def capabilities(self, route, purpose=PURPOSE):
         cache_key = json.dumps([route, purpose], sort_keys=True)
-        operation = "native_mention_and_quote" if purpose in (MATCHED_PURPOSE, ARRIVAL_PURPOSE) else "native_quote"
-        if purpose not in (PURPOSE, NEW_SELLER_PURPOSE, MATCHED_PURPOSE, ARRIVAL_PURPOSE) or (
+        operation = "native_mention_and_quote" if purpose in (MATCHED_PURPOSE, ARRIVAL_PURPOSE, CORRECTION_PURPOSE) else "native_quote"
+        if purpose not in (PURPOSE, NEW_SELLER_PURPOSE, MATCHED_PURPOSE, ARRIVAL_PURPOSE, CORRECTION_PURPOSE) or (
                 purpose == NEW_SELLER_PURPOSE and not self.settings.wecom_new_seller_native_enabled) or (
                 purpose == MATCHED_PURPOSE and not self.settings.wecom_matched_native_enabled) or (
-                purpose == ARRIVAL_PURPOSE and not self.settings.wecom_arrival_native_enabled):
+                purpose == ARRIVAL_PURPOSE and not self.settings.wecom_arrival_native_enabled) or (
+                purpose == CORRECTION_PURPOSE and not self.settings.wecom_correction_native_enabled):
             self.observed_capabilities.pop(cache_key, None)
             return {"route": dict(route), "operations": [], "purposes": [], "transport": TRANSPORT,
                     "reason": "native_quote_purpose_not_supported"}
@@ -142,7 +163,7 @@ class ScrmWeComGroupChannel:
                 self.observed_capabilities[cache_key] = proof
                 return proof
             reason = proof.get("error")
-            proof = {"reason": reason if isinstance(reason, str) and re.fullmatch(r"native_(?:quote|matched|arrival)_[a-z_]{1,80}", reason)
+            proof = {"reason": reason if isinstance(reason, str) and re.fullmatch(r"native_(?:quote|matched|arrival|correction)_[a-z_]{1,80}", reason)
                      else "native_quote_capability_unverified"}
         self.observed_capabilities.pop(cache_key, None)
         return {"route": dict(route), "operations": [], "purposes": [], "transport": TRANSPORT, **proof}
@@ -173,18 +194,21 @@ class ScrmWeComGroupChannel:
                     "native_matched_target_unverified", "native_matched_target_changed",
                     "native_matched_purchase_source_unverified", "native_arrival_target_reader_missing",
                     "native_arrival_target_unverified", "native_arrival_target_changed",
-                    "native_arrival_purchase_source_unverified", "native_arrival_trigger_source_unverified"} else "native_quote_not_submitted"}
+                    "native_arrival_purchase_source_unverified", "native_arrival_trigger_source_unverified",
+                    "native_correction_target_reader_missing", "native_correction_target_unverified",
+                    "native_correction_target_changed"} else "native_quote_not_submitted"}
 
     def submit(self, action):
         purpose = action.get("purpose")
-        matched = purpose in (MATCHED_PURPOSE, ARRIVAL_PURPOSE)
+        matched = purpose in (MATCHED_PURPOSE, ARRIVAL_PURPOSE, CORRECTION_PURPOSE)
         target = action.get("decision", {}).get("target", {})
-        if (purpose not in (PURPOSE, NEW_SELLER_PURPOSE, MATCHED_PURPOSE, ARRIVAL_PURPOSE)
+        if (purpose not in (PURPOSE, NEW_SELLER_PURPOSE, MATCHED_PURPOSE, ARRIVAL_PURPOSE, CORRECTION_PURPOSE)
                 or action.get("operation") != ("native_mention_and_quote" if matched else "native_quote")
                 or action.get("mention_member_ids") != ([target.get("member_id")] if matched else [])
                 or purpose == NEW_SELLER_PURPOSE and not self.settings.wecom_new_seller_native_enabled
                 or purpose == MATCHED_PURPOSE and not self.settings.wecom_matched_native_enabled
-                or purpose == ARRIVAL_PURPOSE and not self.settings.wecom_arrival_native_enabled):
+                or purpose == ARRIVAL_PURPOSE and not self.settings.wecom_arrival_native_enabled
+                or purpose == CORRECTION_PURPOSE and not self.settings.wecom_correction_native_enabled):
             return None
         status, result = self._request(self._wire(action), submit=True)
         return self._receipt(action, result) if status == 200 else None

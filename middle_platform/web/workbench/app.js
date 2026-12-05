@@ -782,7 +782,28 @@ function renderMessageReceipt(action) {
   return `<div class="drawer-status">${badge(label, tone)}<span class="caption muted">${formatTime(action.updated_at)}</span></div>
     <p class="muted">${escape(reason)}</p>${scrmRecorded ? '<p class="caption muted">SCRM 已登记发送指令，登记不等于发出。</p>' : ''}
     <div class="key-value"><span class="caption muted">${targetLabel}</span><p class="source-quote">${escape(target)}</p></div>
-    <div class="key-value"><span class="caption muted">拟发文案</span><p class="source-quote">${escape(action.payload?.text || '未提供')}</p></div>${renderAutomaticFollowupReceipt(action)}`;
+    <div class="key-value"><span class="caption muted">拟发文案</span><p class="source-quote">${escape(action.payload?.text || '未提供')}</p></div>${renderNativeCorrectionReceipt(action)}${renderAutomaticFollowupReceipt(action)}`;
+}
+
+function renderNativeCorrectionReceipt(action) {
+  const proof = action.outcome || {};
+  if (action.kind !== 'posting_reminder' || proof.purpose !== 'posting_publication_correction') return '';
+  const native = proof.action || {};
+  const quote = proof.quote || native.quote || {};
+  const route = proof.route || native.route || {};
+  const contract = proof.contract || native.contract || {};
+  const rows = [['原动作键', action.action_key], ['原生动作键', proof.native_action_key],
+    ['组合动作', proof.operation === 'native_mention_and_quote' ? '同条原生 @ 与引用' : proof.operation],
+    ['原作者 ID', quote.sender_id], ['原消息 ID', quote.message_id], ['原事件 ID', quote.event_id],
+    ['原生 @ 成员', (proof.mention_member_ids || native.mention_member_ids || []).join('、')],
+    ['作用域', route.scope], ['接收账号', route.account_id], ['绑定', route.binding_id], ['原群', route.group_id],
+    ['受理回执 ID', proof.receipt_id], ['合同来源', contract.source], ['合同版本', contract.version],
+    ['来源域', contract.domain === 'synthetic' ? '合成合同' : contract.domain === 'provider_verified' ? '提供方合同' : '待核实']];
+  return `<section class="detail-block" aria-label="商品帖原生整改回执"><h3>商品帖原生整改回执</h3>
+    <div class="key-value"><span class="caption muted">${action.state === 'submitted' ? '已提交正文' : '固定整改正文'}</span><p class="source-quote">${escape(proof.text || native.text || action.payload?.text || '未提供')}</p></div>
+    <div class="key-value"><span class="caption muted">引用原帖</span><p class="source-quote">${escape(quote.text || '未提供')}</p></div>
+    <dl class="key-values">${rows.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd class="source-quote">${escape(value || '未提供')}</dd></div>`).join('')}</dl>
+    <p class="caption muted">本记录保存同一条组合动作的受理依据；已提交仍不代表收件端可见。结果未知时保留原动作，不自动重发。</p></section>`;
 }
 
 function renderAutomaticFollowupReceipt(action) {

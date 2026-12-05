@@ -6,6 +6,7 @@ import copy
 import ipaddress
 import json
 import math
+import re
 import threading
 import urllib.error
 import urllib.parse
@@ -216,8 +217,10 @@ class WorkbenchRemoteRuntime:
                 raise IntegrationUnavailable(REQUEST_FAILED) from None
 
     def _request(self, method, path, payload=None, *, headers=None, object_path=False):
-        if self.concurrent_patrol_controls and path.partition("?")[0] in {
-                "/wecom-patrol-members", "/wecom-patrol-controls", "/wecom-group-whitelist"}:
+        patrol_decision = (method == "POST" and re.fullmatch(r"/matters/issue/[^/]+/decisions", path)
+                           and isinstance(payload, dict) and payload.get("decision") == "mark_false_positive")
+        if self.concurrent_patrol_controls and (patrol_decision or path.partition("?")[0] in {
+                "/wecom-patrol-members", "/wecom-patrol-controls", "/wecom-group-whitelist"}):
             isolated = WorkbenchRemoteRuntime(base_url=self.base_url, username=self.username,
                 password_file=self.password_file, timeout=self.timeout)
             with self._session_lock:

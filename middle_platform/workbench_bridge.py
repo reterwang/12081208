@@ -2,19 +2,20 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import math
 import re
 import uuid
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from flask import jsonify, request, session
 
 from .autoloop_client import AutoloopError
 from .business import stable_id
-from .contracts import IntegrationUnavailable, validate_snapshot
+from .contracts import IntegrationUnavailable, query_goods_snapshot, validate_snapshot
 from .inbound import sandbox_product_reference
 from .posting_compliance import ISSUE_REASON, REMINDER_KIND
 from .sandbox_state import MERCHANTS
@@ -394,29 +395,51 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         if not credential:
             raise PermissionError("须提供买家认证凭据")
         authenticated = self.service.backend.authenticate_viewer(credential)
-        if not authenticated or selected is not None and selected != authenticated:
+        if (not isinstance(authenticated, str) or not authenticated or authenticated != authenticated.strip()
+                or len(authenticated) > 200 or any(ord(character) < 32 or 127 <= ord(character) <= 159 for character in authenticated)
+                or selected is not None and selected != authenticated):
             raise PermissionError("买家身份与凭据不匹配")
         return authenticated, credential
 
-    def _product(self, product):
+    def _product(self, product, viewer, source):
+        link = self.service.backend.product_link([product["id"]], viewer)
+        try:
+            if (not isinstance(link, str) or not link or len(link) > 8192
+                    or any(ord(character) < 33 or ord(character) == 127 for character in link)):
+                raise ValueError("invalid product link")
+            parsed = urlsplit(link)
+            local = parsed.hostname == "localhost"
+            if not local:
+                try:
+                    local = ipaddress.ip_address(parsed.hostname).is_loopback
+                except ValueError:
+                    local = False
+            if (not parsed.netloc or parsed.username is not None or parsed.password is not None
+                    or parsed.scheme != "https" and not (parsed.scheme == "http" and local and source["domain"] == "synthetic")):
+                raise ValueError("unverified product link")
+            parsed.port
+        except (ValueError, TypeError):
+            raise IntegrationUnavailable("platform product link could not be verified") from None
         return {**product, "synthetic": self.synthetic, "account_id": self._account(product.get("group_id", "")),
-                "goods_url": "/goods/" + quote(product["id"], safe="")}
+                "goods_url": link}
 
     def buyer_result(self, identifier, viewer):
         with self.lock:
             authenticated, credential = self._viewer(viewer)
-            result = self.service.results(identifier, credential)
+            result = self.service.results(identifier, credential, expected_viewer_id=authenticated)
             return {**result, "synthetic": self.synthetic, "viewer_id": authenticated,
-                    "products": [self._product(product) for product in result["products"]]}
+                    "products": [self._product(product, authenticated, result["query_receipt"]["source"])
+                                 for product in result["products"]]}
 
     def buyer_goods(self, identifier, viewer):
         with self.lock:
             authenticated, _credential = self._viewer(viewer)
-            snapshot = validate_snapshot(self.service.backend.query_goods(authenticated, {}), {})
+            snapshot = query_goods_snapshot(self.service.backend, authenticated, {}, queried_at=self.clock())
             product = next((item for item in snapshot["products"] if item["id"] == identifier), None)
             if product is None:
                 raise KeyError(identifier)
-            return {"product": self._product(product), "synthetic": self.synthetic, "viewer_id": authenticated,
+            return {"product": self._product(product, authenticated, snapshot["query_receipt"]["source"]),
+                    "synthetic": self.synthetic, "viewer_id": authenticated, "query_receipt": snapshot["query_receipt"],
                     "permission_checked": True, "quantity_reliable": snapshot["quantity_reliable"], "queried_at": self.clock()}
 
     def orchestrator(self):

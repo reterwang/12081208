@@ -20,11 +20,19 @@ middle_platform/workbench_remote.py
 middle_platform/runtime_readiness.py
 middle_platform/web/workbench/admin.js
 middle_platform/web/workbench/app.js
+middle_platform/wecom_members.py
+middle_platform/run_business.py
 ```
 
 新增测试可写`tests/test_workbench_connectivity_patrol.py`；精确相邻补测允许`test_workbench_posting_roster.py`、`test_workbench_posting_roster_ui.py`、`test_workbench_posting_counts_ui.py`、`test_trade_group_patrol.py`和`test_wecom_whitelist_enforcement.py`。说明仅`docs/integrations.md`及`evidence/20-patrol-counts.md`。其它文件只读，具体兼容fixture或标准装配确需扩锁时先给主控最小反例。
 
-不默认扩大business/contracts/server/config/whitelist或SCRM运输范围。正式名册的具名可复用只读实现为`.scratch/workbench-main-switch/wecom_members.py`，含11035账号、11040完整分页及绑定再核；它不是当前真实权限证明。需要产品化时，由主控明确具名模块、测试及必要标准工厂/CLI配置锁，不复制默认路径/账号，不创建任意导入器，不读真群试猜。
+Sol具名来源装配决定（准备预准，不授执行）：将已有scratch的WeComMembers只读实现产品化为上列middle_platform/wecom_members.py，保留原scratch文件及旧测试，不搬移历史工具；新增tests/test_wecom_members.py及tests/test_run_business_roster.py两份具名离线测试可纳入本票完整测试锁。标准create_app的trade_adapters已能在构造时注入posting_roster_reader，因此仅run_business显式装配，不机械扩business/server/config或让create_app(settings)默认读真实群。
+
+run_business顶部USER_CONFIG及CLI覆盖包含明确名册来源配置；只把部署显式、有限的完整route列表映射至各自reader，不从入站学习路由。完整route、loopback ExecCommand endpoint、positive client、registry及runtime-state绝对路径全部须显式提供；不照搬scratch的8060/client=1默认猜运行身份，不填时不读源、准确未就绪。保留旧11035账号核对、11040完整分页/总量/去重、绑定读后再核、最多10秒缓存及失败清旧名单；无新增真实访问授权。具名来源实现必须进产品打包，不能生产import scratch。
+
+当前posting_product_reader全树只有消费端及测试替身，未找到具名可信正式实现；不猜URL或opcode，不把07库存/商户映射当商品链接判据。保留已存在的显式依赖边界，用同合同合成来源证明20完整链，正式判据缺失单列且不开巡检；不为此新增通用provider加载器。事实补充在主控ignored runtime/20-source-wiring-followup.md；开工前仍核实际新基线和全范围锁。
+
+不默认扩大business/contracts/server/config/whitelist或SCRM运输范围。正式名册的具名可复用只读实现为`.scratch/workbench-main-switch/wecom_members.py`，含11035账号、11040完整分页及绑定再核；它不是当前真实权限证明。本票仅按上述Sol决定预准产品模块和CLI配置范围，未授锁前不实现，不复制默认路径/账号，不创建任意导入器，不读真群试猜。
 
 ## 必须完整实现的行为
 

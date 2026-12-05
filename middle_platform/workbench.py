@@ -38,7 +38,7 @@ def configured_users(admin_username, admin_password_file, operator_username, ope
 
 def create_app(data_dir=None, *, users=None, initial_scenario=None, mode="simulation", remote_url=None,
                remote_username=None, remote_password_file=None, remote_timeout=None, runtime=None,
-               remember_login_key_file=None):
+               remember_login_key_file=None, buyer_credential_reader=None):
     from .workbench_api import create_app as application_factory
 
     directory = data_dir or USER_CONFIG["data_dir"]
@@ -63,6 +63,7 @@ def create_app(data_dir=None, *, users=None, initial_scenario=None, mode="simula
         remote_timeout=USER_CONFIG["remote_timeout"] if remote_timeout is None else remote_timeout,
         runtime=runtime,
         remember_login_key_file=remember_login_key_file,
+        buyer_credential_reader=buyer_credential_reader,
     )
 
 

@@ -1151,14 +1151,17 @@ class TradeService:
                 status = "本群暂未找到符合条件的在售货源，会继续跟踪"
         return f"{conditions}：{status}。查看实时结果：{result['link']}"
 
-    def results(self, result_id: str, viewer_credential: str) -> dict:
+    def results(self, result_id: str, viewer_credential: str, *, expected_viewer_id=None) -> dict:
         """Reauthenticate and query live authorized inventory on every opening."""
         result = self.store.get("result", result_id)
         if result is None:
             raise KeyError("result page does not exist")
         viewer = self.backend.authenticate_viewer(viewer_credential)
-        if not isinstance(viewer, str) or not viewer:
+        if (not isinstance(viewer, str) or not viewer or viewer != viewer.strip() or len(viewer) > 200
+                or any(ord(character) < 32 or 127 <= ord(character) <= 159 for character in viewer)):
             raise PermissionError("viewer authentication is required")
+        if expected_viewer_id is not None and viewer != expected_viewer_id:
+            raise PermissionError("authenticated buyer changed within one access")
         snapshot = query_goods_snapshot(self.backend, viewer, result["filters"], queried_at=self.clock(),
                                         preferred_group_id=result.get("preferred_group_id", ""))
         self.store.audit("click:" + stable_id(result_id, snapshot["query_receipt"]), "result_opened", "",
@@ -1168,7 +1171,8 @@ class TradeService:
         latest_demand = self.store.get("demand", demand["merged_into"]) if demand and demand.get("merged_into") else demand
         latest = self.store.get("result", latest_demand.get("result_id", "")) if latest_demand else None
         changed = latest_demand is None or latest_demand["id"] != result["demand_id"] or latest_demand["condition_version"] != result["condition_version"]
-        return {"result_id": result_id, "condition_version": result["condition_version"], "filters": result["filters"],
+        return {"result_id": result_id, "result_link": result["link"],
+                "condition_version": result["condition_version"], "filters": result["filters"],
                 "ended": demand is None or demand["state"] in TERMINAL,
                 "changed": changed, "latest_condition_version": latest_demand["condition_version"] if latest_demand else None,
                 "latest_link": latest["link"] if latest else None,

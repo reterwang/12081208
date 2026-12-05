@@ -8,22 +8,33 @@
 
 在现有人工运输模块增加具名定向operation和SCRM机器路径，默认关闭。定向两端使用独立enable、operator/完整route授权和机器凭据文件；与公告、入站、操作员、测试引用及其它通道凭据区分。共享实现代码不等于共享授权，不新增通用执行器、权限后台或发送队列。
 
+Sol标准装配决定（仍为准备，不授执行锁）：固定0db源码的trade_adapters整体传给TradeService，后者没有人工目标reader参数，不能往此字典塞额外键或构造后改manager冒充装配。仅在标准 `server.create_app` 新增显式 `manual_target_reader=None`，通过现有register_workbench_bridge及MiddlePlatformWorkbench传入人工目标证据组合器；仍在本票人工运输模块内归一，不给TradeService增加业务职责。SCRM在现有机器执行器中独立显式reader再核。未装配或来源不全默认不可用；正式来源合同不明时只用明确合成边界验证本方完整链。必要最小产品锁仅在原6文件之外增加server.py，不机械扩business/contracts/posting_roster。事实补充见主控ignored `runtime/13-method-followup.md`，最终开工仍须19释放锁、主控指定精确SHA及一次完整授锁。
+
 ## 完整产品锁预准
 
 ```text
 middle_platform/workbench_group_send.py
 middle_platform/workbench_bridge.py
 middle_platform/config.py
+middle_platform/server.py
 middle_platform/web/workbench/admin.js
 integrations/scrm106/scrm_manual_group_send.py
 integrations/scrm106/wecom_customer_service_demo.py
 ```
 
-新增测试 `tests/test_scrm_manual_targeted_send.py`、`tests/test_workbench_connectivity_manual_targeted.py`、`tests/test_workbench_manual_targeted_ui.py`；必要精确相邻允许 `tests/test_workbench_group_send.py`。说明仅 `docs/integrations.md`、`integrations/scrm106/README.md` 和本票 `evidence/13-manual-targeted-message.md`。其它文件只读，具体标准装配断点或旧fixture失败交主控最小扩锁，不能机械扩business/server或修改巡检名单授权。
+新增测试 `tests/test_scrm_manual_targeted_send.py`、`tests/test_workbench_connectivity_manual_targeted.py`、`tests/test_workbench_manual_targeted_ui.py`；必要精确相邻允许 `tests/test_workbench_group_send.py`。说明仅 `docs/integrations.md`、`integrations/scrm106/README.md` 和本票 `evidence/13-manual-targeted-message.md`。其它文件只读，具体标准装配断点或旧fixture失败交主控最小扩锁，不能机械扩business/contracts/posting_roster或修改巡检名单授权。
 
 ## 目标依据和并发决定
 
 正常connected空业务账本即可读取当前获准群和有限稳定商户列表。限定在该群可信完整技术成员范围内，经07既有获准业务映射逐一核实稳定商户；当前成员/入群代次、业务批准和可@必须各有可信依据，不从聊天directory、昵称、employee确认或默认true构造。当前SCRM缓存没有的完整性/可@证明不能补默认；通过具名受控只读来源提供，正式来源/权限不明时保持不可用，允许明确合成的同合同provider验证我方运输。
+
+Sol冻结本方13目标合同（正式提供方尚未核实）：`manual_target_reader(route)`只读返回精确`{route, roster, mentions}`。roster为`{source,current,complete,members}`，current/complete严格True，有限成员逐项为`{member_id,membership_id,nickname,current,verified}`；成员ID唯一，当前/已核实必须明确。mentions为`{source,current,permission_checked,members}`，current/permission_checked严格True，逐项`{member_id,membership_id,mentionable}`须属于同次roster、无重复且许可为严格bool。缺目标许可不是True。沿用既有1000成员上限和安全有限显示字段，不增加名单后台或缓存服务。
+
+各source使用有限`id/domain/version/observed_at`，domain仅provider/synthetic，synthetic另须dataset_id；实际源观测须有限、非未来，不用本方读取时间补。业务映射由同一backend对完整roster逐成员每轮**一次**resolve后，在人工运输模块一个具名局部函数归一；保持07自身来源/上下文冲突保护，13另要求明确回显scope/group_id/wechat_id、严格bool approved、当前版本化identity_source（source字段另加current=True）。少量相同守卫不为抽象扩business/contracts，也不双读或改造backend。
+
+approved=True必须给稳定非空merchant_id。approved=False有合法merchant_id时保留已知未批准映射，仍参与商户重复检查；只有False、merchant_id为空且显式`identity_status="unmapped"`，连同上述当前完整来源/上下文同时成立，才是本方13合同的明确未映射。其它缺字段、异常、错上下文、坏来源、未定义否定均为unknown；完整名单含未决映射则不签可发版本。先核所有已知映射的唯一性，再筛批准与独立可@，不能先过滤掉未批准/不可@的同商户别名。
+
+target_revision覆盖四维route、epoch、完整成员/代次及已知映射、选择的唯一目标和各source的稳定id/domain/version（synthetic含dataset_id）；observed_at单独留证，不将每读变化的时间混入版本。中台正常预览和交接前各做必要新一轮复核。SCRM独立reader只重核当前完整技术名单、原成员/代次、可@许可及对应稳定来源/版本子投影，不调用贸易backend或重算含商户映射的整个revision；业务批准由中台最后复核并绑定原action。只传有限目标proof及必要稳定digest，不搬整份名单或原始提供方数据。相同版本/目标但真实源观测时间更新仍为阳性，权限/成员/映射或稳定投影变化必须拒绝。
 
 预览返回服务端不透明 `target_revision`，覆盖完整route、当前epoch、唯一商户→成员/入群代次及所核来源/权限版本。定向提交只接受稳定merchant和这一预览版本，不接受native成员ID/at_list、quote、私聊目标或客户端权限。初次GET未核明不发版本。映射、成员、epoch或可@变化必须拒绝旧预览并要求重新核对，不能静默换成新成员；提交前及可能读源期间变化后再核。版本复用现有hash/存储手段，不建立新版本服务。
 

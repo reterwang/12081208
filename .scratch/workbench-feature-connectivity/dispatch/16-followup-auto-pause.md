@@ -14,7 +14,15 @@ e172独立只读核实两个业务断点，均在本票原锁内：已有automat
 
 当前SCRM `/v1/channel/send` 的企微分支仅接固定群规文字，不能拿它伪装已支持普通跟进。复用12文字请求构造、双端持久占位、锁顺序、有限回执及只读核对，在现有运输模块增加具名automatic_group_followup用途/机器路径和标准装配；仅接原有合法普通群文字跟进，人工公告端点保持原严格合同。
 
-正常公开阳性来自当前route未开启purchase_lookup时由正常回调生成的普通需求；_refresh/_dispatch已有群规独占来源保护保持，不篡改group_rule_source/group_rule_routes凑成功。标准server得到实际adapters后再具名包裹其messenger，仅拦截完整managed route、conversation_id=group_id且followup严格为true的普通跟进；其它send/inspect委托原依赖。来源需覆盖聚合中每个entry对应真实需求批次及原始accepted事件，不能只取首项payload.batch_id。最小wire命名、来源绑定字段及数量上限仍待Sol开工前冻结；准备依据为runtime/16-wire-sol-preflight.md及16-wire-independent-preflight.md，不提前授实施锁。
+正常公开阳性来自当前route未开启purchase_lookup时由正常回调生成的普通需求；_refresh/_dispatch已有群规独占来源保护保持，不篡改group_rule_source/group_rule_routes凑成功。标准server得到实际adapters后再具名包裹其messenger，仅拦截完整managed route、conversation_id=group_id且followup严格为true的普通跟进；其它send/inspect委托原依赖。来源需覆盖聚合中每个entry对应真实需求批次及原始accepted事件，不能只取首项payload.batch_id。最小wire及上限按下文Sol预准，06最终图片来源接缝仍待固定版增量核实；准备依据为runtime/16-wire-sol-preflight.md及16-wire-independent-preflight.md，不提前授实施锁。
+
+Sol于2026-12-05 13:48完成f706只读来源核查后的预准：用途固定automatic_group_followup，机器路径`/v1/channel/wecom-automatic-group-followup`；中台独立automatic_group_followup_enabled/url/key_file，SCRM独立`MIDDLE_PLATFORM_AUTOMATIC_GROUP_FOLLOWUP_ENABLED/GROUP/KEY_FILE`、默认None的`AUTOMATIC_GROUP_FOLLOWUP_RECEIPT_VERIFIER`、用途session及automatic_group_followups表。不带伪造operator，不继承人工request_id UUID或expires_at合同，原action_key贯穿。用途key与已有入站/旧executor/人工公告/定向/native/样本凭据双向隔离，既有用途不得接受本用途key。
+
+POST顶层精确四维ADDRESS、kind、action_key、merchant_id、text、entries；每entry精确demand_id、严格正整数condition_version、sources；每source精确event_id及64位小写hex sha256。来源从各entry实际当前_source_batch的全部events冻结，逐项唯一，不能仅首batch或模型自选一条。中台由原trade_events和accepted result核查，SCRM由accepted/duplicate outbox及messages/raw独立核查；商户/条件是业务绑定，不作为来源权威。GET能力仅route+kind，原回执另加原action_key；读历史不要求当前来源/verifier/target恢复，独立认证仍有效。
+
+来源摘要预准为完整已持久payload的UTF-8 `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)`，前置字节`automatic_group_followup/source-v1`及一个NUL，再SHA-256。两端均先拒recovery或不明delivery_mode；不为求摘要相等删字段/trim/归一原文/排序media。正常首收两端对象相同但JSON字节不同，丢回执后SCRM追加recovery可不同，必须独立拒绝，不能把它洗掉。原client/毫秒时间/received_at不在payload中，不冒称摘要涵盖；SCRM仍核实际原生证据与完整content，末次外部probe/identity之后用纯DB末核及相关pending保护。
+
+本用途新增有限运输边界预准为1–100 entries、每entry 1–100 sources，正文沿11029最多2000字符，实际发送UTF-8 JSON另限32768字节；不是既有batch条数上限。任一超限整动作明确阻塞且确证零发送后才沿原reservation释放一次，保留原文/批次/entry/原键，不截断、拆批、缩来源或换键。完整来源在本地摘要的有限解析/字节/深度边界，以及图片raw和逐图证据核对，须06固定候选出来后按其真实持久形状最终冻结；不得因当前f706 media=[]只hash文本或默认拒一切合法图片来源。此次仅冻结已核实方法，未授16产品锁/建树或宣布开工；事实见ignored runtime/16-final-source-wire-proposal.md。
 
 自动用途两端独立enable、机器key和完整route/业务来源授权，默认关闭；不能调用人工submit、伪造operator或复用人工凭据来绕自动窗口/暂停。正常跟进的稳定action key、原商户/事项、完整四维route、正文及来源事件绑定后持久保留；SCRM再核其当前binding/client、获准群和已接受来源。其它已有message/私聊/非managed语义由原路径处理，不为了凑11029改目标或降级需要原生能力的动作。
 

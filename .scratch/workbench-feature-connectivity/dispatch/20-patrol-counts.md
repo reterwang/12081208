@@ -8,6 +8,10 @@
 
 复用唯一TradeService、TradeStore、现有轮询、巡检判定、计数和人工误报处置；不造runner。逐完整四维route新增持久启停及独立代次，部署flag是权限上限，不自动开启任何群。保留进程activation/started_at，禁止重启消费旧queued检查；不能用持久UUID替换进程保护。
 
+f706只读增量及Sol核实：标准server的整次service.run与bridge名册读写共用run_lock，classifier未返回时会挡住管理员关停/重确认。20新逐群controls及现名册公开入口，在connected、非synthetic且managed的稳定service上不等待该全程锁；外部名册/能力读取在短store事务外，最终以原TradeStore事务核route/epoch、CAS、名单/启用代次并写入。为公开撤群同样能在classifier期间完成，同条件下仅现白名单GET/PUT也避开外层run_lock，原白名单自身事务/CAS/epoch保护不变；不改wecom_group_whitelist.py。其它bridge锁及synthetic/legacy服务切换保护保持，不在store事务内反向请求run_lock，不扩server/business或新增锁平台。
+
+落盘及提醒前对同一冻结身份作本地末核；任何外部读取后若来源或控制变化，不能用先前检查覆盖。关闭巡检不读取名册或通道来决定是否允许关闭。首红须经正常connected公开请求，以事件闩阻塞classifier，期间完成关停并读回版本后再放行，确认零新违规/issue/reminder；另以员工重确认及公开白名单撤群配对。仅直调store/改替身状态或404断言不能代替这个并发接缝。准备证据见ignored runtime/20-after-18-preflight.md，以上为方法预准，仍未授实施锁。
+
 ## 完整写锁预准
 
 ```text

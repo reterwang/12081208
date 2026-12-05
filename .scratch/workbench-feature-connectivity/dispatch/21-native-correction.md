@@ -20,6 +20,8 @@
 
 保留posting两个业务键；具名运输用既有`outbound_key`从固定purpose、route和原业务键派生64hex，不能加入启用代次、时间或当前client。先消费旧业务键的inner占位，已有unknown/submitted/failed等不因改hash再发。沿15/18固定完整`identity.action`后再attempt；消费20最终纯本地guard，在capability/technical读之后复核，不能在长写事务中读外部而挡住公开关停。
 
+Sol本机预检补充：当前outbound.attempt在第二段store写事务内执行prepare；21应在进入attempt之前完成capability/member_target等外部预检并固定action，传入attempt的prepare只核原outer lease、20当前本地授权/记录及已固定action。不得将native_action或roster.role等会重新外读的调用藏入该prepare。保持其它用途既有原子提交语义，既有POST与撤权仍串行判定；验证暂停capability/technical预检期间，正常connected关停已返回并读回后释放预检，provider提交为零。此为方法细化，20实际guard仍待验收集成后定稿，不提前授21锁。
+
 correction的技术作者目标为精确`member_id/membership_id/target_epoch/target_revision/target_proof`；proof只含`roster_source/mentions_source/roster_digest/mentions_digest`，没有业务merchant或identity_source。新增局部`member_target`只沿已有technical来源双读，作者唯一且严格等于quote原作者；普通matched/arrival仍保留原商户目标严格形状，不能将merchant改成可选。SCRM按独立用途核精确原帖/全文、技术身份、固定正文及仅两个确定违规reason。20授权快照/decision最终字段须在其实际集成SHA重核后由Sol定稿。只读报告为主控忽略的`runtime/21-direct-preparation.md`，不把本准备计为21实施或测试通过。
 
 ## 完整产品锁预准

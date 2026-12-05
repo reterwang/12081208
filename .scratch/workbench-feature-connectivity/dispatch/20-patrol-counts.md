@@ -50,13 +50,13 @@ run_business顶部USER_CONFIG及CLI覆盖包含明确名册来源配置；只把
 6. 复用每原消息稳定check/reminder键及记录。按原群、稳定成员、北京时间原消息日期最多计一次；重投/多命中/并发不增数，误报撤销扣除计数但留原记录、原因、操作者和版本；提醒结果不改次数，处罚仍由人工决定。
 7. 当前21正式原生整改能力未交付时，提醒入口可见但启用明确阻塞且不改变已保存状态；不能借12人工公告、全局send或离线channel非None认定正式能力。巡检闭环仍可完成。整改正文固定且预览，不开放任意编辑。
 8. 运行状态和记录页使用逐群真实开关/有效值/原因/起点/版本；零记录的获准群也可选择。白名单有效不等于巡检开启；真实名册/判据未配置时准确标缺项，不能把空名单当已核实无员工。
-9. 标准`create_app(settings, trade_adapters=...)`正常构造→connected确认员工/启停→合成持久SCRM回调→真实classifier/判据→记录/计数/待办→正常页面误报处置的完整隔离闭环。测试后给service赋值不替代标准装配；纯Node也不替代同版实际Orca浏览器。
+9. 标准`create_app(settings, trade_adapters=...)`正常构造→connected确认员工/启停→合成持久SCRM回调→真实classifier/判据→记录/计数/待办→正常页面误报处置的完整隔离闭环。测试后给service赋值不替代标准装配；纯Node也不替代同版实际headless Chrome页面。
 
 ## 验证与交付
 
 按已确认公开接缝先红后绿。覆盖两群独立/默认关闭、CSRF和双角色、陈旧版本与epoch、名册off→on同集合重新确认、成员重入、classifier迟到时撤权、旧queued和重启、重复/北京时间日界及误报。保留legacy非managed语义及01/02既有暂停、起点和不补发保护；不批量删测试掩盖旧契约。
 
-先新专项及roster/UI/counts，再必要巡检/白名单/01运行/02暂停接缝；只在产品变化或具体风险下追加，不机械重跑12全矩阵。实际Orca浏览器新增用例使用独立`ORCA_CONNECTIVITY_PATROL_BROWSER=1`和主控已核实容器；不要用会被SCRM夹具清除的`SCRM_*`标志。不focus，密码stdin，finally关闭自建页及随机回环服务。
+先新专项及roster/UI/counts，再必要巡检/白名单/01运行/02暂停接缝；只在产品变化或具体风险下追加，不机械重跑12全矩阵。实际页面复用16的`tests/workbench_browser.py`，新增用例使用独立`CONNECTIVITY_PATROL_BROWSER=1`；不要用会被SCRM夹具清除的`SCRM_*`标志。只用Playwright headless，不focus，不调用Orca，finally关闭自建页及随机回环服务。
 
 CI经用户豁免，不触发、查询、重跑或等待Actions，不计通过，提交带`[skip ci]`。不合main、不部署、不触碰受管端口/正式库/凭据/名单，不真实模型/平台/通知/群外发，原脏树保持保护。
 

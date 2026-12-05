@@ -57,6 +57,6 @@ integrations/scrm106/wecom_customer_service_demo.py
 
 配对核窗口前/内/末端、北京时间跨日、不同群独立/同商户聚合、条件/剩余量/库存/认领/订单/上级控制变化、达到阈值直接恢复、额度明确未执行只释放一次、submitted/unknown/中断与重启防重、恢复旧任务不复活。首查/到货/普通跟进来源和key独立，不能重复同通知；保留12自动静默期间人工公告仍可用阳性。
 
-只跑本票专项及必要followup/01/02/04/08/12接缝，不重跑无关全仓。同最终产品实际Orca浏览器用 `ORCA_CONNECTIVITY_FOLLOWUP_BROWSER=1` 和核实的 `ORCA_BROWSER_WORKTREE`，正常参数/动作/自动暂停与恢复；随机回环/临时库、密码stdin、finally关自建页和服务、不focus、不碰受管端口。
+只跑本票专项及必要followup/01/02/04/08/12接缝，不重跑无关全仓。同最终产品实际headless Chrome页面用 `CONNECTIVITY_FOLLOWUP_BROWSER=1` 和具名`tests/workbench_browser.py`，正常参数/动作/自动暂停与恢复；随机回环/临时库、finally关自建页和服务、不focus、不碰受管端口，不调用Orca。
 
 只票分支commit/push，提交带 `[skip ci]`；CI不查询/触发/重跑/等待、不计通过。交完整基线/产品/交付SHA、精确远端读回、范围、首次红绿及真实测试分列。正式11029受理、自动用途机器权限/route及08完整覆盖缺项则真实功能未就绪，不能借人工授权或组合票状态掩盖。25独立收件效果另验。不合main、不部署、不启真实规则、不读真库/凭据、不调真实模型/平台/通知/群。主控独立验收、串行集成、必要接缝/push读回后解锁。

@@ -16,6 +16,12 @@
 
 保持posting-check:event_id、posting-reminder:event_id与原outbound持久占位，重复/多规则/并发/重启最多一次；unknown/failed/中断不重试，outer恢复不能绕过inner预留。提醒结果不增减次数，误报按20人工处置扣除并留痕，不撤回已提交消息。正常页显示固定实发正文、原帖/作者、四维route/动作关联与有限回执/来源；submitted不写送达、不硬编码synthetic。
 
+本机只读增量已由Sol核对，方法预准仍不授执行：具名用途固定`posting_publication_correction`，中台`wecom_correction_native_enabled=False`，SCRM独立`MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_CORRECTION_ENABLED`与`WECOM_NATIVE_CORRECTION_{SENDER,VERIFIER,CONTRACT,TARGET_READER}=None`。沿现有native机器端点/锁/身份/表，仅增加该用途分支；标准server构造时把同一具名channel交给已有`posting_outbound`槽，不构造后换service、不扩business。
+
+保留posting两个业务键；具名运输用既有`outbound_key`从固定purpose、route和原业务键派生64hex，不能加入启用代次、时间或当前client。先消费旧业务键的inner占位，已有unknown/submitted/failed等不因改hash再发。沿15/18固定完整`identity.action`后再attempt；消费20最终纯本地guard，在capability/technical读之后复核，不能在长写事务中读外部而挡住公开关停。
+
+correction的技术作者目标为精确`member_id/membership_id/target_epoch/target_revision/target_proof`；proof只含`roster_source/mentions_source/roster_digest/mentions_digest`，没有业务merchant或identity_source。新增局部`member_target`只沿已有technical来源双读，作者唯一且严格等于quote原作者；普通matched/arrival仍保留原商户目标严格形状，不能将merchant改成可选。SCRM按独立用途核精确原帖/全文、技术身份、固定正文及仅两个确定违规reason。20授权快照/decision最终字段须在其实际集成SHA重核后由Sol定稿。只读报告为主控忽略的`runtime/21-direct-preparation.md`，不把本准备计为21实施或测试通过。
+
 ## 完整产品锁预准
 
 ```text

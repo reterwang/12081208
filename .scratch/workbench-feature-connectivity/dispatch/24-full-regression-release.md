@@ -10,7 +10,7 @@
 
 ## 实施与整票范围
 
-复用现有wecom_workbench、标准full工厂、真实TradeRecognizer/目录、持久SCRM回调/outbox、connected API和已有实际Orca浏览器助手。外部模型/平台/消息/通知仅用具名合成提供方，正常链必须真正执行其边界并捕获回执；不预造完成动作、直接INSERT业务结果、换服务或给缺项补默认true。
+复用现有wecom_workbench、标准full工厂、真实TradeRecognizer/目录、持久SCRM回调/outbox、connected API和16交付的具名headless Chrome浏览器助手。外部模型/平台/消息/通知仅用具名合成提供方，正常链必须真正执行其边界并捕获回执；不预造完成动作、直接INSERT业务结果、换服务或给缺项补默认true。
 
 预准新增 `tests/test_workbench_connectivity_release.py`，用于现有各票无法表达的少量跨模块组合、同版启动及带数据升级/回退接缝。精确相邻测试只在最终实际diff/失败定位后由主控列出，不预授全tests目录。说明与交付记录限本票 `evidence/24-full-regression-release.md`、`evidence/24-capability-matrix.md`、`evidence/25-live-acceptance-template.md` 及必要 `docs/integrations.md` 索引/版本边界。
 
@@ -47,7 +47,7 @@
 
 工作台集中验证正常登录、设置/真实状态、参数/冲突、四层控制及自动暂停直接恢复、原帖/事项/规则/动作/通知；买家使用独立本人认证上下文与实际生成链接，SCRM另用其原会话图文界面。可共享同一拟交付字节与合成场景，不能用Node假DOM替代实际浏览器，也不机械重复创建19套服务。
 
-使用最终已有各票独立ORCA_CONNECTIVITY_*_BROWSER开关或主控批准的本票具名开关，`ORCA_BROWSER_WORKTREE`由主控核实。密码stdin、随机回环、后台页、不focus，finally关自建页/服务并核清理。不操作用户已有页或原服务。保留页面/动作回执/必要截图，记录各次实际passed/failed/errors/skipped而非只引用早期B01–B23。
+新浏览器用例使用`tests/workbench_browser.py`及主控批准的`CONNECTIVITY_RELEASE_BROWSER=1`，既有仅支持Orca的旧用例只读保留、列为该入口未执行；需要的同版公开场景在本票headless页面中实际验证，不创建Orca兼容shim。随机回环、后台页、不focus，finally关自建页/服务并核清理。不操作用户已有页或原服务。保留页面/动作回执/必要截图，记录各次实际passed/failed/errors/skipped而非只引用早期B01–B23。
 
 07/08最终入口必须纳入：07原链接/实际查询主体范围/来源/不可变历史；08 POST复合revision、GET零证据源读取、已接受待处理及processed未知认领缺口、旧route/epoch、claim≠shipment与负向历史。08事件静态授权另保留消息/catalog/member独立key及仅server sandbox同key合成回投的阳性，不能沿用已更名的independent_sale_evidence nodeid。
 

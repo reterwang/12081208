@@ -86,7 +86,7 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
     if service is None:
         directory = Path(settings.data_dir)
         directory.mkdir(parents=True, exist_ok=True)
-        store = TradeStore(directory / "trade.sqlite3", settings.scope)
+        store = TradeStore(directory / "trade.sqlite3", settings.scope, clock=(trade_adapters or {}).get("clock", time.time))
         endpoint = lambda url, key: JsonEndpoint(url, key, timeout=settings.request_timeout_seconds)
         backend = SemanticTradeBackend(endpoint(settings.platform_url, settings.platform_key_file), settings.scope) if settings.platform_url else MissingTradeBackend()
         messenger = Messenger(endpoint(settings.messenger_url, settings.messenger_key_file), settings.scope, settings.send_enabled,
@@ -122,6 +122,8 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
             channel.configuration()
             adapters["group_rule_outbound"] = channel
         service = TradeService(store, settings=settings, **adapters)
+        from .workbench_group_send import AutomaticGroupFollowupMessenger
+        service.messenger = AutomaticGroupFollowupMessenger(service.messenger, service)
     if full:
         if (not isinstance(service, TradeService) or service.settings.runtime_mode != "full"
                 or isinstance(service.backend, ScopedInventoryBackend) or service.group_rules.test_inventory is not None):

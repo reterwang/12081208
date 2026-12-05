@@ -67,6 +67,18 @@
 
 普通群文字复用 `11029` 的 `conversation_id` 与 `content`，使用当前绑定客户端，不调用 `11082` 修改群属性。仓内未验证 `11029` 回包可证明接受或失败，默认不提供可用能力。测试只在代码注入合成回执判定器，其契约标记不是生产配置。真实成功必须另核实提供方权限、响应契约、真实机器身份/路由和独立收件方；HTTP 200、空结果或本地请求编号均不是提供方接受证明。
 
+## 自动普通群跟进机器入口
+
+`/v1/channel/wecom-automatic-group-followup` 是独立回环机器入口，默认关闭。部署另获授权后才设置 `MIDDLE_PLATFORM_AUTOMATIC_GROUP_FOLLOWUP_ENABLED=true`、精确授权群 `MIDDLE_PLATFORM_AUTOMATIC_GROUP_FOLLOWUP_GROUP` 和绝对私有密钥文件 `MIDDLE_PLATFORM_AUTOMATIC_GROUP_FOLLOWUP_KEY_FILE`。密钥为32–256个可见ASCII字符，与入站、旧通用执行、人工公告、人工定向、原生引用及样本入口双向隔离；自动用途关闭时仍拒绝同路径和有效同值。自动用途凭据缺失、不可读或无效仅使该用途不可用，不阻断独立正常入站。本机只读收件箱拒绝该入口；浏览器来源头、Cookie及非回环请求也被拒绝。
+
+POST精确绑定四维路由、`kind=automatic_group_followup`、原 `action_key`、业务 `merchant_id`、完整正文及每个需求的 `demand_id/condition_version/sources`。每个source只含稳定 `event_id` 和完整已接受payload的规范SHA-256；算法为 `SHA256(b'automatic_group_followup/source-v1\x00' + json.dumps(payload,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode('utf-8'))`。任何 `delivery_mode` 字段均拒绝，不把恢复交接洗成正常来源。每动作1–100个不同需求、每需求1–100个不同来源，正文最多2000字符，请求实际UTF-8 JSON最多32768字节；超限整动作拒绝，不裁剪或拆分。来源本地解析最多1MiB、32层，保留完整原文及未知字段参与摘要。
+
+SCRM独立核对accepted/duplicate outbox、原始11041、当前绑定客户端、同一原生消息/发送人/时间及完整文本内容。末次外部在线/身份核对后，纯数据库复核所有来源及相关发送人的待交接事件，避免旧条件尾发。当前只接受 `media=[]` 的文字来源；图片返回 `automatic_followup_image_source_unverified`，等待图片来源接缝完成独立验收。只构造原群 `11029 {conversation_id,content}`，使用 `bound_only=True` 和当前绑定客户端。
+
+GET仅带四维路由及kind时读取当前能力，再带原action_key时只读原回执；历史查询无需恢复当前来源、目标或verifier。POST相同键先比较完整原动作，变化返回409。`automatic_group_followups` 表在command前持久unknown占位，异常、中断及重启均不重复提交。`AUTOMATIC_GROUP_FOLLOWUP_RECEIPT_VERIFIER=None` 是独立默认空槽，缺正式受理合同就不提供可用能力；HTTP200或通用code=0不会成为受理证据。仅具名verifier明确核实后标submitted或failed，回执只存有限白名单标量字段，`receiver_visible` 始终为false。
+
+隔离专项为 `python -m pytest -q tests/test_scrm_automatic_group_followup.py tests/test_scrm_manual_group_send.py`。合成验证不开放正式用途权限，不替代真实11029受理合同或独立收件人效果。
+
 ## 人工单商户原生 @ 机器入口
 
 `/v1/channel/wecom-manual-group-targeted` 是另一个独立回环机器入口。`POST` 仅接受中台已核实的 `targeted_group_message`，绑定完整 route、认证操作员、请求编号、稳定商户、唯一原生成员/入群代次、目标版本、有限来源 proof 和正文。只在最后独立复核成功后调用 `11069`，参数为 `conversation_id`、原 `content` 和单个成员的 `at_list`；使用当前绑定客户端，禁止引用、私聊、拆条和普通文字兜底。`GET` 读取能力或原请求的持久回执，保持只读。旧公告机器路径仍拒绝任何定向字段。

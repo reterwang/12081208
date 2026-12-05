@@ -597,6 +597,9 @@ class WorkbenchRuntime:
             blockers.append({"scope_type": "item", "scope_id": entity["id"],
                              "reason": entity.get("human_pause_detail") or entity.get("pause_reason") or "事项待人工确认",
                              "_version": entity["_version"]})
+        elif kind == "demand" and entity.get("state") == "paused" and entity.get("pause_reason") == "no_response":
+            blockers.append({"scope_type": "item", "scope_id": entity["id"], "pause_reason": "no_response",
+                             "reason": "无回应次数达到上限，普通跟进已自动暂停", "_version": entity["_version"]})
         return {"account_id": account or self._account(group), "blocked_by": blockers, "effective_paused": bool(blockers)}
 
     def group_allowed(self, group, account=None):
@@ -858,8 +861,11 @@ class WorkbenchRuntime:
             if outcome.get("state") == "confirmed":
                 self.store.settle(identifier, "confirmed", outcome)
                 self.service._apply_action(self.store.action(identifier))
-            elif outcome.get("definitely_not_sent") is True or outcome.get("definitely_not_executed") is True:
-                self.store.settle(identifier, "blocked", outcome)
+            elif (outcome.get("state") not in {"unknown", "submitted", "executing"}
+                    and (outcome.get("definitely_not_sent") is True or outcome.get("definitely_not_executed") is True)):
+                with self.store.transaction():
+                    if self.store.settle(identifier, "blocked", outcome):
+                        self.service._release_quota(action)
             self._audit("action_inspected", actor, {"reason": reason, "outcome": outcome}, subject=identifier, group=action["group_id"])
             return self.store.action(identifier)
 
@@ -938,11 +944,15 @@ class WorkbenchRuntime:
         with self.lock:
             require_operator(operator)
             state = self.service.state()
-            for collection in ("demands", "publications", "issues", "batches", "actions"):
-                state[collection] = [{**item, "synthetic": True, "account_id": self._account(item.get("group_id", "")),
-                    "blocked_by": self._blocked(item.get("group_id", "")),
-                    "effective_paused": bool(item.get("human_paused") or (not self.demand_group(item) if collection == "demands" else self._blocked(item.get("group_id", ""))))}
-                    for item in state[collection]]
+            for collection, kind in (("demands", "demand"), ("publications", "publication"), ("issues", "issue"),
+                                     ("batches", "batch"), ("actions", "action")):
+                rows = []
+                for item in state[collection]:
+                    control = self.matter_controls(kind, item)
+                    if collection == "demands" and not self.demand_group(item):
+                        control["effective_paused"] = True
+                    rows.append({**item, "synthetic": True, **control})
+                state[collection] = rows
             messages = []
             for batch in self.store.list("batch"):
                 for event in batch["events"]:

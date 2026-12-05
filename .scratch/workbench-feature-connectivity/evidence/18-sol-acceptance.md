@@ -1,10 +1,10 @@
 # 18 主控独立验收：同日到货一次推送
 
-Updated: 2026-12-05 12:42 Asia/Shanghai
+Updated: 2026-12-05 13:21 Asia/Shanghai
 
 ## 当前结论
 
-已整票授锁实施，尚未交固定产品，不计通过、集成或正式开启。当前18票代码验收/7票整票关闭不变。沿用Run `run_9a35a14b3d78`、唯一集成分支和总PR #10，本机子代理不伪造新Orca Task/Dispatch。CI经用户明确豁免，不查询/触发/重跑/等待，豁免不计通过。
+固定产品cdb及说明7598已独立验收，待作者合入主控指定精确协调tip、推送交付和主控唯一串行集成；尚未释放18全锁，当前18票代码集成/7票整票关闭数不变，不计正式开启。沿用Run `run_9a35a14b3d78`、唯一集成分支和总PR #10，本机子代理不伪造新Orca Task/Dispatch。CI经用户明确豁免，不查询/触发/重跑/等待，豁免不计通过。
 
 ## 基线与完整锁
 
@@ -21,7 +21,7 @@ Updated: 2026-12-05 12:42 Asia/Shanghai
 - 静默waiting须本用途及其它资格完整；缺用途not_sent后不因以后补许可补发。同日开窗重核，跨日只按既有时限出建议；首查和新卖家不继承waiting。
 - 独立验收固定产品及适用关键相邻、正常页面配置→持久SCRM/outbox→标准full empty→首次新帖归因→原runner→双端机器→合成provider→逐件回执。核1/2/3件、trigger不同quote、来源/claim/晚到回复/条件/成员/文案变化、并发/中断/重启、最终同产品实际Orca浏览器及清理。读页不外部查源/发送，submitted仅受理。
 
-主控尚未运行18测试或记录产品通过。固定候选、两轴独立审查、同产品浏览器、交付/集成及精确远端读回将在实际完成后追加；不把准备笔记当测试证据。不合main、不部署、不启真实规则、不读真库/凭据、不调真实模型/平台/飞书或群。
+以下按固定版本记录实际独立验收；历史准备和阶段失败仍分别保留，不把准备笔记当测试证据。不合main、不部署、不启真实规则、不读真库/凭据、不调真实模型/平台/飞书或群。
 
 ## 作者阶段证据
 
@@ -38,3 +38,19 @@ Updated: 2026-12-05 12:42 Asia/Shanghai
 作者阶段核心矩阵28P/106.58秒、相邻48P/1F/47.84秒分别保留。后者唯一F为旧waiting跨resume正确零channel，但未尝试动作投影仍显示plan_not_completed；应继承row的runtime_trigger_not_current终止原因，作者在本票snapshot最小修复，不放宽02断言，尚非主控固定产品验收。
 
 组件静态审查指出两处合同歧义，Sol核实际代码后冻结：开窗消费已冻结waiting完整动作，在P/A及其它整批资格有效时，非A的某个Q失效由逐件attempt拒该项，其余冻结项继续复核，不换帖/键/补批；A失效仍整批终止，尚在静默的资格变化按原终止规则。新增公开[Q,A]配对必须保留。arrival不使用旧identity.trigger，持久P/A IDs及transition.match、本票_prepare原帖逐字段和outbound A accepted/current核对已满足三来源方法；协调dispatch误写的trigger字段要求已纠正，与此前只读wire笔记一致，未扩大产品范围。
+
+## 固定产品与独立验收
+
+- 产品及永久测试 `cdbaf8ee3866d68959c2ebf85aad5723bd697793`，唯一parent精确e172；完整8产品/4测试、1441新增/93删除均在本票完整锁内，server/arrivals/replies/08/13产品未改，diff检查通过。主控用git archive固定到ignored `runtime/connectivity-acceptance/18-cdbaf8e-sol`，没有复制可变票树或未提交源码。
+- 主控独立核心/页面Node/原arrival_push/native矩阵 **182P/0F/0E/0S，285.805秒**，两actual浏览器按-k明确另行执行而deselected，不记跳过或通过。XML/log为 `runtime/connectivity-acceptance/18-cdbaf8e-sol.xml/.log`。
+- 主控独立02恢复及03无关文案接缝 **10P/0F/0E/0S，11.94秒**，同固定产品，工件 `18-cdbaf8e-sol-seams.xml/.log`；覆盖旧求购可消费恢复后新到货、waiting不跨resume、无关保存后原empty仍有效。Node语法通过。
+- Spec轴完整产品审查0发现，并在同archive独立公开配对 **5P/0F/0E/0S，11.556秒**（开窗仅Q拒发、前一日Q合法、最终provider后三来源末核）；工件 `18-spec-targeted-cdbaf8e.xml`。该5项与矩阵有重叠，单列不相加。Standards轴硬违反0、需报告判断0；用途分源、两端校验与末门禁属于冻结合同，不因去重而合并。
+- 说明提交 `7598d76319a171af597699da05b63d3a51353185`，唯一parent cdb，只有两份说明和本票作者证据；产品及永久测试零diff。两轴说明增量均0发现，历史48P/1F、终止投影3P/2S、waiting20P/2S及最终浏览器4P逐份XML核实，不跨版本累计。
+
+## 同产品实际浏览器及清理
+
+作者在固定cdb执行最终 **4P/0F/0E/0S，156.118秒**，其中2Node及仅2actual。主控自行解析XML、两份receipt/journal/cleanup并逐张目视全部7图；单件inherit完整empty→静默waiting→当日09:00开窗submitted1，三件override逐件submitted/failed/unknown。每件保留原求购/empty/触发A、选中Q及目标proof、实际文案及版本；普通消息0、receiver_visible=false，刷新只读与restart_get_only均true。
+
+工件在18票树ignored `runtime/connectivity-acceptance/18-browser-cdbaf8e-01/`，子目录 `waiting-1-submitted-inherit` 4图/50条命令、`open-3-partial-override` 3图/45条命令，非ok及error均0。两份cleanup均closed=true/server_thread_alive=false/cleanup_errors=[]，主控现场核随机8030/2592无监听；只关闭自建页/服务，未碰受管实例。
+
+正式主动组合请求/消息命名空间、受理verifier、当前权威成员/业务映射、08覆盖及独立arrival用途许可仍缺；25收件效果未执行。本票隔离代码通过不等于真实功能全开。下一步合指定协调tip后原分支交付，主控核完整parents/范围及产品一致、串行集成必要接缝、push精确读回后才解锁并接06。

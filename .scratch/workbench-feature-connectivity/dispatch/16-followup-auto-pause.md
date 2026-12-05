@@ -10,7 +10,11 @@
 
 每次派发核最新人工条件/剩余量、当前货盘及认领/订单、当前route/epoch和上级控制。自动窗口只限制自动动作，收件/查货/人工处理继续独立。达到阈值须显示实际 `paused/pause_reason=no_response`、计数/限制/版本，并直接提供现有有权限的resume，按已有语义重置计数；不要求先手工pause。恢复不补发旧排队/静默动作。
 
+e172独立只读核实两个业务断点，均在本票原锁内：已有automation_after且非human_paused的自动no_response需求会命中decide的resume幂等早退，后续恢复分支也只给人工暂停推进起点；本票应最小允许真实no_response直接恢复，并按原控制合同持久新起点、清原因和重置计数。页面两个仅看human_paused的恢复判定同步修正，用正常达到阈值→直接恢复→再次达到阈值→再次恢复证明，不能只造暂停状态或只加按钮。自动dispatch及公开人工inspect_action的definitely_not_sent分支均漏原quota释放；两处须在原动作严格核对并settle成功后沿现有pending_notification原键及held→released一次释放，unknown/submitted不得释放。开工按实际18/06接力SHA再核行号与行为。
+
 当前SCRM `/v1/channel/send` 的企微分支仅接固定群规文字，不能拿它伪装已支持普通跟进。复用12文字请求构造、双端持久占位、锁顺序、有限回执及只读核对，在现有运输模块增加具名automatic_group_followup用途/机器路径和标准装配；仅接原有合法普通群文字跟进，人工公告端点保持原严格合同。
+
+正常公开阳性来自当前route未开启purchase_lookup时由正常回调生成的普通需求；_refresh/_dispatch已有群规独占来源保护保持，不篡改group_rule_source/group_rule_routes凑成功。标准server得到实际adapters后再具名包裹其messenger，仅拦截完整managed route、conversation_id=group_id且followup严格为true的普通跟进；其它send/inspect委托原依赖。来源需覆盖聚合中每个entry对应真实需求批次及原始accepted事件，不能只取首项payload.batch_id。最小wire命名、来源绑定字段及数量上限仍待Sol开工前冻结；准备依据为runtime/16-wire-sol-preflight.md及16-wire-independent-preflight.md，不提前授实施锁。
 
 自动用途两端独立enable、机器key和完整route/业务来源授权，默认关闭；不能调用人工submit、伪造operator或复用人工凭据来绕自动窗口/暂停。正常跟进的稳定action key、原商户/事项、完整四维route、正文及来源事件绑定后持久保留；SCRM再核其当前binding/client、获准群和已接受来源。其它已有message/私聊/非managed语义由原路径处理，不为了凑11029改目标或降级需要原生能力的动作。
 

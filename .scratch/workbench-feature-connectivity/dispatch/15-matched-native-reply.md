@@ -1,6 +1,6 @@
 # 15 有匹配同条原生引用与 @：完整接力准备合同
 
-主控方法决定，尚未授锁、建树或指定开工 SHA。沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10。13/14所需代码须先独立验收、集成并 push 精确读回；正式成员映射、组合契约及08覆盖外缺继续传递，不能据准备合同开工。
+主控已于2026-12-05 11:11正式整票授锁。开工基线 `f31a44dd882a74162be053caccc1c5036c569522` 已独立验收集成并push精确读回，13完整锁释放；独立树/分支 `connectivity-local-15`、owner `/root/implement_17`，开工HEAD/clean已现场核实。沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10，无新远程Task/Dispatch。下列完整10产品及具名测试/说明锁生效；只用固定已验收代码，不追协调latest。正式成员映射、组合契约及08覆盖外缺继续传递，隔离开发不计正式能力开启。
 
 读取根 AGENTS、GLOSSARY、tracker、父 spec、issues/15、CI决定、08/13/14最终验收，以及主控忽略笔记 `runtime/15-18-21-local-preparation.md`、`runtime/15-target-wiring-preflight.md`。后者固定aa43258核对19后的具体装配/两份proof接缝，仍非13最终API。只消费开工时指定的已验收代码，不从其它票可变树取实现。
 

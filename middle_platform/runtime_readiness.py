@@ -8,6 +8,8 @@ import time
 
 from .config import read_secret
 from .contracts import JsonEndpoint, MissingTradeBackend
+from .wecom_group_channel import PURPOSE, TRANSPORT, ScrmWeComGroupChannel
+from .wecom_group_outbound import OfflineWeComChannel
 
 
 LOGGER = logging.getLogger(__name__)
@@ -143,7 +145,19 @@ class RuntimeReadiness:
         policy = manager.policy()
         legacy = settings.readiness()
         notifier = getattr(manager.notifications, "notifier", None)
-        native = service.group_replies.outbound.channel is not None
+        channel = service.group_replies.outbound.channel
+        native = type(channel) is ScrmWeComGroupChannel
+        offline = type(channel) is OfflineWeComChannel
+        capabilities = list(channel.observed_capabilities.values()) if native else []
+        lookup_routes = [route for key, route in rules.routes.items()
+                         if activation.get(key, {}).get("purchase_lookup", {}).get("enabled") is True]
+        contract_loaded = offline or bool(lookup_routes) and all(any(proof.get("route") == route
+            and proof.get("contract", {}).get("domain") == "provider_verified" and proof.get("purposes") == [PURPOSE]
+            and proof.get("operations") == ["native_quote"] for proof in capabilities) for route in lookup_routes)
+        result["native_channel"] = {"deployment_configured": settings.wecom_group_native_enabled,
+            "adapter_loaded": native or offline, "transport": TRANSPORT if native else "offline_fixture" if offline else None,
+            "operations": ["native_quote"] if native else [], "purposes": [PURPOSE] if native else [],
+            "observed_capabilities": capabilities, "live": "not_verified"}
         dependencies = {
             "platform": (legacy["platform_configured"], _loaded(service.backend)),
             "recognizer": (legacy["recognizer_configured"], _loaded(service.recognizer, model=True)),
@@ -154,8 +168,9 @@ class RuntimeReadiness:
             "roster": (False, service.posting.roster.reader is not None),
             "group_catalog": (False, rules.catalog is not None),
             "product_evidence": (False, service.group_product_posts.evidence.reader is not None),
-            "native_quote_channel": (False, native),
-            "native_mention_quote_channel": (False, native),
+            "native_quote_channel": (settings.wecom_group_native_enabled, native or offline),
+            "native_mention_quote_channel": (False, offline),
+            "first_lookup_empty_contract": (False, contract_loaded),
             "seller_history": (False, service.new_seller.reader is not None),
             "notification_destination": (legacy["feishu_configured"], bool(notifier and notifier.configured)),
             "orchestrator": (legacy["orchestrator_configured"], manager.dispatcher is not None),
@@ -175,15 +190,28 @@ class RuntimeReadiness:
         for name, required in MODULES.items():
             module_groups = scoped.get(name, group_ids)
             switch_on = switches.get(name, bool(module_groups) if name in scoped else True)
-            missing = [dependency for dependency in required if not dependencies[dependency][1]]
+            current_dependencies = {**dependencies}
+            if name == "new_seller":
+                current_dependencies["native_quote_channel"] = (False, offline)
+            missing = [dependency for dependency in required if not current_dependencies[dependency][1]]
             scoped_to_groups = name in scoped or name == "patrol"
             if scoped_to_groups and not module_groups and not missing:
                 missing.append("no_enabled_group")
             modules[name] = {**observed.get(name, {}), "switch_on": switch_on,
                 "groups": module_groups, "missing": missing,
-                "dependencies": {dependency: {"deployment_configured": dependencies[dependency][0],
-                                               "adapter_loaded": dependencies[dependency][1],
+                "dependencies": {dependency: {"deployment_configured": current_dependencies[dependency][0],
+                                               "adapter_loaded": current_dependencies[dependency][1],
                                                "contract_verified": False} for dependency in required}}
+        first_reply = modules["first_reply"]
+        first_reply["functions"] = {}
+        for name, required in {"empty_quote": ("native_quote_channel", "first_lookup_empty_contract"),
+                               "matched_recommendations": ("native_mention_quote_channel",)}.items():
+            first_reply["functions"][name] = {"switch_on": first_reply["switch_on"], "groups": list(first_reply["groups"]),
+                "missing": [dependency for dependency in required if not dependencies[dependency][1]],
+                "dependencies": {dependency: {"deployment_configured": dependencies[dependency][0],
+                    "adapter_loaded": dependencies[dependency][1], "contract_verified": False} for dependency in required}}
+        if native and not contract_loaded:
+            first_reply["missing"].append("first_lookup_empty_contract")
         arrival = modules["arrivals"]
         manual_required = ("route_catalog", "group_catalog", "product_evidence")
         manual_missing = [dependency for dependency in manual_required if not dependencies[dependency][1]]

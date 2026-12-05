@@ -113,6 +113,13 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
         posting_classifier = PostingTextClassifier(endpoint(settings.model_url, settings.model_key_file), settings.model_name)
         adapters = {"backend": backend, "messenger": messenger, "recognizer": recognizer,
                     "posting_classifier": posting_classifier, **(trade_adapters or {})}
+        if settings.wecom_group_native_enabled:
+            from .wecom_group_channel import ScrmWeComGroupChannel
+            if "group_rule_outbound" in adapters:
+                raise ValueError("the configured native group channel cannot be replaced by another adapter")
+            channel = ScrmWeComGroupChannel(settings)
+            channel.configuration()
+            adapters["group_rule_outbound"] = channel
         service = TradeService(store, settings=settings, **adapters)
     if full:
         if (not isinstance(service, TradeService) or service.settings.runtime_mode != "full"

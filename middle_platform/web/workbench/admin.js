@@ -299,13 +299,29 @@ function renderRuleCopy(ctx, entry, store, disabled) {
   }).join("");
 }
 
-const FIRST_REPLY_STATES = {not_sent: "未发", submitted: "已提交（离线回执）", failed: "提交失败", unknown: "待核实", mixed: "见各动作结果"};
+const FIRST_REPLY_STATES = {not_sent: "未发", submitted: "已提交 · 未核实送达", failed: "提交失败", unknown: "待核实", mixed: "见各动作结果"};
+const FIRST_REPLY_REASONS = {
+  native_quote_provider_contract_unverified: "提供方原生引用命令及受理合同未核实",
+  native_quote_purpose_not_supported: "当前通道未授权此用途",
+  native_quote_delivery_unverified: "提供方确认受理，收件端可见性待核实",
+  native_quote_provider_receipt_unverified: "提供方结果缺少可信引用受理依据，不重试",
+  native_quote_provider_outcome_unknown: "提供方调用中断，保留原动作待核实",
+  native_quote_receipt_unverified: "引用结果无法核实，保留原动作，不重发",
+  native_quote_source_unverified: "本次原生求购来源未核实",
+  native_quote_reply_handoff_pending: "引用回复尚在交接，暂不发送",
+};
 
 function renderFirstReply(ctx, reply) {
   if (!reply) return "—";
   const label = ["silent_at_decision", "silent_at_attempt"].includes(reply.reason) ? "静默未发" : FIRST_REPLY_STATES[reply.status];
-  return `${escape(ctx, label)}<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.at)}</span>${list(reply.actions).map((action) =>
-    `<div>${escape(ctx, FIRST_REPLY_STATES[action.status])} · ${escape(ctx, action.product_id ?? action.quoted_message_id ?? action.target_event_id)}<span class="admin-cell-meta">${escape(ctx, action.receipt_id ?? action.reason)}</span></div>`).join("")}`;
+  return `${escape(ctx, label)}<span class="admin-cell-meta">${escape(ctx, FIRST_REPLY_REASONS[reply.reason] || reply.reason)} · ${time(ctx, reply.at)}</span>${list(reply.actions).map((action) => {
+    const transport = action.transport === "scrm_wecom_native" ? action.contract?.domain === "synthetic"
+      ? "合成原生引用边界" : "SCRM 原生引用边界 · 提供方合同" : action.transport === "offline_fixture" ? "离线合成回执" : "运输来源未核实";
+    return `<div>${escape(ctx, FIRST_REPLY_STATES[action.status])} · ${escape(ctx, action.product_id ?? action.quoted_message_id ?? action.target_event_id)}
+      <span class="admin-cell-meta">${escape(ctx, transport)} · ${escape(ctx, action.contract?.source ?? "")} ${escape(ctx, action.contract?.version ?? "")}</span>
+      <span class="admin-cell-meta">动作 ${escape(ctx, action.id)} · ${escape(ctx, action.receipt_id ?? FIRST_REPLY_REASONS[action.reason] ?? action.reason)}</span>
+      ${action.quote ? `<details><summary>引用原生消息 ${escape(ctx, action.quote.message_id)}</summary><span class="admin-cell-meta">${escape(ctx, action.quote.event_id)} · 作者 ${escape(ctx, action.quote.sender_id)}</span><pre class="source-quote">${escape(ctx, action.quote.text)}</pre><span class="admin-cell-meta">本次实际正文 · ${escape(ctx, replyTextSource(action.reply_text))}</span><p class="source-quote">${escape(ctx, action.text)}</p></details>` : ""}</div>`;
+  }).join("")}`;
 }
 
 function renderCsvReply(ctx, preview, reply) {
@@ -337,7 +353,7 @@ function renderWecomRules(ctx) {
   const rows = list(entry?.records).map((record) => [
     `${escape(ctx, record.message_id)}<span class="admin-cell-meta">${escape(ctx, record.event_id)}</span>`,
     escape(ctx, record.merchant_id), time(ctx, record.occurred_at), escape(ctx, WECOM_RULE_STATES[record.state]),
-    `${escape(ctx, record.reason)}<span class="admin-cell-meta">${time(ctx, record.decided_at)}</span>`,
+    `${escape(ctx, record.reason)}<span class="admin-cell-meta">${time(ctx, record.decided_at)}</span>${record.lookup_wait ? `<span class="admin-cell-meta">实际等待 ${escape(ctx, record.lookup_wait.minutes)} 分钟 · 参数 v${escape(ctx, record.lookup_wait.settings_version)}</span><span class="admin-cell-meta">原消息 ${time(ctx, record.lookup_wait.source_occurred_at)} · 到期 ${time(ctx, record.lookup_wait.due_at)}</span>` : ""}`,
     record.reply ? `${escape(ctx, record.reply.message_id)} · ${time(ctx, record.reply.occurred_at)}<span class="admin-cell-meta">${escape(ctx, record.reply.text)}</span>` : "—",
     list(record.matches).map((post) => `<div>${escape(ctx, post.product_id)} · ${escape(ctx, post.message_id)}<span class="admin-cell-meta">${escape(ctx, post.short_link)}</span></div>`).join("") || "—",
     record.reply_preview ? renderCsvReply(ctx, record.reply_preview, record.test_quote_reply) : renderFirstReply(ctx, record.first_reply),
@@ -365,6 +381,7 @@ function renderWecomRules(ctx) {
     ${entry ? `${select(ctx, "授权路由", "rule_route", options, store.route, `data-action="admin-input" data-draft="wecom-rules"${busy ? " disabled" : ""}`)}
       <form class="admin-wecom-rule-form">
         <div class="admin-field-grid">${Object.entries(WECOM_RULE_FIELDS).map(([name, label]) => field(ctx, label, name, store.draft[name], {type: name.startsWith("work_") ? "text" : "number", required: true, min: name.startsWith("work_") ? undefined : 1, disabled, draft: "wecom-rules"})).join("")}</div>
+        <p class="admin-help">首查运行时采用当前已保存的等待参数；下方显示实际使用的分钟数、参数版本和原消息到期依据。</p>
         <p class="admin-help">跟进建议时限默认 12 小时，从最新有效求购原消息起算；缩短立即生效，延长不会延寿已有建议。它不改变求购生命周期。跨日人工建议不依赖发送开关、原生通道或自动工作窗口。</p>
         ${entry.reply_text ? `<p class="admin-help">群参数 v${escape(ctx, entry.settings_version)}。分群覆盖使用普通正文，不用占位符；每份新文案最多 ${WECOM_REPLY_LIMIT} 字。切换来源只更新草稿，保存后生效。</p>` : ""}
         <div class="admin-field-grid">${renderRuleCopy(ctx, entry, store, disabled)}</div>
@@ -1173,7 +1190,7 @@ const RUNTIME_SOURCES = {synthetic: "合成", sample_inventory: "样本库存", 
 const RUNTIME_RUNNERS = {internal_run: "经认证的内部执行入口", business_poll: "本地业务轮询", sample_purchase_poll: "专项求购轮询", notifications: "通知投递线程", orchestrator_outbox: "编排转发线程"};
 const RUNTIME_STATUS = {stopped: "已停止", executing: "执行中", starting: "已启动，尚无心跳", not_observed: "尚无执行记录", stale: "心跳超期", error: "最近执行出错", heartbeat: "线程有近期心跳", observed_invocation: "观察到调用（不是线程心跳）"};
 const RUNTIME_MODULES = {batches: "批次识别", maintenance: "商品事项维护", refresh: "货源刷新", followups: "普通跟进", dispatch: "消息 / 平台动作派发", coalesce: "卖家链接合并", reconciliation: "回执核对", patrol: "巡检", first_lookup: "首查", first_reply: "首次结果回复", arrivals: "到货", new_seller: "新卖家", notifications: "站内待办 / 飞书投递", orchestrator_outbox: "编排交接"};
-const RUNTIME_DEPS = {platform: "平台与身份", recognizer: "业务识别器", phone_catalog: "机型目录", message_channel: "普通消息通道", route_catalog: "授权群目录", posting_classifier: "巡检分类器", roster: "群成员名单来源", group_catalog: "群货盘覆盖", product_evidence: "原帖商品证据", native_quote_channel: "原生引用适配器", native_mention_quote_channel: "同条 @ 与引用适配器", seller_history: "卖家入群、原帖与发货证据", notification_destination: "飞书目的地及凭据", orchestrator: "编排交接适配器", no_enabled_group: "无生效群"};
+const RUNTIME_DEPS = {platform: "平台与身份", recognizer: "业务识别器", phone_catalog: "机型目录", message_channel: "普通消息通道", route_catalog: "授权群目录", posting_classifier: "巡检分类器", roster: "群成员名单来源", group_catalog: "群货盘覆盖", product_evidence: "原帖商品证据", native_quote_channel: "原生引用适配器", native_mention_quote_channel: "同条 @ 与引用适配器", first_lookup_empty_contract: "首查无匹配引用的提供方合同", seller_history: "卖家入群、原帖与发货证据", notification_destination: "飞书目的地及凭据", orchestrator: "编排交接适配器", no_enabled_group: "无生效群"};
 
 function renderRuntime(ctx, runtime) {
   if (!runtime) return '<section class="card admin-directory-card"><h2>实际执行状态</h2><p class="muted">上游未提供运行观测；连接成功不代表已运行。</p></section>';
@@ -1182,24 +1199,26 @@ function renderRuntime(ctx, runtime) {
   const failure = (row) => row.last_error ? `${display(row.last_error)} · ${date(row.last_error_at)}` : "—";
   const runners = Object.entries(runtime.runners || {}).map(([name, row]) => [display(RUNTIME_RUNNERS[name] || name),
     display(RUNTIME_STATUS[row.status] || row.status), date(row.last_finished_at), failure(row)]);
-  const functionLabels = {manual_suggestions: "跨日人工建议", same_day_push: "同日自动到货"};
+  const functionLabels = {manual_suggestions: "跨日人工建议", same_day_push: "同日自动到货", empty_quote: "无匹配原生引用", matched_recommendations: "有匹配原生 @ 加引用"};
   const entries = Object.entries(runtime.modules || {}).flatMap(([name, row]) => [[name, row],
-    ...Object.entries(row.functions || {}).map(([key, value]) => [key, {...value, shared_observation: true}])]);
+    ...Object.entries(row.functions || {}).map(([key, value]) => [key, {...value, shared_observation: name}])]);
   const moduleRows = entries.map(([name, row]) => {
     const dependencies = Object.entries(row.dependencies || {}).map(([key, info]) => `${RUNTIME_DEPS[key] || key}：${info.deployment_configured ? "已声明" : "无部署声明"} / ${info.adapter_loaded ? "已载入，待核验" : "缺项"}`);
     const groups = (row.groups || []).map((group) => `${group}${runtime.blocked_groups?.[group]?.length ? "（暂停）" : ""}`);
     return [display(functionLabels[name] || RUNTIME_MODULES[name] || name), row.switch_on === undefined ? "—" : row.switch_on ? "开" : "关",
       display(groups.join("、") || "—"), display(dependencies.join("；") || "—"),
       display((row.missing || []).map((key) => RUNTIME_DEPS[key] || key).join("、") || "—"),
-      row.shared_observation ? "沿用到货模块观测" : date(row.last_finished_at), failure(row)];
+      row.shared_observation ? `沿用${RUNTIME_MODULES[row.shared_observation] || row.shared_observation}模块观测` : date(row.last_finished_at), failure(row)];
   });
   const latest = runtime.verification?.latest_ledger_result;
   const arrivalHelp = runtime.modules?.arrivals?.functions
     ? '<p class="admin-help">跨日人工建议不依赖发送开关、原生通道或自动工作窗口；同日自动到货仍需独立外发能力。两者沿用到货模块观测，不代表各自已有独立心跳或完成验收。</p>' : '';
+  const native = runtime.native_channel;
+  const nativeHelp = native ? `<p class="admin-help">原生引用：${native.deployment_configured ? "已配置" : "未配置"} / ${native.adapter_loaded ? "已装配" : "未装配"}。${native.purposes?.includes("first_lookup_empty") ? "当前仅授权首查已核实无匹配的原生引用，不包含原生 @ 或其它业务用途。" : "用途与提供方合同待核对。"}${list(native.observed_capabilities).map((proof) => ` ${escape(ctx, proof.route?.group_id)} · ${proof.contract?.domain === "synthetic" ? "合成合同" : "提供方合同"} · ${escape(ctx, proof.contract?.source)} ${escape(ctx, proof.contract?.version)}`).join("")}正式通道与收件端效果尚未独立验收。</p>` : "";
   const evidence = latest ? `最近账本结果：${display(latest.kind)} / ${display(latest.state)} · ${date(latest.recorded_at)}。` : "没有可展示的账本动作结果。";
   const assets = runtime.assets_match === true ? "前端资产与后端发布快照匹配" : runtime.assets_match === false ? "前端资产与后端发布快照不匹配" : "前端资产版本未核对";
   const paused = runtime.policy?.values?.automation_enabled === false || runtime.controls?.some((row) => row.scope_type === "global" && row.paused);
-  return `<section class="card admin-directory-card"><div class="admin-table-heading"><h2>实际执行状态</h2><p>${display(RUNTIME_MODES[runtime.mode] || runtime.mode)} · ${display(RUNTIME_SOURCES[runtime.source] || runtime.source)}</p></div><p>版本 ${display(runtime.version || "未声明")} · 启动 ${date(runtime.started_at)} · 观测 ${date(runtime.observed_at)}（北京时间）</p><p class="admin-help">后端源码指纹 ${display(runtime.source_fingerprint)} · ${assets}</p>${paused ? '<p class="admin-help">全局自动化已暂停</p>' : ""}${table(ctx, ["执行入口 / 线程", "观测状态", "最近完成", "最近错误"], runners)}${arrivalHelp}${moduleRows.length ? table(ctx, ["模块", "配置开关", "启用群范围", "部署声明 / 适配器", "缺项", "最近检查", "最近错误"], moduleRows) : ""}<p class="admin-help">${evidence}实际通道尚未独立验收。线程心跳、模块检查或账本受理均不代表收件端送达；历史结果不证明当前版本。部署地址及凭据不在此编辑。</p></section>`;
+  return `<section class="card admin-directory-card"><div class="admin-table-heading"><h2>实际执行状态</h2><p>${display(RUNTIME_MODES[runtime.mode] || runtime.mode)} · ${display(RUNTIME_SOURCES[runtime.source] || runtime.source)}</p></div><p>版本 ${display(runtime.version || "未声明")} · 启动 ${date(runtime.started_at)} · 观测 ${date(runtime.observed_at)}（北京时间）</p><p class="admin-help">后端源码指纹 ${display(runtime.source_fingerprint)} · ${assets}</p>${paused ? '<p class="admin-help">全局自动化已暂停</p>' : ""}${table(ctx, ["执行入口 / 线程", "观测状态", "最近完成", "最近错误"], runners)}${nativeHelp}${arrivalHelp}${moduleRows.length ? table(ctx, ["模块", "配置开关", "启用群范围", "部署声明 / 适配器", "缺项", "最近检查", "最近错误"], moduleRows) : ""}<p class="admin-help">${evidence}实际通道尚未独立验收。线程心跳、模块检查或账本受理均不代表收件端送达；历史结果不证明当前版本。部署地址及凭据不在此编辑。</p></section>`;
 }
 
 function renderSettings(ctx) {

@@ -362,8 +362,12 @@ def test_connected_buyer_credentials_come_from_headers_and_real_viewer_ids_reach
     assert "Authorization" not in response.headers
     assert client.get("/api/session").json["authenticated"] is False
     runtime.calls.clear()
-    assert client.get(route).status_code == 200
-    assert runtime.calls == [(operation, ("real-identifier", {"credential": "", "viewer_id": None}))]
+    unavailable = client.get(route)
+    assert unavailable.status_code == 503
+    assert unavailable.json["error_code"] == "buyer_auth_unavailable"
+    assert runtime.calls == []
+    assert client.get(route, headers={"Authorization": "Bearer buyer-secret"}).status_code == 200
+    assert runtime.calls == [(operation, ("real-identifier", {"credential": "buyer-secret", "viewer_id": None}))]
 
 
 @pytest.mark.parametrize("query", ["?viewer_id=first&viewer_id=second", "?viewer_id=", "?viewer_id=%0Areal", "?viewer_id=%20real",
@@ -392,6 +396,8 @@ def test_remote_unavailability_returns_503_without_simulation_fallback(connected
     fallback = Mock(side_effect=AssertionError("must not construct simulation fallback"))
     monkeypatch.setattr(workbench_runtime, "WorkbenchRuntime", fallback)
     headers = login(client)
+    if route.startswith("/api/buyer/"):
+        headers["Authorization"] = "Bearer buyer-secret"
     runtime.fail = True
     response = getattr(client, method)(route, json=payload, headers=headers)
     assert response.status_code == 503

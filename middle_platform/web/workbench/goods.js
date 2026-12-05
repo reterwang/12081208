@@ -19,9 +19,10 @@ let authenticatedViewer = "";
 let testViewerSelected = false;
 
 class BuyerPageError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code = "") {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -95,16 +96,17 @@ function applyEnvironment(state) {
   connectionState = state;
   environment = environmentFor(state);
   const formal = environment.connected && state.synthetic === false;
+  const selectable = environment.synthetic;
   const destination = workbenchLink();
   element("goods-brand").href = destination.href;
   element("goods-brand").setAttribute("aria-label", `返回${WORKBENCH_NAME}${environment.connected ? "" : "模拟演练"}`);
   element("goods-workbench").href = destination.href;
   element("goods-workbench").textContent = destination.label;
   element("goods-viewer-label").textContent = environment.connected ? "测试身份" : "演练身份";
-  element("goods-viewer-label").hidden = formal;
-  element("goods-viewer").hidden = formal;
-  element("goods-viewer").disabled = formal;
-  element("goods-viewer-identity").hidden = !formal;
+  element("goods-viewer-label").hidden = !selectable;
+  element("goods-viewer").hidden = !selectable;
+  element("goods-viewer").disabled = !selectable;
+  element("goods-viewer-identity").hidden = selectable;
   element("goods-viewer-identity").textContent = authenticatedViewer ? `已核对买家 ${authenticatedViewer}` : "买家身份待认证";
   element("goods-environment").textContent = environment.connected
     ? state.synthetic === true ? "已连接测试中台 · 商品与库存为测试数据"
@@ -124,17 +126,44 @@ async function readEnvironment(signal, sequence) {
   applyEnvironment({ ...(connectionState.mode === health.mode ? connectionState : {}), mode: health.mode });
 }
 
-function currentResultLink(value, viewer) {
-  if (typeof value !== "string" || !value.trim()) return "";
+function generatedLink(value, payload) {
+  if (typeof value !== "string" || !value || value !== value.trim() || /[\u0000-\u001f\u007f]/.test(value)) return "";
   try {
     const candidate = new URL(value, location.origin);
-    if (!new Set(["http:", "https:"]).has(candidate.protocol)) return "";
-    const match = /^\/results\/([^/]+)\/?$/.exec(candidate.pathname);
-    if (!match) return "";
-    const identifier = decodeURIComponent(match[1]);
-    if (!identifier || identifier.length > 200 || /[\u0000-\u001f/\\]/.test(identifier)) return "";
-    return localPage("results", identifier, viewer);
+    if (candidate.username || candidate.password) return "";
+    if (candidate.protocol === "https:" && /^https:\/\//i.test(value)) return value;
+    const synthetic = connectionState.mode === "simulation" || payload.query_receipt?.source?.domain === "synthetic";
+    const loopback = ["localhost", "[::1]"].includes(candidate.hostname) || /^127(?:\.\d{1,3}){3}$/.test(candidate.hostname);
+    return synthetic && loopback && candidate.protocol === "http:" &&
+      (/^http:\/\//i.test(value) || value.startsWith("/") && !value.startsWith("//")) ? value : "";
   } catch { return ""; }
+}
+
+function localGeneratedRoute(value, kind, identifier) {
+  if (!value) return false;
+  try {
+    const candidate = new URL(value, location.origin);
+    const match = new RegExp(`^/${kind}/([^/]+)/?$`).exec(candidate.pathname);
+    return candidate.origin === location.origin && match && decodeURIComponent(match[1]) === identifier;
+  } catch { return false; }
+}
+
+function contextualLink(value, kind, identifier, viewer, resultId = "") {
+  if (!localGeneratedRoute(value, kind, identifier)) return value;
+  const candidate = new URL(value, location.origin);
+  if (environment.synthetic && viewer) candidate.searchParams.set("viewer_id", viewer);
+  if (resultId) candidate.searchParams.set("result_id", resultId);
+  return candidate.href;
+}
+
+function currentResultLink(value, viewer, payload) {
+  const destination = generatedLink(value, payload);
+  if (!destination) return "";
+  const candidate = new URL(destination, location.origin);
+  const match = /^\/results\/([^/]+)\/?$/.exec(candidate.pathname);
+  if (!match) return destination;
+  try { return contextualLink(destination, "results", decodeURIComponent(match[1]), viewer); }
+  catch { return ""; }
 }
 
 function badge(product) {
@@ -205,6 +234,8 @@ function showError(error) {
   clearContent();
   const status = error.status || 0;
   const connected = environment.connected;
+  authenticatedViewer = "";
+  if (connected) applyEnvironment({mode: "connected"});
   element("goods-viewer-identity").textContent = "买家身份未确认";
   element("goods-environment").textContent = connected ? "中台连接模式 · 本次查询未完成，当前未展示货源" : "本次查询未完成 · 当前未展示货源";
   const states = {
@@ -213,9 +244,15 @@ function showError(error) {
     403: ["当前身份无权查看", connected ? "尚未取得此货源的买家查看权限。正式中台须从已认证的买家入口进入；M01—M05 仅供测试中台核对权限。" : "这条货源不在当前商户可查看的范围内。可以切换获准的演练身份，或返回工作台核对账号与群关系。"],
     404: ["这个入口暂时不可用", connected ? "中台未返回此商品或结果。请核对买家权限，并从工作台获取当前有效的结果链接。" : "商品或结果可能不属于当前演练，也可能已被重置。请返回模拟演练获取新的结果链接。"],
     408: ["货源查询超时", "本次未能完成权限与库存核对，尚未展示旧数据。请稍后重新查询。"],
+    502: ["查询依据尚待核实", "本次身份、权限或货源查询依据未能完整核对，当前未展示货源。请重新查询。"],
     503: ["货源连接暂不可用", "本次未能完成连接与库存核对，请恢复服务连接后重新查询。"],
   };
-  const [title, description] = states[status] || ["暂时无法查询货源", "本次未能完成权限与库存核对。请检查服务连接，然后重新查询。"];
+  const authentication = {
+    buyer_auth_unavailable: ["买家认证接入未就绪", "此入口尚未接入可核实的买家认证。请由部署方完成买家认证接入后再访问。"],
+    buyer_auth_required: ["需要买家认证", "请通过已认证的买家入口访问。工作台账号和页面中填写的身份不能代替买家认证。"],
+    buyer_auth_failed: ["买家认证未通过", "本次买家认证未能核实，或原认证上下文已失效。请从已认证的买家入口重新进入。"],
+  };
+  const [title, description] = authentication[error.code] || states[status] || ["暂时无法查询货源", "本次未能完成权限与库存核对。请检查服务连接，然后重新查询。"];
   element("goods-title").textContent = "查看货源";
   element("goods-eyebrow").textContent = `${environment.connected ? "中台连接模式" : connectionState.mode === "simulation" ? "本地演练" : "连接待核对"} · 货源查询`;
   element("goods-eyebrow").classList.remove("product-eyebrow");
@@ -255,7 +292,7 @@ function renderFilters(filters, version, changed) {
   panel.hidden = false;
 }
 
-function productRow(product, quantityReliable, viewer, resultId) {
+function productRow(product, quantityReliable, viewer, resultId, payload) {
   const row = node("article", null, "product-row");
   const copy = node("div", null, "product-copy");
   const heading = node("div", null, "product-heading");
@@ -265,7 +302,10 @@ function productRow(product, quantityReliable, viewer, resultId) {
   priceStock.append(node("p", `${money(product.price)}${typeof product.price === "number" ? " / 台" : ""}`, "product-price"));
   const quantity = countValue(product.quantity);
   priceStock.append(node("span", quantityReliable && quantity !== null ? `可售 ${quantity} 台` : "数量待核实", "stock-quantity"));
-  row.append(copy, priceStock, link("查看商品", localPage("goods", product.id, viewer, resultId), "button button-primary"));
+  const destination = generatedLink(product.goods_url, payload);
+  row.append(copy, priceStock, destination
+    ? link("查看商品", contextualLink(destination, "goods", product.id, viewer, resultId), "button button-primary")
+    : node("span", "商品入口待核实", "stock-quantity"));
   return row;
 }
 
@@ -289,8 +329,30 @@ function normalizeResult(payload) {
   };
 }
 
+function verifyQueryEvidence(payload, route) {
+  if (!environment.connected) return;
+  const receipt = record(payload.query_receipt);
+  const source = record(receipt.source);
+  const query = record(receipt.query);
+  const observation = source.observed_at;
+  const sourceValid = ["sample", "synthetic", "provider"].includes(source.domain) &&
+    typeof source.id === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/.test(source.id) &&
+    (typeof source.version === "string" && source.version.trim() || typeof observation === "number" && Number.isFinite(observation) && observation >= 0) &&
+    (source.domain === "provider" || typeof source.dataset_id === "string" && source.dataset_id.trim()) &&
+    (!payload.synthetic || source.domain === "synthetic");
+  const products = payload.products ?? payload.snapshot?.products;
+  const outcome = route.kind === "results" && Array.isArray(products) && !products.length ? "empty" : "matched";
+  if (receipt.schema_version !== 1 || query.viewer_id !== payload.viewer_id || !sourceValid ||
+      typeof query.group_id !== "string" || typeof query.seller_id !== "string" ||
+      !query.filters || typeof query.filters !== "object" || Array.isArray(query.filters) ||
+      receipt.coverage?.complete !== true || !["full_enumeration", "complete_query", "all_model_branches", "reference_collection"].includes(receipt.coverage.basis) ||
+      receipt.outcome !== outcome) throw new BuyerPageError(502, "查询依据未核实");
+}
+
 function renderResults(payload, route, viewer) {
   const result = normalizeResult(payload);
+  const resultLink = generatedLink(payload.result_link, payload);
+  const resultId = localGeneratedRoute(resultLink, "results", route.identifier) || connectionState.mode === "simulation" ? route.identifier : "";
   const timestamp = formatTime(result.queriedAt);
   element("goods-eyebrow").textContent = `匹配结果 · 商户 ${viewer}`;
   element("goods-title").textContent = "符合条件的现货";
@@ -304,7 +366,7 @@ function renderResults(payload, route, viewer) {
   summary.hidden = false;
   renderFilters(result.filters, result.version, result.changed);
   if (result.changed) {
-    const latest = currentResultLink(result.latestLink, viewer);
+    const latest = currentResultLink(result.latestLink, viewer, payload);
     const currentVersion = countValue(result.latestVersion) !== null ? `v${result.latestVersion}` : "新条件";
     notice(
       `此链接使用${countValue(result.version) !== null ? ` v${result.version}` : "旧条件"}，当前已更新为 ${currentVersion}`,
@@ -315,13 +377,13 @@ function renderResults(payload, route, viewer) {
   if (result.ended) notice("此求购事项已结束", "当前页面仍按此链接的条件核对可见库存；该求购不再继续自动跟进。可返回工作台查看事项记录。");
   if (!result.reliable && result.products.length) notice("可售数量尚待核实", "当前可以查看符合条件的货源，不合计尚未核实的库存数量。请刷新查询，或返回工作台核对货盘。");
   for (const product of result.products.slice(0, USER_CONFIG.maxProducts)) {
-    element("goods-products").append(productRow(product, result.reliable, viewer, route.identifier));
+    element("goods-products").append(productRow(product, result.reliable, viewer, resultId, payload));
   }
   if (result.products.length > USER_CONFIG.maxProducts) {
     notice("当前展示部分货源", `本次共有 ${result.products.length} 条结果，页面展示前 ${USER_CONFIG.maxProducts} 条。可返回工作台缩小求购条件后查看。`);
   }
   if (!result.products.length) {
-    const latest = result.changed ? currentResultLink(result.latestLink, viewer) : "";
+    const latest = result.changed ? currentResultLink(result.latestLink, viewer, payload) : "";
     emptyState("暂时没有符合条件的现货", "当前没有同时符合此链接条件和查看权限的在售货源。可刷新核对最新库存，或返回工作台调整条件与查看范围。", {
       retry: true, action: latest ? { label: "查看当前条件结果", href: latest } : null,
     });
@@ -339,6 +401,28 @@ function fact(label, value, valueClass, note) {
   return pair;
 }
 
+function renderQueryEvidence(payload) {
+  const receipt = record(payload.query_receipt);
+  if (!Object.keys(receipt).length) return;
+  const query = record(receipt.query);
+  const source = record(receipt.source);
+  const domains = {sample: "样本数据", synthetic: "合成数据", provider: "平台数据"};
+  const bases = {full_enumeration: "完整枚举", complete_query: "完整查询", all_model_branches: "全部机型分支已覆盖", reference_collection: "完整引用集合"};
+  const evidence = node("section", null, "notice");
+  const copy = node("div", null, "notice-copy");
+  copy.append(node("h2", `本次查询依据 · ${receipt.outcome === "matched" ? "已匹配" : receipt.outcome === "empty" ? "完整查询无匹配" : "查询未知"}`, "notice-title"),
+    fact("实际查询主体", textValue(query.viewer_id, "未提供")),
+    fact("实际查询范围", `${query.group_id ? `限定群 ${query.group_id}` : "全部授权货源（all_authorized）"} · ${query.seller_id ? `卖家 ${query.seller_id}` : "未限定卖家"}`),
+    fact("优先展示群", `${payload.preferred_group_id || "未指定"}（仅排序与群小计）`),
+    fact("来源", `${domains[source.domain] || "来源未核实"} · ${textValue(source.id, "未提供")}`),
+    fact("数据集 / 源版本", `${textValue(source.dataset_id, "未提供")} · ${textValue(source.version, "未提供")}`),
+    fact("源观测时间", formatTime(source.observed_at) || "源观测时间未提供"),
+    fact("我方查询时间", formatTime(receipt.queried_at) || "未提供"),
+    fact("覆盖依据", receipt.coverage?.complete === true ? bases[receipt.coverage.basis] || "覆盖依据待核实" : "完整覆盖未证实"));
+  evidence.append(copy);
+  element("goods-notices").append(evidence);
+}
+
 function renderProduct(payload, route, viewer) {
   const product = record(payload.product);
   if (!product.id) throw new BuyerPageError(502, "商品信息未返回");
@@ -346,9 +430,12 @@ function renderProduct(payload, route, viewer) {
   const reliable = (payload.quantity_reliable ?? product.quantity_reliable) === true && quantity !== null;
   const updatedAt = formatTime(product.updated_at ?? product.last_updated_at);
   const queriedAt = formatTime(payload.queried_at);
-  const resultId = pageQuery.get("result_id");
+  const productLink = generatedLink(product.goods_url, payload);
+  const context = pageQuery.get("result_id") || "";
+  const resultId = localGeneratedRoute(productLink, "goods", route.identifier) && context.length <= 200 &&
+    !/[\u0000-\u001f/\\]/.test(context) ? context : "";
   const destination = workbenchLink();
-  const back = resultId ? localPage("results", resultId, viewer) : destination.href;
+  const back = resultId ? localPage("results", resultId, environment.synthetic ? viewer : "") : destination.href;
   const breadcrumb = element("goods-breadcrumb");
   breadcrumb.append(link(resultId ? "匹配结果" : environment.connected ? "工作台" : "模拟演练", back), node("span", "›", "breadcrumb-separator"), node("span", "商品详情"));
   element("goods-eyebrow").textContent = `商品 ${product.id} · ${environment.connected ? payload.synthetic ? "中台测试货源" : "中台货源" : "演示货源"}`;
@@ -379,8 +466,9 @@ function renderProduct(payload, route, viewer) {
   const sourceAt = formatTime(source.at ?? product.published_at ?? product.created_at);
   descriptionCard.append(node("h2", "卖家原始描述"), node("p", description, "source-description"), node("p", `来自 ${sellerLabel(product)} · ${groupLabel(product)}${sourceAt ? ` · ${sourceAt}` : ""}`, "source-context"));
   const sourceLink = node("div", null, "source-link-box");
-  const productLink = localPage("goods", product.id, viewer, resultId);
-  sourceLink.append(node("span", "商品链接", "source-link-label"), link(new URL(productLink, location.origin).href, productLink, "source-link"), node("span", `${environment.connected ? "当前中台入口" : "本地演练地址"} · 打开时重新核对查看权限`, "source-link-note"));
+  sourceLink.append(node("span", "商品链接", "source-link-label"), productLink
+    ? link(new URL(productLink, location.origin).href, contextualLink(productLink, "goods", product.id, viewer, resultId), "source-link")
+    : node("span", "商品入口待核实"), node("span", `${environment.connected ? "当前中台入口" : "本地演练地址"} · 打开时重新核对查看权限`, "source-link-note"));
   descriptionCard.append(sourceLink);
   details.append(inventory, descriptionCard);
   element("goods-back").hidden = false;
@@ -412,8 +500,9 @@ async function queryGoods() {
     await readEnvironment(controller.signal, sequence);
     if (sequence !== requestSequence) return;
     if (!environment.connected && !testViewerSelected && initialViewer && !USER_CONFIG.viewers.includes(initialViewer)) throw new BuyerPageError(400, "演练身份无效");
-    const viewer = connectionState.synthetic === false ? authenticatedViewer || initialViewer
-      : testViewerSelected || !environment.connected ? element("goods-viewer").value : initialViewer;
+    const viewer = environment.synthetic
+      ? testViewerSelected || !environment.connected ? element("goods-viewer").value : initialViewer
+      : authenticatedViewer || initialViewer;
     if ((!environment.connected && !USER_CONFIG.viewers.includes(viewer)) || viewer && (viewer.length > 200 || viewer !== viewer.trim() || /[\u0000-\u001f\u007f-\u009f]/.test(viewer))) {
       throw new BuyerPageError(400, "查看身份无效");
     }
@@ -425,17 +514,23 @@ async function queryGoods() {
     const response = await fetch(`/api/buyer/${route.kind}/${encodeURIComponent(route.identifier)}${viewer ? `?viewer_id=${encodeURIComponent(viewer)}` : ""}`, {
       credentials: "same-origin", cache: "no-store", signal: controller.signal, headers: { Accept: "application/json" },
     });
-    if (!response.ok) throw new BuyerPageError(response.status, "查询未完成");
+    if (!response.ok) {
+      const failure = await response.json().catch(() => ({}));
+      const code = ["buyer_auth_unavailable", "buyer_auth_required", "buyer_auth_failed"].includes(failure?.error_code) ? failure.error_code : "";
+      throw new BuyerPageError(response.status, "查询未完成", code);
+    }
     let payload;
     try { payload = await response.json(); }
     catch { throw new BuyerPageError(502, "查询未完成"); }
     if (sequence !== requestSequence) return;
     if (typeof payload?.synthetic !== "boolean" || !environment.connected && payload.synthetic !== true) throw new BuyerPageError(502, "数据来源未确认");
-    if (payload.permission_checked === false || typeof payload.viewer_id !== "string" || !payload.viewer_id || viewer && payload.viewer_id !== viewer) throw new BuyerPageError(403, "身份核对未通过");
+    if (payload.permission_checked !== true || typeof payload.viewer_id !== "string" || !payload.viewer_id.trim() || viewer && payload.viewer_id !== viewer) throw new BuyerPageError(403, "身份核对未通过");
+    verifyQueryEvidence(payload, route);
     authenticatedViewer = payload.viewer_id;
     applyEnvironment({ mode: connectionState.mode, synthetic: payload.synthetic });
     if (route.kind === "results") renderResults(payload, route, authenticatedViewer);
     else renderProduct(payload, route, authenticatedViewer);
+    renderQueryEvidence(payload);
     element("goods-permission").textContent = "已按当前权限核对";
   } catch (error) {
     if (sequence !== requestSequence) return;
@@ -454,7 +549,8 @@ async function queryGoods() {
 
 const initialViewer = pageQuery.get("viewer_id") ?? pageQuery.get("viewer") ?? "";
 element("goods-viewer").value = USER_CONFIG.viewers.includes(initialViewer) ? initialViewer : USER_CONFIG.defaultViewer;
-element("goods-viewer-form").addEventListener("submit", (event) => { event.preventDefault(); testViewerSelected = true; queryGoods(); });
+element("goods-viewer-form").addEventListener("submit", (event) => { event.preventDefault(); testViewerSelected = environment.synthetic; queryGoods(); });
 element("goods-viewer").addEventListener("change", () => { testViewerSelected = true; queryGoods(); });
 window.addEventListener("pageshow", (event) => { if (event.persisted) queryGoods(); });
+applyEnvironment({});
 queryGoods();

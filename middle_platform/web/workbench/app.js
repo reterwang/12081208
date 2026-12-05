@@ -798,8 +798,24 @@ function wecomReplyPreview(entity) {
 }
 
 function buyerLink(entity) {
-  const viewer = environment().synthetic ? `?viewer_id=${encodeURIComponent(entity.merchant_id || 'M01')}` : '';
-  return entity.result_id ? `/results/${encodeURIComponent(entity.result_id)}${viewer}` : '';
+  if ((session?.mode || state?.connection?.mode || state?.mode) === 'simulation') {
+    return entity.result_id ? `/results/${encodeURIComponent(entity.result_id)}?viewer_id=${encodeURIComponent(entity.merchant_id || 'M01')}` : '';
+  }
+  const result = entity.result_id ? state.results?.find(item => item.id === entity.result_id) : null;
+  return safeBuyerLink(result?.link, result);
+}
+
+function safeBuyerLink(value, proof = {}) {
+  if (typeof value !== 'string' || !value || value !== value.trim() || /[\u0000-\u001f\u007f]/.test(value)) return '';
+  try {
+    const candidate = new URL(value, location.origin);
+    if (candidate.username || candidate.password) return '';
+    if (candidate.protocol === 'https:' && /^https:\/\//i.test(value)) return value;
+    const loopback = ['localhost', '[::1]'].includes(candidate.hostname) || /^127(?:\.\d{1,3}){3}$/.test(candidate.hostname);
+    const synthetic = environment().synthetic || proof?.data_source === 'simulation' && typeof proof.dataset_id === 'string' && proof.dataset_id.trim();
+    return synthetic && loopback && candidate.protocol === 'http:' &&
+      (/^http:\/\//i.test(value) || value.startsWith('/') && !value.startsWith('//')) ? value : '';
+  } catch { return ''; }
 }
 
 function currentMatchCheck(entity) {
@@ -858,10 +874,13 @@ function renderReferenceReceipts(subject) {
 
 function renderStockRows(products, subject, linkProducts, quantityReliable = true) {
   return products.map(product => {
-    const href = linkProducts ? `/goods/${encodeURIComponent(product.id)}${environment().synthetic ? `?viewer_id=${encodeURIComponent(subject.merchant_id || 'M01')}` : ''}` : '';
+    const localSimulation = (session?.mode || state?.connection?.mode || state?.mode) === 'simulation';
+    const href = linkProducts ? localSimulation
+      ? `/goods/${encodeURIComponent(product.id)}?viewer_id=${encodeURIComponent(subject.merchant_id || 'M01')}`
+      : safeBuyerLink(product.goods_url, product) : '';
     const quantity = product.status === 'sold' ? '已售完' : quantityReliable && Number.isInteger(product.quantity) ? `可售 ${product.quantity} 台` : '台数待核实';
     const contents = `<div class="primary-cell"><strong>${escape([product.brand, product.model, product.memory, product.capacity, product.color].filter(Boolean).join(' · '))}</strong><small>${escape(product.id)} · ${escape(merchantName(product.seller_id))} · ${escape(product.condition)}</small></div><span class="caption brand-text">${quantity}</span><strong class="number">¥ ${escape(product.price ?? '—')}</strong>`;
-    return href ? `<a class="match-row" href="${href}" target="_blank" rel="noopener">${contents}${icon('chevron')}</a>` : `<div class="match-row">${contents}</div>`;
+    return href ? `<a class="match-row" href="${escape(href)}" target="_blank" rel="noopener">${contents}${icon('chevron')}</a>` : `<div class="match-row">${contents}</div>`;
   }).join('');
 }
 
@@ -871,7 +890,7 @@ function renderDemandMatch(subject) {
   const link = valid ? buyerLink(subject) : '';
   const products = valid ? check.products || [] : [];
   const groupSummary = valid && check.preferred_group_id ? `来源群 ${check.group_count} 条${check.quantity_reliable ? ` / ${check.group_quantity} 台` : ''} · ` : '';
-  return `<section class="detail-block"><div class="card-header"><h2>符合条件的当前货源</h2>${link ? `<a href="${link}" target="_blank" rel="noopener" class="text-button">打开买家结果</a>` : ''}</div>
+  return `<section class="detail-block"><div class="card-header"><h2>符合条件的当前货源</h2>${link ? `<a href="${escape(link)}" target="_blank" rel="noopener" class="text-button">打开买家结果</a>` : ''}</div>
     <p>${escape(matchCheckText(check))}</p><p class="caption muted">库存来源：${escape(stockSource(check?.data_source ? check : subject))}${valid && check.dataset_id ? ` · ${escape(check.dataset_id)}` : ''}</p>
     ${check ? `<p class="caption muted">${escape(groupSummary)}${valid ? '本次适配器权限校验已通过 · ' : ''}条件 v${escape(check.condition_version)} · ${formatTime(check.checked_at, true)}</p>` : ''}
     ${renderStockRows(products, subject, Boolean(link) && environment().synthetic, Boolean(check?.quantity_reliable))}${valid && products.length < check.count ? `<p class="caption muted">仅展示前 ${products.length} 条库存明细。</p>` : ''}</section>${renderQueryReceipt(check?.query_receipt, check?.preferred_group_id)}`;

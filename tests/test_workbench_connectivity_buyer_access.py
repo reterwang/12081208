@@ -1,0 +1,370 @@
+"""Buyer access through persistent SCRM, full service and an external synthetic provider."""
+import copy
+import json
+import secrets
+import urllib.request
+from urllib.parse import quote, urlencode, urlsplit
+
+from flask import Flask, make_response, redirect, request
+import pytest
+from werkzeug.middleware.dispatcher import DispatcherMiddleware
+
+from middle_platform.workbench import create_app as create_workbench
+from tests.test_wecom_workbench_ingress import BUYER, GROUP, ORIGIN, _LocalResponse, wecom_workbench
+from tests.test_workbench_connectivity_platform_queries import OTHER_GROUP, PlatformQueryBackend, PlatformQueryCase
+
+
+PASSWORD = "synthetic-buyer-operator-password"
+PROVIDER_PASSWORD = "synthetic-independent-buyer-password"
+FORWARDED = "independent-forwarded-buyer"
+PROVIDER_PATH = "/synthetic-buyer-provider"
+
+
+class SyntheticBuyerProvider:
+    def __init__(self):
+        self.contexts = {}
+        self.credentials = {}
+        self.revoked = set()
+        self.reads = 0
+        self.failure = None
+        self.application = Flask("independent-synthetic-buyer-provider")
+
+        @self.application.route("/login", methods=["GET", "POST"])
+        def login():
+            destination = request.values.get("next", "")
+            target = urlsplit(destination)
+            if target.scheme not in {"http", "https"} or target.hostname not in {"localhost", "127.0.0.1"}:
+                return "Synthetic provider destination rejected", 400
+            if request.method == "GET":
+                return '<form method="post"><label>外部合成买家账号<input name="username"></label><label>口令<input name="password" type="password"></label><button>认证并继续</button></form>'
+            actor = request.form.get("username")
+            if actor not in {BUYER, FORWARDED} or request.form.get("password") != PROVIDER_PASSWORD:
+                return "Synthetic provider authentication rejected", 403
+            context, credential = secrets.token_urlsafe(32), secrets.token_urlsafe(40)
+            self.contexts[context] = credential
+            self.credentials[credential] = actor
+            response = make_response(redirect(destination))
+            response.set_cookie("synthetic_buyer_context", context, httponly=True, samesite="Strict", path="/")
+            return response
+
+    def read(self, browser_request):
+        self.reads += 1
+        if self.failure:
+            raise self.failure
+        if hasattr(self, "read_result"):
+            return self.read_result
+        context = browser_request.cookies.get("synthetic_buyer_context")
+        credential = self.contexts.get(context)
+        if credential in self.revoked:
+            raise PermissionError("synthetic provider revoked the browser context")
+        return credential
+
+    def authenticate(self, credential):
+        if credential not in self.credentials or credential in self.revoked:
+            raise PermissionError("synthetic buyer authentication rejected")
+        return self.credentials[credential]
+
+
+class BuyerBackend(PlatformQueryBackend):
+    def __init__(self, provider):
+        super().__init__()
+        self.provider = provider
+        self.origin = "http://localhost"
+        self.permissions[FORWARDED] = {OTHER_GROUP}
+        self.authentications = []
+        self.authentication_results = None
+        self.link_fault = None
+
+    def authenticate_viewer(self, credential):
+        self.authentications.append(credential)
+        authenticated = self.provider.authenticate(credential)
+        return next(self.authentication_results) if self.authentication_results is not None else authenticated
+
+    def result_link(self, result_id, filters, buyer_id):
+        return self.origin + "/results/" + quote(result_id, safe="") + "?generated=synthetic-result#live"
+
+    def product_link(self, product_ids, viewer_id):
+        if self.link_fault is not None:
+            return self.link_fault
+        return self.origin + "/goods/" + quote(product_ids[0], safe="") + "?generated=synthetic-product#live"
+
+
+class BuyerCase(PlatformQueryCase):
+    def __init__(self, source_fixture, directory, *, reader=True):
+        self.provider = SyntheticBuyerProvider()
+        super().__init__(source_fixture, directory, reply_planning_enabled=True)
+        self.remote_client = self.case.application.test_client()
+        self.patch.setattr(urllib.request.OpenerDirector, "open", lambda opener, upstream, timeout=None: self.loopback(opener, upstream, timeout))
+        options = {"buyer_credential_reader": self.provider.read} if reader else {}
+        self.frontend_app = create_workbench(directory / "connected-buyer", mode="connected", remote_url=ORIGIN,
+            remote_username=self.case.settings.operator_id, remote_password_file=self.case.settings.operator_key_file,
+            users={"admin": {"password": PASSWORD, "role": "admin"}}, **options)
+        self.frontend_app.wsgi_app = DispatcherMiddleware(self.frontend_app.wsgi_app,
+            {PROVIDER_PATH: self.provider.application})
+        self.frontend = self.frontend_app.test_client()
+        login = self.frontend.post("/api/session", json={"username": "admin", "password": PASSWORD})
+        assert login.status_code == 200
+        self.csrf = {"X-CSRF-Token": login.json["csrf"]}
+        self.browser = self.frontend_app.test_client()
+
+    def restart(self):
+        if not isinstance(self.backend, BuyerBackend):
+            self.backend = self.case.backend = BuyerBackend(self.provider)
+        super().restart()
+        self.remote_client = self.case.application.test_client()
+
+    def loopback(self, _opener, upstream, timeout=None):
+        assert upstream.full_url.startswith(ORIGIN + "/"), upstream.full_url
+        path = upstream.full_url[len(ORIGIN):]
+        response = self.remote_client.open(path, method=upstream.get_method(), data=upstream.data,
+            headers=dict(upstream.header_items()))
+        if path == "/api/events" and response.status_code == 202:
+            self.source.receipts.append(response.json)
+        return _LocalResponse(response)
+
+    def saved_result(self, demand):
+        state = self.frontend.get("/api/state")
+        assert state.status_code == 200
+        return next(result for result in state.json["results"] if result["id"] == demand["result_id"])
+
+    def authenticate(self, link, *, actor=BUYER, client=None):
+        client = self.browser if client is None else client
+        path = PROVIDER_PATH + "/login?" + urlencode({"next": link})
+        assert client.get(path).status_code == 200
+        response = client.post(path, data={"username": actor, "password": PROVIDER_PASSWORD})
+        assert response.status_code == 302 and response.location == link
+        page = client.get(response.location)
+        assert page.status_code == 200 and b"goods.js" in page.data
+        return client
+
+    def result(self, demand, *, client=None, suffix="", headers=None):
+        client = self.browser if client is None else client
+        return client.get("/api/buyer/results/" + demand["result_id"] + suffix, headers=headers)
+
+
+def test_missing_buyer_reader_is_explicit_after_normal_scrm_result_generation(wecom_workbench, tmp_path):
+    buyer = BuyerCase(wecom_workbench, tmp_path, reader=False)
+    demand = buyer.purchase()
+    result = buyer.saved_result(demand)
+    assert result["link"].startswith("http://localhost/results/")
+    buyer.authenticate(result["link"])
+    response = buyer.result(demand)
+    assert response.status_code == 503
+    assert response.json == {"error": "买家认证接入未就绪", "error_code": "buyer_auth_unavailable"}
+    assert buyer.backend.authentications == []
+    assert len(buyer.source.rows("messages")) == len(buyer.source.rows("middle_platform_source_outbox")) == 1
+    assert buyer.source.rows("middle_platform_outbound") == []
+
+
+def test_normal_generated_result_and_goods_use_external_browser_identity_after_restart(wecom_workbench, tmp_path):
+    buyer = BuyerCase(wecom_workbench, tmp_path)
+    demand = buyer.purchase()
+    saved = buyer.saved_result(demand)
+    buyer.authenticate(saved["link"])
+    response = buyer.result(demand)
+    assert response.status_code == 200, response.text
+    result = response.json
+    assert result["result_link"] == saved["link"]
+    assert result["viewer_id"] == BUYER and result["permission_checked"] is True
+    assert [row["id"] for row in result["products"]] == ["local", "other"]
+    assert result["query_receipt"]["query"] == {"viewer_id": BUYER, "filters": {"brand": "苹果", "model": "iPhone 14"},
+        "group_id": "", "seller_id": ""}
+    assert result["query_receipt"]["source"]["domain"] == "synthetic"
+    assert result["query_receipt"]["source"]["observed_at"] is None
+    generated_product = result["products"][0]["goods_url"]
+    assert generated_product == "http://localhost/goods/local?generated=synthetic-product#live"
+    assert buyer.browser.get(generated_product).status_code == 200
+    goods = buyer.browser.get("/api/buyer/goods/local")
+    assert goods.status_code == 200, goods.text
+    assert goods.json["product"]["goods_url"] == generated_product
+    assert goods.json["viewer_id"] == goods.json["query_receipt"]["query"]["viewer_id"] == BUYER
+    assert goods.json["query_receipt"]["query"]["filters"] == {}
+    buyer.restart()
+    reopened = buyer.result(demand)
+    assert reopened.status_code == 200 and reopened.json["result_link"] == saved["link"]
+    assert reopened.json["products"] == result["products"]
+    state = buyer.frontend.get("/api/state")
+    serialized = json.dumps([result, goods.json, reopened.json, state.json])
+    assert all(credential not in serialized for credential in buyer.provider.credentials)
+    assert all(context not in serialized for context in buyer.provider.contexts)
+    assert len(buyer.source.rows("messages")) == len(buyer.source.rows("middle_platform_source_outbox")) == 1
+    assert buyer.source.rows("middle_platform_outbound") == []
+
+
+def test_one_access_cannot_query_a_different_second_authenticated_buyer(wecom_workbench, tmp_path):
+    buyer = BuyerCase(wecom_workbench, tmp_path)
+    demand = buyer.purchase()
+    buyer.authenticate(buyer.saved_result(demand)["link"])
+    before = copy.deepcopy(buyer.backend.queries)
+    buyer.backend.authentication_results = iter([BUYER, FORWARDED])
+    response = buyer.result(demand)
+    assert response.status_code == 403, response.text
+    assert buyer.backend.queries == before
+    assert "products" not in response.json and FORWARDED not in response.text
+
+
+@pytest.mark.parametrize("identity", [True, 11, " ", "buyer\nforged"])
+def test_invalid_authenticated_identity_never_reaches_inventory(wecom_workbench, tmp_path, identity):
+    buyer = BuyerCase(wecom_workbench, tmp_path)
+    demand = buyer.purchase()
+    buyer.authenticate(buyer.saved_result(demand)["link"])
+    before = copy.deepcopy(buyer.backend.queries)
+    buyer.backend.authentication_results = iter([identity, identity])
+    response = buyer.browser.get("/api/buyer/goods/local")
+    assert response.status_code == 403
+    assert buyer.backend.queries == before
+    buyer.backend.authentication_results = iter([identity])
+    credential, = buyer.provider.credentials
+    direct = buyer.case.client.get("/api/results/" + demand["result_id"], headers={"Authorization": "Bearer " + credential})
+    assert direct.status_code == 403
+    assert buyer.backend.queries == before
+
+
+def test_operator_session_and_selected_viewer_cannot_replace_external_buyer_authentication(wecom_workbench, tmp_path):
+    buyer = BuyerCase(wecom_workbench, tmp_path)
+    demand = buyer.purchase()
+    assert buyer.frontend.get("/api/session").json["authenticated"] is True
+    for suffix in ("", "?viewer_id=" + BUYER):
+        response = buyer.result(demand, client=buyer.frontend, suffix=suffix)
+        assert response.status_code == 403
+        assert response.json["error_code"] == "buyer_auth_required"
+    assert buyer.backend.authentications == []
+
+
+@pytest.mark.parametrize("authorization", ["", "Basic synthetic-private", "Bearer", "Bearer ",
+                                          "Bearer first second", "Bearer forged-credential"])
+def test_explicit_invalid_authorization_never_falls_back_to_valid_external_context(wecom_workbench, tmp_path, authorization):
+    buyer = BuyerCase(wecom_workbench, tmp_path)
+    demand = buyer.purchase()
+    buyer.authenticate(buyer.saved_result(demand)["link"])
+    reads = buyer.provider.reads
+    response = buyer.result(demand, headers={"Authorization": authorization})
+    assert response.status_code == 403
+    assert response.json["error_code"] == "buyer_auth_failed"
+    assert buyer.provider.reads == reads
+    assert "synthetic-private" not in response.text and "products" not in response.json
+
+
+@pytest.mark.parametrize("credential", [True, {"viewer_id": BUYER}, b"opaque", "contains space", "bad\x7fvalue", "x" * 8193])
+def test_external_reader_bad_credential_is_rejected_before_backend_authentication(wecom_workbench, tmp_path, credential):
+    buyer = BuyerCase(wecom_workbench, tmp_path)
+    demand = buyer.purchase()
+    buyer.provider.read_result = credential
+    response = buyer.result(demand)
+    assert response.status_code == 403 and response.json["error_code"] == "buyer_auth_failed"
+    assert buyer.backend.authentications == []
+    assert "products" not in response.json
+
+
+@pytest.mark.parametrize("failure,status,code", [(TimeoutError("private-provider-credential"), 503, "buyer_auth_unavailable"),
+    (RuntimeError("private-provider-credential"), 503, "buyer_auth_unavailable"),
+    (PermissionError("private-provider-credential"), 403, "buyer_auth_failed")])
+def test_external_provider_failures_are_finite_and_do_not_disclose_credentials(wecom_workbench, tmp_path, failure, status, code):
+    buyer = BuyerCase(wecom_workbench, tmp_path)
+    demand = buyer.purchase()
+    buyer.provider.failure = failure
+    response = buyer.result(demand)
+    assert response.status_code == status and response.json["error_code"] == code
+    assert "private-provider-credential" not in response.text and "products" not in response.json
+    assert buyer.backend.authentications == []
+
+
+def test_revoked_external_context_and_conflicting_selected_viewer_do_not_query(wecom_workbench, tmp_path):
+    buyer = BuyerCase(wecom_workbench, tmp_path)
+    demand = buyer.purchase()
+    buyer.authenticate(buyer.saved_result(demand)["link"])
+    assert buyer.result(demand).status_code == 200
+    before = copy.deepcopy(buyer.backend.queries)
+    conflict = buyer.result(demand, suffix="?viewer_id=" + FORWARDED)
+    assert conflict.status_code == 403 and buyer.backend.queries == before
+    buyer.provider.revoked.update(buyer.provider.credentials)
+    revoked = buyer.result(demand)
+    assert revoked.status_code == 403 and revoked.json["error_code"] == "buyer_auth_failed"
+    assert "products" not in revoked.json and buyer.backend.queries == before
+
+
+def test_forwarded_buyer_keeps_old_conditions_and_other_authorized_groups(wecom_workbench, tmp_path):
+    buyer = BuyerCase(wecom_workbench, tmp_path)
+    buyer.backend.products.append({**copy.deepcopy(buyer.backend.products[1]), "id": "new-model", "stock_id": "new-model",
+                                  "model": "iPhone 15 Pro"})
+    demand = buyer.purchase()
+    old = buyer.saved_result(demand)
+    changed = buyer.correct(demand["id"], {"brand": "苹果", "model": "iPhone 15 Pro"})
+    latest = buyer.saved_result(changed)
+    buyer.authenticate(old["link"], actor=FORWARDED)
+    response = buyer.result(demand)
+    assert response.status_code == 200, response.text
+    result = response.json
+    assert result["viewer_id"] == FORWARDED and [row["id"] for row in result["products"]] == ["other"]
+    assert result["preferred_group_id"] == GROUP and result["group_match_count"] == 0
+    assert result["filters"] == {"brand": "苹果", "model": "iPhone 14"}
+    assert result["changed"] is True and result["latest_link"] == latest["link"]
+    assert result["result_link"] == old["link"] and "buyer_id" not in result and "demand_id" not in result
+    current = buyer.result(changed)
+    assert current.status_code == 200 and [row["id"] for row in current.json["products"]] == ["new-model"]
+    assert buyer.browser.get("/api/buyer/goods/local").status_code == 404
+    buyer.backend.permissions[FORWARDED] = set()
+    empty = buyer.result(demand)
+    assert empty.status_code == 200 and empty.json["products"] == []
+    assert empty.json["query_receipt"]["outcome"] == "empty"
+    assert buyer.browser.get("/api/buyer/goods/other").status_code == 404
+    assert buyer.saved_result(demand)["filters"] == old["filters"]
+
+
+@pytest.mark.parametrize("fault", ["missing_products", "missing_coverage", "wrong_viewer", "source_conflict", "incomplete",
+                                  "denied", "pagination", "timeout"])
+def test_buyer_goods_requires_the_same_strict_query_receipt_as_results(wecom_workbench, tmp_path, fault):
+    buyer = BuyerCase(wecom_workbench, tmp_path)
+    demand = buyer.purchase()
+    buyer.authenticate(buyer.saved_result(demand)["link"])
+    assert buyer.browser.get("/api/buyer/goods/local").status_code == 200
+    buyer.backend.fault = fault
+    response = buyer.browser.get("/api/buyer/goods/local")
+    assert response.status_code == 503
+    assert "product" not in response.json and "PRIVATE_PLATFORM_CREDENTIAL" not in response.text
+    result = buyer.result(demand)
+    assert result.status_code == 503 and "products" not in result.json
+
+
+@pytest.mark.parametrize("link", ["javascript:alert(1)", "http://uncontrolled.invalid/goods/local", "https://private:secret@host.invalid/goods/local", ""])
+def test_unverified_generated_product_link_does_not_become_a_local_fallback(wecom_workbench, tmp_path, link):
+    buyer = BuyerCase(wecom_workbench, tmp_path)
+    demand = buyer.purchase()
+    buyer.authenticate(buyer.saved_result(demand)["link"])
+    buyer.backend.link_fault = link
+    response = buyer.result(demand)
+    assert response.status_code == 503 and "products" not in response.json
+    assert "private:secret" not in response.text
+
+
+def test_provider_source_keeps_exact_https_product_link_and_rejects_http_loopback(wecom_workbench, tmp_path):
+    buyer = BuyerCase(wecom_workbench, tmp_path)
+    demand = buyer.purchase()
+    buyer.authenticate(buyer.saved_result(demand)["link"])
+    assert buyer.result(demand).status_code == 200
+    buyer.backend.fault = "provider_alias"
+    buyer.backend.link_fault = "https://buyers.example.test/catalog/local?view=current&scope=authorized#facts"
+    https = buyer.result(demand)
+    assert https.status_code == 200
+    assert https.json["query_receipt"]["source"]["domain"] == "provider"
+    assert https.json["products"][0]["goods_url"] == buyer.backend.link_fault
+    buyer.backend.link_fault = "http://localhost/goods/local?generated=synthetic-product#live"
+    rejected = buyer.result(demand)
+    assert rejected.status_code == 503 and "products" not in rejected.json
+
+
+def test_explicit_valid_bearer_and_direct_service_api_keep_independent_authentication(wecom_workbench, tmp_path):
+    buyer = BuyerCase(wecom_workbench, tmp_path)
+    demand = buyer.purchase()
+    buyer.authenticate(buyer.saved_result(demand)["link"])
+    credential, = buyer.provider.credentials
+    reads = buyer.provider.reads
+    anonymous = buyer.frontend_app.test_client()
+    authenticated = buyer.result(demand, client=anonymous, headers={"Authorization": "Bearer " + credential})
+    assert authenticated.status_code == 200 and authenticated.json["viewer_id"] == BUYER
+    assert buyer.provider.reads == reads
+    path = "/api/results/" + demand["result_id"]
+    assert buyer.case.client.get(path).status_code == 401
+    assert buyer.case.client.get(path, headers={"Authorization": "Bearer forged"}).status_code == 403
+    direct = buyer.case.client.get(path, headers={"Authorization": "Bearer " + credential})
+    assert direct.status_code == 200 and direct.json["query_receipt"]["query"]["viewer_id"] == BUYER

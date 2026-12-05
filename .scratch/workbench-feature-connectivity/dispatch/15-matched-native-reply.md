@@ -14,6 +14,8 @@
 
 Sol目标装配决定：在既有server工厂增加显式 `native_target_reader=None`，使用与13相同的本方 `{route, roster, mentions}` 只读证据合同，但保持自动用途与人工operator授权独立。构造具名native channel时显式提供该reader、同一个 `adapters['backend']` 及与TradeService一致的构造期clock；不把新键塞入TradeService的trade_adapters，不借manual manager或构造后换对象。完整route/当前epoch与业务资格仍由既有trade/whitelist守卫，channel仅核自己负责的当前技术/可@及本方有限目标proof。复用13最终实际纯归一入口；函数/API须在13固定版重核，不能按准备笔记虚构接口，也不为未来消费者要求13先泛化。
 
+已固定核对13排序产品92b7f585及其d7同产品快照的实际入口：中台 `workbench_group_send.target_technical_evidence(value, route, now)` 返回完整members、permissions及stable技术投影；`normalize_target_mapping(raw, route, member_id, backend_source, now)` 保留严格approved/merchant及source，配合 `stable_target_source(value)`、`target_digest(value)` 构造有限稳定投影。15只读复用这些纯函数，在自己的自动消费者中执行必要完整两轮及按member_id排序比较；不调用含人工operator/manager/白名单读取的ConnectedGroupSends._targets，也不复制或改动该类来授自动权限。SCRM同组件的 `scrm_manual_group_send._technical_target(value, route, now)` 返回members、permissions及stable技术子投影，可由native执行器只读调用；它不读取业务backend或借用人工许可。以上入口所属13文件保持只读，不为导入改名、抽模块或新增公共框架；正式授锁前仍核13最终集成对象的这些入口未变。
+
 在具名native分支加入当前roster时，运输capability/contract与目标proof必须分别保存；现outbound会把capability变量覆写成roster后再取contract，直接放开mentions会丢失原运输合同。保持原三字段预期contract绑定和14/19的GET-only，不要求技术名单携带运输contract，不因名单时间更新换动作；名单、权限或业务映射稳定修订变化仍拒绝原目标。新增matched用途、operation及许可独立默认关闭，不能借13单@权限自动开放组合。
 
 同一有效 renderer 用于预览/计划/实际正文，保存并比较03实际来源及适用版本。prepare 在 capability/roster/源读取前后都检查当前业务授权，读期间撤权、换成员、晚到回复或文案变化阻断原动作。保留14独立持久 unknown 占位、原业务键、同入站事务与中断恢复防重，不创建另一队列/runner/权限后台。

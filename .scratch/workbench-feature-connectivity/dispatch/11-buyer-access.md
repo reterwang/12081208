@@ -1,6 +1,6 @@
 # 11 买家本人认证与受限页面：完整接力准备合同
 
-主控方法决定，尚未授锁、建树或指定开工SHA。沿用Run `run_9a35a14b3d78`、唯一集成分支与总PR #10。07本方查询已验收；开工只消费后续主控指定的已push精确版本，正式提供方认证/链接合同仍保留外缺。读取根AGENTS、GLOSSARY、tracker、父spec、issues/11、07验收、CI决定及主控忽略 `runtime/11-local-preparation.md`、`runtime/11-auth-decision-preflight.md`。
+主控已授本票完整锁。沿用Run `run_9a35a14b3d78`、唯一集成分支与总PR #10，复用原10 owner `/root/review_04_final`。固定开工 `23648a52b1066867379654d548914158224b5921` 已独立验收集成并push精确读回，主控创建并核对干净独立票树 `C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-11`、分支 `codex/connectivity-local-11`。07及10所需代码已验收，正式提供方认证/链接合同继续外缺；与14完整产品/测试/说明无交锁，11与13共享bridge须串行。开工再次核HEAD/干净状态，不追latest或借原Desktop脏树。读取根AGENTS、GLOSSARY、tracker、父spec、issues/11、07及10最终验收、CI决定及主控忽略 `runtime/11-local-preparation.md`、`runtime/11-auth-decision-preflight.md`。无新远程Task/Dispatch。
 
 ## 已确定的最小认证方法
 

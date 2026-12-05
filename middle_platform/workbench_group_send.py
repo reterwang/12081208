@@ -544,12 +544,14 @@ class ConnectedGroupSends(ConnectedGroupNotices):
         technical = self._technical(address)
         backend = self.backend()
         mappings = self._mappings(backend, address, technical["members"])
-        stable_mappings = [{**mapping, "source": stable_target_source(mapping["source"])} for mapping in mappings]
+        stable_mappings = sorted(({**mapping, "source": stable_target_source(mapping["source"])} for mapping in mappings),
+                                 key=lambda mapping: mapping["member_id"])
         current = self._technical(address)
         if current["stable"] != technical["stable"]:
             raise NoticeUnavailable("manual_targeted_target_changed")
         mappings = self._mappings(backend, address, current["members"])
-        current_mappings = [{**mapping, "source": stable_target_source(mapping["source"])} for mapping in mappings]
+        current_mappings = sorted(({**mapping, "source": stable_target_source(mapping["source"])} for mapping in mappings),
+                                  key=lambda mapping: mapping["member_id"])
         if current_mappings != stable_mappings or self._epoch(address) != epoch:
             raise NoticeUnavailable("manual_targeted_target_changed")
         targets = []
@@ -560,7 +562,7 @@ class ConnectedGroupSends(ConnectedGroupNotices):
                 continue
             proof = {**current["stable"], "identity_source": stable_target_source(mapping["source"])}
             revision = target_digest({"route": address, "epoch": epoch, "technical": current["stable"],
-                "mappings": sorted(stable_mappings, key=lambda item: item["member_id"]),
+                "mappings": stable_mappings,
                 "merchant_id": mapping["merchant_id"], "member_id": member_id, "membership_id": member["membership_id"]})
             targets.append({"merchant_id": mapping["merchant_id"], "nickname": member["nickname"], "target_revision": revision,
                 "member_id": member_id, "membership_id": member["membership_id"], "target_epoch": epoch["id"], "target_proof": proof,

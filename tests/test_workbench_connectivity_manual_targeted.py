@@ -284,6 +284,27 @@ def test_one_backend_read_per_member_in_each_round_keeps_explicit_known_negative
     assert targeted.native.calls == []
 
 
+def test_same_current_members_in_a_different_source_order_keep_the_same_sendable_target(targeted):
+    def reorder_same_members():
+        if len(targeted.middle_reads) % 2 == 0:
+            targeted.members.reverse()
+            targeted.mentions.reverse()
+
+    targeted.middle_hook = reorder_same_members
+    preview = targeted.snapshot()
+    assert preview["operations"]["targeted_group_message"]["available"] is True, preview
+    target, = preview["targets"]
+    member = next(member for member in target["members"] if member["merchant_id"] == "registered-two")
+    action = request_for(target, kind="targeted_group_message", merchant_id="registered-two", text=TEXT,
+                         target_revision=member["target_revision"])
+    refreshed = targeted.snapshot()["targets"][0]
+    assert next(member for member in refreshed["members"] if member["merchant_id"] == "registered-two")["target_revision"] == action["target_revision"]
+    assert targeted.send(action).json["status"] == "submitted"
+    expected = sorted(member["member_id"] for member in targeted.members)
+    assert all(sorted(targeted.mapping_reads[start:start + 3]) == expected for start in range(0, len(targeted.mapping_reads), 3))
+    assert len(targeted.native.calls) == 1
+
+
 @pytest.mark.parametrize("phase", ["before-post", "after-post", "middle-writeback"])
 def test_original_targeted_request_is_get_only_after_interruption_and_reader_removal(targeted, phase):
     action = targeted.action()

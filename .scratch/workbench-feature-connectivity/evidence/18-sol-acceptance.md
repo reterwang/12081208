@@ -26,3 +26,15 @@ Updated: 2026-12-05 12:42 Asia/Shanghai
 ## 作者阶段证据
 
 作者回报首红 `runtime/connectivity-acceptance/18-red-01.xml`：标准full正常主链在Settings尚缺wecom_arrival_native_enabled处 **1F/3.02秒**。仍在完整范围补实现，尚无固定产品；此为作者阶段结果，不算主控独立验收或通过。中台/SCRM/UI内部按不重叠完整文件执行，唯一owner统一整票交付。
+
+作者首主链绿 `18-core-01.xml` **1P/4.34秒**：正常connected配置及lookup/followup启用、持久SCRM求购完整empty与14独立回执、新帖正常识别/08首次归因、原runner、same_day_arrival双端组合、一次provider及页面读回，普通发送0。作者首矩阵 **47P/4F** 分列保留：3F为多batch模型夹具仅给首批响应导致StopIteration，后续4项夹具诊断4P；另一F为旧recovery测试仍期待进入waiting及后续换fresh quote。
+
+主控已独立读取固定e172的具名旧例 `tests/test_workbench_wecom_group_arrival_push.py::test_recovered_arrival_does_not_push_even_if_later_recheck_can_quote_a_fresh_post`，确认原最终目的仍是恢复来源零channel。按已冻结恢复来源不得waiting/补发及不重建计划合同，批准仅在已授该测试范围准确升级为即时not_sent、保留原recovery trigger、后续新帖/开窗零action/零provider；不删除原输入或放松业务起点/08。作者组件120P及旧15/19精确接缝7P另列，尚未作为主控固定产品验收。
+
+作者首浏览器回报两Node通过、两实际场景失败（101.23秒）：单件已到submitted后夹具错误读product_id，三件遇上述批次夹具；原工件和清理保留，不计实际browser通过。最终仅保留两场本票必要代表，不机械重做15四场；最终固定产品/整票矩阵、独立两轴和同版浏览器待收。
+
+## 18收口方法澄清
+
+作者阶段核心矩阵28P/106.58秒、相邻48P/1F/47.84秒分别保留。后者唯一F为旧waiting跨resume正确零channel，但未尝试动作投影仍显示plan_not_completed；应继承row的runtime_trigger_not_current终止原因，作者在本票snapshot最小修复，不放宽02断言，尚非主控固定产品验收。
+
+组件静态审查指出两处合同歧义，Sol核实际代码后冻结：开窗消费已冻结waiting完整动作，在P/A及其它整批资格有效时，非A的某个Q失效由逐件attempt拒该项，其余冻结项继续复核，不换帖/键/补批；A失效仍整批终止，尚在静默的资格变化按原终止规则。新增公开[Q,A]配对必须保留。arrival不使用旧identity.trigger，持久P/A IDs及transition.match、本票_prepare原帖逐字段和outbound A accepted/current核对已满足三来源方法；协调dispatch误写的trigger字段要求已纠正，与此前只读wire笔记一致，未扩大产品范围。

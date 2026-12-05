@@ -22,11 +22,13 @@
 
 使用本票自身purchase_followup/_live/_automatic门禁，不调用绑定首查的replies._gate/_native_decision。沿 `effective_reply_text(route, 'matched')` 和共享renderer形成完整来源/适用版本/实际正文，持久后复核真实适用版本；保留无关new_seller/其它分支保存后原empty仍可供合法新到货消费的阳性。03的group_version实际来自整群settings row，本票不改该版本合同，也不要求已冻结action跨无关保存继续有效；原empty事实与本次新计划的文案版本分别核对。首次计划在attempt前冻结完整action、逐件原帖/商品/顺序和合同，outbound沿原精确动作比较，不补位或换键。
 
-中台在原outbound范围最小核三种来源：买家purchase、首次归因arrival trigger、各选中quote；trigger A与quote B合法可不同。arrival的identity.trigger只对arrival_event_id的原始accepted事件逐字段比对，不套旧trigger=quote断言；其它用途保留原逻辑。逐件最终lookup后分别捕获trigger与选中商品的 `trade.group_replies._local_product_projection(route, event_id)`，完成完整target及本票gate/epoch后最后纯本地比较，不再加交替外部lookup/target，也不改replies/08/13。原帖及accepted claim变化拒绝原动作，未知引用保守不发但不标成交。
+中台在原outbound范围最小核三种来源：买家purchase、首次归因arrival trigger、各选中quote；trigger A与quote B合法可不同。arrival不设置或改写旧identity.trigger：保留其在其它用途的trigger=quote断言，以持久purchase_event_id、arrival_event_id及transition.match分别绑定P/A；本票_prepare按冻结transition.match逐字段核A原帖，outbound再独立核A的accepted/current来源。逐件最终lookup后分别捕获trigger与选中商品的 `trade.group_replies._local_product_projection(route, event_id)`，完成完整target及本票gate/epoch后最后纯本地比较，不再加交替外部lookup/target，也不改replies/08/13。原帖及accepted claim变化拒绝原动作，未知引用保守不发但不标成交。
 
 SCRM以本用途reader核技术完整名单/可@，target.member_id绑定同route持久purchase原sender；purchase、arrival trigger和选中quote各自沿raw/messages/outbox/当前session核对，原帖可以复用相同源，禁止跨角色替代。可核实purchase早于arrival，purchase/arrival/now同一北京时间自然日；选中quote可不同arrival，不额外强求quote同日。业务首次empty→matched仍仅由中台已持久事实决定。末technical/identity/probe/provider之后紧邻sender以纯DB再核三来源及pending回复，不重开reader尾窗。14/15/19原用途形状和已持久同键优先读回/重启GET-only保持。
 
 waiting只在其它资格及本arrival用途/组合/成员完整就绪时进入；缺本用途立即not_sent，后来补许可不重建旧计划。capture维持不外部调用，计划和静默分支使用正常具名能力检查；readiness按purchase_followup启用routes独立观测本用途，不能消费首查contract冒作arrival就绪。页面显示真实transport/contract及逐件有限回执，submitted只表示受理。
+
+开窗消费既有waiting时保留原完整targets/action/顺序/键，当前P、触发A、文案、route/运行代次和其它整批资格仍须有效；不重新选货或生成另一批动作。开窗时仅某个非A的Q失效，由原attempt逐件_prepare记not_sent，继续复核其余冻结项；A失效则归因资格整体终止，不能绕开。尚在静默时按既有资格失效终止规则处理，不以调用attempt提前外发或占位等待。验收须有冻结[Q,A]后仅Q被认领、开窗Q拒发而A一次提交的公开配对。
 
 ## 完整产品锁
 

@@ -22,6 +22,16 @@ Sol目标装配决定：在既有server工厂增加显式 `native_target_reader=
 
 正常页面按每件读回源求购、商品/卖家帖、买家/原生成员、实际正文/版本、用途/运输来源和有限原始回执；区分 submitted、failed、unknown、not_sent 与 plan_not_completed。读页只读，submitted仅表示受理，未知或部分失败不重发整批。原动作只读核对消费14已有边界。
 
+## 2026-12-05 Sol 补充决定：组合请求与双来源
+
+沿用顶层精确 `{purpose, action, decision, contract}`；action仍仅含 `action_key, route, operation, mention_member_ids, quote, text`。仅 `first_lookup_matched` 与 `native_mention_and_quote` 的严格decision新增 `target`，精确字段为 `merchant_id, member_id, membership_id, target_epoch, target_revision, target_proof`；target_proof沿13五字段 `roster_source, mentions_source, identity_source, roster_digest, mentions_digest`。不把运输contract放入目标proof，不把仅前进的observed_at变成动作修订，不放宽empty或new_seller的decision形状。
+
+SCRM matched用途使用独立provider、verifier、contract、target reader，默认None。除当前技术完整名单、membership代次和明确可@外，还必须将target.member_id及唯一mention绑定同route持久买家求购源的原生sender；引用卖家可以是另一人，不能以引用卖家替代买家来源，也不能接受请求自报但未持久的买家。双来源均沿既有raw/messages/outbox、交接与当前会话身份核对。SCRM不读取业务mapper；完整业务批准、业务epoch及同backend有限两轮稳定映射末轮仍由中台负责。
+
+同键已持久原动作及重启/中断先读原request和回执，保持GET-only，不要求当前reader或mapper恢复后才读。首次计划保存逐件冻结元数据；尚未建立动作也在原10产品范围内展示 `plan_not_completed`，不得借展示重选、补位或POST。
+
+11:22主控恢复时已重核协调HEAD/远端为a611767602eb2817fdc6260721e73ac1d9934b9d，15开工基线仍为f31，不追本次文档tip。作者已回报标准full与持久SCRM一件主成功首次红例 `15-red-01.xml`：1 failed、3.15秒，断在尚无matched独立Settings开关；这是作者阶段证据，尚非主控验收，不增加完成票数。实现继续遵守原完整锁；固定产品/测试SHA、两轴独立审查和最终同产品浏览器待收。
+
 ## 完整产品锁预准
 
 ```text

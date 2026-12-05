@@ -115,12 +115,14 @@ def exercise_targeted_browser(case, directory):
         return reply["result"]
 
     def verify(values):
-        browser("eval", "--expression", "(() => {const text=document.querySelector('.admin-group-send').innerText;"
+        browser("eval", "--expression", "(() => {const section=document.querySelector('.admin-group-send');"
+            + "const text=section.innerText+'\\n'+(section.querySelector('textarea')?.value||'');"
             + "for(const value of " + json.dumps(values, ensure_ascii=False)
             + ") if(!text.includes(value)) throw new Error('missing: '+value);})()")
 
-    def screenshot(name):
-        browser("eval", "--expression", "document.querySelector('.admin-group-send').scrollIntoView({block:'start',behavior:'instant'})")
+    def screenshot(name, selector=".admin-group-send"):
+        browser("eval", "--expression", "document.querySelector(" + json.dumps(selector)
+                + ").scrollIntoView({block:'start',behavior:'instant'})")
         result = browser("screenshot")
         path = result.get("path") if isinstance(result, dict) else None
         assert path and Path(path).is_file(), result
@@ -159,10 +161,11 @@ def exercise_targeted_browser(case, directory):
         screenshot("targeted-preview.png")
         browser("click", "--element", '[data-action="admin-group-send-submit"]')
         browser("wait", "--text", "已提交 · 未核实送达")
+        browser("eval", "--expression", "document.querySelector('.admin-group-send details summary').scrollIntoView({block:'center',behavior:'instant'})")
         browser("click", "--element", ".admin-group-send details summary")
         verify(["native-two", "membership-two", "fixture-single-mention-receipt", TEXT])
         assert len(case.native.calls) == 1
-        screenshot("targeted-original-receipt.png")
+        screenshot("targeted-original-receipt.png", ".admin-group-send table")
         browser("reload")
         browser("wait", "--selector", '[data-action="admin-group-send-read"]')
         refresh()
@@ -184,7 +187,7 @@ def exercise_targeted_browser(case, directory):
         refresh()
         browser("wait", "--text", "待核实")
         verify(["native-two", "membership-two", "已提交 · 未核实送达", "待核实", TEXT])
-        screenshot("targeted-restarted-unknown.png")
+        screenshot("targeted-restarted-unknown.png", ".admin-group-send table")
         records = case.snapshot()["records"]
         assert sorted(record["status"] for record in records) == ["pending_review", "submitted"]
         assert all(record["member_id"] == "native-two" and record["receiver_visible"] is False for record in records)

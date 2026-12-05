@@ -20,11 +20,11 @@
 
 顶层仍精确 `{purpose, action, decision, contract}`，action仍原六字段；仅本用途的decision精确六字段 `kind, purchase_event_id, arrival_event_id, condition_version, reply_text_version, target`。condition_version严格正整数、拒bool；两个来源event_id分别校验且与action.quote中的选中卖家帖保持不同角色。reply_text_version沿03的 `{group, global}` 严格形状，target沿15六字段及五字段proof，单一mention精确等于该买家member_id。transition_id、原可信empty版本、followup activation/期限与当前完整正文依据保留在中台已有持久plan/identity，不增加机器端无从独立验证的自报字段；不把整体settings_version塞入arrival wire或绑入原empty事实。
 
-使用本票自身purchase_followup/_live/_automatic门禁，不调用绑定首查的replies._gate/_native_decision。沿 `effective_reply_text(route, 'matched')` 和共享renderer形成完整来源/适用版本/实际正文，持久后只比较对本票实际生效的依据；保留无关new_seller/其它分支变化后的合法empty→matched阳性。首次计划在attempt前冻结完整action、逐件原帖/商品/顺序和合同，outbound沿原精确动作比较，不补位或换键。
+使用本票自身purchase_followup/_live/_automatic门禁，不调用绑定首查的replies._gate/_native_decision。沿 `effective_reply_text(route, 'matched')` 和共享renderer形成完整来源/适用版本/实际正文，持久后复核真实适用版本；保留无关new_seller/其它分支保存后原empty仍可供合法新到货消费的阳性。03的group_version实际来自整群settings row，本票不改该版本合同，也不要求已冻结action跨无关保存继续有效；原empty事实与本次新计划的文案版本分别核对。首次计划在attempt前冻结完整action、逐件原帖/商品/顺序和合同，outbound沿原精确动作比较，不补位或换键。
 
 中台在原outbound范围最小核三种来源：买家purchase、首次归因arrival trigger、各选中quote；trigger A与quote B合法可不同。arrival的identity.trigger只对arrival_event_id的原始accepted事件逐字段比对，不套旧trigger=quote断言；其它用途保留原逻辑。逐件最终lookup后分别捕获trigger与选中商品的 `trade.group_replies._local_product_projection(route, event_id)`，完成完整target及本票gate/epoch后最后纯本地比较，不再加交替外部lookup/target，也不改replies/08/13。原帖及accepted claim变化拒绝原动作，未知引用保守不发但不标成交。
 
-SCRM以本用途reader核技术完整名单/可@，target.member_id绑定同route持久purchase原sender；purchase、arrival trigger和选中quote各自沿raw/messages/outbox/当前session核对，原帖可以复用相同源，禁止跨角色替代。可核实purchase早于arrival且同一北京时间自然日、当前未跨日；业务首次empty→matched仍仅由中台已持久事实决定。末technical/identity/probe/provider之后紧邻sender以纯DB再核三来源及pending回复，不重开reader尾窗。14/15/19原用途形状和已持久同键优先读回/重启GET-only保持。
+SCRM以本用途reader核技术完整名单/可@，target.member_id绑定同route持久purchase原sender；purchase、arrival trigger和选中quote各自沿raw/messages/outbox/当前session核对，原帖可以复用相同源，禁止跨角色替代。可核实purchase早于arrival，purchase/arrival/now同一北京时间自然日；选中quote可不同arrival，不额外强求quote同日。业务首次empty→matched仍仅由中台已持久事实决定。末technical/identity/probe/provider之后紧邻sender以纯DB再核三来源及pending回复，不重开reader尾窗。14/15/19原用途形状和已持久同键优先读回/重启GET-only保持。
 
 waiting只在其它资格及本arrival用途/组合/成员完整就绪时进入；缺本用途立即not_sent，后来补许可不重建旧计划。capture维持不外部调用，计划和静默分支使用正常具名能力检查；readiness按purchase_followup启用routes独立观测本用途，不能消费首查contract冒作arrival就绪。页面显示真实transport/contract及逐件有限回执，submitted只表示受理。
 

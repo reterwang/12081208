@@ -1,0 +1,24 @@
+# 18 主控独立验收：同日到货一次推送
+
+Updated: 2026-12-05 12:42 Asia/Shanghai
+
+## 当前结论
+
+已整票授锁实施，尚未交固定产品，不计通过、集成或正式开启。当前18票代码验收/7票整票关闭不变。沿用Run `run_9a35a14b3d78`、唯一集成分支和总PR #10，本机子代理不伪造新Orca Task/Dispatch。CI经用户明确豁免，不查询/触发/重跑/等待，豁免不计通过。
+
+## 基线与完整锁
+
+- 15已验收产品集成 `e1727eb270e24d64064ae2595229702b8f97260b`，集成后6P、Node/diff和push精确读回后释放15全锁。
+- 18独立树 `C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-18`，分支 `codex/connectivity-local-18`，root及原owner `/root/implement_17` 分别现场核HEAD精确e172且clean后开工。不追协调文档tip。
+- 完整10产品、具名测试及说明锁见 `../dispatch/18-same-day-arrivals.md`；replies/rules/business、08/13、API/remote/bridge/runtime/app默认只读。内部执行按不重叠整文件协作，唯一owner仍负责整票验收交付，不分组件解锁。
+- 06/16/20实际共享整文件锁，完整等待；21待20，24最后。正式用途/组合/成员/08覆盖和25收件效果外缺继续传递，不新增虚假业务前置。
+
+## Sol冻结方法与独立验收边界
+
+- 独立purpose/kind `same_day_arrival`，双端默认关闭许可和SCRM四个默认None槽；不回落首查matched。wire顶层/action原4/6字段，arrival decision精确六字段，condition_version拒bool。
+- P求购、A首次归因到货、Q选中原帖分别持久来源核对；A可不同Q。P/A/now同北京时间日，不额外强求Q同日。中台完整target/gate/epoch末轮后纯本地比较唯一{A,Q}；SCRM最后外部identity/provider后纯DB核三来源及pending，不再外部reader。
+- 原可信empty版本/启用实例与本次新计划文案版本分别核对；03真实group_version保持，不以无关保存无条件作废empty，也不要求已冻结action跨版本继续有效。计划前最新最多三件按商品去重，持久完整action后不补位、不换帖/键。
+- 静默waiting须本用途及其它资格完整；缺用途not_sent后不因以后补许可补发。同日开窗重核，跨日只按既有时限出建议；首查和新卖家不继承waiting。
+- 独立验收固定产品及适用关键相邻、正常页面配置→持久SCRM/outbox→标准full empty→首次新帖归因→原runner→双端机器→合成provider→逐件回执。核1/2/3件、trigger不同quote、来源/claim/晚到回复/条件/成员/文案变化、并发/中断/重启、最终同产品实际Orca浏览器及清理。读页不外部查源/发送，submitted仅受理。
+
+尚未运行18测试或记录产品通过。首次红绿、固定候选、两轴独立审查、同产品浏览器、交付/集成及精确远端读回将在实际完成后追加；不把准备笔记当测试证据。不合main、不部署、不启真实规则、不读真库/凭据、不调真实模型/平台/飞书或群。

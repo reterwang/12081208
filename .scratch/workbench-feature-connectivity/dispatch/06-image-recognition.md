@@ -32,6 +32,8 @@ Sol已核两个具体业务断点，以上仅增加 `group_product_posts.py` 与
 
 既有巡检（20票）对图片 `unsupported_content` 的review保持待核，不改 `posting_compliance.py`、不伪造allowed或清除violation。未配置巡检时沿原None分支进入正常05候选；已配置但图片尚不可判合规时保留提取证据及明确待核，不能提升为recommendable。06接通业务识别/来源/回看，不扩大15/19或SCRM原生图片引用合同；机器当前拒media的保护保持，不能把OCR当quote.text、清media或降级普通消息伪造外发成功。
 
+e172固定增量已核：13/15未带来新媒体装配断点，原11文件范围保持。15现在也按持久求购买家原帖核来源，因此图片求购即使匹配文字商品帖也不获组合发送许可；06应保留此反例的零provider及零普通消息兜底，不把它当图片识别未接通。target proof不能代替逐图指纹，完整依据见主控ignored `runtime/06-after-15-preflight.md`。本笔记不授锁、不计测试通过，18集成后仍核实际新基线。
+
 ## 必须行为
 
 1. 可信新回调保存原消息、完整原生身份/路由/时间和图片待交接身份；只对当前获准事件取得原图。原图成功且可由既有resolver核验后，物化到部署显式授权的scope/hash根，再以原稳定event提交同一source outbox。没有部署物化根时准确缺项，不读真配置猜路径。

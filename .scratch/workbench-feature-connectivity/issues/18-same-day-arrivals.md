@@ -10,6 +10,8 @@ CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；
 
 Execution: 15隔离代码前置已独立验收、集成后6项接缝及push精确读回；从e1727eb270e24d64064ae2595229702b8f97260b整票接力。主控于2026-12-05 12:38授dispatch/18完整10产品/具名测试/说明锁，独立树/分支connectivity-local-18，复用owner /root/implement_17，建树HEAD/clean现场核实后开工。purpose/双端开关/四槽及strict六字段decision、三来源/最终纯本地末核已由Sol冻结，无新远程Task/Dispatch。正式组合、arrival用途/成员及08覆盖外缺继续传递，不计正式开启。
 
+Opening: root已建树并现场核HEAD=e172且clean；原owner随后再次核对相同HEAD/分支/clean并开始整票实施。唯一owner负责中台与SCRM全部改动、整票测试和交付；内部按不重叠整文件协作不改变主控锁或交付合同。见../evidence/18-sol-acceptance.md。
+
 **规格覆盖：** US19–23、US26、US47–49；T02–03、T11、T15。
 
 - [ ] 正常页面配置和启用同日到货规则，真实新原帖首次造成 empty→matched 才触发；重复原帖、覆盖未知、跨群和历史补同步不触发。

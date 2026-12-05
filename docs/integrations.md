@@ -46,6 +46,20 @@
 
 中台和 SCRM 都在调用前保留请求与目标。回执区分未提交、通道明确拒绝、已提交但未核实收件人可见、以及待核实。刷新只读取原请求的回执；不得把中断或待核实请求换键补发。提供方 `11029` 回包、真实权限与独立收件人读回尚未核实，正式发送仍关闭；隔离测试的合成回执不代表上线能力。
 
+### 人工单商户原生 @
+
+同一个「人工群消息」页面按当前通道分别显示群公告和「原生 @ 一名商户」的可用性。定向消息无需求购或原帖；运营人员选择获准群、稳定商户登记 ID 和正文，页面展示入群代次、业务身份、当前完整名册、原生 @ 许可的来源及版本。重名以稳定商户 ID 区分，昵称不参与寻址。页面读取与填写不发送，客户端不能提交技术成员、`at_list`、引用或权限声明。
+
+定向功能两端默认关闭，授权独立于公告。另获部署授权后，中台配置 `TRADE_MANUAL_GROUP_TARGETED_ENABLED`、`TRADE_MANUAL_GROUP_TARGETED_URL` 和 `TRADE_MANUAL_GROUP_TARGETED_KEY_FILE`，地址和私有文件要求与公告相同，凭据文件路径及内容均须与其它机器通道分开；SCRM 配置见[人工单商户原生 @ 机器入口](../integrations/scrm106/README.md#人工单商户原生--机器入口)。启用公告不会授予定向权限，定向缺项也不影响已独立获准的公告。自动外发关闭或处于静默窗口时，人工动作仍须通过当前正式群范围和人工授权。
+
+标准 `middle_platform.server.create_app(..., manual_target_reader=None)` 显式装配当前技术证据来源，经现有桥接交给人工消息组合器；不在 `trade_adapters` 中增加该参数，也不从聊天档案或巡检员工名单推导权限。只读 reader 按完整四维 route 返回 `{route, roster, mentions}`：`roster` 包含 `source/current/complete/members`，当前完整成员各含 `member_id/membership_id/nickname/current/verified`；`mentions` 包含独立的 `source/current/permission_checked/members`，各项含同次名单的 `member_id/membership_id/mentionable`。当前、完整、已核实、已查权限均须严格为 true，缺目标许可不能视为可 @。名单有限、成员唯一；来源为有限 `id/domain/version/observed_at`，domain 仅 `provider/synthetic`，合成来源另含 `dataset_id`，源观测时间必须真实、有限且非未来。
+
+业务映射由同一个已装配 backend 对完整名册逐成员解析，每轮一次 `resolve_member`，再在人工消息边界局部归一。每项须回显 `scope/group_id/wechat_id`、严格布尔 `approved` 和当前版本化 `identity_source`。已知未批准商户仍参与完整名单的重复检查；只有明确 `approved=false`、空商户 ID 且 `identity_status=unmapped` 及完整可信上下文才视为已知未映射，其他缺项或异常保持未知。先核所有已知商户唯一性，再筛选业务批准及独立可 @ 许可。技术尾读后再次核对同一 backend 的完整稳定映射投影，防止读源期间撤销批准或改换映射。
+
+服务器签发不透明 `target_revision`，绑定完整 route、群授权代次、完整成员和入群代次、全部已知映射、唯一选择及稳定来源版本；源观测时间单独留证，正常观测时间前进不会使同一目标失效。提交前重核，目标、映射、许可或授权代次变化时拒绝旧预览；在任何占位前明确拒绝的动作可刷新后重新选择。占位后的中断或不明回执只读原请求，不换成员或动作键补发。SCRM 独立核对当前技术名单、原成员/代次和可 @ 许可，最终仅调用 `11069 {conversation_id, content, at_list:[唯一成员]}`，不改普通文字或私聊兜底。
+
+当前正式完整名册、唯一业务映射、可 @ 权限以及 `11069` 接受/拒绝回包合同尚未核实，reader 与定向 verifier 的默认槽均为空。隔离验证使用具名合成来源和独立判定器；`submitted` 只表示该判定器核实提交，持久回执始终 `receiver_visible=false`，真实收件人效果须另行验收。可运行三份 `test_workbench_connectivity_manual_targeted.py`、`test_scrm_manual_targeted_send.py`、`test_workbench_manual_targeted_ui.py` 专项；实际 Orca 浏览器另须显式设置 `ORCA_CONNECTIVITY_TARGETED_BROWSER=1` 及获准的 `ORCA_BROWSER_WORKTREE`，使用临时库和随机回环服务，结束时关闭自建页与服务。
+
 连接模式在「账号与群 → 群白名单」配置每个已接入群：**不启用**（默认）、**测试群**、**正式群**。运营人员可只读查看，电脑端管理员核对变更后保存。组别必须匹配部署的运行模式才生效：`TRADE_WECOM_GROUP_MODE=test` 仅测试群可处理新消息并留痕，禁止常规企微外发和来源于该群的自动业务写入；仅[测试群 CSV 首查引用](#测试群-csv-首查引用)可单独授权。`production`（默认）仅正式群生效，仍须满足对应规则、暂停控制、外发开关和通道授权。未启用或模式不匹配的入站只保留去重凭据，不存原文，不进入识别、巡查或回复计划。
 
 部署通过 `TRADE_WECOM_GROUP_ROUTES_FILE` 指定获准接入的私有 UTF-8 JSON 文件，可在容器内使用现有的 `/run/external-catalog/` 只读挂载；测试替身可注入 `group_route_reader()`。根节点为数组，每项为 `{ "route": { "scope": "…", "account_id": "…", "binding_id": "…", "group_id": "R:…" }, "name": "…" }`。四个路由坐标必须完全匹配，一份目录内原生群 ID 不得重复，名称只用于显示。目录不可用或格式无效时不启用任何群，恢复后须重新确认；服务读到目录撤下单个群时，只撤销该群的配置。更新时用完整文件替换，不要把真实群目录提交到 Git。新增群先由接入方确认其账号、绑定、群和通道可用性，再加入目录，刷新页面并单独配置；工作台不从聊天记录或可编辑档案推断授权，不修改 SCRM 回调、绑定或通道权限。

@@ -67,6 +67,16 @@
 
 普通群文字复用 `11029` 的 `conversation_id` 与 `content`，使用当前绑定客户端，不调用 `11082` 修改群属性。仓内未验证 `11029` 回包可证明接受或失败，默认不提供可用能力。测试只在代码注入合成回执判定器，其契约标记不是生产配置。真实成功必须另核实提供方权限、响应契约、真实机器身份/路由和独立收件方；HTTP 200、空结果或本地请求编号均不是提供方接受证明。
 
+## 人工单商户原生 @ 机器入口
+
+`/v1/channel/wecom-manual-group-targeted` 是另一个独立回环机器入口。`POST` 仅接受中台已核实的 `targeted_group_message`，绑定完整 route、认证操作员、请求编号、稳定商户、唯一原生成员/入群代次、目标版本、有限来源 proof 和正文。只在最后独立复核成功后调用 `11069`，参数为 `conversation_id`、原 `content` 和单个成员的 `at_list`；使用当前绑定客户端，禁止引用、私聊、拆条和普通文字兜底。`GET` 读取能力或原请求的持久回执，保持只读。旧公告机器路径仍拒绝任何定向字段。
+
+默认关闭。部署另获授权后配置 `MIDDLE_PLATFORM_MANUAL_GROUP_TARGETED_ENABLED=true`、`MIDDLE_PLATFORM_MANUAL_GROUP_TARGETED_KEY_FILE`、`MIDDLE_PLATFORM_MANUAL_GROUP_TARGETED_GROUP` 和 `MIDDLE_PLATFORM_MANUAL_GROUP_TARGETED_OPERATORS`，沿用公告的精确路由和认证操作员命名空间，使用路径及内容都独立的私有机器凭据。公告、入站、通用执行及样本引用权限不能授予此入口；本机只读收件箱继续拒绝。当前受管路由、实时绑定、独立会话起点、客户端账号、设备租约及 `send_mode=live` 均须通过核对；正常本机企微连接/断连回调只维护已显式启用的定向会话，不依赖公告开关。
+
+`MANUAL_TARGETED_READER=None` 与 `MANUAL_TARGETED_RECEIPT_VERIFIER=None` 为两个默认空槽，不复用公告的 `11029` 判定器。具名只读 reader 按[中台目标合同](../../docs/integrations.md#人工单商户原生-)返回同一完整 route、当前完整版本化技术名册和独立可 @ 许可。SCRM 只重核技术来源/版本、完整名单与许可 digest、原成员及入群代次；不调用贸易 backend，不重新计算含业务商户映射的整个目标版本。来源观测不得缺失或从本方读取时间补齐；缺名单完整性、可 @ 许可或提供方合同就不提供可用能力。
+
+请求先持久保存原动作与 unknown 占位，再做最后技术/身份复核。相同请求编号关键字段变化返回409；中断或重启后只读原结果，不重选当前成员。即使当前 reader 或 verifier 已撤销，原请求 GET 和同键原动作仍只读既有回执。结果保存有限脱敏原始数据，只有独立的 `11069` verifier 核实受理才标 `submitted`，HTTP 200 或通用 code 不算受理，`receiver_visible` 始终为 false。正式当前名册/许可、`11069` 回包合同与独立收件人效果仍待核实；隔离合成测试不能说明已正式启用。
+
 ## 首查无匹配原生引用机器入口
 
 `/v1/channel/wecom-group-native` 为独立回环机器入口，默认关闭，本机只读收件箱拒绝访问。`POST` 仅接收工作台已核实无匹配首次回复的 `first_lookup_empty` 用途，要求 `native_quote`、空 mentions、精确四维路由、持久求购原文、实际判定版本和原动作预期 `contract={source,domain,version}`；不会开放到货、新卖家、巡检或 @ 加引用。鉴权 `GET` 只读取该用途能力或原动作键的持久回执。入口拒绝浏览器来源头、Cookie、非回环请求和不明认证头。

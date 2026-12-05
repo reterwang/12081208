@@ -21,7 +21,7 @@ from .posting_compliance import ISSUE_REASON, REMINDER_KIND
 from .sandbox_state import MERCHANTS
 from .scoped_inventory import ScopedInventoryBackend
 from .store import TradeConflict, TradeStore, encode
-from .workbench_group_send import ConnectedGroupNotices, ENTITY as GROUP_SEND_ENTITY, UNAVAILABLE
+from .workbench_group_send import ConnectedGroupSends, ENTITY as GROUP_SEND_ENTITY, UNAVAILABLE
 from .workbench_runtime import DEFAULT_POLICIES, WorkbenchBackend, WorkbenchRuntime, WorkbenchTradeService, require_object, require_operator, require_reason
 from .workbench_simulation import DEFAULT_PRODUCTS, DIRECTORY, SCENARIOS
 
@@ -34,7 +34,7 @@ SALE_FIELDS = ("id", "stock_id", "seller_id", "group_id", "quantity", "status", 
 class MiddlePlatformWorkbench(WorkbenchRuntime):
     mode = "connected"
 
-    def __init__(self, source, settings, lock, *, autoloop=None, dispatcher=None, notifications=None):
+    def __init__(self, source, settings, lock, *, autoloop=None, dispatcher=None, notifications=None, manual_target_reader=None):
         self.source = source
         self.settings = settings
         self.lock = lock
@@ -42,12 +42,13 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         self.autoloop = autoloop
         self.dispatcher = dispatcher
         self.notifications = notifications
+        self.manual_target_reader = manual_target_reader
         self.group_sends = None
         self.runtime_readiness = None
         directory = Path(settings.data_dir)
         directory.mkdir(parents=True, exist_ok=True)
         self.management = TradeStore(directory / "workbench-management.sqlite3", settings.scope + ":workbench")
-        if settings.manual_group_notice_enabled or self.management.list(GROUP_SEND_ENTITY):
+        if settings.manual_group_notice_enabled or settings.manual_group_targeted_enabled or self.management.list(GROUP_SEND_ENTITY):
             self.group_sends = self.manual_notices()
         current = self.management.get("policy", "current")
         if current is None or settings.runtime_mode == "legacy" and not current["history"]:
@@ -60,8 +61,9 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         self.bind(self.service)
 
     def manual_notices(self):
-        return ConnectedGroupNotices(self.management, self.settings.scope, lambda: self.settings,
-                                     lambda: self.service.group_whitelist, clock=lambda: self.clock())
+        return ConnectedGroupSends(self.management, self.settings.scope, lambda: self.settings,
+            lambda: self.service.group_whitelist, backend=lambda: self.service.backend,
+            target_reader=self.manual_target_reader, clock=lambda: self.clock())
 
     def recheck_group_product_post(self, identifier, payload, operator):
         require_operator(operator)
@@ -524,9 +526,10 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
                 "catalog": self.sandbox.snapshot() if self.synthetic else None, "runs": self.management.list("run")}
 
 
-def register_workbench_bridge(application, service, settings, require, body, run_lock, queue_notifications):
+def register_workbench_bridge(application, service, settings, require, body, run_lock, queue_notifications, *, manual_target_reader=None):
     manager = MiddlePlatformWorkbench(service, settings, run_lock, autoloop=application.extensions.get("autoloop"),
-        dispatcher=application.extensions.get("dispatcher"), notifications=application.extensions.get("notifications"))
+        dispatcher=application.extensions.get("dispatcher"), notifications=application.extensions.get("notifications"),
+        manual_target_reader=manual_target_reader)
     application.extensions["workbench_bridge"] = manager
 
     def actor(payload=None):

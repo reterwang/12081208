@@ -113,11 +113,11 @@ connected 工作台「业务中心 → 本群商品原帖」允许管理员或�
 | 工作台中台 | `TRADE_WECOM_GROUP_NATIVE_ENABLED=true`、`TRADE_WECOM_GROUP_NATIVE_URL`、`TRADE_WECOM_GROUP_NATIVE_KEY_FILE` | 仅 `http://127.0.0.1:<端口>` 源站和绝对私有密钥文件；保留 `full` 对 sandbox、CSV 与样本通道的禁用。全局外发及路由规则仍独立控制。 |
 | 同机 SCRM | `MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_ENABLED=true`、`MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_GROUP`、`MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_KEY_FILE` | 精确同一 continuous 四维路由、有效设备租约、当前绑定/客户端及 `send_mode=live`；本机只读模式拒绝此入口。 |
 
-两端使用同一份独立的 32–256 个 ASCII 可见非空白字符机器密钥，与入站、通用执行、样本、人工公告和操作员密钥分离。`/v1/channel/wecom-group-native` 拒绝浏览器请求；鉴权 `GET` 读取精确路由/用途/操作能力，或用原 `action_key` 读取持久回执，`POST` 只接受 `purpose=first_lookup_empty`、`decision.kind=empty`、`operation=native_quote`、空 mentions、精确求购事件/原生消息/发送人/全文以及实际条件、等待参数和文案版本。SCRM 再核对持久原始 `11041`、已接受入站、当前会话起点与尚待交接的晚到引用，不用请求正文替代原文依据。此用途不授权新卖家、到货、巡检或同条 @ 加引用。
+两端使用同一份独立的 32–256 个 ASCII 可见非空白字符机器密钥，与入站、通用执行、样本、人工公告和操作员密钥分离。`/v1/channel/wecom-group-native` 拒绝浏览器请求；鉴权 `GET` 读取精确路由/用途/操作能力，或用原 `action_key` 读取持久回执，`POST` 只接受 `purpose=first_lookup_empty`、`decision.kind=empty`、`operation=native_quote`、空 mentions、精确求购事件/原生消息/发送人/全文以及实际条件、等待参数和文案版本。请求还必须携带原动作的完整 `contract={source,domain,version}`，不能以 POST 时的新合同替换已授权合同。SCRM 再核对持久原始 `11041`、已接受入站、当前会话起点与尚待交接的晚到引用，不用请求正文替代原文依据。此用途不授权新卖家、到货、巡检或同条 @ 加引用。
 
-SCRM 的 `WECOM_NATIVE_QUOTE_SENDER`、`WECOM_NATIVE_QUOTE_VERIFIER` 和 `WECOM_NATIVE_QUOTE_CONTRACT` 默认均缺失；仓内尚未核实真实主动引用命令、源消息命名空间和受理合同，能力及提交因此安全拒绝。禁止猜测命令号或把 HTTP 200、通用 `code=0` 当作受理。明确注入的合成 provider 只验证本方链路；回看显示 `synthetic` 来源及版本，正式合同缺项和 `live=not_verified` 继续保留。
+SCRM 的 `WECOM_NATIVE_QUOTE_SENDER`、`WECOM_NATIVE_QUOTE_VERIFIER` 和 `WECOM_NATIVE_QUOTE_CONTRACT` 默认均缺失；仓内尚未核实真实主动引用命令、源消息命名空间和受理合同，能力及提交因此安全拒绝。具名工厂显式读取三个当前值，在占位前以及第二次来源/会话核对后、调用 sender 之前，要求当前 sender/verifier 可用且合同三字段均等于原预期；撤销或变化时零提供方调用。禁止猜测命令号或把 HTTP 200、通用 `code=0` 当作受理。明确注入的合成 provider 只验证本方链路；回看显示 `synthetic` 来源及版本，正式合同缺项和 `live=not_verified` 继续保留。
 
-中台在事务外独立保存完整预期动作的 unknown 占位，随后与入站共用写事务准备和复核；准备的原文、正文、版本或用途改变即不提交。SCRM 同样先持久占位，未知结果不再 POST。中台遇到硬中断、丢回执、重启或绑定/文案变化，只用原键与原动作 GET 核对既有结果，不重建或补发。页面可展开原引用、实际正文与版本、有限脱敏回执及通道合同；`submitted` 显示「已提交 · 未核实送达」，独立收件人可见性始终不由本方回执代证。
+中台在事务外独立保存完整预期动作的 unknown 占位，随后与入站共用写事务准备和复核；准备的原文、正文、版本或用途改变即不提交。SCRM 同样先持久占位，未知结果不再 POST；占位后的合同变化持久记录 `not_sent/native_quote_contract_changed`，原键改变合同同样冲突。中台遇到硬中断、丢回执、重启或绑定/文案/合同变化，只用原键与原动作 GET 核对既有结果，不重建或补发；原回执保留保存时的合同，即使当前提供方已撤销也可按原动作核回。页面可展开原引用、实际正文与版本、有限脱敏回执及通道合同；`submitted` 显示「已提交 · 未核实送达」，独立收件人可见性始终不由本方回执代证。
 
 ## 货盘、模型与调度
 

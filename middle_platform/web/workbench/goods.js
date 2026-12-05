@@ -502,7 +502,7 @@ async function queryGoods() {
     if (!environment.connected && !testViewerSelected && initialViewer && !USER_CONFIG.viewers.includes(initialViewer)) throw new BuyerPageError(400, "演练身份无效");
     const viewer = environment.synthetic
       ? testViewerSelected || !environment.connected ? element("goods-viewer").value : initialViewer
-      : authenticatedViewer || initialViewer;
+      : initialViewer;
     if ((!environment.connected && !USER_CONFIG.viewers.includes(viewer)) || viewer && (viewer.length > 200 || viewer !== viewer.trim() || /[\u0000-\u001f\u007f-\u009f]/.test(viewer))) {
       throw new BuyerPageError(400, "查看身份无效");
     }

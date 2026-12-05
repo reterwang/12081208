@@ -352,3 +352,41 @@ assert.equal(journal.at(-1)[0], '/api/buyer/results/result-ui?viewer_id=M05');
 assert.equal(get('goods-products').children.length, 0);
 assert.equal(get('goods-viewer').hidden, false);
 """, address="http://127.0.0.1:19499/results/result-ui?viewer_id=M03", setup="health = {mode: 'simulation'};")
+
+
+def test_connected_refresh_does_not_turn_the_authenticated_display_identity_into_a_selected_viewer():
+    buyer_page(synthetic_inventory_result(), r"""
+assert.match(get('goods-viewer-identity').textContent, /已核对买家 merchant-ui/);
+await refresh();
+assert.equal(location.search, '');
+assert.equal(journal.at(-1)[0], '/api/buyer/results/result-ui');
+payload = structuredClone(payload);
+payload.viewer_id = 'forwarded-buyer';
+payload.query_receipt.query.viewer_id = 'forwarded-buyer';
+payload.products[0].id = 'forwarded-product';
+payload.products[0].goods_url = 'http://127.0.0.1:19499/goods/forwarded-product?generated=current#facts';
+await refresh();
+assert.equal(location.search, '');
+assert.equal(journal.at(-1)[0], '/api/buyer/results/result-ui');
+assert.match(get('goods-viewer-identity').textContent, /已核对买家 forwarded-buyer/);
+assert.equal(get('goods-products').children.length, 1);
+assert.equal(all(get('goods-products')).find(element => element.tag === 'a').href,
+  'http://127.0.0.1:19499/goods/forwarded-product?generated=current&result_id=result-ui#facts');
+assert.equal(get('goods-viewer').hidden, true);
+""")
+
+
+def test_connected_explicit_selected_viewer_still_rejects_a_different_authenticated_buyer():
+    result = synthetic_inventory_result()
+    buyer_page(result, r"""
+assert.match(get('goods-viewer-identity').textContent, /已核对买家 merchant-ui/);
+payload = structuredClone(payload);
+payload.viewer_id = 'forwarded-buyer';
+payload.query_receipt.query.viewer_id = 'forwarded-buyer';
+await refresh();
+assert.equal(location.search, '?viewer_id=merchant-ui');
+assert.equal(journal.at(-1)[0], '/api/buyer/results/result-ui?viewer_id=merchant-ui');
+assert.equal(get('goods-products').children.length, 0);
+assert.doesNotMatch(get('goods-viewer-identity').textContent, /已核对买家/);
+assert.match(get('goods-status').textContent, /无权查看/);
+""", address="http://127.0.0.1:19499/results/result-ui?viewer_id=merchant-ui")

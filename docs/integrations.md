@@ -66,6 +66,27 @@
 
 `GET /api/workbench/wecom-group-whitelist` 读取当前模式、分类与生效状态；`PUT` 须经管理员会话和 CSRF 校验，提交当前 `expected_version`、`route_revision` 和每个候选的 `route/category`（含 `off`）。目录、模式或配置与复核时不一致须重新读取。保存只修改群范围，不打开任何业务规则，不重放历史，不发送消息。关闭、切换分组或重新启用后，旧批次和旧排队动作不会被放行；已提交动作及旧判定保留历史，不等于收到或读到。旧单群验收启动器仍只处理其固定授权范围，不能用这个界面扩大接入。
 
+## 普通跟进与无回应自动暂停
+
+普通跟进复用标准 full 业务入口的聚合、查货、北京时间窗口、每事项日额度、无回应计数和消息派发。当前路由的求购由首查规则接管时，不另走普通跟进。达到无回应上限后，事项真实保存为 `paused / pause_reason=no_response`；工作台显示当前次数、上限、北京时间当日占用额度、策略版本与窗口，并可直接使用现有「恢复事项」。恢复清计数、清本次暂停原因并推进本事项自动化起点，日额度和上级暂停继续生效；旧动作不因恢复重发，后续自动动作仍须新的合法来源。
+
+标准 `middle_platform.server.create_app(settings, trade_adapters=...)` 在原服务构造后为其 messenger 装配具名普通跟进运输。仅完整 managed 群路由、`conversation_id=group_id` 且 `followup is True` 的原有文字动作使用该运输；其它发送和核对继续由原依赖处理。不使用人工群公告、定向 @、原生首查或到货用途，不伪造人工操作人。双方默认关闭，部署及正式链路验收另行授权：
+
+| 位置 | 独立配置 |
+| --- | --- |
+| 中台 | `TRADE_AUTOMATIC_GROUP_FOLLOWUP_ENABLED`、`TRADE_AUTOMATIC_GROUP_FOLLOWUP_URL`、`TRADE_AUTOMATIC_GROUP_FOLLOWUP_KEY_FILE` |
+| SCRM | `MIDDLE_PLATFORM_AUTOMATIC_GROUP_FOLLOWUP_ENABLED`、`MIDDLE_PLATFORM_AUTOMATIC_GROUP_FOLLOWUP_GROUP`、`MIDDLE_PLATFORM_AUTOMATIC_GROUP_FOLLOWUP_KEY_FILE` |
+
+中台地址仅允许明确端口的 `http://127.0.0.1:<port>`，key 文件须绝对路径。`/v1/channel/wecom-automatic-group-followup` 仅接受本机机器请求、独立 key、精确四维路由和 `kind=automatic_group_followup`；与既有入站、旧 executor、人工公告、人工定向、原生和样本用途的凭据双向拒绝同路径或有效同值复用，即使自动用途关闭也不能复用。自动用途缺失、不可读或无效的独立凭据仅阻塞本用途，不阻断独立正常入站。SCRM 独立 session 核对当前绑定、在线 client 和获准群，使用独立 `automatic_group_followups` 表。正式 `AUTOMATIC_GROUP_FOLLOWUP_RECEIPT_VERIFIER` 默认 `None`，缺少时明确不提交，不把 HTTP 200、`code=0` 或本地动作键当作提供方受理证明。
+
+POST 精确包含 `scope/account_id/binding_id/group_id/kind/action_key/merchant_id/text/entries`。每 entry 为 `demand_id/condition_version/sources`，版本须严格正整数；每 source 为 `event_id/sha256`。来源覆盖聚合中每一事项当前实际来源批次的全部事件，保留原动作键及完整 payload。摘要为完整已持久 payload 的 UTF-8 `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)`，前置 `automatic_group_followup/source-v1` 和一个 NUL 字节后计算 SHA-256。两端先拒 `delivery_mode`，不删字段或改写原文以求摘要一致。单来源完整规范字节限 1 MiB、容器深度限 32；本票只支持 `content.media=[]` 的文字，图片明确 `automatic_followup_image_source_unverified`，等待独立图片来源验收。
+
+每动作 1–100 entries、每 entry 1–100 sources，正文最多 2000 字符，实际 POST UTF-8 JSON 最多 32768 字节。任一超限整动作明确阻塞，不截断、拆分或换键。中台检查当前原动作、条件、剩余量、来源、路由代次、窗口、pending 和上级控制；首次本地快照贯穿原有能力及来源读取，末次外部读取后在与入站共用的事务内比较纯本地快照并提交。已接受但尚待处理的当前路由输入和无法限定路由的货盘变化会阻断旧正文，当前路由原帖、认领及订单证据变化也须重新处理；无关他群普通输入不冻结本群。SCRM 用 accepted/duplicate outbox、原 messages/raw 和当前 client 独立核来源，在最后身份 probe 后重做本地尾核，待处理输入不能被原来源证明掩盖。
+
+两端先持久保存原动作与 `unknown` 占位再调用一次 `11029`。中断、`unknown` 或 `submitted` 后只以原键 GET 核对，不重新 POST；GET 能力仅路由与 kind，GET 原回执另带 action_key，历史读取不要求当前来源或 verifier 已恢复，仍须独立认证。回执须严格回显完整动作语义，保留有限白名单字段，始终 `receiver_visible=false`。`submitted` 只表示已核实受理，正式通道权限、正式受理合同及独立收件效果仍未验收。只有原动作成功 settle 且有明确未执行证据时，沿原 reservation 释放一次额度；矛盾的 `unknown/submitted + definitely_not_sent` 不释放。
+
+正常事项和动作详情显示独立普通跟进用途、原动作键、同动作关联及有限受理回执；基础设置分别显示独立开关、配置缺项、适配器装配和未验收状态。读取、刷新、策略保存及恢复本身不探测或外发。专项为 `tests/test_workbench_connectivity_followup.py`、`tests/test_scrm_automatic_group_followup.py` 和 `tests/test_workbench_followup_ui.py`；设置 `CONNECTIVITY_FOLLOWUP_BROWSER=1` 使用 `tests/workbench_browser.py` 在临时库、随机回环服务和 headless Chrome 中验收真实页面，finally 回收自建浏览器与服务，不使用 Orca 或受管实例。
+
 ## 企微求购回复预览
 
 工作台根据同一求购已核实的样本查货结果，生成「有匹配」或「无匹配」文案，并标明样本不可下单。查货失败、结果过期或权限不足不是「无匹配」，不套用该模板。引用目标只取能核实的原求购消息，来源不明时不拿其他消息替代。

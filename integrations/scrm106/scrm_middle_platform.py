@@ -120,12 +120,22 @@ def _reject_automatic_followup_key(environ, key, *, key_file=None):
     configured = environ.get("MIDDLE_PLATFORM_AUTOMATIC_GROUP_FOLLOWUP_KEY_FILE", "")
     if not configured:
         return
-    path = Path(configured)
-    if not path.is_absolute() or key_file is not None and path.resolve() == Path(key_file).resolve():
+    try:
+        path = Path(configured)
+        if not path.is_absolute():
+            return
+        shared_path = key_file is not None and path.resolve() == Path(key_file).resolve()
+    except (OSError, ValueError):
+        return
+    if shared_path:
         raise ValueError("automatic_followup_key_must_be_independent")
-    with path.open("rb") as stream:
-        raw = stream.read(513)
-    if len(raw) > 512 or raw.strip() == key.encode("ascii"):
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(513)
+        automatic_key = raw.decode("ascii").strip()
+    except (OSError, ValueError):
+        return
+    if len(raw) <= 512 and re.fullmatch(r"[!-~]{32,256}", automatic_key) and automatic_key == key:
         raise ValueError("automatic_followup_key_must_be_independent")
 
 

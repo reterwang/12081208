@@ -487,6 +487,10 @@ class AutomaticGroupFollowupMessenger:
 
     def _current(self, wire, payload):
         before = self._local_state(wire)
+        if before["pending"]:
+            raise NoticeUnavailable("automatic_followup_source_handoff_pending")
+        if any(batch and batch.get("human_paused") for batch in before["batches"]):
+            raise NoticeUnavailable("automatic_followup_control_changed")
         action = self.store.action(wire["action_key"])
         control = self.service._execution_control
         if (not self.service.settings.send_enabled or not action or action["payload"] != payload
@@ -511,14 +515,30 @@ class AutomaticGroupFollowupMessenger:
     def _local_state(self, wire):
         from .wecom_group_whitelist import WHITELIST_KIND
         control = self.service._execution_control
-        demands = [self.store.get("demand", entry["demand_id"]) for entry in wire["entries"]]
-        batches = [self.service._source_batch(demand) for demand in demands]
-        return {"action": self.store.action(wire["action_key"]), "demands": demands, "batches": batches,
-                "sources": [self.store.event_record(source["event_id"]) for entry in wire["entries"] for source in entry["sources"]],
-                "whitelist": self.store.get(WHITELIST_KIND, "current"), "hold": self.store.get("action_hold", wire["action_key"]),
-                "controls": control.management.list("control") if control is not None else [],
-                "policy": control.management.get("policy", "current") if control is not None else None,
-                "settings": self.service.settings}
+        with self.store.transaction():
+            demands = [self.store.get("demand", entry["demand_id"]) for entry in wire["entries"]]
+            batches = [self.service._source_batch(demand) for demand in demands]
+            related = [batch for batch in self.store.list("batch") if any(
+                all(event.get(field) == wire[field] for field in ADDRESS)
+                or batch["type"] == "catalog.changed" and not all(identifier(event.get(field)) for field in ADDRESS)
+                for event in batch.get("events", []))]
+            posts = self.service.group_product_posts
+            originals = [post for post in self.store.list(posts.kind)
+                         if all(post.get(field) == wire[field] for field in ADDRESS if field != "scope")]
+            event_ids = {event["event_id"] for batch in related for event in batch.get("events", [])}
+            event_ids.update(post["event_id"] for post in originals)
+            evidence = {kind: [row for row in self.store.list(kind) if row["id"] in event_ids]
+                        for kind in (posts.pending_repeat_kind, posts.evidence.read_kind, posts.evidence.claim_kind,
+                                     posts.evidence.recommendation_kind, posts.evidence.sale_kind)}
+            return {"action": self.store.action(wire["action_key"]), "demands": demands, "batches": batches,
+                    "related_batches": related, "pending": [batch["id"] for batch in related
+                        if batch["state"] in {"waiting", "processing", "blocked"}],
+                    "originals": originals, "evidence": evidence,
+                    "sources": [self.store.event_record(source["event_id"]) for entry in wire["entries"] for source in entry["sources"]],
+                    "whitelist": self.store.get(WHITELIST_KIND, "current"), "hold": self.store.get("action_hold", wire["action_key"]),
+                    "controls": control.management.list("control") if control is not None else [],
+                    "policy": control.management.get("policy", "current") if control is not None else None,
+                    "settings": self.service.settings}
 
     @staticmethod
     def _blocked(reason):
@@ -579,11 +599,12 @@ class AutomaticGroupFollowupMessenger:
             return self._inspect(record)
         try:
             self.channel.configuration()
-            self._current(wire, payload)
+            current = self._current(wire, payload)
             reason = self.channel.availability({field: wire[field] for field in (*ADDRESS, "kind")})
             if reason:
                 return self._blocked(reason)
-            current = self._current(wire, payload)
+            if self._current(wire, payload) != current:
+                raise NoticeUnavailable("automatic_followup_control_changed")
         except NoticeUnavailable as problem:
             return self._blocked(str(problem))
         with self.store.transaction():
@@ -593,11 +614,15 @@ class AutomaticGroupFollowupMessenger:
                        "purpose": AUTOMATIC_FOLLOWUP_KIND, "action_key": idempotency_key}
             record = self.store.put(AUTOMATIC_FOLLOWUP_ENTITY, idempotency_key, {"wire": wire, "outcome": outcome}, expected_version=0)
         try:
-            self._current(wire, payload)
+            if self._current(wire, payload) != current:
+                raise NoticeUnavailable("automatic_followup_control_changed")
         except NoticeUnavailable as problem:
             return self._finish(record, self._blocked(str(problem)))
         try:
-            status, result = self.channel.request(wire, submit=True)
+            with self.store.transaction():
+                if self._local_state(wire) != current:
+                    return self._finish(record, self._blocked("automatic_followup_control_changed"))
+                status, result = self.channel.request(wire, submit=True)
         except NoticeUnavailable:
             return outcome
         accepted = self._accepted(result, wire) if status == 200 else None

@@ -575,6 +575,43 @@ class TradeBusinessTests(unittest.TestCase):
         self.assertEqual(0, demand["unanswered"])
         self.assertEqual("", demand["pending_notification"])
 
+    def test_automatic_inspection_releases_followup_allowance_only_after_nonexecution(self):
+        self.buy()
+        for proof_field, sent_state in (("definitely_not_sent", "unknown"), ("definitely_not_executed", "submitted")):
+            with self.subTest(proof_field=proof_field):
+                self.messenger.outcome = {"state": sent_state}
+                self.messenger.inspection = {"state": "unknown"}
+                self.backend.products = [product(proof_field)]
+                self.catalog()
+                self.clock.advance(self.settings.aggregate_seconds)
+                self.service.run({})
+                action = next(item for item in self.store.actions((sent_state,)) if item["payload"].get("followup"))
+                held = self.store.list("demand")[0]
+                self.assertEqual(1, sum(held["quota"].values()))
+                self.assertEqual(1, held["unanswered"])
+                self.assertEqual(action["action_key"], held["pending_notification"])
+                sends = len(self.messenger.sends)
+                for uncertain_state in ("unknown", "submitted"):
+                    self.messenger.inspection = {"state": uncertain_state, proof_field: True}
+                    self.service.run({})
+                    self.assertEqual(sent_state, self.store.action(action["action_key"])["state"])
+                    current = self.store.list("demand")[0]
+                    self.assertEqual(held["quota"], current["quota"])
+                    self.assertEqual(held["unanswered"], current["unanswered"])
+                    self.assertEqual(held["pending_notification"], current["pending_notification"])
+
+                self.messenger.inspection = {"state": "blocked", proof_field: True}
+                self.service.run({})
+                self.assertEqual("blocked", self.store.action(action["action_key"])["state"])
+                released = self.store.list("demand")[0]
+                self.assertEqual(0, sum(released["quota"].values()))
+                self.assertEqual(0, released["unanswered"])
+                self.assertEqual("", released["pending_notification"])
+                self.service.run({})
+                self.assertEqual(released["quota"], self.store.list("demand")[0]["quota"])
+                self.assertEqual(0, self.store.list("demand")[0]["unanswered"])
+                self.assertEqual(sends, len(self.messenger.sends))
+
     def test_old_waiting_evidence_cannot_overwrite_manual_correction(self):
         demand = self.buy()
         self.recognizer.plans["旧补充"] = [{"intent": "revise", "demand_id": demand["id"], "filters": {"color": "白色"}}]

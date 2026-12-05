@@ -22,6 +22,10 @@
 6. T18：同一标准启动入口下各已接通模块真正运行，选必要双轮询/编排并发、同动作一次、配置/账本/原帖/audit/去重/unknown持久化组合。旧版每票数量不累加为本版数量，历史通过不覆盖共享代码变化后的失败。
 7. T19：按 `runtime/24-upgrade-preflight.md` 在非空合成数据副本中实际旧版→最终版→旧版→最终版。逐组件数据库一致备份与前后核对；回退继续用升级后的同一副本，不恢复旧快照、删新kind或建空库。旧事件与unknown无新execute/send，新记录回到最终版仍完整。现有受管工具只在完整合成fixture上验证端口占用/缺库/scope/回调不符失败；不对真实配置运行。
 
+持久化准备补充已经Sol核对，仍不启动24：标准connected企微最小装配至少有trade、management及SCRM customer_service三个实际数据库。SCRM原消息、source outbox、普通outbound、native/manual独立占位及operation状态共用第三库；既有state_backup只处理两个中台库且extra_files拒绝DB，不能据此声称全组件备份。24在本票单一测试文件内，使用各写者停止后的SQLite一致快照及公开组件生成的非空历史补齐第三库与显式合成配置文件；不扩产品或修改scratch备份工具。registry、个微及加人/客户池仅按实际装配启用范围列入或明确排除。
+
+旧main eca工厂没有trade_adapters/runtime_profile或buyer_credential_reader，须用各版真实签名和Settings/具名合成端点标准启动；不要传新版kwargs、预建service或默认simulation替代跨版装配。既有WeComWorkbenchCase的实际trade文件不在默认data_dir下，且禁执行/发送，不能冒称已有非空native/manual/operation历史。需要的新版记录由新版正常操作形成，跨旧版保留；允许且有据的启动元数据变化单列，原来源、动作、attempt/合同和unknown防重不得被笼统忽略。固定0db事实补充见主控ignored runtime/24-persistence-contract-check.md，开工按最终SHA重核，不计任何测试通过。
+
 各组按最终diff选必要代表，不无理由重跑全部旧大矩阵；每种业务的正常公开成功和其关键故障必须有证据。跨运输入口、不同native语义或不同权威来源不能因共享helper就省掉独立目标/来源保护。
 
 09相邻矩阵发现以下4项旧测试在固定开工d9bf611与09候选均同错，尚未修正，不计通过。24须按04已验收合同精确兼容，不能删除用例、恢复跨群共事项或去掉显式合并数量：

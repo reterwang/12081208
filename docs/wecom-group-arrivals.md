@@ -26,12 +26,26 @@
 
 ## 实际运行状态
 
-基础设置沿用现有 `arrivals` 模块观测，在其下分别读回 `manual_suggestions` 和 `same_day_push` 的开关、群范围、依赖和缺项。人工建议需要授权群目录、群货盘覆盖和原帖商品证据；同日自动到货另需发送开关及同条原生引用加@能力。子功能不新建执行阶段，不伪造独立心跳。模块检查和已经载入的适配器不表示正式提供方合同已核实或真实收件验收通过。
+基础设置沿用现有 `arrivals` 模块观测，在其下分别读回 `manual_suggestions` 和 `same_day_push` 的开关、群范围、依赖和缺项。人工建议需要授权群目录、群货盘覆盖和原帖商品证据；同日自动到货另需发送开关、同条原生引用加@能力、`arrival_target_reader` 和 `same_day_arrival_contract`。本用途只消费当前 `purchase_followup` 启用路由的独立能力观测；首查或合成合同不能消除正式到货合同缺项。子功能不新建执行阶段，不伪造独立心跳。模块检查和已经载入的适配器不表示正式提供方合同已核实或真实收件验收通过。
+
+## 同日到货原生推送
+
+管理员仍从「自动化策略 → 企微授权群规则」保存跟进期限、工作窗口及有匹配文案，再启用「同日到货推送与跨日人工建议」。同日到货沿原 `purchase_followup` 启用实例和业务运行入口，不新增队列或业务开关。原始完整可信 `empty` 与首次新原帖归因仍按前述规则保存；不要求旧 empty 的首查已外发，也不把旧首查文案版本作为新到货资格。新计划读取当时实际生效的有匹配文案，使用共享 renderer 生成正文，保存继承或分群覆盖的来源及实际版本。新卖家文案或其它设置保存不无条件作废原 empty；已经冻结的到货计划仍严格比较其当前适用的完整文案依据。
+
+具名 `ScrmWeComGroupChannel` 使用独立 `purpose=decision.kind=same_day_arrival` 和 `operation=native_mention_and_quote`，同一条消息原生 @ 原求购买家并引用所选卖家完整原帖。中台增加 `TRADE_WECOM_ARRIVAL_NATIVE_ENABLED=true`，依赖原生总开关、原 URL 和独立机器密钥；SCRM 另需 `MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_ARRIVAL_ENABLED=true`。两项默认关闭。SCRM 的 `WECOM_NATIVE_ARRIVAL_SENDER`、`WECOM_NATIVE_ARRIVAL_VERIFIER`、`WECOM_NATIVE_ARRIVAL_CONTRACT` 和 `WECOM_NATIVE_ARRIVAL_TARGET_READER` 默认均为 `None`，构造期显式注入；首查、单独引用或新卖家用途不能代填。标准 full 工厂显式接收 `native_target_reader`，与业务服务使用同一个 backend 和 clock，沿既有完整成员、可 @ 权限及当前业务身份映射核买家。
+
+机器请求保持四字段 body 和六字段 action；到货 decision 精确为 `{kind,purchase_event_id,arrival_event_id,condition_version,reply_text_version,target}`。条件版本为严格正整数，文案版本为 `{group,global}`，target 沿既有六字段及五字段 proof。买家求购 P、首次归因新帖 A、当前选中引用 Q 分别核实。P 必须早于 A，P、A 和当前时间须在同一北京时间自然日；Q 可以不同于 A，也可以更早或来自前日，不因此跳过原帖可推荐资格。
+
+首次持久计划按原帖时间和事件 ID 倒序，最多冻结三个不同商品的完整动作、原文、商品及顺序。逐件提交前后复核当前求购条件、剩余量、期限、晚到有效回复、启用实例、暂停、route/epoch、完整买家目标和文案依据。最后查货后分别捕获 A、Q 的本地商品投影，最后目标读取和业务门禁后只做本地比较，不以循环外部重查掩盖变化。准确引用原帖的 `1` 保守阻止该原帖推荐，仍不冒作成交。SCRM 独立核 P/A/Q 的持久 accepted、outbox、messages、原始回调、当前 session 及尚待交接的引用；最后技术、身份和 provider 读取之后，紧邻 sender 之前再以纯数据库核三来源及 pending 引用。
+
+只在静默且其它资格、独立用途、组合合同和买家目标均有效时进入 waiting，开窗再核。缺许可或提供方、恢复来源、资格失效立即终止，后来补齐不回放。已有完整冻结动作开窗时先核求购、触发帖、文案、路由和代次，再逐件准备；仅某个 Q 被认领时拒绝该件，仍有效的 A 可提交一次，A 失效则整体终止。仍在静默期间不提前提交。重入和重启只按原 action key GET 核既有动作；持久计划中尚未创建的项保留 `plan_not_completed`，不重新选帖、换键、补足或重发整批。部分 `submitted/failed/unknown/not_sent` 独立保留。正常规则页展示原求购和买家、原 empty 事实、完整触发帖、逐件商品及引用、实际正文和版本、transport、contract 与有限回执；`submitted` 仅表示已提交，收件效果另验。页面和 GET 刷新不外部查源或生成动作。
+
+隔离专项为 `tests/test_workbench_connectivity_same_day_arrivals.py` 和 `tests/test_workbench_same_day_arrivals_ui.py`。实际 Orca 浏览器使用显式 `ORCA_CONNECTIVITY_SAME_DAY_BROWSER=1` 与已核实的 `ORCA_BROWSER_WORKTREE`，只创建随机回环、临时数据和自建页，finally 关闭页与服务。正式组合请求、消息命名空间、受理 verifier、当前权威成员和业务映射、完整认领与订单覆盖及独立收件效果仍需逐项核实；合成通过不启用真实规则或更新受管实例。
 
 ## 同日到货与既有建议接缝
 
-新转折在同一入盘事务内调用 `WeComGroupArrivalPush.capture`，绑定精确路由、北京时间自然日、期限和 `purchase_followup` 启用实例，不在入盘事务调用通道。既有同日业务入口选择最多三个不同商品的最新原帖，逐条使用受控原生单人@加引用，按稳定动作键去重。提交前核对原帖、有效求购、剩余量、晚到引用、身份、暂停和权限；已提交不是送达。正式运输及组合动作仍按其独立工单验收，不由本票人工建议推出可用。
+新转折在同一入盘事务内调用 `WeComGroupArrivalPush.capture`，绑定精确路由、北京时间自然日、期限和 `purchase_followup` 启用实例，不在入盘事务调用通道。自动动作使用上述独立原生到货用途；跨日建议不由该用途的可用性决定。
 
 只有静默且其余资格均有效才进入当日等待。开窗、到期或午夜采用最早边界；午夜后不自动外发，仍有效时可复用 `WeComGroupArrivals.suggest(transition_id)` 创建人工建议。该接缝只接受已保存的转折ID；不存在或越权拒绝，无资格返回 `None`，重复调用幂等。它不排程、不发送，也不是发送授权。
 
-本轮17使用持久合成SCRM回调、标准full服务、connected页面和隔离权威读方完成行为与浏览器验收。正式商品/订单来源、平台权限和真实收件效果仍需独立核实；不启用真实规则、不执行平台写入或群外发。
+17人工建议与18同日到货分别使用持久合成SCRM回调、标准full服务、connected页面和隔离权威读方完成行为与浏览器验收。同日到货最终实际页面覆盖单件继承文案、静默等待后当日开窗，以及营业三件覆盖文案和逐件提交 / 失败 / 不明，均验证刷新和重启只读原回执。正式商品/订单来源、平台权限和真实收件效果仍需独立核实；不启用真实规则、不执行平台写入或群外发。

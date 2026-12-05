@@ -69,15 +69,16 @@ def test_recovered_arrival_does_not_push_even_if_later_recheck_can_quote_a_fresh
     case = replies
     buy, = setup(case, 0, 30)
     recovered = admit(case, advance=10, delivery_mode="recovery")
-    assert review(case, buy)["status"] == "waiting"
-    fresh = admit(case, "更新一条在架 https://short.example/phone", advance=10)
+    assert review(case, buy)["status"] == "not_sent"
+    assert review(case, buy)["reason"] == "wecom_recovery_no_send"
+    admit(case, "更新一条在架 https://short.example/phone", advance=10)
     assert not case.channel.calls
     case.clock.now = datetime(2026, 11, 13, 1, tzinfo=timezone.utc).timestamp()
     run(case)
     result = review(case, buy)
     assert result["trigger"]["event_id"] == recovered["event_id"]
-    assert fresh["message_id"] in {item["quoted_message_id"] for item in result["actions"]}
-    assert all((item["status"], item["reason"]) == ("not_sent", "wecom_recovery_no_send") for item in result["actions"])
+    assert result["status"] == "not_sent" and result["reason"] == "wecom_recovery_no_send"
+    assert result["actions"] == []
     assert not case.channel.calls
 
 

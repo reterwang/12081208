@@ -17,6 +17,7 @@ PATH = "/v1/channel/wecom-group-native"
 PURPOSE = "first_lookup_empty"
 NEW_SELLER_PURPOSE = "new_seller"
 MATCHED_PURPOSE = "first_lookup_matched"
+ARRIVAL_PURPOSE = "same_day_arrival"
 TRANSPORT = "scrm_wecom_native"
 ACTION_FIELDS = ("action_key", "route", "operation", "mention_member_ids", "quote", "text")
 
@@ -117,10 +118,11 @@ class ScrmWeComGroupChannel:
 
     def capabilities(self, route, purpose=PURPOSE):
         cache_key = json.dumps([route, purpose], sort_keys=True)
-        operation = "native_mention_and_quote" if purpose == MATCHED_PURPOSE else "native_quote"
-        if purpose not in (PURPOSE, NEW_SELLER_PURPOSE, MATCHED_PURPOSE) or (
+        operation = "native_mention_and_quote" if purpose in (MATCHED_PURPOSE, ARRIVAL_PURPOSE) else "native_quote"
+        if purpose not in (PURPOSE, NEW_SELLER_PURPOSE, MATCHED_PURPOSE, ARRIVAL_PURPOSE) or (
                 purpose == NEW_SELLER_PURPOSE and not self.settings.wecom_new_seller_native_enabled) or (
-                purpose == MATCHED_PURPOSE and not self.settings.wecom_matched_native_enabled):
+                purpose == MATCHED_PURPOSE and not self.settings.wecom_matched_native_enabled) or (
+                purpose == ARRIVAL_PURPOSE and not self.settings.wecom_arrival_native_enabled):
             self.observed_capabilities.pop(cache_key, None)
             return {"route": dict(route), "operations": [], "purposes": [], "transport": TRANSPORT,
                     "reason": "native_quote_purpose_not_supported"}
@@ -140,7 +142,7 @@ class ScrmWeComGroupChannel:
                 self.observed_capabilities[cache_key] = proof
                 return proof
             reason = proof.get("error")
-            proof = {"reason": reason if isinstance(reason, str) and re.fullmatch(r"native_(?:quote|matched)_[a-z_]{1,80}", reason)
+            proof = {"reason": reason if isinstance(reason, str) and re.fullmatch(r"native_(?:quote|matched|arrival)_[a-z_]{1,80}", reason)
                      else "native_quote_capability_unverified"}
         self.observed_capabilities.pop(cache_key, None)
         return {"route": dict(route), "operations": [], "purposes": [], "transport": TRANSPORT, **proof}
@@ -169,17 +171,20 @@ class ScrmWeComGroupChannel:
                     "native_quote_reply_handoff_pending", "native_quote_source_unverified", "native_quote_identity_changed",
                     "native_quote_purpose_not_supported", "native_matched_target_reader_missing",
                     "native_matched_target_unverified", "native_matched_target_changed",
-                    "native_matched_purchase_source_unverified"} else "native_quote_not_submitted"}
+                    "native_matched_purchase_source_unverified", "native_arrival_target_reader_missing",
+                    "native_arrival_target_unverified", "native_arrival_target_changed",
+                    "native_arrival_purchase_source_unverified", "native_arrival_trigger_source_unverified"} else "native_quote_not_submitted"}
 
     def submit(self, action):
         purpose = action.get("purpose")
-        matched = purpose == MATCHED_PURPOSE
+        matched = purpose in (MATCHED_PURPOSE, ARRIVAL_PURPOSE)
         target = action.get("decision", {}).get("target", {})
-        if (purpose not in (PURPOSE, NEW_SELLER_PURPOSE, MATCHED_PURPOSE)
+        if (purpose not in (PURPOSE, NEW_SELLER_PURPOSE, MATCHED_PURPOSE, ARRIVAL_PURPOSE)
                 or action.get("operation") != ("native_mention_and_quote" if matched else "native_quote")
                 or action.get("mention_member_ids") != ([target.get("member_id")] if matched else [])
                 or purpose == NEW_SELLER_PURPOSE and not self.settings.wecom_new_seller_native_enabled
-                or matched and not self.settings.wecom_matched_native_enabled):
+                or purpose == MATCHED_PURPOSE and not self.settings.wecom_matched_native_enabled
+                or purpose == ARRIVAL_PURPOSE and not self.settings.wecom_arrival_native_enabled):
             return None
         status, result = self._request(self._wire(action), submit=True)
         return self._receipt(action, result) if status == 200 else None

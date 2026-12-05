@@ -7,6 +7,7 @@ import re
 from .inbound import is_wecom_recovery
 from .posting_compliance import valid_id, wecom_event_id
 from .store import encode
+from .wecom_group_channel import PURPOSE, TRANSPORT, ScrmWeComGroupChannel
 from .wecom_group_rules import ROUTE_FIELDS
 
 
@@ -38,17 +39,23 @@ class WeComGroupOutbound:
     kind = "wecom_group_native_outbound"
 
     def __init__(self, store, clock, channel=None, source_current=None, *, submission_guard=None):
-        if channel is not None and type(channel) is not OfflineWeComChannel:
-            raise ValueError("native outbound requires an explicit offline channel")
+        if channel is not None and type(channel) not in (OfflineWeComChannel, ScrmWeComGroupChannel):
+            raise ValueError("native outbound requires a named scoped channel")
         self.store, self.clock, self.channel = store, clock, channel
         self.source_current = source_current
         self.submission_guard = submission_guard
 
-    def native_action(self, *, key, route, quote, text, merchant=None, sender=None, mention=False, member_only=False):
+    def native_action(self, *, key, route, quote, text, merchant=None, sender=None, mention=False, member_only=False,
+                      purpose=None, decision=None):
         """Validate native capability and (when targeted) the exact current group member."""
         channel = self.channel
         if channel is None:
             return None, "offline_channel_unavailable"
+        native = type(channel) is ScrmWeComGroupChannel
+        if native and (purpose != PURPOSE or mention is not False or member_only is not False or merchant is not None
+                or not isinstance(decision, dict) or decision.get("kind") != "empty"
+                or decision.get("purchase_event_id") != quote.get("event_id")):
+            return None, "native_quote_purpose_not_supported"
         if (type(member_only) is not bool or member_only and (
                 not isinstance(route, dict) or not isinstance(quote, dict) or not valid_id(key)
                 or mention is not True or merchant is not None or sender != quote.get("sender_id"))):
@@ -64,7 +71,9 @@ class WeComGroupOutbound:
         proof = channel.capabilities(dict(route))
         if (not isinstance(proof, dict) or proof.get("route") != route
                 or not isinstance(proof.get("operations"), (list, tuple)) or operation not in proof["operations"]):
-            return None, "native_capability_unverified"
+            return None, proof.get("reason", "native_capability_unverified") if isinstance(proof, dict) else "native_capability_unverified"
+        if native and proof.get("purposes") != [PURPOSE]:
+            return None, "native_quote_purpose_not_supported"
         if merchant is not None or mention:
             if not valid_id(sender) or (not member_only and not valid_id(merchant)):
                 return None, "current_member_unverified"
@@ -82,7 +91,7 @@ class WeComGroupOutbound:
         return {"action_key": key, "route": dict(route), "operation": operation,
                 "mention_member_ids": [sender] if mention else [],
                 "quote": {field: quote[field] for field in ("event_id", "message_id", "sender_id", "text")},
-                "text": text}, None
+                "text": text, **({"purpose": PURPOSE, "decision": decision, "contract": proof["contract"]} if native else {})}, None
 
     def _approved_source(self, route, event_id):
         if not valid_id(event_id):
@@ -134,6 +143,8 @@ class WeComGroupOutbound:
                 return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": reason})
             if action["action_key"] != key or action["route"] != identity["route"] or self.channel is None:
                 return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": "native_action_unverified"})
+            if type(self.channel) is ScrmWeComGroupChannel and entry.get("action") != action:
+                return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": "native_quote_reserved_action_changed"})
             sources = {action["quote"]["event_id"], identity.get("purchase_event_id"), identity.get("arrival_event_id")} - {None}
             for source_id in sources:
                 source = self.store.event_record(source_id)
@@ -154,15 +165,44 @@ class WeComGroupOutbound:
                 if not eligible:
                     return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": "runtime_trigger_not_current"})
             entry = {**entry, "operation": action["operation"], "mention_member_ids": action["mention_member_ids"],
-                     "quoted_message_id": action["quote"]["message_id"], "attempted_at": self.clock()}
+                     "quoted_message_id": action["quote"]["message_id"], "attempted_at": self.clock(),
+                     "action": action, "quote": action["quote"], "text": action["text"], "receiver_visible": False,
+                     "transport": TRANSPORT if type(self.channel) is ScrmWeComGroupChannel else "offline_fixture",
+                     **{field: action[field] for field in ("purpose", "contract", "decision") if field in action}}
             try:
                 receipt = self.channel.submit(action)
             except Exception:
                 receipt = None
-            receipt_id = receipt.get("receipt_id") if isinstance(receipt, dict) else None
-            if (isinstance(receipt_id, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", receipt_id)
-                    and receipt.get("action") == action and receipt.get("status") in ("submitted", "failed")):
-                entry.update(status=receipt["status"], reason="offline_receipt_verified", receipt_id=receipt_id)
-            else:
-                entry["reason"] = "offline_receipt_unverified"
-            return self.store.put(self.kind, key, entry)
+            return self.store.put(self.kind, key, self._result(entry, action, receipt))
+
+    def _result(self, entry, action, receipt):
+        native = type(self.channel) is ScrmWeComGroupChannel
+        receipt_id = receipt.get("receipt_id") if isinstance(receipt, dict) else None
+        matches = isinstance(receipt, dict) and receipt.get("action") == action
+        if native:
+            matches = (matches and receipt.get("transport") == TRANSPORT and receipt.get("contract") == action["contract"]
+                       and receipt.get("receiver_visible") is False)
+        if (matches and isinstance(receipt_id, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", receipt_id)
+                and receipt.get("status") in ("submitted", "failed")):
+            entry.update(status=receipt["status"], reason=receipt["reason"] if native else "offline_receipt_verified", receipt_id=receipt_id)
+        elif native and matches and receipt.get("status") == "not_sent":
+            entry.update(status="not_sent", reason=receipt["reason"])
+        else:
+            entry["reason"] = receipt["reason"] if native and matches else "native_quote_receipt_unverified" if native else "offline_receipt_unverified"
+        return entry
+
+    def reconcile(self, key):
+        entry = self.store.get(self.kind, key)
+        if (type(self.channel) is not ScrmWeComGroupChannel or not entry or entry["status"] != "unknown"
+                or not entry.get("action")):
+            return entry
+        try:
+            receipt = self.channel.receipt(entry["action"])
+        except Exception:
+            return entry
+        with self.store.transaction():
+            current = self.store.get(self.kind, key)
+            if current["_version"] != entry["_version"]:
+                return current
+            result = self._result(dict(current), current["action"], receipt)
+            return self.store.put(self.kind, key, result, expected_version=current["_version"]) if result != current else current

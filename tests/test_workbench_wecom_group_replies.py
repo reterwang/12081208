@@ -286,7 +286,7 @@ const ctx = {ui: {}, state: {}, session: {role: 'operator', operator: 'staff'}, 
 await handleAdminAction('admin-wecom-rules-read', {dataset: {}}, ctx);
 const page = renderAdminPage('policies', ctx);
 assert.match(page, /静默未发/);
-assert.match(page, /已提交（离线回执）/);
+assert.match(page, /已提交 · 未核实送达/);
 assert.match(page, /offline-receipt/);
 assert.match(page, /待核实/);
 assert.doesNotMatch(page, /data-action="admin-wecom-rules-save"/);

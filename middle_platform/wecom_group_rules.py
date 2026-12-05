@@ -391,7 +391,7 @@ class WeComGroupRules:
         if target == event["event_id"] or quote.get("quoted_event_id", target) != target:
             return
         if quote["reply_text"].strip() != text.strip():
-            source = self.store.event_record(target) if self.test_inventory else None
+            source = self.store.event_record(target)
             if not source or not self._accepted(source["payload"]) or not native_reply_text_matches(
                     text, quote["reply_text"], source["payload"]["content"].get("text")):
                 return
@@ -593,7 +593,14 @@ class WeComGroupRules:
                 if reason:
                     self._finish(row, "unknown", reason)
                     continue
-                due = row["occurred_at"] + self._settings(route_key(row))["purchase_wait_minutes"] * 60
+                settings = self.store.get(self.settings_kind, route_key(row))
+                wait = (settings["settings"] if settings else SETTINGS)["purchase_wait_minutes"]
+                due = row["occurred_at"] + wait * 60
+                lookup_wait = {"minutes": wait, "settings_version": settings["_version"] if settings else 0,
+                               "source_occurred_at": row["occurred_at"], "due_at": due}
+                if row.get("lookup_wait") != lookup_wait:
+                    row = self.store.put(self.decision_kind, row["event_id"], {**row, "lookup_wait": lookup_wait},
+                                         expected_version=row["_version"])
                 if due > self.trade.clock():
                     pending.append(due)
                     continue
@@ -618,7 +625,7 @@ class WeComGroupRules:
                         except ValueError:
                             text = None
                         if text is not None:
-                            facts["first_reply_gate"] = {**self.trade.group_replies.decision_gate(row),
+                            facts["first_reply_gate"] = {**self.trade.group_replies.decision_gate(row, state=state),
                                 "text": text, "reply_text": effective}
                     self._finish(row, state, reason, matches=matches, **facts)
         return pending

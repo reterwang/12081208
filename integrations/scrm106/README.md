@@ -66,3 +66,15 @@
 默认关闭。正式部署须另获授权并显式配置 `MIDDLE_PLATFORM_MANUAL_GROUP_NOTICE_ENABLED=true`、`MIDDLE_PLATFORM_MANUAL_GROUP_NOTICE_KEY_FILE`（绝对私有文件，32–256 个 ASCII 可见非空白字符）、`MIDDLE_PLATFORM_MANUAL_GROUP_NOTICE_GROUP`（精确 `R:…` 群）、`MIDDLE_PLATFORM_MANUAL_GROUP_NOTICE_OPERATORS`（逗号分隔、精确匹配中台认证命名空间下的操作员 ID，如 `<bridge-account>/<workbench-user>`）。独立机器凭据不同于入站、自动整改及样本报价凭据。需正常受管 WeCom 四维路由、实时绑定账号、有效的设备租约和 SCRM `send_mode=live`；无需启用自动回复或整改专用执行器。
 
 普通群文字复用 `11029` 的 `conversation_id` 与 `content`，使用当前绑定客户端，不调用 `11082` 修改群属性。仓内未验证 `11029` 回包可证明接受或失败，默认不提供可用能力。测试只在代码注入合成回执判定器，其契约标记不是生产配置。真实成功必须另核实提供方权限、响应契约、真实机器身份/路由和独立收件方；HTTP 200、空结果或本地请求编号均不是提供方接受证明。
+
+## 首查无匹配原生引用机器入口
+
+`/v1/channel/wecom-group-native` 为独立回环机器入口，默认关闭，本机只读收件箱拒绝访问。`POST` 仅接收工作台已核实无匹配首次回复的 `first_lookup_empty` 用途，要求 `native_quote`、空 mentions、精确四维路由、持久求购原文及实际判定版本；不会开放到货、新卖家、巡检或 @ 加引用。鉴权 `GET` 只读取该用途能力或原动作键的持久回执。入口拒绝浏览器来源头、Cookie、非回环请求和不明认证头。
+
+另获授权后，部署侧使用 `MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_ENABLED=true`、`MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_GROUP` 及绝对私有文件 `MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_KEY_FILE`。群须与现有 continuous 路由完全相等；独立机器密钥为 32–256 个 ASCII 可见非空白字符，不能复用入站、通用执行、样本、人工公告或操作员凭据。当前绑定、在线客户端、设备租约、`send_mode=live`、会话起点以及本 SCRM 持久原始 `11041` 和中台已接受原文都须通过核对；未完成交接的晚到原生引用会阻止提交。
+
+`WECOM_NATIVE_QUOTE_SENDER`、`WECOM_NATIVE_QUOTE_VERIFIER` 和 `WECOM_NATIVE_QUOTE_CONTRACT` 默认均为 `None`。真实提供方主动引用命令、源消息命名空间、请求及受理证据尚缺，缺任一项时能力和提交返回 `native_quote_provider_contract_unverified`；没有可直接开启的真实发送实现。仓内样本命令与回调材料不能替代正式合同，不猜 opcode，也不使用 HTTP 200 或通用成功码判定受理。明确合成 provider 的合同标 `synthetic`，真实可见性仍为未核实。
+
+SCRM 保存一次完整动作和 unknown 占位；相同动作键变更路由、原文、正文、版本或用途返回冲突，断连、异常、失败及重启都不重发。GET 原回执无需重建动作或恢复旧绑定。回执只保留有限字段并拒绝机器密钥进入回执编号；`submitted` 仅表示由明确 verifier 核实提供方受理，不证明原群收件人可见。工作台配置、版本回看与端到端合成验收见[已核实无匹配的具名机器引用](../../docs/integrations.md#已核实无匹配的具名机器引用)。
+
+隔离专项为 `python -m pytest -q tests/test_scrm_wecom_group_native.py tests/test_workbench_connectivity_first_lookup.py tests/test_workbench_first_lookup_ui.py`。实际 Orca 浏览器验收需显式设置 `ORCA_CONNECTIVITY_FIRST_LOOKUP_BROWSER=1` 和获准的 `ORCA_BROWSER_WORKTREE`；临时数据库、合成 provider、随机回环服务和新浏览器页在用例结束时关闭，不使用受管实例或真实群。默认浏览器用例跳过，普通断言不代替实际浏览器或真实链路验收。

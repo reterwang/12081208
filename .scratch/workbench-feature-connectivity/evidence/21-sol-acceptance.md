@@ -1,6 +1,6 @@
 # 21 商品帖原生整改提醒：主控验收记录
 
-当前状态：最终274003b已完成readiness P2修复、主控同产品专项/实际Chrome及两轴增量，隔离代码独立接受，待唯一串行集成、接缝与push精确读回。代码集成仍21票，整票关闭仍7票，完成集成后才释放完整锁。06按用户要求冻结跳过，其余独立工作继续；不用Orca或查询CI，不合main、不部署、不执行25。
+当前状态：最终274003b已完成readiness P2修复、主控同产品专项/实际Chrome及两轴增量，隔离代码独立接受并唯一串行集成为a849729，集成接缝及push精确读回通过，21完整锁释放。代码集成22票，整票关闭仍7票。06按用户要求冻结跳过，24已从接受的a849729本机接力；不用Orca或查询CI，不合main、不部署、不执行25。
 
 ## 固定基线与范围
 
@@ -50,3 +50,9 @@
 - 主控另以同274运行精确P2回归、01 full状态/独立缺项继续及20鉴权接缝：**4 passed / 5.87秒**，`runtime/connectivity-acceptance/21-sol-274003b-delta.{xml,log}`。两份Node语法、diff和clean通过。主控实际查看最终 `connectivity-local-21/runtime/correction-sol-274003b-final/test_standard_connected_correc0/correction-browser-final.png`；同目录HTML/trace保留，原帖/作者、固定正文、双键、合成有限回执均可见。
 - Spec最终274增量独立 **2 passed / 6.06秒**：原外部反例及新回归均绿，最新synthetic保留正式缺项、恢复provider_verified正常核实，响应observed proof一致、provider提交0。原P2闭合，无新增确定问题；`runtime/21-spec-274003b-review.md`。Standards三路径增量硬违反0、新smell0，原非阻断possible Repeated Switches保留不扩重构；`runtime/21-standards-274003b-review.md`。
 - 396的74P/136P和原九公开保护探针只作为未变路径的历史增量依据，不累计成274或24全量数量；原失败、中断及基线失败均保留。主控据上述范围独立接受274隔离代码，正式整改用途/协议、当前技术身份/可@与收件端效果仍未核，不整票关闭或自动启用。
+
+## 集成与24接力
+
+- 21票分支普通push并ls-remote精确读回274；协调树先以e538a93提交主控证据，clean后唯一串行merge为 `a849729c9a292891beacbdb21ba5edfafc8fc9a5`。`middle_platform/integrations/tests/docs`与候选274逐树零差异。
+- 集成后正常整改主阳性、readiness原反例、01独立缺项继续、20鉴权/双版本及02两群/账号暂停接缝 **6 passed / 14.13秒**；两份Node及diff通过。报告 `runtime/connectivity-acceptance/21-integrated-a849729.{xml,log}`。首次push命令末尾的多行远端数组判断误把main行当失败，测试与push本身成功；随后分别按ref解析的独立读回确认集成分支a849729、main仍ecaabd2，未改远端或重跑测试来掩盖。
+- 代码集成至此22票，整票关闭仍7票，21完整锁释放。主控从精确a849729建立干净 `connectivity-local-24` / `codex/connectivity-local-24`，在本机执行24可验范围；06及正式外缺保留，不将24准备算通过。

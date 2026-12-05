@@ -1,9 +1,10 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-05 23:42 Asia/Shanghai
+Updated: 2026-12-05 23:54 Asia/Shanghai
 
 ## 当前接管点（覆盖下文历史调度状态）
 
+- 21最终274003b已独立接受并唯一集成为a849729，集成6P/Node/diff及push精确读回通过，完整锁释放；代码集成22票、整票关闭仍7票。主控同274新专项37项含actual Chrome全部通过，整轮42P/1旧fixture失败及70de基线1F准确保留，该精确兼容交24。24现从a849729建立干净本机独立树并由/root整票接手，内部文件范围不重叠，产品无预授锁；06继续冻结，正式外缺及25边界保持。
 - 21首固定396d995主控74P含actual Chrome及旧用途扩展136P均已退出通过，Standards无硬违反；Spec独立9P外另1F确认readiness使用旧proof把最新synthetic误标正式合同，已交原owner原范围最小返修，尚不接受/集成21。当前代码集成21票、整票关闭7票。06继续冻结；24只读收敛最终节点/21新增持久对象，仍待21接受后实跑，正式缺项与25边界不变。
 - 21真实公开启用首红1F/2.28秒已转完整正常链1P/3.42秒；SCRM四blob及运输五blob局部冻结，作者192P/65P分列。主控SCRM子集独立39P/45秒、0确定问题，仅对应70de+四blob；运输邻接三处未定位中断失败正独立定位，整票仍未冻结/接受。公开并发11P/5F中Remote缺import及关闭view重复native读取由原owner最小返修，actual Chrome待收。代码集成仍21/整票关闭7，06冻结；24新增20矩阵/三库持久对象及三类页面准备，63个节点静态存在但24未执行。详见`evidence/21-sol-acceptance.md`，不因子任务自测或准备增加通过数。
 - 20最终e28已独立181P含actual Chrome、Spec4P/Standards增量接受，三个P2全部闭合；唯一集成70de08c8aa10bd645fdda097b3fbc9cb23dc387c后8P/Node/diff及push精确读回通过，完整20锁释放。当前21票代码集成/7票整票关闭。21从70de本机独立connectivity-local-21整票接力，owner /root/followup_prepare，严格独立用途/技术作者/防重/末核与误报并发合同见dispatch/21；06冻结，24待21后执行可验范围。正式名册/判据/通道及25缺项保留，不用Orca或查询CI，不合main/部署。
@@ -73,13 +74,13 @@ Updated: 2026-12-05 23:42 Asia/Shanghai
 | 项目规则与 skills | 已完整读取本机/原目录根AGENTS、tracker、triage、domain、接入边界、GLOSSARY、implement-spec、to-tickets、tdd及当前Orca指引 |
 | 正式工单 | 已完整审阅父规格、评审及25张草案；已发布issues/01–25，01–24 ready-for-agent、25 needs-info；历史草案原样保留 |
 | 可共享基线 | 首派固定`582912bc620f471688fa1adbfbab32ab2487c848`，已push并ls-remote读回；含最新正式main ecaabd2…，无原脏目录源码复制 |
-| 最新已验收产品集成 | `70de08c8aa10bd645fdda097b3fbc9cb23dc387c`，新增20逐群巡检、确认名册、计数及误报；最终两轴、181P含actual Chrome及集成8P通过，push精确读回。06图片及各票正式依赖继续保留 |
+| 最新已验收产品集成 | `a849729c9a292891beacbdb21ba5edfafc8fc9a5`，新增21独立member-only整改、固定正文、原键防重与纯本地末核；最终两轴、同产品专项/actual Chrome及集成6P通过，push精确读回。06图片及各票正式依赖继续保留 |
 | laptop32 / asus16 | 首派时两机预检通过；本轮重新核实：laptop32配对runtime不可达，asus16登记ready且后台精确a612预检通过，Python3.12.13/Node24.22.3/imports、Git读和dry-run写、干净检出及默认Magpie gateway均有实际证据；12启动turnStart=observed |
 | 01 / 23 / 02 | 01、23、02已验收集成且解锁；02返工6af5b2c独立两轴/反例、481项测试及同版四层浏览器通过，已集成为ed4289e并复验/push读回；CI本轮经用户豁免 |
 | 03 | 原Worker返工`0676fd32ffc2551e39a7f4eda9ba283fb5d1ab25`已独立验收、串行集成41f96bd、接缝复验及push精确读回，完整锁释放。同Task `task_e106bc71f832` / Dispatch `ctx_984395a55594`，原P2闭环，CI豁免 |
 | 当前机器重核 | asus16 project setup仍ready/kind=git/hostId=local；laptop32本轮再次project setups返回remote_runtime_unavailable，04不换机不盲派。asus16默认schannel两次精确fetch握手失败，已用一次性OpenSSL且保持sslVerify=true完成a612精确fetch及全部预检；不改持久配置、不关闭TLS验证 |
-| 下一票准备与启动 | 21从70de本机完整授锁，首固定396d995仅readiness P2返修；owner /root/followup_prepare。接受、串行集成及push精确读回后立即24可验范围接力；06强阻塞冻结保留 |
-| 验收结果 | 仓库代码已验收集成21票（01、02、03、04、05、07、08、09、10、11、12、13、14、15、16、17、18、19、20、22、23）；整票完整关闭7/24（01、02、03、04、05、22、23），其余正式依赖保留。06强阻塞跳过但不算通过；21候选返修，24等待接受后的固定源码。历史失败/中断与各轮通过单列，不与票数混算 |
+| 下一票准备与启动 | 24从a849729本机完整授锁，独立connectivity-local-24，owner /root；单一新release文件、六个旧fixture兼容及主控代表矩阵按不重叠范围执行。06强阻塞冻结保留 |
+| 验收结果 | 仓库代码已验收集成22票（01、02、03、04、05、07、08、09、10、11、12、13、14、15、16、17、18、19、20、21、22、23）；整票完整关闭7/24（01、02、03、04、05、22、23），其余正式依赖保留。06强阻塞跳过但不算通过；24正在可验范围执行，历史失败/中断及各轮通过分列，不与票数混算 |
 
 ## 完整任务图与执行账本
 
@@ -107,21 +108,21 @@ Updated: 2026-12-05 23:42 Asia/Shanghai
 | 18 | same-day-arrivals | 15 | local | 隔离代码已独立验收集成/push精确读回，完整代码锁释放；正式外缺保留 | 产品cdbaf8ee、说明7598d763、交付7244d212、集成f7067a81；见18-sol-acceptance |
 | 19 | new-seller-reminder | 03,05,08,14 | local | 隔离代码已独立验收集成/push精确读回，完整代码锁释放；正式历史/引用外缺保留 | 产品1f0afc8、说明1edcdd5、交付7e97fc24、集成aa432580；见19-sol-acceptance |
 | 20 | patrol-counts | 无 | local | 隔离代码已独立验收集成/push精确读回，完整锁释放；正式缺项保留 | 最终e28、集成70de08c；见20-sol-acceptance |
-| 21 | native-correction | 15,20 | local | 首固定396d995主控74P/旧用途136P；Spec发现readiness P2交原owner返修，尚未接受集成 | 基线70de08c；connectivity-local-21；owner /root/followup_prepare；见21-sol-acceptance |
+| 21 | native-correction | 15,20 | local | 隔离代码已独立验收集成/push精确读回，完整锁释放；正式缺项保留 | 最终274003b、集成a849729；见21-sol-acceptance |
 | 22 | issue-notifications | 无 | local | 已独立验收集成并解锁；正式飞书权限/目的地及真人可见未验，不宣称开启 | 交付8526a1ea…，产品15954858…，集成1c4f20ca…；证据见22-sol-acceptance |
 | 23 | scrm-inbox-recovery | 无 | asus16 | 已验收集成，开发整票通过；锁释放，25真实验证不计入 | `task_6967578bb7ad` / `ctx_48dfd84a3a07` / 交付`ad58e82a…` / 集成`92095162…` |
-| 24 | full-regression-release | 01–23 | local 唯一整票owner | 未开始，等21接受；06与正式依赖准确列阻塞，只验可验范围 | dispatch/24、五个旧测试兼容及三库/三类headless准备已具名 |
+| 24 | full-regression-release | 01–23 | local /root唯一整票owner | 已从接受的a849729建干净独立树，执行可验范围；06与正式依赖另列 | dispatch/24、六个旧fixture兼容、代表矩阵、三库四阶段及三类headless |
 | 25 | managed-live-acceptance | 24 及独立授权 | local Sol | needs-info，未授权不执行 | — |
 
 ## 整票锁与调度合同
 
-- 当前锁：01、02、03、04、05、22、23及07/08/09/10/11/12/13/14/15/16/17/18/19/20隔离代码均已独立验收、集成复验和push精确读回，原完整写锁释放，正式缺项保持。06冻结原树并释放执行锁。21由本机`/root/followup_prepare`持dispatch/21完整锁，现只修readiness P2及精确专项；24仅只读准备。其它文件扩围仍须交Sol判断，不能拆半票绕锁。只有Sol可修改本账本/正式票/dispatch。
+- 当前锁：01–23除06之外的22票隔离代码均已独立验收、集成复验和push精确读回，原完整写锁释放，正式缺项保持。06冻结原树并释放执行锁。24由本机/root持dispatch/24整票锁，仅单一新增release文件/六个具名fixture/本票证据和必要索引；产品无预授锁。其它文件扩围仍交Sol判断，不能拆半票绕锁。只有Sol可修改本账本/正式票/dispatch。
 - 01：工作台/中台运行、启动、状态及测试；不得改 SCRM 或交接结构/来源身份/recovery/原时间语义。
 - 23已交付：SCRM组件及交接专项测试；后续若新问题返工交原Dispatch并重新授全票锁，不允许迟到变更自动集成。
 - 每票一次性取得完整 UI/API/bridge/执行/测试文件锁；新增文件先交 Sol 决定。
 - Worker 完成仍保留锁，Sol 独立审查、集成、复验、推送之后才释放；正常返工交原 Worker。
 - 每次回执/验收/集成/恢复先读本账本、处理整批回执、重算 01–24 全图 frontier 与锁，立即接力。
-- 当前代码frontier为21返修；06强阻塞暂放、冻结原树且释放完整锁，20已集成解锁。21接受集成后立即24可验范围，不逐批询问。24准确记录06及正式依赖阻塞，不把21票代码或7票整票关闭当整体完成。
+- 当前frontier为24可验范围实跑；06强阻塞暂放、冻结原树且释放完整锁，21已集成解锁。三库四阶段、各能力代表矩阵及实际headless页面须给当前版本证据，不以历史通过或已准备替代；不把22票代码或7票整票关闭当整体完成。
 - 当前对话接管后采用本机独立票树，旧laptop32/asus16分配只作历史；业务依赖与完整锁继续核对，不新增虚假业务前置、不拆半票。CI豁免不阻塞接力，用户不必逐批发命令。
 - 本机子代理交付后由Sol立即处理验收、串行集成和下一票；原Orca Run和历史回执保留，不冒用旧sender、不创建重复Run/PR，也不创建poll/watch脚本。
 

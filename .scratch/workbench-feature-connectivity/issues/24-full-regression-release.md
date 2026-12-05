@@ -4,11 +4,13 @@
 
 **Blocked by:** 01–23 全部功能接通工单。
 
-Status: ready-for-agent
+Status: in-progress
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
 Execution: 未开始；用户已要求不用Orca并在强阻塞时先继续其余工作。06冻结保留且不计通过，待20→21本方代码独立验收集成后，在本机独立树执行可验范围；唯一整票Owner及固定SHA由Sol届时指定，浏览器用本机Playwright headless。保留非空三库旧→新→旧→新演练及06/正式缺项，不宣称01–24全部通过；25不在本票执行范围。详见dispatch/24。
+
+Current execution: 2026-12-05 23:54，21接受集成、6P接缝及push精确读回后，从a849729c9a292891beacbdb21ba5edfafc8fc9a5建立干净connectivity-local-24及codex/connectivity-local-24。唯一整票Owner为本机/root；内部按不重叠文件分配单一新增release文件与六个具名旧fixture兼容，产品文件没有修改锁。固定版本代表矩阵、非空三库四阶段及三类实际headless页面均须实际执行；未通过项准确单列，06与正式缺项保持。
 
 **规格覆盖：** US01–08、US47–49；T01–T19；为T20准备材料。
 

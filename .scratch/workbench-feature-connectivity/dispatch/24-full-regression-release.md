@@ -1,5 +1,11 @@
 # 24 同版全量隔离验收与交付演练：完整准备合同
 
+## 当前整票执行锁（覆盖下文历史准备时态）
+
+2026-12-05 23:54：21已独立接受、集成为a849729c9a292891beacbdb21ba5edfafc8fc9a5，集成6P/Node/diff及push精确读回通过，完整21锁释放。24从该固定SHA在本机connectivity-local-24 / codex/connectivity-local-24开始，建树HEAD/clean已核。唯一整票owner为/root，内部只按不重叠文件分配执行，主控仍负责方法/范围/最终独立验收。
+
+本次授锁：单一tests/test_workbench_connectivity_release.py；以下六个具名fixture所在四文件中的精确用例；本票24证据、矩阵、25模板及必要docs索引。产品文件无预授锁。六项具体方案及三库四阶段/三类headless合同均沿下文和runtime/24-final-readonly-plan.md，不因准备已齐就记通过；若发生具体产品失败交主控原owner处理，强阻塞单列并继续独立可验项。CI豁免、不用Orca、不读真库或真实外发、06冻结及25/main/部署边界不变。
+
 当前用户决定覆盖旧调度：不用Orca，采用本机独立树/Playwright headless；06强阻塞保留原树且不计通过，先完成16→20→21，再对可验范围执行24并准确报告06/正式依赖阻塞，不能宣称01–24全量完成。主控已在c67本机重跑下述四个旧测试，仍4F/6.90秒，工件`runtime/connectivity-acceptance/24-stale-tests-current-baseline.xml`；均落在已列04合同不一致处，未改产品或测试，不算16新增回归。24按下文已授权的四个具名测试精准更新，不能删用例或放宽跨群/合并数量语义。
 
 16必要相邻另暴露既有`tests/test_workbench_shared_controls.py::test_sale_reservation_uses_final_action_key_and_validated_snapshot_before_queue`；主控在未改产品的c67独立复现1F/1.38秒，`runtime/connectivity-acceptance/24-sale-shared-baseline.xml`。该旧Backend没有10已验收的独立写权限/权威回执信息，当前未产生reservation。主控已复核10真实合同及ignored `runtime/24-direct-preparation-followup.md`的具体hunk，批准24开工后仅该测试内包装现有query/execute，补同scope/商户/群/商品版本/source的独立sale_permission及实际执行后同动作/attempt的权威effect回执，保留真实合成库存扣减和全部reservation断言，增加confirmed/association/仅一次execute核对。不能全局更改Backend、把断言改零、删除阳性或放宽产品权限；相邻超量负向及10具名权限/回执接缝须复验。这仍是旧夹具兼容，不计16回归或24已经通过。

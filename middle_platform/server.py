@@ -34,7 +34,7 @@ KINDS = frozenset({"demand", "publication", "batch", "issue", "action"})
 
 
 def create_app(settings: Settings | None = None, *, service=None, autoloop=None, dispatcher=None, notifications=None,
-               trade_adapters=None, runtime_profile=None, manual_target_reader=None) -> Flask:
+               trade_adapters=None, runtime_profile=None, manual_target_reader=None, native_target_reader=None) -> Flask:
     """Dependency injection keeps acceptance independent of customer systems."""
     settings = settings or Settings.from_env()
     full = settings.runtime_mode == "full"
@@ -117,7 +117,8 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
             from .wecom_group_channel import ScrmWeComGroupChannel
             if "group_rule_outbound" in adapters:
                 raise ValueError("the configured native group channel cannot be replaced by another adapter")
-            channel = ScrmWeComGroupChannel(settings)
+            channel = ScrmWeComGroupChannel(settings, target_reader=native_target_reader,
+                backend=adapters["backend"], clock=adapters.get("clock", time.time))
             channel.configuration()
             adapters["group_rule_outbound"] = channel
         service = TradeService(store, settings=settings, **adapters)

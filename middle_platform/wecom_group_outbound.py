@@ -7,7 +7,7 @@ import re
 from .inbound import is_wecom_recovery
 from .posting_compliance import valid_id, wecom_event_id
 from .store import encode
-from .wecom_group_channel import NEW_SELLER_PURPOSE, PURPOSE, TRANSPORT, ScrmWeComGroupChannel
+from .wecom_group_channel import MATCHED_PURPOSE, NEW_SELLER_PURPOSE, PURPOSE, TRANSPORT, ScrmWeComGroupChannel
 from .wecom_group_rules import ROUTE_FIELDS
 from .wecom_new_seller_evidence import valid_new_seller_decision
 
@@ -47,7 +47,7 @@ class WeComGroupOutbound:
         self.submission_guard = submission_guard
 
     def native_action(self, *, key, route, quote, text, merchant=None, sender=None, mention=False, member_only=False,
-                      purpose=None, decision=None):
+                      purpose=None, decision=None, target_epoch=None):
         """Validate native capability and (when targeted) the exact current group member."""
         channel = self.channel
         if channel is None:
@@ -57,7 +57,10 @@ class WeComGroupOutbound:
             authorized = (purpose == PURPOSE and isinstance(decision, dict) and decision.get("kind") == "empty"
                           and decision.get("purchase_event_id") == quote.get("event_id"))
             authorized = authorized or purpose == NEW_SELLER_PURPOSE and valid_new_seller_decision(decision, quote)
-            if not authorized or mention is not False or member_only is not False or merchant is not None:
+            matched = (purpose == MATCHED_PURPOSE and isinstance(decision, dict) and decision.get("kind") == "matched"
+                       and valid_id(decision.get("purchase_event_id")) and mention is True and member_only is False
+                       and valid_id(merchant) and valid_id(sender))
+            if not matched and (not authorized or mention is not False or member_only is not False or merchant is not None):
                 return None, "native_quote_purpose_not_supported"
         if (type(member_only) is not bool or member_only and (
                 not isinstance(route, dict) or not isinstance(quote, dict) or not valid_id(key)
@@ -71,13 +74,20 @@ class WeComGroupOutbound:
                                                           route["group_id"], quote["message_id"])):
             return None, "native_action_unverified"
         operation = NATIVE_MENTION_AND_QUOTE if mention else NATIVE_QUOTE
-        proof = channel.capabilities(dict(route), purpose=purpose) if native else channel.capabilities(dict(route))
-        if (not isinstance(proof, dict) or proof.get("route") != route
-                or not isinstance(proof.get("operations"), (list, tuple)) or operation not in proof["operations"]):
-            return None, proof.get("reason", "native_capability_unverified") if isinstance(proof, dict) else "native_capability_unverified"
-        if native and proof.get("purposes") != [purpose]:
+        capability = channel.capabilities(dict(route), purpose=purpose) if native else channel.capabilities(dict(route))
+        if (not isinstance(capability, dict) or capability.get("route") != route
+                or not isinstance(capability.get("operations"), (list, tuple)) or operation not in capability["operations"]):
+            return None, capability.get("reason", "native_capability_unverified") if isinstance(capability, dict) else "native_capability_unverified"
+        if native and capability.get("purposes") != [purpose]:
             return None, "native_quote_purpose_not_supported"
-        if merchant is not None or mention:
+        if native and mention:
+            try:
+                target = channel.target(dict(route), merchant, sender, target_epoch)
+            except Exception as error:
+                reason = str(error)
+                return None, reason if re.fullmatch(r"native_matched_[a-z_]{1,80}", reason) else "native_matched_target_unverified"
+            decision = {**decision, "target": target}
+        elif merchant is not None or mention:
             if not valid_id(sender) or (not member_only and not valid_id(merchant)):
                 return None, "current_member_unverified"
             proof = channel.roster(dict(route))
@@ -94,7 +104,7 @@ class WeComGroupOutbound:
         return {"action_key": key, "route": dict(route), "operation": operation,
                 "mention_member_ids": [sender] if mention else [],
                 "quote": {field: quote[field] for field in ("event_id", "message_id", "sender_id", "text")},
-                "text": text, **({"purpose": purpose, "decision": decision, "contract": proof["contract"]} if native else {})}, None
+                "text": text, **({"purpose": purpose, "decision": decision, "contract": capability["contract"]} if native else {})}, None
 
     def _approved_source(self, route, event_id):
         if not valid_id(event_id):

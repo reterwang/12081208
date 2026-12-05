@@ -32,9 +32,18 @@ def seller(replies, monkeypatch):
     case.roster[:] = [{"merchant_id": "seller", "member_id": "seller", "current": True, "verified": True}]
 
     def proof(key):
-        return case.change_proof({"key": key, "source": "synthetic-membership", "joined_at": case.joined,
+        raw = case.change_proof({"key": key, "source": "synthetic-membership", "joined_at": case.joined,
             "complete_from": case.joined, "complete_through": int(case.clock()),
             "first_event_id": case.history[0]["event_id"], "event_ids": [event["event_id"] for event in case.history]})
+        if not isinstance(raw, dict):
+            return raw
+        source = {"id": raw["source"], "domain": "synthetic", "dataset_id": "synthetic-offline-new-seller",
+                  "revision": str(len(case.history)), "observed_at": int(case.clock())}
+        coverage = {**source, "complete": True, "complete_from": raw["complete_from"], "complete_through": raw["complete_through"]}
+        return {"key": raw["key"], "joined_at": raw["joined_at"], "current": True,
+            "membership_epoch": "synthetic-membership:" + str(case.joined), "membership": source,
+            "originals": {**coverage, "first_event_id": raw["first_event_id"], "event_ids": raw["event_ids"]},
+            "claims": coverage, "orders": coverage}
 
     factory = posting.TradeService
 

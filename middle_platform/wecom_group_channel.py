@@ -1,4 +1,4 @@
-"""Named loopback transport for one verified empty first-lookup quote purpose."""
+"""Named loopback transport with independently permitted native quote purposes."""
 
 import http.client
 import json
@@ -12,6 +12,7 @@ from .contracts import IntegrationUnavailable
 
 PATH = "/v1/channel/wecom-group-native"
 PURPOSE = "first_lookup_empty"
+NEW_SELLER_PURPOSE = "new_seller"
 TRANSPORT = "scrm_wecom_native"
 ACTION_FIELDS = ("action_key", "route", "operation", "mention_member_ids", "quote", "text")
 
@@ -71,26 +72,32 @@ class ScrmWeComGroupChannel:
             raise IntegrationUnavailable("native_quote_transport_outcome_unknown" if submit else "native_quote_transport_unavailable") from None
         return status, result
 
-    def capabilities(self, route):
+    def capabilities(self, route, purpose=PURPOSE):
+        cache_key = json.dumps([route, purpose], sort_keys=True)
+        if purpose not in (PURPOSE, NEW_SELLER_PURPOSE) or (
+                purpose == NEW_SELLER_PURPOSE and not self.settings.wecom_new_seller_native_enabled):
+            self.observed_capabilities.pop(cache_key, None)
+            return {"route": dict(route), "operations": [], "purposes": [], "transport": TRANSPORT,
+                    "reason": "native_quote_purpose_not_supported"}
         try:
-            status, proof = self._request({**route, "purpose": PURPOSE, "operation": "native_quote"})
+            status, proof = self._request({**route, "purpose": purpose, "operation": "native_quote"})
         except IntegrationUnavailable as error:
             proof = {"reason": str(error)}
         else:
             contract = proof.get("contract")
             if (status == 200 and proof.get("route") == route and proof.get("operations") == ["native_quote"]
-                    and proof.get("purposes") == [PURPOSE] and proof.get("transport") == TRANSPORT
+                    and proof.get("purposes") == [purpose] and proof.get("transport") == TRANSPORT
                     and proof.get("receiver_visible") is False and isinstance(contract, dict)
                     and contract.keys() == {"source", "domain", "version"} and contract["domain"] in ("synthetic", "provider_verified")
                     and all(isinstance(contract[field], str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", contract[field])
                             for field in ("source", "version"))):
                 proof = {field: proof[field] for field in ("route", "operations", "purposes", "transport", "contract", "receiver_visible")}
-                self.observed_capabilities[json.dumps(route, sort_keys=True)] = proof
+                self.observed_capabilities[cache_key] = proof
                 return proof
             reason = proof.get("error")
             proof = {"reason": reason if isinstance(reason, str) and re.fullmatch(r"native_quote_[a-z_]{1,80}", reason)
                      else "native_quote_capability_unverified"}
-        self.observed_capabilities.pop(json.dumps(route, sort_keys=True), None)
+        self.observed_capabilities.pop(cache_key, None)
         return {"route": dict(route), "operations": [], "purposes": [], "transport": TRANSPORT, **proof}
 
     @staticmethod
@@ -115,7 +122,10 @@ class ScrmWeComGroupChannel:
                     "native_quote_contract_changed", "native_quote_provider_contract_unverified"} else "native_quote_not_submitted"}
 
     def submit(self, action):
-        if action.get("purpose") != PURPOSE or action.get("operation") != "native_quote" or action.get("mention_member_ids") != []:
+        purpose = action.get("purpose")
+        if (purpose not in (PURPOSE, NEW_SELLER_PURPOSE) or action.get("operation") != "native_quote"
+                or action.get("mention_member_ids") != []
+                or purpose == NEW_SELLER_PURPOSE and not self.settings.wecom_new_seller_native_enabled):
             return None
         status, result = self._request(self._wire(action), submit=True)
         return self._receipt(action, result) if status == 200 else None

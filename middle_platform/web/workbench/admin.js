@@ -50,7 +50,7 @@ const GROUP_WHITELIST_PATH = "/api/workbench/wecom-group-whitelist";
 const GROUP_WHITELIST_LABELS = {off: "不参与", test: "测试群", production: "正式群"};
 const GROUP_WHITELIST_MODES = {test: "测试模式", production: "正式模式"};
 const WECOM_RULE_PATH = "/api/workbench/wecom-group-rules";
-const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_followup: "同日到货推送与跨日人工建议", new_seller: "新卖家首台未成交提醒（离线）"};
+const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_followup: "同日到货推送与跨日人工建议", new_seller: "新卖家首台未成交提醒"};
 const WECOM_RULE_FIELDS = {purchase_wait_minutes: "求购等待（分钟）", followup_hours: "跟进建议时限（小时）",
   new_seller_gap_days: "新卖家间隔（自然日）", new_seller_last_day: "新卖家最晚日（含）",
   work_start: "北京时间开始（HH:MM）", work_end: "北京时间结束（HH:MM）"};
@@ -341,6 +341,25 @@ function renderArrivalPush(ctx, push) {
       <span class="admin-cell-meta">${escape(ctx, action.receipt_id ?? action.reason)}</span></div>`).join("")}`;
 }
 
+function newSellerTime(ctx, value) {
+  return typeof value === "number" ? escape(ctx, new Date(value * 1000).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai", hour12: false})) : "—";
+}
+
+function renderNewSellerHistory(ctx, record) {
+  const names = {originals: "合规原帖", claims: "认领", orders: "订单 / 发货"};
+  const coverage = Object.entries(record.coverage || {}).map(([name, proof]) => `<div>${escape(ctx, names[name] || name)} · ${escape(ctx, proof.domain === "synthetic" ? "合成来源" : proof.domain === "provider" ? "提供方来源" : "来源未核实")}
+    <span class="admin-cell-meta">${escape(ctx, proof.id ?? "来源缺失")} · ${escape(ctx, proof.revision ?? "修订缺失")} · 源观测 ${newSellerTime(ctx, proof.observed_at)}</span>
+    <span class="admin-cell-meta">${proof.complete ? "完整区间" : "覆盖未核实"} ${newSellerTime(ctx, proof.complete_from)}–${newSellerTime(ctx, proof.complete_through)}</span></div>`).join("");
+  const first = record.first_sale?.evidence;
+  const negative = first ? `<div>${escape(ctx, first.kind === "claim" ? "已认领 · 不代表成交" : first.kind === "shipment" ? "已有发货证据" : first.kind)} · ${escape(ctx, first.source ?? "")}</div>` : "";
+  const body = record.quote ? renderFirstReply(ctx, {status: record.status, reason: record.reason, actions: [{
+    ...record.receipt, status: record.status, reason: record.reason, id: record.decision?.evidence_revision,
+    quote: record.quote, text: record.text, reply_text: record.reply_text, contract: record.contract,
+    transport: record.receipt?.transport || (record.purpose === "new_seller" ? "scrm_wecom_native" : "offline_fixture"),
+  }]}) : record.text ? `<details><summary>本次文案依据</summary><span class="admin-cell-meta">${escape(ctx, replyTextSource(record.reply_text))}</span><p class="source-quote">${escape(ctx, record.text)}</p></details>` : "";
+  return `${escape(ctx, list(record.gaps).join(" · "))}${negative}${coverage}${body}${!record.quote && record.receipt?.receipt_id ? `<span class="admin-cell-meta">${escape(ctx, record.receipt.receipt_id)}</span>` : ""}`;
+}
+
 function renderWecomRules(ctx) {
   if (!["admin", "operator"].includes(ctx.session?.role)) return "";
   const store = ruleState(ctx);
@@ -360,14 +379,13 @@ function renderWecomRules(ctx) {
     renderArrivalPush(ctx, record.arrival_push),
   ]);
   const sellerRows = list(entry?.new_seller_records).map((record) => [
-    escape(ctx, record.merchant_id),
-    record.first_post ? `${escape(ctx, record.first_post.message_id)} · ${time(ctx, record.first_post.occurred_at)}` : "—",
-    `${escape(ctx, record.trigger.message_id)} · ${time(ctx, record.trigger.occurred_at)}`,
+    `${escape(ctx, record.merchant_id)}${record.membership ? `<span class="admin-cell-meta">入群 ${newSellerTime(ctx, record.membership.joined_at)} · 代次 ${escape(ctx, record.membership.membership_epoch)}</span><span class="admin-cell-meta">${escape(ctx, record.membership.source?.id ?? "入群来源缺失")} · 源观测 ${newSellerTime(ctx, record.membership.source?.observed_at)}</span>` : ""}`,
+    record.first_post ? `${escape(ctx, record.first_post.message_id)} · ${newSellerTime(ctx, record.first_post.occurred_at)}` : "—",
+    `${escape(ctx, record.trigger.message_id)} · ${newSellerTime(ctx, record.trigger.occurred_at)}`,
     `${record.window ? `${escape(ctx, record.day ?? "—")} / ${escape(ctx, record.window.first_day)}–${escape(ctx, record.window.last_day)} 日` : "—"}
      ${record.work_window ? `<span class="admin-cell-meta">原帖工作窗 ${escape(ctx, record.work_window.work_start)}–${escape(ctx, record.work_window.work_end)}</span>` : ""}`,
     `${escape(ctx, FIRST_REPLY_STATES[record.status] ?? "待复核")}<span class="admin-cell-meta">${escape(ctx, record.reason ?? "")}</span>`,
-    `${escape(ctx, list(record.gaps).join(" · ") || record.first_sale?.evidence?.kind || "—")}
-      <span class="admin-cell-meta">${escape(ctx, record.receipt?.receipt_id ?? "")}</span>`,
+    renderNewSellerHistory(ctx, record),
   ]);
   return `<section class="card admin-policy-card admin-wecom-rule-card" aria-labelledby="wecom-group-rules-title">
     <div class="admin-card-heading"><div><h2 id="wecom-group-rules-title">企微授权群规则</h2><p class="muted">默认停用；保存参数不启用规则。工作时间只约束自动外发；已提交不是已送达。</p></div>
@@ -394,7 +412,7 @@ function renderWecomRules(ctx) {
       }).join("")}</div>
       ${table(ctx, ["原生消息 / 事件", "求购商户", "来源时间", "状态", "判定依据 / 时间", "引用回复证据", "本群匹配原帖", "首次结果回复 / 回执", "同日到货 / 回执"], rows, "该路由暂无求购规则判定")}
       <h3>新卖家首台未成交提醒</h3>
-      ${table(ctx, ["卖家", "首帖", "触发原帖", "北京时间自然日 / 窗口", "状态 / 未发原因", "证据缺项 / 离线回执"], sellerRows, "该路由暂无新卖家提醒记录")}` : ""}
+      ${table(ctx, ["卖家 / 入群", "首帖", "触发原帖", "北京时间自然日 / 窗口", "状态 / 未发原因", "分类历史 / 实际正文 / 回执"], sellerRows, "该路由暂无新卖家提醒记录")}` : ""}
   </section>`;
 }
 
@@ -1190,7 +1208,7 @@ const RUNTIME_SOURCES = {synthetic: "合成", sample_inventory: "样本库存", 
 const RUNTIME_RUNNERS = {internal_run: "经认证的内部执行入口", business_poll: "本地业务轮询", sample_purchase_poll: "专项求购轮询", notifications: "通知投递线程", orchestrator_outbox: "编排转发线程"};
 const RUNTIME_STATUS = {stopped: "已停止", executing: "执行中", starting: "已启动，尚无心跳", not_observed: "尚无执行记录", stale: "心跳超期", error: "最近执行出错", heartbeat: "线程有近期心跳", observed_invocation: "观察到调用（不是线程心跳）"};
 const RUNTIME_MODULES = {batches: "批次识别", maintenance: "商品事项维护", refresh: "货源刷新", followups: "普通跟进", dispatch: "消息 / 平台动作派发", coalesce: "卖家链接合并", reconciliation: "回执核对", patrol: "巡检", first_lookup: "首查", first_reply: "首次结果回复", arrivals: "到货", new_seller: "新卖家", notifications: "站内待办 / 飞书投递", orchestrator_outbox: "编排交接"};
-const RUNTIME_DEPS = {platform: "平台与身份", recognizer: "业务识别器", phone_catalog: "机型目录", message_channel: "普通消息通道", route_catalog: "授权群目录", posting_classifier: "巡检分类器", roster: "群成员名单来源", group_catalog: "群货盘覆盖", product_evidence: "原帖商品证据", native_quote_channel: "原生引用适配器", native_mention_quote_channel: "同条 @ 与引用适配器", first_lookup_empty_contract: "首查无匹配引用的提供方合同", seller_history: "卖家入群、原帖与发货证据", notification_destination: "飞书目的地及凭据", orchestrator: "编排交接适配器", no_enabled_group: "无生效群"};
+const RUNTIME_DEPS = {platform: "平台与身份", recognizer: "业务识别器", phone_catalog: "机型目录", message_channel: "普通消息通道", route_catalog: "授权群目录", posting_classifier: "巡检分类器", roster: "群成员名单来源", group_catalog: "群货盘覆盖", product_evidence: "原帖商品证据", native_quote_channel: "原生引用适配器", native_mention_quote_channel: "同条 @ 与引用适配器", first_lookup_empty_contract: "首查无匹配引用的提供方合同", seller_history: "卖家入群、原帖与发货证据", seller_history_contract: "正式入群与三类历史来源", new_seller_contract: "新卖家独立用途的提供方合同", notification_destination: "飞书目的地及凭据", orchestrator: "编排交接适配器", no_enabled_group: "无生效群"};
 
 function renderRuntime(ctx, runtime) {
   if (!runtime) return '<section class="card admin-directory-card"><h2>实际执行状态</h2><p class="muted">上游未提供运行观测；连接成功不代表已运行。</p></section>';
@@ -1214,7 +1232,8 @@ function renderRuntime(ctx, runtime) {
   const arrivalHelp = runtime.modules?.arrivals?.functions
     ? '<p class="admin-help">跨日人工建议不依赖发送开关、原生通道或自动工作窗口；同日自动到货仍需独立外发能力。两者沿用到货模块观测，不代表各自已有独立心跳或完成验收。</p>' : '';
   const native = runtime.native_channel;
-  const nativeHelp = native ? `<p class="admin-help">原生引用：${native.deployment_configured ? "已配置" : "未配置"} / ${native.adapter_loaded ? "已装配" : "未装配"}。${native.purposes?.includes("first_lookup_empty") ? "当前仅授权首查已核实无匹配的原生引用，不包含原生 @ 或其它业务用途。" : "用途与提供方合同待核对。"}${list(native.observed_capabilities).map((proof) => ` ${escape(ctx, proof.route?.group_id)} · ${proof.contract?.domain === "synthetic" ? "合成合同" : "提供方合同"} · ${escape(ctx, proof.contract?.source)} ${escape(ctx, proof.contract?.version)}`).join("")}正式通道与收件端效果尚未独立验收。</p>` : "";
+  const nativePurposes = native?.purposes?.includes("new_seller") ? "已配置首查无匹配与新卖家两个独立用途；新卖家还需双端许可和完整历史证据。" : native?.purposes?.includes("first_lookup_empty") ? "当前仅授权首查已核实无匹配的原生引用，不包含原生 @ 或其它业务用途。" : "用途与提供方合同待核对。";
+  const nativeHelp = native ? `<p class="admin-help">原生引用：${native.deployment_configured ? "已配置" : "未配置"} / ${native.adapter_loaded ? "已装配" : "未装配"}。${nativePurposes}${list(native.observed_capabilities).map((proof) => ` ${escape(ctx, proof.route?.group_id)} · ${proof.purposes?.includes("new_seller") ? "新卖家" : "首查无匹配"} · ${proof.contract?.domain === "synthetic" ? "合成合同" : "提供方合同"} · ${escape(ctx, proof.contract?.source)} ${escape(ctx, proof.contract?.version)}`).join("")}正式通道与收件端效果尚未独立验收。</p>` : "";
   const evidence = latest ? `最近账本结果：${display(latest.kind)} / ${display(latest.state)} · ${date(latest.recorded_at)}。` : "没有可展示的账本动作结果。";
   const assets = runtime.assets_match === true ? "前端资产与后端发布快照匹配" : runtime.assets_match === false ? "前端资产与后端发布快照不匹配" : "前端资产版本未核对";
   const paused = runtime.policy?.values?.automation_enabled === false || runtime.controls?.some((row) => row.scope_type === "global" && row.paused);

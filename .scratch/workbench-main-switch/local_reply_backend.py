@@ -196,6 +196,9 @@ def create_app(filename, *, members_reader=None, recognizer=None, start_worker=T
         max_calls=service.settings.model_max_calls, max_tokens=service.settings.model_max_tokens)
     runner = FreshPurchaseRunner(application, reply)
     service.run = runner.run
+    runtime = application.extensions["runtime_readiness"]
+    runtime.mode = "sample_purchase"
+    runtime.source = "sample_inventory"
     application.extensions.update(local_processing_hold={"active": False, "historical_processing_held": True,
         "source_commit": config["source_commit"]}, local_sample_reply={"enabled": True,
         "inventory_source": "sample-miniapp-json", "product_count": len(service.backend._products),
@@ -215,12 +218,13 @@ def create_app(filename, *, members_reader=None, recognizer=None, start_worker=T
         def poll():
             while not stop.wait(reply["poll_seconds"]):
                 try:
-                    runner.run()
+                    runtime.observe("sample_purchase_poll", runner.run)
                 except Exception:
                     server.LOGGER.exception("local sample purchase polling failed; no replay was attempted")
 
         worker = threading.Thread(target=poll, name="local-sample-purchases", daemon=True)
         application.extensions["local_sample_worker"] = worker
+        runtime.track_thread("sample_purchase_poll", worker, reply["poll_seconds"])
         worker.start()
     return application
 

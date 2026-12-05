@@ -32,9 +32,18 @@ def seller(replies, monkeypatch):
     case.roster[:] = [{"merchant_id": "seller", "member_id": "seller", "current": True, "verified": True}]
 
     def proof(key):
-        return case.change_proof({"key": key, "source": "synthetic-membership", "joined_at": case.joined,
+        raw = case.change_proof({"key": key, "source": "synthetic-membership", "joined_at": case.joined,
             "complete_from": case.joined, "complete_through": int(case.clock()),
             "first_event_id": case.history[0]["event_id"], "event_ids": [event["event_id"] for event in case.history]})
+        if not isinstance(raw, dict):
+            return raw
+        source = {"id": raw["source"], "domain": "synthetic", "dataset_id": "synthetic-offline-new-seller",
+                  "revision": str(len(case.history)), "observed_at": int(case.clock())}
+        coverage = {**source, "complete": True, "complete_from": raw["complete_from"], "complete_through": raw["complete_through"]}
+        return {"key": raw["key"], "joined_at": raw["joined_at"], "current": True,
+            "membership_epoch": "synthetic-membership:" + str(case.joined), "membership": source,
+            "originals": {**coverage, "first_event_id": raw["first_event_id"], "event_ids": raw["event_ids"]},
+            "claims": coverage, "orders": coverage}
 
     factory = posting.TradeService
 
@@ -101,7 +110,7 @@ def test_recovered_seller_post_is_reviewable_without_triggering_the_reminder(sel
     assert not seller.channel.calls and not seller.messenger.sends
 
 
-def test_pending_quote_at_submit_blocks_without_03_mutation(seller, monkeypatch):
+def test_pending_quote_at_submit_persists_claim_and_blocks_reminder(seller, monkeypatch):
     first, = seller.history
     seller.clock.now = at(4)
     event = post(seller, process=False)
@@ -117,9 +126,9 @@ def test_pending_quote_at_submit_blocks_without_03_mutation(seller, monkeypatch)
     monkeypatch.setattr(worker.outbound, "attempt", late)
     run(seller, 31)
     row = reviewed(seller, event)
-    assert "accepted_claim_pending" in row["gaps"] and not seller.channel.calls
+    assert row["reason"] == "transaction_claimed" and not seller.channel.calls
     assert seller.service.group_product_posts.evidence.view(seller.service.group_product_posts.get(first["event_id"]))[
-        "first_sale"]["state"] == "no_evidence"
+        "first_sale"]["state"] == "claimed"
 
 
 @pytest.mark.parametrize("gap", ["membership_source_unavailable", "join_time_unverified", "first_original_unverified",
@@ -160,7 +169,8 @@ def test_independent_prior_sale_persists_after_restart_or_refund(seller, positiv
     seller.clock.now = at(4)
     event = post(seller)
     row = reviewed(seller, event)
-    assert row["reason"] == "first_sale_confirmed" and row["first_sale"]["evidence"]["kind"] == positive
+    assert row["reason"] == ("transaction_claimed" if positive == "claim" else "first_sale_confirmed")
+    assert row["first_sale"]["evidence"]["kind"] == positive
     assert not seller.channel.calls
 
 
@@ -176,11 +186,29 @@ def test_ineligible_target_does_not_consume_quota(seller, stock):
     seller.ingest(seller.event("1", sender="buyer", quote_status=None))
     seller.ingest(seller.event("1", sender="buyer", quote_status="linked", quoted=first, group=seller.other["group_id"]))
     run(seller, 31)
-    assert reviewed(seller, event)["reason"] == "trigger_not_recommendable" and not seller.channel.calls
+    row = reviewed(seller, event)
+    assert row["reason"] == "first_sale_unverified" and "claims_uncovered" in row["gaps"]
+    assert not seller.channel.calls
     assert seller.ingest(event)["status"] == "duplicate"
     next_post = post(seller)
-    assert reviewed(seller, next_post)["status"] == "submitted"
-    assert len(seller.channel.calls) == 1
+    following = reviewed(seller, next_post)
+    assert following["reason"] == "first_sale_unverified" and following["status"] == "not_sent"
+    assert "claims_uncovered" in following["gaps"] and not seller.channel.calls
+
+
+@pytest.mark.parametrize("stock", ["off_shelf", "pending_shipment"])
+def test_verified_non_quote_preserves_quota_for_next_eligible_post(seller, stock):
+    seller.clock.now = at(4)
+    event = post(seller, process=False)
+    if stock == "off_shelf":
+        seller.stock[event["event_id"]] = stock
+    else:
+        seller.orders[event["event_id"]] = [{"order_id": "synthetic-order", "status": stock, "occurred_at": at(4)}]
+    seller.ingest(seller.event("1", sender="buyer", quote_status="none"))
+    run(seller, 31)
+    assert reviewed(seller, event)["reason"] == "trigger_not_recommendable" and not seller.channel.calls
+    next_post = post(seller)
+    assert reviewed(seller, next_post)["status"] == "submitted" and len(seller.channel.calls) == 1
 
 
 def test_quiet_original_not_replayed_after_open_or_restart(seller):

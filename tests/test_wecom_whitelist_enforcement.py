@@ -24,7 +24,7 @@ class WhitelistHarness(PatrolHarness):
         self.mode = mode
         self.routes = [{"route": route, "name": name} for route, name in
                        ((ROUTE, "合成巡查群"), (OTHER_GROUP, "另一合成群"))]
-        self.tokens = {role: f"synthetic-whitelist-{role}" * 3 for role in ("api", "internal", "operator")}
+        self.tokens = {role: f"synthetic-whitelist-{role}" * 3 for role in ("api", "internal", "operator", "catalog")}
         self.credentials = {}
         for role, token in self.tokens.items():
             path = directory / f"{role}.key"
@@ -58,8 +58,8 @@ class WhitelistHarness(PatrolHarness):
         self.clock.advance(1)
         return saved
 
-    def intake(self, event):
-        response = self.client.post("/api/events", headers={"Authorization": "Bearer " + self.tokens["api"]}, json=event)
+    def intake(self, event, *, source="api"):
+        response = self.client.post("/api/events", headers={"Authorization": "Bearer " + self.tokens[source]}, json=event)
         assert response.status_code == 202, response.text
         return response.json
 
@@ -69,6 +69,12 @@ class WhitelistHarness(PatrolHarness):
         assert snapshot["available"] is True
         roster.confirm({"route": snapshot["route"], "roster_revision": snapshot["roster_revision"],
             "expected_version": snapshot["version"], "employee_ids": list(employees)}, "admin")
+        self.clock.advance(1)
+
+    def enable_patrol(self):
+        control = next(row for row in self.trade.posting.controls()["routes"] if row["route"] == ROUTE)
+        self.trade.posting.save_control({"route": ROUTE, "expected_version": control["version"],
+            "route_epoch": control["route_epoch"]["id"], "target": "patrol", "enabled": True}, "admin")
         self.clock.advance(1)
 
     def approve_buyer(self):
@@ -131,6 +137,7 @@ def test_submission_mode_is_enforced_independently_for_native_legacy_and_manual(
     harness.select(mode, other_group="test" if mode == "production" else "production")
     assert harness.intake(harness.event(group_id=OTHER_GROUP["group_id"]))["ignored"] == IGNORED
     harness.confirm(STAFF)
+    harness.enable_patrol()
     post = harness.event(sender=SELLER)
     assert harness.intake(post)["batch_id"]
     assert harness.intake(harness.legacy("需要回复的合成消息"))["batch_id"]
@@ -138,8 +145,8 @@ def test_submission_mode_is_enforced_independently_for_native_legacy_and_manual(
     assert harness.records()[post["event_id"]]["state"] == "violation"
     assert len(harness.recognizer.calls) == 1
     if mode == "production":
-        native, = harness.channel.calls
-        assert native["route"] == ROUTE and native["quote"]["event_id"] == post["event_id"]
+        assert harness.channel.calls == []
+        assert not [action for action in harness.store.actions() if action["kind"] == "posting_reminder"]
         (legacy, _key), = harness.messenger.sends
         assert {field: legacy[field] for field in ROUTE} == ROUTE
         assert legacy["conversation_id"] == GROUP
@@ -172,6 +179,7 @@ def test_reenable_does_not_revive_old_waiting_batches_or_queued_sends(tmp_path):
     harness = WhitelistHarness(tmp_path)
     harness.select("production")
     harness.confirm(STAFF)
+    harness.enable_patrol()
     old_source = harness.legacy("要回复，但等待后续补充")
     assert harness.intake(old_source)["batch_id"]
     harness.clock.advance(harness.settings.batch_seconds + 1)
@@ -262,7 +270,7 @@ def test_revocation_during_followup_planning_does_not_reserve_quota(tmp_path, mo
     assert len(harness.messenger.sends) == 1
     harness.backend.products = [product(group=GROUP)]
     catalog = {"event_id": "synthetic-catalog-change", "scope": ROUTE["scope"], "type": "catalog.changed"}
-    assert harness.intake(catalog)["batch_id"]
+    assert harness.intake(catalog, source="catalog")["batch_id"]
     harness.run()
     demand, = harness.store.list("demand")
     assert demand["pending_since"] is not None

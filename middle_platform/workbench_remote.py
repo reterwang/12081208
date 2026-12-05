@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import http.client
+import copy
 import ipaddress
 import json
 import math
+import re
 import threading
 import urllib.error
 import urllib.parse
@@ -31,8 +33,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class _RemoteStatus(Exception):
-    def __init__(self, status):
+    def __init__(self, status, reason=None):
         self.status = status
+        self.reason = reason
 
 
 def _base_url(value):
@@ -95,6 +98,8 @@ class WorkbenchRemoteRuntime:
 
     def __init__(self, data_dir=None, *, base_url, username, password_file, timeout=20):
         self.lock = threading.RLock()
+        self._session_lock = threading.RLock()
+        self.concurrent_patrol_controls = False
         self.base_url = _base_url(base_url)
         if not isinstance(username, str) or not username.strip() or len(username) > 200:
             raise ValueError("middle platform username is required")
@@ -132,8 +137,16 @@ class WorkbenchRemoteRuntime:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as error:
             status = error.code
+            reason = None
+            if status == 503 and path == BRIDGE_PREFIX + "/wecom-patrol-controls":
+                try:
+                    failure = json.loads(error.read(MAX_RESPONSE_BYTES + 1).decode("utf-8"))
+                    if failure.get("reason") == "patrol_native_correction_21_missing":
+                        reason = failure["reason"]
+                except (ValueError, UnicodeError, AttributeError):
+                    pass
             error.close()
-            raise _RemoteStatus(status) from None
+            raise _RemoteStatus(status, reason) from None
         except (OSError, urllib.error.URLError, ValueError, http.client.HTTPException):
             raise IntegrationUnavailable(REQUEST_FAILED) from None
         if len(raw) > MAX_RESPONSE_BYTES:
@@ -147,6 +160,10 @@ class WorkbenchRemoteRuntime:
         return result
 
     def _login(self):
+        with self._session_lock:
+            self._login_session()
+
+    def _login_session(self):
         self._csrf = None
         self._cookies.clear()
         try:
@@ -177,6 +194,8 @@ class WorkbenchRemoteRuntime:
             try:
                 return self._exchange(method, BRIDGE_PREFIX + path, payload, headers=request_headers)
             except _RemoteStatus as error:
+                if error.status == 503 and error.reason == "patrol_native_correction_21_missing":
+                    raise IntegrationUnavailable(error.reason) from None
                 if error.status == 401 and attempt == 0:
                     self._login()
                     continue
@@ -198,13 +217,28 @@ class WorkbenchRemoteRuntime:
                 raise IntegrationUnavailable(REQUEST_FAILED) from None
 
     def _request(self, method, path, payload=None, *, headers=None, object_path=False):
+        patrol_decision = (method == "POST" and re.fullmatch(r"/matters/issue/[^/]+/decisions", path)
+                           and isinstance(payload, dict) and payload.get("decision") == "mark_false_positive")
+        if self.concurrent_patrol_controls and (patrol_decision or path.partition("?")[0] in {
+                "/wecom-patrol-members", "/wecom-patrol-controls", "/wecom-group-whitelist"}):
+            isolated = WorkbenchRemoteRuntime(base_url=self.base_url, username=self.username,
+                password_file=self.password_file, timeout=self.timeout)
+            with self._session_lock:
+                isolated._csrf = self._csrf
+                for cookie in self._cookies:
+                    isolated._cookies.set_cookie(copy.copy(cookie))
+            return isolated._authenticated(method, path, payload, headers=headers, object_path=object_path)
         with self.lock:
             if path != "/state" and not self._bridge_ready:
-                self._authenticated("GET", "/state")
+                state = self._authenticated("GET", "/state")
                 self._bridge_ready = True
+                self.concurrent_patrol_controls = (state.get("synthetic") is False
+                    and state.get("posting_compliance", {}).get("managed") is True)
             result = self._authenticated(method, path, payload, headers=headers, object_path=object_path)
             if path == "/state":
                 self._bridge_ready = True
+                self.concurrent_patrol_controls = (result.get("synthetic") is False
+                    and result.get("posting_compliance", {}).get("managed") is True)
             return result
 
     def snapshot(self, operator):
@@ -245,6 +279,10 @@ class WorkbenchRemoteRuntime:
         _operator(operator)
         return self._request("GET", "/wecom-group-arrivals")
 
+    def recheck_group_product_post(self, identifier, payload, operator):
+        return self._request("POST", "/group-product-posts/" + _segment(identifier) + "/recheck",
+                             _payload(payload, operator), object_path=True)
+
     def follow_wecom_group_arrival(self, identifier, payload, operator):
         return self._request("POST", "/wecom-group-arrivals/" + _segment(identifier) + "/followed",
                              _payload(payload, operator), object_path=True)
@@ -283,6 +321,16 @@ class WorkbenchRemoteRuntime:
 
     def confirm_posting_roster(self, payload, operator):
         return self._request("PUT", "/wecom-patrol-members", _payload(payload, operator))
+
+    def posting_controls(self, operator):
+        _operator(operator)
+        return self._request("GET", "/wecom-patrol-controls")
+
+    def save_posting_control(self, payload, operator):
+        actor = _operator(operator)
+        if actor["role"] != "admin":
+            raise PermissionError("a local workbench administrator is required")
+        return self._request("PUT", "/wecom-patrol-controls", _payload(payload, actor))
 
     def group_sends(self, operator):
         actor = _operator(operator)

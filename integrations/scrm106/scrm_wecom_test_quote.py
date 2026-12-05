@@ -14,7 +14,7 @@ from pathlib import Path
 from scrm_middle_platform import (
     ChannelExecutionError, MiddlePlatformBridge, MiddlePlatformExecutor, WECOM_CONTINUOUS, WECOM_EVENT_ID,
     WECOM_EVENT_PREFIX, WECOM_INGRESS_FLAG, WECOM_INGRESS_MODE, WECOM_POSTING_EVIDENCE, WECOM_POSTING_REMINDERS,
-    _accepted_wecom_source, _identifier, _wecom_id, _wecom_positive_int, _wecom_precise_time,
+    _accepted_wecom_source, _identifier, _reject_automatic_followup_key, _wecom_id, _wecom_positive_int, _wecom_precise_time,
 )
 
 
@@ -86,6 +86,7 @@ class WeComTestQuoteExecutor:
                 raise ValueError("invalid quote key file")
             if any(key == self.environ.get(name, "").strip() for name in ("MIDDLE_PLATFORM_API_KEY", "MIDDLE_PLATFORM_EXECUTOR_KEY")):
                 raise ValueError("quote key must be independent")
+            _reject_automatic_followup_key(self.environ, key, key_file=file)
         except (OSError, ValueError):
             raise ChannelExecutionError("wecom_test_quote_key_unavailable", 401) from None
         if (not isinstance(authorization, str) or not authorization.isascii()

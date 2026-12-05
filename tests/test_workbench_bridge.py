@@ -102,11 +102,11 @@ class BridgeHarness:
         assert response.status_code == 200, response.text
         return response.json
 
-    def ingest(self, *, group="g1", sender="buyer", text="bridge-buy"):
+    def ingest(self, *, group="g1", sender="buyer", text="bridge-buy", account="original-account"):
         self.serial += 1
         event = {"event_id": "bridge-event-" + str(self.serial), "scope": self.settings.scope,
             "type": "wechat.message", "conversation_id": group, "group_id": group, "sender_id": sender,
-            "account_id": "original-account", "occurred_at": self.clock(), "direction": "in",
+            "account_id": account, "occurred_at": self.clock(), "direction": "in",
             "content": {"text": text, "media": []}}
         response = self.client.post("/api/events", json=event, headers=self.token("api"))
         assert response.status_code == 202, response.text
@@ -236,7 +236,7 @@ def test_bridge_wecom_templates_save_to_management_only_without_running_pending_
     headers = bridge.login()
     defaults = bridge.client.get(route)
     assert defaults.status_code == 200
-    assert set(defaults.json) == {"matched", "empty", "_version"}
+    assert set(defaults.json) == {"matched", "empty", "new_seller", "_version"}
     templates = {"matched": "查到：{group_result}{other_result}。", "empty": "查数：{group_result}{other_result}。"}
     payload = {**templates, "expected_version": defaults.json["_version"],
                "_operator": {"id": "local-admin", "role": "admin"}}
@@ -251,7 +251,7 @@ def test_bridge_wecom_templates_save_to_management_only_without_running_pending_
     assert any(action["state"] == "queued" for action in pending)
     saved = bridge.client.put(route, json=payload, headers=headers)
     assert saved.status_code == 200, saved.text
-    assert saved.json == {**templates, "_version": defaults.json["_version"] + 1}
+    assert saved.json == {**templates, "new_seller": defaults.json["new_seller"], "_version": defaults.json["_version"] + 1}
     assert bridge.client.put(route, json=payload, headers=headers).status_code == 409
     assert bridge.client.get(route).json == saved.json
 
@@ -432,6 +432,13 @@ def test_original_sandbox_reset_preserves_worker_controls_without_a_workbench_re
 
 
 def reserve_sale(bridge):
+    from tests.test_workbench_connectivity_sold_reconciliation import SoldBackend
+
+    if not isinstance(bridge.backend, SoldBackend):
+        backend = SoldBackend(bridge.clock, scope=bridge.settings.scope)
+        backend.products, backend.permissions = bridge.backend.products, bridge.backend.permissions
+        bridge.backend = backend
+        bridge.service.backend = backend
     publication = bridge.store.put("publication", "bridge-linked-publication", {
         "merchant_id": "seller", "group_id": "g1", "state": "linked", "filters": {"model": "iPhone 14"},
         "product_ids": ["p1"], "sold_quantity": 0})

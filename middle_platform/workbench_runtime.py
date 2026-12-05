@@ -15,12 +15,12 @@ from urllib.parse import quote, urlsplit
 from .business import BEIJING, TERMINAL, TradeService, stable_id
 from .config import Settings
 from .contracts import IntegrationUnavailable
-from .posting_compliance import ISSUE_REASON
+from .posting_compliance import ISSUE_REASON, REMINDER_KIND
 from .sandbox_runtime import SandboxClock
 from .sandbox_state import GROUPS, MERCHANTS, SandboxBackend, SandboxState
 from .store import TradeConflict, TradeStore
 from .wecom_inventory_reply import (DEFAULT_REPLY_TEMPLATES, InventoryFinding, group_inventory_finding,
-    render_wecom_inventory_reply, resolve_purchase_quote, validate_reply_templates)
+    read_reply_templates, render_wecom_inventory_reply, resolve_purchase_quote, resolve_reply_text, validate_reply_templates)
 from .workbench_simulation import DEFAULT_PRODUCTS, DIRECTORY, SCENARIOS, LimitedRecognizer
 
 
@@ -111,7 +111,7 @@ class WorkbenchBackend(SandboxBackend):
 
         canonical = sandbox_product_reference(self.state.scope, identifiers)
         result = super().resolve_product_reference(canonical, viewer_id, seller_id=seller_id, group_id=group_id)
-        return {**result, "reference": reference}
+        return {**result, "reference": reference, "query_evidence": {**result["query_evidence"], "reference": reference}}
 
 
 class WorkbenchStore(TradeStore):
@@ -146,11 +146,15 @@ class WorkbenchTradeService(TradeService):
         super().__init__(*arguments, **keywords)
 
     def _pending_input(self, merchant_id):
+        control = self._execution_control
         for batch in self.store.list("batch"):
             if (batch["type"] != "wechat.message" or batch["state"] not in {"waiting", "processing", "blocked"}
                     or batch.get("human_dismissed") or batch.get("manual_hold_event") or batch.get("human_paused")
-                    or not self.group_work_current(batch)
-                    or not self.runtime.group_allowed(batch["group_id"])):
+                    or not self.group_work_current(batch)):
+                continue
+            allowed = (control.group_allowed(batch["group_id"], control._batch_account(batch)) if control is not None
+                       else self.runtime.group_allowed(batch["group_id"]))
+            if not allowed:
                 continue
             try:
                 member = self.backend.resolve_member(batch["sender_id"], batch["group_id"])
@@ -194,6 +198,8 @@ class WorkbenchTradeService(TradeService):
                     continue
                 group = self.runtime.demand_group(demand)
                 if not group and (demand.get("group_id") or not self.runtime.group_allowed("")):
+                    continue
+                if self._execution_control is not None and not self._execution_control.followup_source_current(demand, group):
                     continue
                 if (demand["state"] != "active" or demand.get("human_paused") or demand.get("pending_notification")
                         or self._has_unresolved_message(demand["id"]) or self._pending_input(demand["merchant_id"])):
@@ -380,22 +386,27 @@ class WorkbenchRuntime:
     def confirm_posting_roster(self, payload, operator):
         return self.service.posting.roster.confirm(payload, require_operator(operator, admin=True))
 
+    def posting_controls(self, operator):
+        require_operator(operator)
+        return self.service.posting.controls()
+
+    def save_posting_control(self, payload, operator):
+        return self.service.posting.save_control(payload, require_operator(operator, admin=True))
+
     def wecom_reply_templates(self):
-        stored = self.management.get("wecom_reply_templates", "current")
-        if stored is None:
-            return {**DEFAULT_REPLY_TEMPLATES, "_version": 0}
-        return {field: stored[field] for field in (*DEFAULT_REPLY_TEMPLATES, "_version")}
+        return read_reply_templates(self.management)
 
     def save_wecom_reply_templates(self, payload, operator):
         actor = require_operator(operator, admin=True)
         fields = (*DEFAULT_REPLY_TEMPLATES, "expected_version")
         require_object(payload, fields)
-        templates = validate_reply_templates({field: payload.get(field) for field in DEFAULT_REPLY_TEMPLATES})
-        with self.management.transaction():
+        with self.lock, self.store.transaction(), self.management.transaction():
             before = self.wecom_reply_templates()
             expected_version = payload.get("expected_version")
             if type(expected_version) is not int or expected_version != before["_version"]:
                 raise TradeConflict("企微回复文案已更新，请刷新")
+            templates = validate_reply_templates({"matched": payload.get("matched"), "empty": payload.get("empty"),
+                                                  "new_seller": payload.get("new_seller", before["new_seller"])})
             if all(before[field] == value for field, value in templates.items()):
                 return before
             saved = self.management.put("wecom_reply_templates", "current", templates, expected_version=expected_version)
@@ -432,16 +443,24 @@ class WorkbenchRuntime:
     def _wecom_reply_preview(self, demand):
         if not self.synthetic and getattr(self.service.backend, "data_source", None) != "sample":
             return {}
+        if source := demand.get("group_rule_source"):
+            rules = self.service.group_rules
+            row = self.store.get(rules.decision_kind, source)
+            if not row or row.get("demand_id") != demand["id"] or not row.get("reply_preview"):
+                return {}
+            preview = row["reply_preview"]
+            return {"wecom_reply_preview": {**preview, "status": "preview", "data_domain": "sample",
+                    "template": row["state"], "reason": "group_rule_recorded_preview"}}
         quote_target = resolve_purchase_quote(self.store, demand, synthetic=self.synthetic)
         finding = self._sample_finding(demand)
         settings = self.wecom_reply_templates()
-        templates = {branch: settings[branch] for branch in DEFAULT_REPLY_TEMPLATES}
+        effective = resolve_reply_text(finding.state, settings)
         reason = ("quote_source_unverified" if quote_target is None else
                   "inventory_unverified" if finding.state == "unknown" else "native_quote_unverified")
         return {"wecom_reply_preview": {"status": "preview" if reason == "native_quote_unverified" else "blocked",
-                "reason": reason, "text": render_wecom_inventory_reply(data_domain="sample", current_group=finding, templates=templates),
+                "reason": reason, "text": render_wecom_inventory_reply(data_domain="sample", current_group=finding, effective=effective),
                 "template": finding.state if finding.state != "unknown" else None, "template_version": settings["_version"],
-                "data_domain": "sample", "quote": quote_target, "sendable": False}}
+                "reply_text": effective, "data_domain": "sample", "quote": quote_target, "sendable": False}}
 
     def _settings(self, directory, scope):
         values = {key: value for key, value in self.policy()["values"].items() if key != "automation_enabled"}
@@ -491,20 +510,107 @@ class WorkbenchRuntime:
         directory = self.management.get("directory", "current")
         return next((item["account_id"] for item in directory["groups"] if item["id"] == group), "")
 
-    def _blocked(self, group):
-        blockers = []
-        if not self.policy()["values"]["automation_enabled"]:
-            blockers.append({"scope_type": "policy", "scope_id": "automation_enabled", "reason": "自动化策略已关闭"})
-        account = self._account(group)
-        for control in self.management.list("control"):
-            if control["paused"] and (control["scope_type"] == "global"
-                    or control["scope_type"] == "group" and control["scope_id"] == group
-                    or control["scope_type"] == "account" and control["scope_id"] == account):
-                blockers.append(control)
-        return blockers
+    def _scope_controls(self, group, account=None):
+        account = self._account(group) if account is None else account
+        return [control for control in self.management.list("control") if control["scope_type"] == "global"
+                or control["scope_type"] == "group" and control["scope_id"] == group
+                or control["scope_type"] == "account" and control["scope_id"] == account]
 
-    def group_allowed(self, group):
-        return not self._blocked(group)
+    def _blocked(self, group, account=None):
+        blockers = []
+        policy = self.policy()
+        if not policy["values"]["automation_enabled"]:
+            reason = next((row["reason"] for row in reversed(policy["history"])
+                           if row["before"]["automation_enabled"] and not row["after"]["automation_enabled"]), "自动化策略已关闭")
+            blockers.append({"scope_type": "policy", "scope_id": "automation_enabled", "reason": reason,
+                             "_version": policy["version"]})
+        return blockers + [control for control in self._scope_controls(group, account) if control["paused"]]
+
+    def execution_after(self, group, account=None, subjects=()):
+        return max((row.get("automation_after", float("-inf")) for row in
+                    (self.policy(), *self._scope_controls(group, account), *subjects)))
+
+    @staticmethod
+    def _batch_account(batch):
+        return next(iter((batch or {}).get("events", ())), {}).get("account_id")
+
+    def _action_context(self, action):
+        payload = action["payload"]
+        batch = self.store.get("batch", payload.get("batch_id", ""))
+        sources = batch.get("events", ()) if batch else ()
+        if action["kind"] == REMINDER_KIND:
+            receipt = self.store.event_record(payload["source_event_id"]) or {}
+            batch = self.store.get("batch", receipt.get("result", {}).get("batch_id", ""))
+            sources = [receipt.get("payload", {})]
+        elif not sources:
+            sources = [(self.store.event_record(identifier) or {}).get("payload", {})
+                       for identifier in payload.get("event_ids", ())]
+        group = action.get("group_id", "")
+        source = next(iter(sources), {})
+        account = payload.get("account_id") or (source.get("account_id") if source.get("group_id") == group else None)
+        subjects = [self.store.get(kind, action["subject"]) for kind in ("batch", "publication", "demand")]
+        subjects.extend(self.store.get("demand", entry["demand_id"]) for entry in payload.get("entries", ()))
+        return group, account, sources, [subject for subject in subjects if subject] + ([batch] if batch else [])
+
+    def _action_scope_allowed(self, action):
+        group, account, _, subjects = self._action_context(action)
+        return self.group_allowed(group, account) and not any(subject.get("human_paused") for subject in subjects)
+
+    def action_before_control_start(self, action):
+        group, account, sources, subjects = self._action_context(action)
+        after = self.execution_after(group, account, subjects)
+        if after == float("-inf"):
+            return False
+        return action["created_at"] <= after or not sources or not all(
+            event and self.service._runtime_fresh_event(event["event_id"], after=after) for event in sources)
+
+    def followup_source_current(self, demand, group):
+        batch = self.service._source_batch(demand)
+        account = self._batch_account(batch) if batch and batch.get("group_id") == group else None
+        after = self.execution_after(group, account, (demand,))
+        return after == float("-inf") or bool(batch and batch.get("events") and all(
+            self.service._runtime_fresh_event(event["event_id"], after=after) for event in batch["events"]))
+
+    def _write_control(self, payload, operator):
+        kind, target = payload["scope_type"], payload["scope_id"]
+        key = kind + ":" + target
+        with self.store.transaction(), self.management.transaction():
+            before = self.management.get("control", key)
+            version = before["_version"] if before else 0
+            if "expected_version" in payload and (type(payload["expected_version"]) is not int
+                                                   or payload["expected_version"] != version):
+                raise TradeConflict("暂停版本已变化，请刷新后重试")
+            if not payload["paused"] and (not before or not before["paused"]):
+                return before or {"scope_type": kind, "scope_id": target, "paused": False, "_version": 0}, False
+            at = self.clock()
+            result = self.management.put("control", key, {**(before or {}), "scope_type": kind, "scope_id": target,
+                "paused": payload["paused"], "reason": require_reason(payload), "operator": operator, "at": at,
+                **({"automation_after": max(at, before.get("automation_after", 0))} if not payload["paused"] else {})}, expected_version=version)
+            self._audit("scope_control_changed", operator, {"before": before, "after": result}, subject=key, management=True)
+        return result, True
+
+    def _control_blockers(self, kind, target):
+        return self._blocked(target if kind == "group" else "", target if kind == "account" else None)
+
+    def matter_controls(self, kind, entity):
+        group = entity.get("group_id", "")
+        batch = self.service._source_batch(entity)
+        if kind == "action":
+            group, account, _, _ = self._action_context(entity)
+        else:
+            account = self._batch_account(batch)
+        blockers = self._blocked(group, account)
+        if entity.get("human_paused"):
+            blockers.append({"scope_type": "item", "scope_id": entity["id"],
+                             "reason": entity.get("human_pause_detail") or entity.get("pause_reason") or "事项待人工确认",
+                             "_version": entity["_version"]})
+        elif kind == "demand" and entity.get("state") == "paused" and entity.get("pause_reason") == "no_response":
+            blockers.append({"scope_type": "item", "scope_id": entity["id"], "pause_reason": "no_response",
+                             "reason": "无回应次数达到上限，普通跟进已自动暂停", "_version": entity["_version"]})
+        return {"account_id": account or self._account(group), "blocked_by": blockers, "effective_paused": bool(blockers)}
+
+    def group_allowed(self, group, account=None):
+        return not self._blocked(group, account)
 
     def demand_group(self, demand):
         permissions = self.sandbox.snapshot()["permissions"].get(demand.get("merchant_id"), [])
@@ -520,9 +626,11 @@ class WorkbenchRuntime:
         if action["kind"] == "batch_work":
             batch = self.store.get("batch", action["payload"]["batch_id"])
             return bool(batch and not batch.get("human_paused") and self.group_allowed(batch.get("group_id", "")))
-        if action["kind"] not in {"message", "backend"}:
+        if action["kind"] not in {"message", "backend", REMINDER_KIND}:
             return True
-        if not self.group_allowed(action.get("group_id", "")):
+        if not self._action_scope_allowed(action):
+            return False
+        if self.action_before_control_start(action):
             return False
         if action["payload"].get("followup"):
             if self.service._next_window() > self.clock():
@@ -602,24 +710,16 @@ class WorkbenchRuntime:
     def control(self, payload, operator):
         with self.lock:
             identifier = require_operator(operator, admin=True)
-            require_object(payload, {"scope_type", "scope_id", "paused", "reason"})
-            reason = require_reason(payload)
+            require_object(payload, {"scope_type", "scope_id", "paused", "reason", "expected_version"})
+            require_reason(payload)
             kind, target = payload.get("scope_type"), payload.get("scope_id")
             valid = {"global": {"all"}, "group": set(GROUPS), "account": {"A01", "A02"}}
-            if kind not in valid or not isinstance(target, str) or target not in valid[kind] or type(payload.get("paused")) is not bool:
+            if not isinstance(kind, str) or kind not in valid or not isinstance(target, str) or target not in valid[kind] or type(payload.get("paused")) is not bool:
                 raise ValueError("暂停范围或状态无效")
-            key = kind + ":" + target
-            with self.management.transaction():
-                before = self.management.get("control", key)
-                result = self.management.put("control", key, {"scope_type": kind, "scope_id": target,
-                    "paused": payload["paused"], "reason": reason, "operator": identifier, "at": self.clock()})
-                self._audit("scope_control_changed", identifier, {"before": before, "after": result}, subject=key, management=True)
-            if not payload["paused"]:
-                for demand in self.store.list("demand"):
-                    if demand["state"] not in TERMINAL:
-                        self.service._refresh(demand, initial=False)
+            result, changed = self._write_control(payload, identifier)
+            if changed and not payload["paused"]:
                 self.run()
-            return {**result, "blocked_by": self._blocked(target if kind == "group" else "G01" if target == "A01" else "G02" if target == "A02" else "")}
+            return {**result, "blocked_by": self._control_blockers(kind, target)}
 
     def _policy_values(self, payload):
         require_object(payload, {"values", "expected_version", "reason"})
@@ -658,24 +758,29 @@ class WorkbenchRuntime:
                 return current
             history = [*current["history"], {"version": current["version"] + 1, "before": current["values"],
                        "after": values, "changes": preview["changes"], "reason": reason, "operator": identifier, "at": self.clock()}]
-            with self.management.transaction():
-                result = self.management.put("policy", "current", {"version": current["version"] + 1, "values": values, "history": history},
+            with self.store.transaction(), self.management.transaction():
+                result = self.management.put("policy", "current", {**current, "version": current["version"] + 1, "values": values, "history": history,
+                                             **({"automation_after": max(history[-1]["at"], current.get("automation_after", 0))} if values["automation_enabled"]
+                                                and not current["values"]["automation_enabled"] else {})},
                                              expected_version=current["_version"])
                 self._audit("policy_changed", identifier, history[-1], management=True)
             self.service.settings = replace(self.service.settings, **{key: value for key, value in values.items() if key != "automation_enabled"})
             with self.store.transaction():
-                for batch in self.store.list("batch"):
-                    if batch["state"] != "waiting" or batch["type"] != "wechat.message":
-                        continue
-                    quiet = max(event.get("occurred_at", batch["created_at"]) for event in batch["events"]) + values["batch_seconds"]
-                    self.store.put("batch", batch["id"], {**batch, "quiet_at": quiet})
+                if values["batch_seconds"] != current["values"]["batch_seconds"]:
+                    for batch in self.store.list("batch"):
+                        if batch["state"] != "waiting" or batch["type"] != "wechat.message":
+                            continue
+                        quiet = max(event.get("occurred_at", batch["created_at"]) for event in batch["events"]) + values["batch_seconds"]
+                        self.store.put("batch", batch["id"], {**batch, "quiet_at": quiet})
+                        for action in self.store.actions(("queued",)):
+                            if action["kind"] in {"batch_work", "orchestrator"} and (
+                                    action["payload"].get("batch_id") == batch["id"] or action["action_key"] == "batch:" + batch["id"]):
+                                self.store.reschedule(action["action_key"], quiet)
+                if any(change["key"] != "automation_enabled" for change in preview["changes"]):
                     for action in self.store.actions(("queued",)):
-                        if action["payload"].get("batch_id") == batch["id"] or action["action_key"] == "batch:" + batch["id"]:
-                            self.store.reschedule(action["action_key"], quiet)
-                for action in self.store.actions(("queued",)):
-                    if action["payload"].get("followup"):
-                        self.store.settle(action["action_key"], "cancelled", {"reason": "policy_reassessment", "synthetic": self.synthetic})
-                        self.service._release_quota(action)
+                        if action["payload"].get("followup"):
+                            self.store.settle(action["action_key"], "cancelled", {"reason": "policy_reassessment", "synthetic": self.synthetic})
+                            self.service._release_quota(action)
             self.run()
             return result
 
@@ -748,13 +853,26 @@ class WorkbenchRuntime:
                 raise TradeConflict("动作版本已变化，请刷新")
             if action["kind"] not in {"message", "backend"} or action["state"] not in {"submitted", "unknown", "blocked"}:
                 raise ValueError("此动作当前无需核对")
+            if action["kind"] == "backend" and action["payload"].get("operation") == "sync_membership":
+                result = self.service.inspect_membership_action(action)
+                self._audit("action_inspected", actor, {"reason": reason, "outcome": result["outcome"]},
+                            subject=identifier, group=action["group_id"])
+                return result
+            if action["kind"] == "backend" and action["payload"].get("operation") == "mark_sold":
+                result = self.service.inspect_sold_action(action)
+                self._audit("action_inspected", actor, {"reason": reason, "outcome": result["outcome"]},
+                            subject=identifier, group=action["group_id"])
+                return result
             adapter = self.service.messenger if action["kind"] == "message" else self.service.backend
             outcome = adapter.inspect(action)
             if outcome.get("state") == "confirmed":
                 self.store.settle(identifier, "confirmed", outcome)
                 self.service._apply_action(self.store.action(identifier))
-            elif outcome.get("definitely_not_sent") is True or outcome.get("definitely_not_executed") is True:
-                self.store.settle(identifier, "blocked", outcome)
+            elif (outcome.get("state") not in {"unknown", "submitted", "executing"}
+                    and (outcome.get("definitely_not_sent") is True or outcome.get("definitely_not_executed") is True)):
+                with self.store.transaction():
+                    if self.store.settle(identifier, "blocked", outcome):
+                        self.service._release_quota(action)
             self._audit("action_inspected", actor, {"reason": reason, "outcome": outcome}, subject=identifier, group=action["group_id"])
             return self.store.action(identifier)
 
@@ -785,10 +903,8 @@ class WorkbenchRuntime:
                         demand = self.store.get("demand", entry["demand_id"])
                         if demand:
                             targets.append(("demand", demand))
-            blockers = self._blocked(entity.get("group_id", ""))
             reply = self._wecom_reply_preview(entity) if kind == "demand" else {}
-            return {**value, **reply, "synthetic": True, "account_id": self._account(entity.get("group_id", "")), "blocked_by": blockers,
-                    "effective_paused": bool(entity.get("human_paused") or (not self.demand_group(entity) if kind == "demand" else blockers)),
+            return {**value, **reply, "synthetic": True, **self.matter_controls(kind, entity),
                     "source_batches": self.service.source_batch_details(batch_ids),
                     "evidence": [item for item in self.store.evidence() if item["subject"] in subjects or item["subject"] in batch_ids]}
 
@@ -835,11 +951,15 @@ class WorkbenchRuntime:
         with self.lock:
             require_operator(operator)
             state = self.service.state()
-            for collection in ("demands", "publications", "issues", "batches", "actions"):
-                state[collection] = [{**item, "synthetic": True, "account_id": self._account(item.get("group_id", "")),
-                    "blocked_by": self._blocked(item.get("group_id", "")),
-                    "effective_paused": bool(item.get("human_paused") or (not self.demand_group(item) if collection == "demands" else self._blocked(item.get("group_id", ""))))}
-                    for item in state[collection]]
+            for collection, kind in (("demands", "demand"), ("publications", "publication"), ("issues", "issue"),
+                                     ("batches", "batch"), ("actions", "action")):
+                rows = []
+                for item in state[collection]:
+                    control = self.matter_controls(kind, item)
+                    if collection == "demands" and not self.demand_group(item):
+                        control["effective_paused"] = True
+                    rows.append({**item, "synthetic": True, **control})
+                state[collection] = rows
             messages = []
             for batch in self.store.list("batch"):
                 for event in batch["events"]:

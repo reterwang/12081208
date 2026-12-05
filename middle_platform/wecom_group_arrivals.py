@@ -23,30 +23,61 @@ class WeComGroupArrivals:
         state = self.rules._activation(key)
         return state.get("purchase_followup", {}), state.get("purchase_lookup", {}), self.rules._settings(key)
 
-    def _live(self, transition):
+    def _context(self, transition):
         route, purchase, empty = (transition[field] for field in ("route", "purchase", "empty"))
-        if self.trade.group_whitelist.managed:
-            source = self.store.event_record(purchase["event_id"])
-            if not source or not self.trade.wecom_source_current(source["payload"]):
-                return None
         active, lookup, config = self._policy(route)
         demand = self.store.get("demand", empty["demand_id"])
         decision = self.store.get(self.rules.decision_kind, purchase["event_id"])
+        settings = self.store.get(self.rules.settings_kind, route_key(route))
+        deadline = purchase["occurred_at"] + 3600 * config["followup_hours"]
         control = self.trade.workbench_control
-        if (active.get("enabled") is not True or active.get("activated_at") != transition["activated_at"]
-                or lookup.get("enabled") is not True or lookup.get("activated_at") != empty["activated_at"]
-                or not decision or decision["_version"] != empty["version"] or decision["state"] != "empty"
-                or not demand or demand.get("group_rule_source") != purchase["event_id"]
+        source = self.store.event_record(purchase["event_id"])
+        reasons = []
+        if self.trade.group_whitelist.managed and (not source or not self.trade.wecom_source_current(source["payload"])):
+            reasons.append("purchase_source_no_longer_current")
+        if active.get("enabled") is not True:
+            reasons.append("followup_disabled")
+        elif (active.get("activated_at") != transition["activated_at"]
+                or transition.get("activation_id", active.get("activation_id")) != active.get("activation_id")):
+            reasons.append("followup_activation_changed")
+        if lookup.get("enabled") is not True or lookup.get("activated_at") != empty["activated_at"]:
+            reasons.append("lookup_activation_changed")
+        if not decision or decision["_version"] != empty["version"] or decision["state"] != "empty":
+            reasons.append("empty_decision_no_longer_effective")
+        if (not demand or demand.get("group_rule_source") != purchase["event_id"]
                 or demand.get("merchant_id") != empty["merchant_id"] or demand.get("group_id") != route["group_id"]
-                or demand.get("state") not in ("active", "partial") or demand.get("human_paused")
-                or demand.get("condition_version") != empty["condition_version"]
-                or self.rules._conditions(demand) != empty["filters"] or self.rules._remaining(demand) != empty["quantity"]
-                or control is not None and not control.group_allowed(route["group_id"])):
-            return None
-        return purchase["occurred_at"] + 3600 * config["followup_hours"]
+                or demand.get("state") not in ("active", "partial")):
+            reasons.append("purchase_no_longer_effective")
+        elif demand.get("human_paused"):
+            reasons.append("purchase_paused")
+        if demand:
+            if (demand.get("condition_version") != empty["condition_version"]
+                    or self.rules._conditions(demand) != empty["filters"]):
+                reasons.append("purchase_conditions_changed")
+            if self.rules._remaining(demand) != empty["quantity"]:
+                reasons.append("purchase_quantity_changed")
+        if control is not None and not control.group_allowed(route["group_id"], route["account_id"]):
+            reasons.append("automation_paused")
+        return {"reasons": reasons, "deadline": {"followup_hours": config["followup_hours"],
+            "settings_version": settings["_version"] if settings else 0,
+            "purchase_occurred_at": purchase["occurred_at"], "configured_expires_at": deadline,
+            "created_expires_at": transition.get("created_expires_at", transition.get("expires_at", deadline))},
+            "current_purchase": {"demand_id": empty["demand_id"], "state": demand.get("state") if demand else None,
+                "source_event_id": demand.get("group_rule_source") if demand else None,
+                "condition_version": demand.get("condition_version") if demand else None,
+                "filters": self.rules._conditions(demand) if demand else None,
+                "quantity": self.rules._remaining(demand) if demand else None}}
+
+    def _live(self, transition):
+        context = self._context(transition)
+        return None if context["reasons"] else context["deadline"]["configured_expires_at"]
 
     def _verified(self, transition):
         return (self.rules.before_send(transition["purchase"]["event_id"])["state"] == "empty"
+                and self._live(transition) is not None)
+
+    def _verified_manual_follow(self, transition):
+        return (self.rules.review_manual_follow(transition["purchase"]["event_id"])["state"] == "empty"
                 and self._live(transition) is not None)
 
     def observe_batch(self, admitted):
@@ -84,7 +115,8 @@ class WeComGroupArrivals:
             identifier = hashlib.sha256(encode([row["event_id"], row["demand_id"], row["condition_version"]]).encode()).hexdigest()
             if self.store.get(self.transition_kind, identifier):
                 continue
-            transition = {"route": route, "activated_at": start, "purchase": {field: row[field] for field in SOURCE_FIELDS},
+            transition = {"route": route, "activated_at": start, "activation_id": activation.get("activation_id"),
+                          "purchase": {field: row[field] for field in SOURCE_FIELDS},
                           "empty": {**{field: row[field] for field in ("state", "reason", "decided_at", "demand_id", "merchant_id",
                                      "activated_at", "condition_version", "filters", "quantity")}, "version": row["_version"]}}
             expires = self._live(transition)
@@ -107,8 +139,18 @@ class WeComGroupArrivals:
                 self._create(transition, expires)
 
     def _create(self, transition, expires):
-        return self.store.put(self.suggestion_kind, transition["id"], {**transition, "expires_at": expires, "state": "pending"},
+        return self.store.put(self.suggestion_kind, transition["id"], {**transition, "expires_at": expires,
+                              "created_expires_at": expires, "state": "pending"},
                               expected_version=0)
+
+    def shorten_deadlines(self, route, hours):
+        for row in self.store.list(self.suggestion_kind):
+            if row["route"] != route or row["state"] == "followed":
+                continue
+            expires = min(row["expires_at"], row["purchase"]["occurred_at"] + 3600 * hours)
+            if expires < row["expires_at"]:
+                self.store.put(self.suggestion_kind, row["id"], {**row, "expires_at": expires},
+                               expected_version=row["_version"])
 
     def _still_matched(self, transition):
         empty, match, purchase = (transition[field] for field in ("empty", "match", "purchase"))
@@ -131,22 +173,62 @@ class WeComGroupArrivals:
             if (expiry is None or now >= expiry or _day(now) <= _day(transition["purchase"]["occurred_at"])
                     or not self._verified(transition) or not self._still_matched(transition)):
                 return None
-            return self._create(transition, expiry)
+            return self._view(self._create(transition, expiry))
 
     def _view(self, row):
-        if row["state"] == "followed":
-            return row
-        deadline = self._live(row)
-        if self.trade.clock() >= row["expires_at"] or deadline is not None and self.trade.clock() >= deadline:
-            return {**row, "state": "expired"}
-        if deadline is None:
-            return {**row, "state": "inactive"}
-        return {**row, "expires_at": min(deadline, row["expires_at"])}
+        context = self._context(row)
+        expires = row["expires_at"] if row["state"] == "followed" else min(
+            context["deadline"]["configured_expires_at"], row["expires_at"])
+        reasons = list(context["reasons"])
+        original = self.trade.group_product_posts.get(row["match"]["event_id"])
+        current = None
+        if original and all(original[field] == row["route"][field] for field in ROUTE_FIELDS[1:]):
+            public = self.trade.group_product_posts.public(original)
+            current = {field: public[field] for field in ("event_id", "message_id", "occurred_at", "merchant_id", "text",
+                "short_link", "recommendation", "first_sale", "evidence_check", "recheck_revision", "wecom_group_current")}
+            recommendation = current["recommendation"]
+            reasons.extend(recommendation["reasons"])
+            product_id = recommendation.get("product_id")
+            if product_id is not None and product_id != row["match"]["product_id"]:
+                reasons.append("candidate_association_changed")
+        else:
+            reasons.append("candidate_not_available")
+        if self.trade.clock() >= expires:
+            state = "expired"
+            reasons.insert(0, "suggestion_expired")
+        elif context["reasons"] or "candidate_association_changed" in reasons:
+            state = "inactive"
+        elif current is None or current["recommendation"]["state"] == "unknown":
+            state = "needs_review"
+        elif current["recommendation"]["state"] != "recommendable":
+            state = "inactive"
+        else:
+            state = "pending"
+        return {**row, "state": "followed" if row["state"] == "followed" else state, "expires_at": expires,
+                "current_candidate": current, "current_purchase": context["current_purchase"],
+                "deadline": context["deadline"], "eligibility": {"state": state, "reasons": list(dict.fromkeys(reasons))}}
 
     def list(self):
         with self.store.transaction():
             return [self._view(row) for row in reversed(self.store.list(self.suggestion_kind))
                     if self.rules.routes.get(route_key(row["route"])) == row["route"]]
+
+    def _review_versions(self, row):
+        posts = self.trade.group_product_posts
+        event_id = row["match"]["event_id"]
+        key = route_key(row["route"])
+        targets = ((self.suggestion_kind, row["id"]), (self.rules.decision_kind, row["purchase"]["event_id"]),
+                   ("demand", row["empty"]["demand_id"]), (self.rules.settings_kind, key),
+                   (self.rules.activation_kind, key), ("wecom_group_whitelist", "current"), (posts.kind, event_id),
+                   *((kind, event_id) for kind in (posts.evidence.read_kind, posts.evidence.claim_kind,
+                                                  posts.evidence.recommendation_kind, posts.evidence.sale_kind)))
+        control = self.trade.workbench_control
+        return {"entities": [(kind, identifier, (self.store.get(kind, identifier) or {}).get("_version", 0))
+                             for kind, identifier in targets],
+                "batches": [(batch["id"], batch["_version"]) for batch in self.store.list("batch")
+                            if batch["group_id"] == row["route"]["group_id"]],
+                "controls": None if control is None else {"policy": control.policy(),
+                    "scopes": control._scope_controls(row["route"]["group_id"], row["route"]["account_id"])}}
 
     def follow(self, identifier, operator):
         with self.store.transaction():
@@ -156,7 +238,20 @@ class WeComGroupArrivals:
             current = self._view(row)
             if current["state"] == "followed":
                 return current
-            if current["state"] != "pending" or not self._verified(row) or not self._still_matched(row):
+            if current["state"] != "pending":
                 raise TradeConflict("跟进建议已失效或当前证据无法核实")
-            return self.store.put(self.suggestion_kind, identifier, {**row, "state": "followed", "followed_by": operator,
-                                  "followed_at": self.trade.clock()}, expected_version=row["_version"])
+        verified = self._verified_manual_follow(row) and self._still_matched(row)
+        with self.store.transaction():
+            expected = self._review_versions(row)
+        current = self._view(row)
+        verified = verified and current["state"] == "pending" and self._verified_manual_follow(row)
+        with self.store.transaction():
+            latest = self.store.get(self.suggestion_kind, identifier)
+            if latest and latest["state"] == "followed":
+                return {**current, **latest}
+            if (not verified or self._review_versions(row) != expected or self.trade.clock() >= current["expires_at"]):
+                raise TradeConflict("跟进建议在复核期间已失效，请刷新核对当前原因")
+            saved = self.store.put(self.suggestion_kind, identifier, {**row, "state": "followed", "followed_by": operator,
+                                  "followed_at": self.trade.clock(), "expires_at": current["expires_at"]},
+                                   expected_version=row["_version"])
+            return {**current, **saved, "expires_at": current["expires_at"]}

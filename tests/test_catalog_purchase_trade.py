@@ -71,10 +71,6 @@ def test_catalog_purchase_keeps_full_evidence_and_submits_only_bounded_text(cata
 
 
 @pytest.mark.parametrize("source,query,intent,reason", [
-    ("华为 Mate X6 典藏版，红色蓝色都行，要一台", COLLECTOR,
-     purchase_intent(options={"color": ["红色", "蓝色"]}), "unsupported_conditions"),
-    ("华为 Mate X6 典藏版，有原机没", COLLECTOR,
-     purchase_intent(requirements={"original": True}), "unsupported_conditions"),
     (COLLECTOR_TEXT, "Mate X6", purchase_intent(catalog_model_id="base", filters={"brand": "华为", "model": "华为 Mate X6"}),
      "version_not_in_model"),
     ("vivo X200 Lite，要一台", "vivo X200 Lite", {"intent": "buy", "brand_source": "explicit", "version": "e",
@@ -93,6 +89,20 @@ def test_unsupported_or_ambiguous_purchase_retains_evidence_without_creating_a_b
     assert result["purchase_intake"]["status"] == "needs_review"
     assert result["purchase_intake"]["reason"] == reason
     assert result["purchase_intake"]["intent"] == intent
+
+
+@pytest.mark.parametrize("source,fields,expected", [
+    ("华为 Mate X6 典藏版，红色蓝色都行，要一台", {"options": {"color": ["红色", "蓝色"]}},
+     {"options": {"color": ["红色", "蓝色"]}}),
+    ("华为 Mate X6 典藏版，有原机没", {"requirements": {"original": True}}, {"original": True}),
+])
+def test_structured_purchase_conditions_remain_effective_and_original_evidence_is_preserved(catalog, source, fields, expected):
+    intent = purchase_intent(**fields)
+    endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": COLLECTOR}), tool_call("finish", {"intents": [intent]}))
+    result = recognize(catalog, endpoint, [{"text": source}])
+    assert result["purchase_intake"]["status"] == "recognized"
+    assert result["purchase_intake"]["intent"] == intent
+    assert result["intents"][0]["filters"] == {"brand": "华为", "model": COLLECTOR, "memory": "16G", "capacity": "512G", **expected}
 
 
 def test_attached_compound_version_can_be_represented_by_the_model(catalog):

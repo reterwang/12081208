@@ -134,6 +134,12 @@ def test_resolver_verifies_the_full_collection_and_preserves_error_classes(harne
     assert result["products"] == harness.state.snapshot()["products"]
     assert result["synthetic"] and result["permission_checked"] and result["quantity_reliable"]
     assert result["catalog_version"] == harness.state.snapshot()["catalog_version"]
+    evidence = result["query_evidence"]
+    assert evidence["query"] == {"viewer_id": "M03", "filters": {}, "seller_id": "M03", "group_id": "G01"}
+    assert evidence["reference"] == harness.link() and evidence["product_ids"] == ["P01"]
+    assert evidence["source"] == {"id": "sandbox-state", "domain": "synthetic", "dataset_id": harness.state.scope,
+                                  "version": "catalog:" + str(result["catalog_version"]), "observed_at": None}
+    assert evidence["coverage"] == {"complete": True, "basis": "reference_collection"}
     with pytest.raises(ValueError):
         backend.resolve_product_reference(harness.link("P01", "missing"), "M03")
     for reference, viewer, seller, group in ((sandbox_product_reference("other-scope", ["P01"]), "M03", "M03", "G01"),
@@ -176,10 +182,28 @@ def test_valid_input_is_linked_from_original_evidence_without_a_mechanical_reply
     assert publication["sources"] == [{"message_id": source_id, "text": "15 Pro靓机2900 " + harness.link(),
                                        "source_links": [harness.link()]}]
     assert publication["reference_receipts"][0]["permission_checked"] is True
+    receipt = publication["reference_receipts"][0]
+    assert receipt["source"]["domain"] == "synthetic"
+    assert receipt["source"]["observed_at"] is None
+    assert receipt["viewer_id"] == receipt["seller_id"] == "M03" and receipt["group_id"] == "G01"
+    assert receipt["coverage"] == {"complete": True, "basis": "reference_collection"}
     assert publication["quantity"] is None
     assert not harness.store.list("issue")
     assert harness.state.snapshot()["queries"] == []
     harness.assert_no_execution()
+
+
+def test_synthetic_inventory_evidence_uses_actual_scope_and_catalog_version(harness):
+    result = harness.state.backend.query_goods("M01", {"model": "iPhone 15 Pro"})
+    evidence = result["query_evidence"]
+    assert result["complete"] is True
+    assert evidence["query"] == {"viewer_id": "M01", "filters": {"model": "15 Pro"}, "seller_id": "", "group_id": ""}
+    assert evidence["source"]["version"] == "catalog:" + str(result["catalog_version"])
+    assert evidence["source"]["observed_at"] is None
+    assert evidence["coverage"] == {"complete": True, "basis": "full_enumeration"}
+    harness.state.mutate({"products": {"upsert": [{"id": "P01", "quantity": 2}]}})
+    changed = harness.state.backend.query_goods("M01", {"model": "iPhone 15 Pro"})
+    assert changed["query_evidence"]["source"]["version"] != evidence["source"]["version"]
 
 
 def test_separate_description_then_one_link_retains_both_message_sources(harness):
@@ -363,6 +387,40 @@ def test_multiple_messages_require_explicit_disjoint_link_mapping(tmp_path):
     assert {(tuple(item["product_ids"]), tuple(item["source_links"]), tuple(item["source_message_ids"])) for item in publications} == {
         (("P01",), (harness.link("P01"),), (first_id,)), (("P02",), (harness.link("P02"),), (second_id,))}
     harness.assert_no_execution()
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_explicit_sale_publication_cannot_select_another_same_seller_product(tmp_path, paused):
+    harness = Harness(tmp_path, products=[product(), product("P02", stock="S02")])
+    for identifier in ("P01", "P02"):
+        harness.publish(text="出15 Pro 2900 " + harness.link(identifier),
+                        intent={"intent": "sell", "quoted_price": 2900})
+    first = next(item for item in harness.store.list("publication") if item["product_ids"] == ["P01"])
+    if paused:
+        first = harness.store.put("publication", first["id"], {**first, "human_paused": True})
+    before = copy.deepcopy(harness.state.snapshot()["products"])
+    harness.message("第一条商品售出一台", [{"intent": "sold", "publication_id": first["id"],
+                    "product_ids": ["P02"], "quantity": 1}])
+    harness.flush()
+    current = harness.store.get("publication", first["id"])
+    assert harness.state.snapshot()["products"] == before
+    assert current["state"] == "linked" and "collected_sale" not in current
+    assert any("publication" in issue["summary"] for issue in harness.store.list("issue"))
+    harness.assert_no_execution()
+
+
+def test_explicit_sale_publication_retains_its_valid_partial_sale_path(tmp_path):
+    harness = Harness(tmp_path, products=[product(), product("P02", stock="S02")])
+    for identifier in ("P01", "P02"):
+        harness.publish(text="出15 Pro 2900 " + harness.link(identifier),
+                        intent={"intent": "sell", "quoted_price": 2900})
+    first = next(item for item in harness.store.list("publication") if item["product_ids"] == ["P01"])
+    harness.message("第一条商品售出一台", [{"intent": "sold", "publication_id": first["id"],
+                    "product_ids": ["P01"], "quantity": 1}])
+    harness.flush()
+    assert {item["id"]: item["quantity"] for item in harness.state.snapshot()["products"]} == {"P01": 2, "P02": 3}
+    assert harness.store.get("publication", first["id"])["state"] == "partially_sold"
+    assert not harness.store.list("issue")
 
 
 def test_one_collection_can_map_distinct_products_and_different_quotes_to_two_intents(tmp_path):

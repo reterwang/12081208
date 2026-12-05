@@ -1,5 +1,7 @@
 """Service credentials must not become operator authority or leak across scopes."""
+import io
 import json
+import urllib.request
 from dataclasses import replace
 
 import pytest
@@ -7,9 +9,12 @@ import pytest
 from middle_platform.business import TradeService
 from middle_platform.config import Settings
 from middle_platform.contracts import IntegrationUnavailable, JsonEndpoint, MissingTradeBackend, validate_snapshot
+from middle_platform.inbound import SCRM_HANDOFF_PROBE
 from middle_platform.recognition import CloudCustomerService, ControlledRecognizer, TradeRecognizer, validate_intents
 from middle_platform.server import create_app
 from middle_platform.store import TradeStore
+from tests.test_group_posting_compliance import forbid_network
+from tests.test_trade_sandbox_runtime import FakeHub, runtime_app
 
 
 @pytest.fixture
@@ -24,6 +29,20 @@ def workspace(tmp_path):
                         operator_key_file=str(credentials["operator"]))
     store = TradeStore(tmp_path / "trade.db", settings.scope)
     service = TradeService(store, MissingTradeBackend(), None, None, settings)
+    application = create_app(settings, service=service)
+    application.config.update(TESTING=True)
+    return application.test_client(), service, credentials
+
+
+@pytest.fixture
+def business_sources(workspace, tmp_path):
+    client, service, credentials = workspace
+    for name in ("catalog", "membership"):
+        path = tmp_path / (name + ".key")
+        path.write_text("synthetic-" + name * 8, encoding="utf-8")
+        credentials[name] = path
+    settings = replace(client.application.extensions["settings"], catalog_key_file=str(credentials["catalog"]),
+                       membership_key_file=str(credentials["membership"]))
     application = create_app(settings, service=service)
     application.config.update(TESTING=True)
     return application.test_client(), service, credentials
@@ -68,6 +87,199 @@ def test_source_cannot_read_business_state_or_execute_rounds(workspace):
     assert client.post("/api/events", json=event(), headers=token(credentials, "internal")).status_code == 401
     assert client.post("/api/events", json=event()).status_code == 401
     assert client.get("/api/results/example").status_code == 401
+
+
+@pytest.mark.parametrize("event_type", ["catalog.changed", "membership.changed"])
+def test_message_source_cannot_publish_business_changes_with_self_reported_authority(workspace, event_type):
+    client, _service, credentials = workspace
+    forged = {**event(), "type": event_type, "source": "trusted-platform", "synthetic": True,
+              "runtime_source": "synthetic"}
+    response = client.post("/api/events", json=forged, headers=token(credentials, "api"))
+    assert response.status_code == 403
+    login(client, credentials)
+    assert client.get("/api/state").json["batches"] == []
+    accepted = client.post("/api/events", json=event(), headers=token(credentials, "api"))
+    assert accepted.status_code == 202 and accepted.json["status"] == "accepted"
+    repeated = client.post("/api/events", json=event(), headers=token(credentials, "api"))
+    assert repeated.status_code == 202 and repeated.json["status"] == "duplicate"
+    assert len(client.get("/api/state").json["batches"]) == 1
+
+
+@pytest.mark.parametrize("source,event_type", [("catalog", "catalog.changed"), ("membership", "membership.changed")])
+def test_trusted_business_sources_preserve_receipts_deduplication_and_identity_conflicts(business_sources, source, event_type):
+    client, _service, credentials = business_sources
+    payload = {**event(), "type": event_type}
+    accepted = client.post("/api/events", json=payload, headers=token(credentials, source))
+    assert accepted.status_code == 202 and accepted.json["status"] == "accepted"
+    repeated = client.post("/api/events", json=payload, headers=token(credentials, source))
+    assert repeated.status_code == 202 and repeated.json["status"] == "duplicate"
+    conflict = client.post("/api/events", json={**payload, "occurred_at": 1800000001}, headers=token(credentials, source))
+    assert conflict.status_code == 409
+    denied = client.post("/api/events", json={**payload, "event_id": "wrong-scope", "scope": "other-scope"},
+                         headers=token(credentials, source))
+    assert denied.status_code == 403
+    login(client, credentials)
+    state = client.get("/api/state").json
+    assert len(state["batches"]) == 1 and state["batches"][0]["type"] == event_type
+    assert not any(action["kind"] in {"backend", "send"} for action in state["actions"])
+
+
+@pytest.mark.parametrize("source", ["catalog", "membership"])
+@pytest.mark.parametrize("invalid", ["empty", "short", "long", "whitespace", "unicode"])
+def test_business_source_credentials_reject_invalid_private_values(business_sources, source, invalid):
+    client, service, credentials = business_sources
+    values = {"empty": "", "short": "S" * 31, "long": "L" * 257, "whitespace": "S" * 32 + " invalid",
+              "unicode": "S" * 32 + "私有"}
+    credentials[source].write_text(values[invalid], encoding="utf-8")
+    with pytest.raises(ValueError) as failure:
+        create_app(client.application.extensions["settings"], service=service)
+    assert all(not value or value not in str(failure.value) for value in values.values())
+
+
+@pytest.mark.parametrize("source", ["catalog", "membership"])
+@pytest.mark.parametrize("other_role", ["api_key_file", "internal_key_file", "operator_key_file", "other_source",
+    "wecom_test_quote_key_file", "manual_group_notice_key_file", "platform_key_file", "messenger_key_file",
+    "customer_service_key_file", "model_key_file", "autoloop_source_key_file", "autoloop_owner_key_file", "feishu_secret_file"])
+def test_business_source_credentials_are_distinct_from_existing_roles(business_sources, source, other_role):
+    client, service, credentials = business_sources
+    if other_role == "other_source":
+        other_role = "membership_key_file" if source == "catalog" else "catalog_key_file"
+    settings = replace(client.application.extensions["settings"], **{other_role: str(credentials[source])})
+    with pytest.raises(ValueError) as failure:
+        create_app(settings, service=service)
+    assert credentials[source].read_text() not in str(failure.value)
+
+
+@pytest.mark.parametrize("source,event_type,status", [
+    ("api", "catalog.changed", 403), ("api", "membership.changed", 403),
+    ("catalog", "membership.changed", 403), ("membership", "catalog.changed", 403),
+    ("catalog", "wechat.message", 403), ("membership", "wechat.message", 403),
+    ("catalog", SCRM_HANDOFF_PROBE, 403), ("membership", SCRM_HANDOFF_PROBE, 403),
+    ("internal", "catalog.changed", 401), ("internal", "membership.changed", 401),
+    ("operator", "catalog.changed", 401), ("operator", "membership.changed", 401),
+])
+def test_business_event_sources_cannot_cross_event_or_operator_roles(business_sources, source, event_type, status):
+    client, _service, credentials = business_sources
+    forged = {**event(), "type": event_type, "source": event_type, "synthetic": True, "runtime_source": "synthetic"}
+    response = client.post("/api/events", json=forged, headers=token(credentials, source))
+    assert response.status_code == status
+    assert all(path.read_text() not in response.text for path in credentials.values())
+    login(client, credentials)
+    state = client.get("/api/state").json
+    assert state["batches"] == [] and state["actions"] == []
+
+
+@pytest.mark.parametrize("event_type", ["catalog.changed", "membership.changed"])
+def test_missing_business_source_configuration_cannot_be_replaced_with_a_page_session(workspace, event_type):
+    client, _service, credentials = workspace
+    payload = {**event(), "type": event_type}
+    assert client.post("/api/events", json=payload).status_code == 401
+    assert client.post("/api/events", json=payload, headers={"Authorization": "Bearer unconfigured-machine-credential"}).status_code == 401
+    csrf = login(client, credentials)
+    assert client.post("/api/events", json=payload, headers=csrf).status_code == 401
+    assert client.get("/api/state").json["batches"] == []
+
+
+@pytest.mark.parametrize("source,event_type", [("catalog", "catalog.changed"), ("membership", "membership.changed")])
+def test_each_business_source_can_be_configured_independently(business_sources, source, event_type):
+    client, service, credentials = business_sources
+    other_source = "membership" if source == "catalog" else "catalog"
+    settings = replace(client.application.extensions["settings"], **{other_source + "_key_file": ""})
+    isolated = create_app(settings, service=service).test_client()
+    assert isolated.post("/api/events", json={**event(), "type": event_type}, headers=token(credentials, other_source)).status_code == 401
+    accepted = isolated.post("/api/events", json={**event(), "type": event_type}, headers=token(credentials, source))
+    assert accepted.status_code == 202 and accepted.json["status"] == "accepted"
+
+
+@pytest.mark.parametrize("source", ["catalog", "membership"])
+def test_business_source_identity_does_not_grant_execution_or_page_access(business_sources, source):
+    client, _service, credentials = business_sources
+    headers = token(credentials, source)
+    assert client.get("/api/state", headers=headers).status_code == 401
+    assert client.post("/internal/run", json={}, headers=headers).status_code == 401
+    probe = {"type": SCRM_HANDOFF_PROBE, "scope": "test-scope"}
+    assert client.post("/api/events", json=probe, headers=headers).status_code == 403
+    login(client, credentials)
+    state = client.get("/api/state").json
+    assert state["batches"] == [] and state["actions"] == []
+
+
+def test_message_source_handoff_probe_remains_scoped_and_has_no_business_effects(business_sources):
+    client, _service, credentials = business_sources
+    probe = {"type": SCRM_HANDOFF_PROBE, "scope": "test-scope"}
+    ready = client.post("/api/events", json=probe, headers=token(credentials, "api"))
+    assert ready.status_code == 200 and ready.json == {**probe, "status": "ready"}
+    assert client.post("/api/events", json={**probe, "scope": "other-scope"}, headers=token(credentials, "api")).status_code == 403
+    assert client.post("/api/events", json={**probe, "synthetic": True}, headers=token(credentials, "api")).status_code == 400
+    login(client, credentials)
+    state = client.get("/api/state").json
+    assert state["batches"] == [] and state["actions"] == []
+
+
+@pytest.mark.parametrize("event_type,source", [("catalog.changed", "catalog"), ("membership.changed", "membership")])
+def test_full_runtime_synthetic_label_cannot_enable_sandbox_source_permissions(business_sources, event_type, source):
+    client, _service, credentials = business_sources
+    settings = replace(client.application.extensions["settings"], runtime_mode="full", runtime_source="synthetic")
+    isolated = create_app(settings).test_client()
+    payload = {**event(), "type": event_type, "synthetic": True, "runtime_source": "synthetic"}
+    assert isolated.post("/api/events", json=payload, headers=token(credentials, "api")).status_code == 403
+    accepted = isolated.post("/api/events", json=payload, headers=token(credentials, source))
+    assert accepted.status_code == 202 and accepted.json["status"] == "accepted"
+
+
+@pytest.mark.parametrize("source", ["catalog", "membership"])
+def test_configured_business_source_key_files_must_be_readable(business_sources, tmp_path, source):
+    client, service, _credentials = business_sources
+    settings = replace(client.application.extensions["settings"], **{source + "_key_file": str(tmp_path / "missing.key")})
+    with pytest.raises(ValueError, match="configured secret file is unavailable"):
+        create_app(settings, service=service)
+
+
+@pytest.mark.parametrize("credential", ["unrecognized-machine-credential", "合成未知机器凭据"])
+def test_unknown_business_source_credential_is_denied(business_sources, credential):
+    client, _service, credentials = business_sources
+    response = client.post("/api/events", json={**event(), "type": "catalog.changed"},
+                           headers={"Authorization": "Bearer " + credential})
+    assert response.status_code == 401
+    assert all(path.read_text() not in response.text for path in credentials.values())
+
+
+def test_server_enabled_sandbox_retains_legacy_catalog_proxy_and_membership_receipts(runtime_app, monkeypatch):
+    settings = replace(runtime_app["settings"], sandbox_source_url="http://127.0.0.1:8000")
+    application = create_app(settings, autoloop=FakeHub())
+    client = application.test_client()
+    receipts = []
+
+    def loopback(_opener, outgoing, timeout=None):
+        assert outgoing.full_url == "http://127.0.0.1:8000/api/events" and outgoing.get_method() == "POST"
+        assert outgoing.get_header("Authorization") == "Bearer " + runtime_app["credentials"]["api"]
+        assert json.loads(outgoing.data)["type"] == "catalog.changed"
+        response = application.test_client().post("/api/events", data=outgoing.data, headers=dict(outgoing.header_items()))
+        assert response.status_code == 202
+        receipts.append(response.json["status"])
+        return io.BytesIO(response.data)
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", loopback)
+    session = client.post("/api/session", json={"username": settings.operator_id, "password": runtime_app["credentials"]["operator"]})
+    assert session.status_code == 200
+    csrf = {"X-CSRF-Token": session.json["csrf"]}
+    assert client.post("/api/sandbox/clock", json={"freeze": True}, headers=csrf).status_code == 200
+    for _attempt in range(2):
+        response = client.post("/api/sandbox/catalog", json={"event_id": "legacy-catalog", "products": []}, headers=csrf)
+        assert response.status_code == 202
+    assert receipts == ["accepted", "duplicate"]
+    state = client.get("/api/sandbox/state").json
+    membership = {"type": "membership.changed", "event_id": "legacy-membership", "scope": state["scope"],
+                  "sender_id": "M01", "group_id": "G01", "occurred_at": state["business_time"]}
+    headers = {"Authorization": "Bearer " + runtime_app["credentials"]["api"]}
+    accepted = client.post("/api/events", json=membership, headers=headers)
+    repeated = client.post("/api/events", json=membership, headers=headers)
+    assert accepted.status_code == repeated.status_code == 202
+    assert accepted.json["status"] == "accepted" and repeated.json["status"] == "duplicate"
+    state = client.get("/api/sandbox/state").json
+    assert sorted(batch["type"] for batch in state["business"]["batches"]) == ["catalog.changed", "membership.changed"]
+    assert not any(action["kind"] in {"backend", "message"} for action in state["business"]["actions"])
+    assert state["model_requests"] == 0
 
 
 def test_operator_decision_requires_session_csrf_and_current_version(workspace):
@@ -208,6 +420,7 @@ def test_cloud_customer_service_uses_existing_chat_request_field_names_for_whole
 def test_component_configuration_is_explicit_bounded_and_default_off():
     defaults = Settings.from_env({})
     assert defaults.feishu_enabled is False
+    assert defaults.catalog_key_file == defaults.membership_key_file == ""
     assert defaults.readiness()["recognizer_configured"] is False
     assert defaults.readiness()["image_input_configured"] is False
     assert defaults.readiness()["feishu_configured"] is False
@@ -219,8 +432,10 @@ def test_component_configuration_is_explicit_bounded_and_default_off():
         "TRADE_FEISHU_ENABLED": "true", "TRADE_FEISHU_APP_ID": "cli_synthetic",
         "TRADE_FEISHU_SECRET_FILE": "/private/feishu.key", "TRADE_FEISHU_CHAT_ID": "oc_synthetic",
         "TRADE_WORKBENCH_URL": "https://workbench.example.test/ui",
+        "TRADE_CATALOG_KEY_FILE": "/private/catalog.key", "TRADE_MEMBERSHIP_KEY_FILE": "/private/membership.key",
     })
     assert configured.media_max_images == 2 and configured.model_max_tokens == 4096
+    assert configured.catalog_key_file == "/private/catalog.key" and configured.membership_key_file == "/private/membership.key"
     readiness = configured.readiness()
     assert readiness["text_model"] == "text-model" and readiness["vision_model"] == "vision-model"
     assert readiness["image_input_configured"] is True and readiness["feishu_configured"] is True
@@ -258,8 +473,8 @@ def test_unconfigured_components_preserve_identity_gate_and_queue_only(workspace
     assert len([action for action in service.store.actions() if action["kind"] == "notification"]) == 1
 
 
-def test_notification_queuing_failure_does_not_replace_durable_business_receipt(workspace, caplog):
-    client, service, credentials = workspace
+def test_notification_queuing_failure_does_not_replace_durable_business_receipt(business_sources, caplog):
+    client, service, credentials = business_sources
     calls = []
 
     class UnavailableNotifications:
@@ -272,7 +487,7 @@ def test_notification_queuing_failure_does_not_replace_durable_business_receipt(
     application.config.update(TESTING=True)
     client = application.test_client()
     synthetic = {**event(), "type": "catalog.changed"}
-    assert client.post("/api/events", json=synthetic, headers=token(credentials, "api")).status_code == 202
+    assert client.post("/api/events", json=synthetic, headers=token(credentials, "catalog")).status_code == 202
     response = client.post("/internal/run", json={}, headers=token(credentials, "internal"))
     assert response.status_code == 200 and response.json["outcome"] == "done"
     assert service.store.list("batch")[0]["state"] == "processed"

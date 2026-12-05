@@ -2,25 +2,26 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import math
 import re
 import uuid
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from flask import jsonify, request, session
 
 from .autoloop_client import AutoloopError
 from .business import stable_id
-from .contracts import IntegrationUnavailable, validate_snapshot
+from .contracts import IntegrationUnavailable, query_goods_snapshot, validate_snapshot
 from .inbound import sandbox_product_reference
-from .posting_compliance import ISSUE_REASON
+from .posting_compliance import ISSUE_REASON, REMINDER_KIND
 from .sandbox_state import MERCHANTS
 from .scoped_inventory import ScopedInventoryBackend
 from .store import TradeConflict, TradeStore, encode
-from .workbench_group_send import UNAVAILABLE
+from .workbench_group_send import ConnectedGroupSends, ENTITY as GROUP_SEND_ENTITY, UNAVAILABLE
 from .workbench_runtime import DEFAULT_POLICIES, WorkbenchBackend, WorkbenchRuntime, WorkbenchTradeService, require_object, require_operator, require_reason
 from .workbench_simulation import DEFAULT_PRODUCTS, DIRECTORY, SCENARIOS
 
@@ -33,7 +34,7 @@ SALE_FIELDS = ("id", "stock_id", "seller_id", "group_id", "quantity", "status", 
 class MiddlePlatformWorkbench(WorkbenchRuntime):
     mode = "connected"
 
-    def __init__(self, source, settings, lock, *, autoloop=None, dispatcher=None, notifications=None):
+    def __init__(self, source, settings, lock, *, autoloop=None, dispatcher=None, notifications=None, manual_target_reader=None):
         self.source = source
         self.settings = settings
         self.lock = lock
@@ -41,12 +42,16 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         self.autoloop = autoloop
         self.dispatcher = dispatcher
         self.notifications = notifications
+        self.manual_target_reader = manual_target_reader
         self.group_sends = None
+        self.runtime_readiness = None
         directory = Path(settings.data_dir)
         directory.mkdir(parents=True, exist_ok=True)
         self.management = TradeStore(directory / "workbench-management.sqlite3", settings.scope + ":workbench")
+        if settings.manual_group_notice_enabled or settings.manual_group_targeted_enabled or self.management.list(GROUP_SEND_ENTITY):
+            self.group_sends = self.manual_notices()
         current = self.management.get("policy", "current")
-        if current is None or not current["history"]:
+        if current is None or settings.runtime_mode == "legacy" and not current["history"]:
             values = {key: getattr(self.service.settings, key) for key in DEFAULT_POLICIES if key != "automation_enabled"}
             defaults = {"automation_enabled": True, **values}
             if current is None or current["values"] != defaults:
@@ -54,6 +59,16 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         if self.synthetic:
             source.workbench_manager = self
         self.bind(self.service)
+
+    def manual_notices(self):
+        return ConnectedGroupSends(self.management, self.settings.scope, lambda: self.settings,
+            lambda: self.service.group_whitelist, backend=lambda: self.service.backend,
+            target_reader=self.manual_target_reader, clock=lambda: self.clock())
+
+    def recheck_group_product_post(self, identifier, payload, operator):
+        require_operator(operator)
+        with self.lock:
+            return self.service.recheck_group_product_post(identifier, payload, operator)
 
     @property
     def service(self):
@@ -79,6 +94,8 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         service.runtime = self
         service.workbench_control = self
         service.store.action_guard = self.action_allowed
+        for outbound in (service.group_replies.outbound, service.posting.outbound):
+            outbound.submission_guard = service._runtime_native_allowed
         values = {key: value for key, value in self.policy()["values"].items() if key != "automation_enabled"}
         service.settings = replace(service.settings, **values)
 
@@ -141,28 +158,18 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         accounts = self._accounts(group)
         return next(iter(accounts)) if len(accounts) == 1 else ""
 
-    def _blocked(self, group):
-        result = []
-        if not self.policy()["values"]["automation_enabled"]:
-            result.append({"scope_type": "policy", "scope_id": "automation_enabled", "reason": "自动化策略已关闭"})
-        accounts = self._accounts(group)
-        result.extend(control for control in self.management.list("control") if control["paused"] and
-                      (control["scope_type"] == "global" or control["scope_type"] == "group" and control["scope_id"] == group
-                       or control["scope_type"] == "account" and control["scope_id"] in accounts))
-        return result
-
     def demand_group(self, demand):
         identifiers = list(reversed(demand.get("source_batch_ids", [])))
-        sources = [(batch.get("group_id", ""), batch.get("sender_id", "")) for identifier in identifiers
+        sources = [(batch.get("group_id", ""), batch.get("sender_id", ""), self._batch_account(batch)) for identifier in identifiers
                    if (batch := self.store.get("batch", identifier)) and self.service.group_work_current(batch)]
         if self.service.group_whitelist.managed and not self.service._entity_group_current(demand):
             return ""
         if not sources and demand.get("group_id"):
-            sources = [(demand["group_id"], demand.get("sender_id", ""))]
-        for group, sender in dict.fromkeys(sources):
+            sources = [(demand["group_id"], demand.get("sender_id", ""), None)]
+        for group, sender, account in dict.fromkeys(sources):
             if self.service.group_whitelist.managed and group != demand["group_id"]:
                 continue
-            if not group or not self.group_allowed(group):
+            if not group or not self.group_allowed(group, account):
                 continue
             if not sender:
                 continue
@@ -175,6 +182,8 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         return ""
 
     def action_allowed(self, action):
+        if action["kind"] == "notification" and self.service.runtime_send_after is not None:
+            return self.service._runtime_notification_allowed(action)
         if action["kind"] == "orchestrator":
             return True
         if action["kind"] == "refresh":
@@ -183,10 +192,13 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
                         (self.demand_group(demand) or not demand.get("group_id") and self.group_allowed("")))
         if action["kind"] == "batch_work":
             batch = self.store.get("batch", action["payload"]["batch_id"])
-            return bool(batch and not batch.get("human_paused") and self.group_allowed(batch.get("group_id", "")))
-        if action["kind"] not in {"message", "backend"}:
+            return bool(batch and not batch.get("human_paused") and
+                        self.group_allowed(batch.get("group_id", ""), self._batch_account(batch)))
+        if action["kind"] not in {"message", "backend", REMINDER_KIND}:
             return True
-        if not self.group_allowed(action.get("group_id", "")):
+        if not self._action_scope_allowed(action):
+            return False
+        if self.action_before_control_start(action):
             return False
         if action["payload"].get("followup") and self.service._next_window() > self.clock():
             return False
@@ -226,16 +238,18 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             valid = False
             if reservation and publication and reservation["payload_fingerprint"] == stable_id(payload):
                 try:
-                    snapshot = validate_snapshot(service.backend.query_goods(payload["merchant_id"], publication["filters"],
-                        seller_id=payload["merchant_id"], group_id=payload["group_id"]), publication["filters"])
-                    products = [item for item in snapshot["products"] if item["id"] in payload["product_ids"]]
+                    snapshot = service._sold_preflight(action)
+                    products = snapshot["products"]
                     valid = encode(self._sale_snapshot(products, snapshot, payload)) == encode(reservation["snapshot"])
-                except (IntegrationUnavailable, PermissionError, ValueError, TimeoutError, ConnectionError):
+                except (IntegrationUnavailable, PermissionError, ValueError, TypeError, KeyError, OSError):
                     valid = False
             if not valid:
                 outcome = {"state": "blocked", "reason": "货盘或权限已变化，原售出范围须重新核对", "definitely_not_executed": True,
+                           "same_key_retry_allowed": False, "proof_basis": "local_preflight",
                            "synthetic": self.synthetic, "receiver_visible": False}
                 self.store.settle(action["action_key"], "blocked", outcome)
+                self.store.audit("sold-preflight:" + stable_id(action["action_key"], action["attempts"], action["_version"]),
+                    "sold_preflight", action["group_id"], action["action_key"], "inventory_authority", outcome)
                 service._issue("action", action["action_key"], "inventory_changed", outcome["reason"], action)
 
     def run(self):
@@ -247,21 +261,17 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
     def control(self, payload, operator):
         with self.lock:
             identifier = require_operator(operator, admin=True)
-            require_object(payload, {"scope_type", "scope_id", "paused", "reason"})
-            reason = require_reason(payload)
+            require_object(payload, {"scope_type", "scope_id", "paused", "reason", "expected_version"})
+            require_reason(payload)
             directory = self._directory()
             valid = {"global": {"all"}, "group": {item["id"] for item in directory["groups"]}, "account": {item["id"] for item in directory["accounts"]}}
             kind, target = payload.get("scope_type"), payload.get("scope_id")
-            if kind not in valid or not isinstance(target, str) or target not in valid[kind] or type(payload.get("paused")) is not bool:
+            if not isinstance(kind, str) or kind not in valid or not isinstance(target, str) or target not in valid[kind] or type(payload.get("paused")) is not bool:
                 raise ValueError("暂停范围或状态无效")
-            key = kind + ":" + target
-            with self.management.transaction():
-                before = self.management.get("control", key)
-                result = self.management.put("control", key, {"scope_type": kind, "scope_id": target, "paused": payload["paused"],
-                    "reason": reason, "operator": identifier, "at": self.clock()})
-                self._audit("scope_control_changed", identifier, {"before": before, "after": result}, subject=key, management=True)
-            self.run()
-            return {**result, "synthetic": self.synthetic}
+            result, changed = self._write_control(payload, identifier)
+            if changed:
+                self.run()
+            return {**result, "synthetic": self.synthetic, "blocked_by": self._control_blockers(kind, target)}
 
     def _policy_values(self, payload):
         require_object(payload, {"values", "expected_version", "reason"})
@@ -387,29 +397,51 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         if not credential:
             raise PermissionError("须提供买家认证凭据")
         authenticated = self.service.backend.authenticate_viewer(credential)
-        if not authenticated or selected is not None and selected != authenticated:
+        if (not isinstance(authenticated, str) or not authenticated or authenticated != authenticated.strip()
+                or len(authenticated) > 200 or any(ord(character) < 32 or 127 <= ord(character) <= 159 for character in authenticated)
+                or selected is not None and selected != authenticated):
             raise PermissionError("买家身份与凭据不匹配")
         return authenticated, credential
 
-    def _product(self, product):
+    def _product(self, product, viewer, source):
+        link = self.service.backend.product_link([product["id"]], viewer)
+        try:
+            if (not isinstance(link, str) or not link or len(link) > 8192
+                    or any(ord(character) < 33 or ord(character) == 127 for character in link)):
+                raise ValueError("invalid product link")
+            parsed = urlsplit(link)
+            local = parsed.hostname == "localhost"
+            if not local:
+                try:
+                    local = ipaddress.ip_address(parsed.hostname).is_loopback
+                except ValueError:
+                    local = False
+            if (not parsed.netloc or parsed.username is not None or parsed.password is not None
+                    or parsed.scheme != "https" and not (parsed.scheme == "http" and local and source["domain"] == "synthetic")):
+                raise ValueError("unverified product link")
+            parsed.port
+        except (ValueError, TypeError):
+            raise IntegrationUnavailable("platform product link could not be verified") from None
         return {**product, "synthetic": self.synthetic, "account_id": self._account(product.get("group_id", "")),
-                "goods_url": "/goods/" + quote(product["id"], safe="")}
+                "goods_url": link}
 
     def buyer_result(self, identifier, viewer):
         with self.lock:
             authenticated, credential = self._viewer(viewer)
-            result = self.service.results(identifier, credential)
+            result = self.service.results(identifier, credential, expected_viewer_id=authenticated)
             return {**result, "synthetic": self.synthetic, "viewer_id": authenticated,
-                    "products": [self._product(product) for product in result["products"]]}
+                    "products": [self._product(product, authenticated, result["query_receipt"]["source"])
+                                 for product in result["products"]]}
 
     def buyer_goods(self, identifier, viewer):
         with self.lock:
             authenticated, _credential = self._viewer(viewer)
-            snapshot = validate_snapshot(self.service.backend.query_goods(authenticated, {}), {})
+            snapshot = query_goods_snapshot(self.service.backend, authenticated, {}, queried_at=self.clock())
             product = next((item for item in snapshot["products"] if item["id"] == identifier), None)
             if product is None:
                 raise KeyError(identifier)
-            return {"product": self._product(product), "synthetic": self.synthetic, "viewer_id": authenticated,
+            return {"product": self._product(product, authenticated, snapshot["query_receipt"]["source"]),
+                    "synthetic": self.synthetic, "viewer_id": authenticated, "query_receipt": snapshot["query_receipt"],
                     "permission_checked": True, "quantity_reliable": snapshot["quantity_reliable"], "queried_at": self.clock()}
 
     def orchestrator(self):
@@ -424,9 +456,9 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         with self.lock, self.source.lock if self.synthetic else nullcontext():
             require_operator(operator)
             state = self.service.state()
-            for collection in ("demands", "publications", "issues", "batches", "actions"):
-                state[collection] = [{**item, "synthetic": self.synthetic, "account_id": self._account(item.get("group_id", "")),
-                    "blocked_by": self._blocked(item.get("group_id", "")), "effective_paused": bool(item.get("human_paused") or self._blocked(item.get("group_id", "")))}
+            for collection, kind in (("demands", "demand"), ("publications", "publication"), ("issues", "issue"),
+                                     ("batches", "batch"), ("actions", "action")):
+                state[collection] = [{**item, "synthetic": self.synthetic, **self.matter_controls(kind, item)}
                     for item in state[collection]]
             messages = [{"id": event["event_id"], "text": event.get("content", {}).get("text", ""), "media": event.get("content", {}).get("media", []),
                          "sender_id": event.get("sender_id", ""), "group_id": event.get("group_id", ""), "conversation_id": event.get("conversation_id", ""),
@@ -462,9 +494,16 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
                 readiness.update(model_requests=self.source.evidence.count(), model_request_budget=self.source.evidence.maximum,
                                  text_model=self.service.settings.model_name, vision_model=self.service.settings.vision_model_name,
                                  receiver_visible=False, real_platform_calls=0, real_wechat_calls=0, real_feishu_calls=0)
+            if self.runtime_readiness is not None:
+                readiness["runtime"] = self.runtime_readiness.snapshot(self)
             directory = self._directory()
+            for account in directory["accounts"]:
+                account["blocked_by"] = self._blocked("", account["id"])
             for group in directory["groups"]:
-                group.update(blocked_by=self._blocked(group["id"]), effective_paused=bool(self._blocked(group["id"])))
+                blockers = self._blocked(group["id"])
+                account_blockers = {identifier: self._blocked(group["id"], identifier) for identifier in group["account_ids"]}
+                group.update(blocked_by=blockers, effective_paused=bool(blockers or account_blockers and all(account_blockers.values())),
+                             account_blockers=account_blockers)
             notifications = [{"id": "issue:" + item["id"], "title": item.get("text", item.get("reason", "需要人工处理")), "kind": "issue",
                 "subject_id": item["id"], "at": item["updated_at"], "state": item["state"], "synthetic": self.synthetic} for item in state["issues"]]
             notifications.extend({"id": item["event_key"], "title": item["name"], "kind": item["name"], "subject_id": item["subject"],
@@ -487,10 +526,14 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
                 "catalog": self.sandbox.snapshot() if self.synthetic else None, "runs": self.management.list("run")}
 
 
-def register_workbench_bridge(application, service, settings, require, body, run_lock, queue_notifications):
+def register_workbench_bridge(application, service, settings, require, body, run_lock, queue_notifications, *, manual_target_reader=None):
     manager = MiddlePlatformWorkbench(service, settings, run_lock, autoloop=application.extensions.get("autoloop"),
-        dispatcher=application.extensions.get("dispatcher"), notifications=application.extensions.get("notifications"))
+        dispatcher=application.extensions.get("dispatcher"), notifications=application.extensions.get("notifications"),
+        manual_target_reader=manual_target_reader)
     application.extensions["workbench_bridge"] = manager
+
+    def patrol_lock():
+        return nullcontext() if not manager.synthetic and manager.service.group_whitelist.managed else run_lock
 
     def actor(payload=None):
         forwarded = (payload or {}).pop("_operator", None)
@@ -524,6 +567,14 @@ def register_workbench_bridge(application, service, settings, require, body, run
     def bridge_decide(kind, identifier):
         payload = body()
         operator = actor(payload)
+        if (not manager.synthetic and service.group_whitelist.managed and kind == "issue"
+                and payload.get("decision") == "mark_false_positive"):
+            operator_id = require_operator(operator)
+            require_reason(require_object(payload))
+            with service.store.transaction():
+                issue = service.store.get("issue", identifier)
+                if issue is not None and issue.get("reason") == ISSUE_REASON:
+                    return jsonify(service.decide(kind, identifier, payload, operator_id))
         with run_lock:
             result = manager.decide(kind, identifier, payload, operator)
             if kind != "issue" or result.get("reason") != ISSUE_REASON:
@@ -574,6 +625,14 @@ def register_workbench_bridge(application, service, settings, require, body, run
     def bridge_wecom_group_arrivals():
         return jsonify(manager.wecom_group_arrivals(actor()))
 
+    @application.post(PREFIX + "/group-product-posts/<identifier>/recheck")
+    @require("operator")
+    def bridge_recheck_group_product_post(identifier):
+        payload = body()
+        operator = actor(payload)
+        with run_lock:
+            return jsonify(manager.recheck_group_product_post(identifier, payload, operator))
+
     @application.post(PREFIX + "/wecom-group-arrivals/<identifier>/followed")
     @require("operator")
     def bridge_follow_wecom_group_arrival(identifier):
@@ -612,7 +671,7 @@ def register_workbench_bridge(application, service, settings, require, body, run
             if set(request.args) != set(fields) or any(len(request.args.getlist(field)) != 1 for field in fields):
                 raise ValueError("one workbench operator identity is required")
             forwarded = {"_operator": {"id": request.args["operator_id"], "role": request.args["operator_role"]}}
-        with run_lock:
+        with patrol_lock():
             return jsonify(manager.wecom_group_whitelist(actor(forwarded)))
 
     @application.put(PREFIX + "/wecom-group-whitelist")
@@ -620,13 +679,13 @@ def register_workbench_bridge(application, service, settings, require, body, run
     def bridge_save_wecom_group_whitelist():
         payload = body()
         operator = actor(payload)
-        with run_lock:
+        with patrol_lock():
             return jsonify(manager.save_wecom_group_whitelist(payload, operator))
 
     @application.get(PREFIX + "/wecom-patrol-members")
     @require("operator")
     def bridge_posting_roster():
-        with run_lock:
+        with patrol_lock():
             if request.args:
                 group_ids = request.args.getlist("group_id")
                 if set(request.args) != {"group_id"} or len(group_ids) != 1 or not group_ids[0]:
@@ -639,8 +698,27 @@ def register_workbench_bridge(application, service, settings, require, body, run
     def bridge_confirm_posting_roster():
         payload = body()
         operator = actor(payload)
-        with run_lock:
+        with patrol_lock():
             return jsonify(manager.confirm_posting_roster(payload, operator))
+
+    @application.get(PREFIX + "/wecom-patrol-controls")
+    @require("operator")
+    def bridge_posting_controls():
+        with patrol_lock():
+            return jsonify(manager.posting_controls(actor()))
+
+    @application.put(PREFIX + "/wecom-patrol-controls")
+    @require("operator")
+    def bridge_save_posting_control():
+        payload = body()
+        operator = actor(payload)
+        with patrol_lock():
+            try:
+                return jsonify(manager.save_posting_control(payload, operator))
+            except IntegrationUnavailable as error:
+                if str(error).startswith("patrol_native_correction_21_missing:"):
+                    return jsonify(error="原生整改提醒21尚未交付，已保存开关保持不变", reason="patrol_native_correction_21_missing"), 503
+                raise
 
     @application.get(PREFIX + "/group-sends")
     @require("operator")

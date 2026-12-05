@@ -27,26 +27,35 @@ def send(runtime, text=BUY, *, group="G01", sender="M01"):
 
 
 @pytest.mark.parametrize("scope_type,scope_id", [("group", "G01"), ("account", "A01")])
-def test_paused_scope_inbound_does_not_block_shared_demand_elsewhere(runtime, scope_type, scope_id):
+def test_paused_scope_inbound_does_not_block_same_merchants_other_group(runtime, scope_type, scope_id):
     runtime.catalog({"products": []})
-    send(runtime)
+    original_receipt = send(runtime)
     runtime.advance(31)
     original = runtime.store.list("demand")[0]
     runtime.control({"scope_type": scope_type, "scope_id": scope_id, "paused": True,
                      "reason": "暂停一个范围并继续收集该范围消息"}, ADMIN)
     inbound = send(runtime, "修改求购 2800以内 4台")
-    send(runtime, group="G02")
+    current = send(runtime, group="G02")
     runtime.advance(31)
 
     demands = runtime.store.list("demand")
-    assert len(demands) == 1
-    assert demands[0]["id"] == original["id"]
-    assert len(demands[0]["source_batch_ids"]) == 2
+    assert len(demands) == 2
+    by_group = {demand["group_id"]: demand for demand in demands}
+    assert set(by_group) == {"G01", "G02"}
+    assert by_group["G01"]["id"] == original["id"]
+    assert by_group["G01"]["source_batch_ids"] == original["source_batch_ids"] == [original_receipt["batch_id"]]
+    assert by_group["G01"]["filters"] == original["filters"]
+    assert by_group["G02"]["id"] != original["id"]
+    assert by_group["G02"]["merchant_id"] == by_group["G01"]["merchant_id"] == "M01"
+    assert by_group["G02"]["conversation_id"] == "G02"
+    assert by_group["G02"]["source_batch_ids"] == [current["batch_id"]]
+    assert by_group["G02"]["filters"] == original["filters"]
+    assert by_group["G02"]["quantity"] == 5
     paused_batch = runtime.store.get("batch", inbound["batch_id"])
     assert paused_batch["state"] == "waiting"
     assert paused_batch["events"][0]["content"]["text"] == "修改求购 2800以内 4台"
-    assert demands[0]["quantity"] == 5
-    assert demands[0]["filters"]["price_max"] == 3000
+    assert by_group["G01"]["quantity"] == 5
+    assert by_group["G01"]["filters"]["price_max"] == 3000
     replies = [entry["payload"] for entry in runtime.sandbox.snapshot()["inbox"]]
     assert len([payload for payload in replies if payload["group_id"] == "G01"]) == 1
     assert any(payload["conversation_id"] == "G02" for payload in replies)
@@ -84,7 +93,7 @@ def test_a_full_paused_queue_does_not_starve_other_groups(runtime):
 
 
 def test_manually_pausing_one_batch_does_not_pause_the_merchant_in_other_groups(runtime):
-    send(runtime)
+    original_receipt = send(runtime)
     runtime.advance(31)
     original = runtime.store.list("demand")[0]
     message = send(runtime, "这一批可能需要改一下，先核对原文")
@@ -94,12 +103,23 @@ def test_manually_pausing_one_batch_does_not_pause_the_merchant_in_other_groups(
     runtime.decide("batch", blocked["id"], {"decision": "pause", "expected_version": blocked["_version"],
                    "reason": "只暂停该条待核实批次"}, OPERATOR)
 
-    send(runtime, group="G02")
+    current = send(runtime, group="G02")
     runtime.advance(31)
     demands = runtime.store.list("demand")
-    assert len(demands) == 1
-    assert demands[0]["id"] == original["id"]
-    assert not demands[0]["human_paused"]
+    assert len(demands) == 2
+    by_group = {demand["group_id"]: demand for demand in demands}
+    assert set(by_group) == {"G01", "G02"}
+    assert by_group["G01"]["id"] == original["id"]
+    assert by_group["G01"]["source_batch_ids"] == original["source_batch_ids"] == [original_receipt["batch_id"]]
+    assert by_group["G01"]["filters"] == original["filters"]
+    assert by_group["G01"]["quantity"] == original["quantity"] == 5
+    assert by_group["G02"]["id"] != original["id"]
+    assert by_group["G02"]["merchant_id"] == by_group["G01"]["merchant_id"] == "M01"
+    assert by_group["G02"]["conversation_id"] == "G02"
+    assert by_group["G02"]["source_batch_ids"] == [current["batch_id"]]
+    assert by_group["G02"]["filters"] == original["filters"]
+    assert by_group["G02"]["quantity"] == 5
+    assert all(not demand["human_paused"] for demand in demands)
     assert runtime.store.get("batch", blocked["id"])["human_paused"] is True
     assert any(entry["payload"]["conversation_id"] == "G02" for entry in runtime.sandbox.snapshot()["inbox"])
 
@@ -126,7 +146,7 @@ def queued_followup(runtime, monkeypatch):
     return next(action for action in runtime.store.actions(("queued",)) if action["payload"].get("followup"))
 
 
-def test_resume_rebuilds_queued_initial_reply_from_current_catalog_without_mutating_old_payload(runtime):
+def test_resume_does_not_rebuild_queued_initial_reply_from_current_catalog(runtime):
     runtime.catalog({"products": []})
     send(runtime)
     runtime.advance(10)
@@ -146,15 +166,12 @@ def test_resume_rebuilds_queued_initial_reply_from_current_catalog_without_mutat
     old_action = runtime.store.action(original["action_key"])
     assert old_action["payload"] == original_payload
     assert old_action["state"] == "cancelled"
-    inbox = runtime.sandbox.snapshot()["inbox"]
-    assert len(inbox) == 1
-    assert inbox[0]["action_key"] != original["action_key"]
-    assert "3 台" in inbox[0]["payload"]["text"]
-    assert "暂未找到" not in inbox[0]["payload"]["text"]
-    assert runtime.store.list("demand")[0]["match_quantity"] == 3
+    assert old_action["outcome"]["reason"] == "control_start_no_send"
+    assert runtime.sandbox.snapshot()["inbox"] == []
+    assert [action["action_key"] for action in runtime.store.actions() if action["kind"] == "message"] == [original["action_key"]]
 
 
-def test_resume_rebuilds_queued_followup_and_consumes_only_one_allowance(runtime, monkeypatch):
+def test_resume_releases_queued_followup_allowance_without_rebuilding(runtime, monkeypatch):
     original = queued_followup(runtime, monkeypatch)
     original_payload = copy.deepcopy(original["payload"])
     before = runtime.store.list("demand")[0]
@@ -170,15 +187,12 @@ def test_resume_rebuilds_queued_followup_and_consumes_only_one_allowance(runtime
     assert old_action["state"] == "cancelled"
     assert old_action["payload"] == original_payload
     inbox = runtime.sandbox.snapshot()["inbox"]
-    assert len(inbox) == initial_send_count + 1
-    replacement = inbox[-1]
-    assert replacement["action_key"] != original["action_key"]
-    assert replacement["payload"]["followup"] is True
-    assert "2 台" in replacement["payload"]["text"]
-    assert "3 台" not in replacement["payload"]["text"]
+    assert len(inbox) == initial_send_count
+    assert [action["action_key"] for action in runtime.store.actions()
+            if action["payload"].get("followup")] == [original["action_key"]]
     current = runtime.store.list("demand")[0]
-    assert sum(current["quota"].values()) == 1
-    assert current["unanswered"] == 1
+    assert sum(current["quota"].values()) == 0
+    assert current["unanswered"] == 0
     assert current["pending_notification"] == ""
 
 
@@ -196,8 +210,6 @@ def test_resume_cancels_queued_followup_when_all_matching_inventory_disappeared(
     assert cancelled["payload"] == original_payload
     assert len(runtime.sandbox.snapshot()["inbox"]) == send_count
     current = runtime.store.list("demand")[0]
-    assert current["match_count"] == 0
-    assert current["pending_since"] is None
     assert current["pending_notification"] == ""
     assert sum(current["quota"].values()) == 0
     assert current["unanswered"] == 0
@@ -232,8 +244,9 @@ def test_resume_does_not_replace_or_re_reserve_submitted_or_uncertain_followups(
 
 def test_revoked_group_permissions_do_not_block_same_merchants_authorized_group(runtime):
     runtime.catalog({"products": []})
-    send(runtime)
+    original_receipt = send(runtime)
     runtime.advance(31)
+    original, = runtime.store.list("demand")
     pending = send(runtime, "这批情况待核实")
     runtime.catalog({"permissions": {"M01": ["G02"]}})
     runtime.advance(31)
@@ -244,7 +257,20 @@ def test_revoked_group_permissions_do_not_block_same_merchants_authorized_group(
     runtime.advance(31)
     assert runtime.store.get("batch", current["batch_id"])["state"] == "processed"
     assert runtime.store.get("batch", pending["batch_id"])["state"] == "blocked"
-    assert len(runtime.store.list("demand")) == 1
+    demands = runtime.store.list("demand")
+    assert len(demands) == 2
+    by_group = {demand["group_id"]: demand for demand in demands}
+    assert set(by_group) == {"G01", "G02"}
+    assert by_group["G01"]["id"] == original["id"]
+    assert by_group["G01"]["source_batch_ids"] == original["source_batch_ids"] == [original_receipt["batch_id"]]
+    assert by_group["G01"]["filters"] == original["filters"]
+    assert by_group["G01"]["quantity"] == original["quantity"] == 5
+    assert by_group["G02"]["id"] != original["id"]
+    assert by_group["G02"]["merchant_id"] == by_group["G01"]["merchant_id"] == "M01"
+    assert by_group["G02"]["conversation_id"] == "G02"
+    assert by_group["G02"]["source_batch_ids"] == [current["batch_id"]]
+    assert by_group["G02"]["filters"] == original["filters"]
+    assert by_group["G02"]["quantity"] == 5
     assert runtime.service._pending_input("M01") is False
     assert any(entry["payload"]["conversation_id"] == "G02" for entry in runtime.sandbox.snapshot()["inbox"])
 
@@ -269,11 +295,9 @@ def test_resume_blocks_old_all_sold_action_when_inventory_grew_during_pause(runt
 
     set_group_pause(runtime, False)
     stale = runtime.store.action(original["action_key"])
-    assert stale["state"] == "blocked"
-    assert stale["outcome"].get("definitely_not_executed") is True
+    assert stale["state"] == "cancelled"
+    assert stale["outcome"]["reason"] == "control_start_no_send"
     assert stale["payload"] == original_payload
-    assert any(issue["kind"] == "action" and issue["subject_id"] == original["action_key"] and issue["state"] == "open"
-               for issue in runtime.store.list("issue"))
     runtime.run()
     current = runtime.sandbox.snapshot()
     assert current["products"][0]["quantity"] == 10

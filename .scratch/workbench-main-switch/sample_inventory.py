@@ -6,14 +6,14 @@ import argparse
 from copy import deepcopy
 import hashlib
 import json
-import math
 from pathlib import Path
 import re
 from threading import RLock
 from types import SimpleNamespace
 
 from middle_platform.business import stable_id
-from middle_platform.contracts import IntegrationUnavailable, exact_match, validate_filters, validate_snapshot
+from middle_platform.contracts import (IntegrationUnavailable, PRODUCT_CONDITION_FIELDS, exact_match,
+                                      match_conditions, query_goods_options, validate_filters, validate_snapshot)
 from middle_platform.group_product_csv import PREVIEW_NOTICE
 from middle_platform.inbound import native_reply_text_matches
 from middle_platform.posting_compliance import valid_id
@@ -35,7 +35,7 @@ USER_CONFIG = {
     "max_preview_products": 3,
 }
 SOURCE = "sample-miniapp-json"
-SPEC_FIELDS = {"brand", "model", "memory", "capacity", "color", "condition", "price", "quantity", "status"}
+SPEC_FIELDS = {"brand", "model", "memory", "capacity", "color", "condition", "price", "quantity", "status"} | PRODUCT_CONDITION_FIELDS
 
 
 class LocalSampleInventoryBackend(ScopedInventoryBackend):
@@ -136,14 +136,17 @@ class LocalSampleInventoryBackend(ScopedInventoryBackend):
         for product in current._products:
             if product["status"] != "available" or product["quantity"] <= 0:
                 continue
-            known_filters = {name: value for name, value in filters.items()
-                             if ("price" if name.startswith("price_") else name) in product}
-            if len(known_filters) != len(filters) and exact_match(product, known_filters):
+            if match_conditions(product, filters) is None:
                 raise IntegrationUnavailable("sample inventory does not cover every explicit condition")
         products = [{**product, "source": SOURCE} for product in current._products
                     if product["status"] == "available" and product["quantity"] > 0 and exact_match(product, filters)]
         return {"products": products, "permission_checked": True, "quantity_reliable": True,
-                "complete": True, "source": SOURCE, **self._provenance()}
+                "complete": True, "source": SOURCE, **self._provenance(), "query_evidence": {
+                    "query": {"viewer_id": viewer_id, "filters": filters, "group_id": group_id, "seller_id": seller_id},
+                    "source": {"id": SOURCE, "domain": "sample", "dataset_id": self.dataset_id,
+                               "version": "sha256:" + self.expected_sha256, "observed_at": None},
+                    "coverage": {"complete": True, "basis": "full_enumeration"},
+                }}
 
     def summary(self):
         try:
@@ -175,15 +178,12 @@ class LocalSampleRules(WeComGroupRules):
             filters = validate_filters(filters)
         except (ValueError, TypeError):
             return None
-        for name in filters:
-            field = "price" if name.startswith("price_") else name
-            value = specs.get(field)
-            if (field == "price" and (type(value) not in (int, float) or not math.isfinite(value) or value < 0)
-                    or field != "price" and (not isinstance(value, str) or not value.strip())):
-                return None
         if specs.get("status") not in ("available", "sold", "unlisted"):
             return None
-        return specs["quantity"] >= (quantity or 1) and exact_match(specs, filters)
+        matched = match_conditions(specs, filters)
+        if matched is None:
+            return None
+        return specs["quantity"] >= (quantity or 1) and specs["status"] == "available" and matched
 
     def _lookup(self, row, filters, quantity, *, links=None):
         route = _coordinates(row)
@@ -196,7 +196,7 @@ class LocalSampleRules(WeComGroupRules):
         try:
             self._authorize(route)
             filters = validate_filters(filters)
-            snapshot = self.backend.query_goods(row["merchant_id"], filters, group_id=route["group_id"])
+            snapshot = query_goods_options(self.backend, row["merchant_id"], filters, group_id=route["group_id"])
         except EVIDENCE_ERRORS:
             return "unknown", "sample_inventory_read_failed", []
         if (not isinstance(snapshot, dict) or snapshot.get("source") != SOURCE
@@ -275,20 +275,21 @@ class LocalSampleRules(WeComGroupRules):
     def _test_reply_preview(self, row, state):
         if state not in ("matched", "empty"):
             return None
-        preview = super()._test_reply_preview(row, state)
-        if preview is None:
-            return None
         demand, filters, reason = self._current(row)
         if reason:
             return None
         current, _, matches = self._lookup(row, filters, self._remaining(demand))
         if current != state:
             return None
-        lines = [PREVIEW_NOTICE]
-        if state == "empty":
-            lines.append("模拟小程序查询：样本货盘中暂无符合条件的商品。")
-        else:
-            lines.append("模拟小程序查询，符合条件的样本商品：")
+        verified = "本群找到符合条件的样本商品" if state == "matched" else "样本货盘中暂无符合条件的商品"
+        preview = super()._test_reply_preview(row, state, verified_result=verified)
+        if preview is None:
+            return None
+        rendered = preview["text"].removeprefix(PREVIEW_NOTICE)
+        lines = [PREVIEW_NOTICE, "模拟小程序查询", rendered]
+        if preview["reply_text"]["mode"] == "override" and verified not in rendered:
+            lines.append(verified + "。")
+        if state == "matched":
             for index, match in enumerate(matches, 1):
                 specs = match["specs"]
                 details = [label + " " + str(specs[field]) for field, label in (

@@ -387,6 +387,16 @@ def test_trade_inbox_persists_outage_and_retries_with_readback_without_automatic
     assert case.trade.client.post("/api/events", json=edited, headers=source).status_code == 409
 
     clock.advance(1)
+    delayed = callback("930004", second["data"]["send_time"] + 1, text=notice)
+    assert case.submit(delayed) == (200, b"ok")
+    assert bridge.deliver_once() is True
+    delayed_receipt = case.receipts[-1]
+    delayed_event = service.store.event_record(delayed_receipt["event_id"])["payload"]
+    assert delayed_event["delivery_mode"] == "recovery"
+    original[delayed_event["event_id"]] = delayed_event
+    recovered_batches.add(delayed_receipt["batch_id"])
+
+    clock.advance(1)
     assert case.submit(callback("930003", int(clock()), text="恢复后的新消息")) == (200, b"ok")
     assert bridge.deliver_once() is True
     fresh_receipt = case.receipts[-1]
@@ -534,7 +544,9 @@ def exercise_ingress(case, patch, directory):
     detail = response.get_json()
     assert detail["filters"] == {"model": "15 Pro", "capacity": "256G"}
     assert detail["quantity"] == 1
-    assert detail["source_batches"] == [{"batch_id": batch["id"], "events": [envelope]}]
+    recognition = case.trade.store.get("batch", batch["id"])["recognition"]
+    assert detail["source_batches"] == [{"batch_id": batch["id"], "events": [envelope],
+                                        "original_recognition": recognition, "effective_recognition": recognition}]
     return detail
 
 

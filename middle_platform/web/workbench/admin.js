@@ -11,23 +11,81 @@ const POLICY_FIELDS = {
 };
 
 const WECOM_REPLY_PATH = "/api/settings/wecom-reply-templates";
-const WECOM_REPLY_FIELDS = {matched: "有匹配", empty: "无匹配"};
+const WECOM_REPLY_FIELDS = {matched: "有匹配", empty: "已核实无匹配", new_seller: "新卖家"};
 const WECOM_REPLY_LIMIT = 500;
 const WECOM_REPLY_RESULTS = ["{group_result}", "{other_result}"];
 const GROUP_SEND_PATH = "/api/workbench/group-sends";
 const GROUP_SEND_ADDRESS = ["scope", "account_id", "binding_id", "group_id"];
 const GROUP_SEND_KINDS = {group_notice: "群通知（不 @）", targeted_group_message: "定向群消息（原生 @ 一名商户）"};
-const GROUP_SEND_STATES = {submitted: "已提交 · 未核实送达", failed: "失败 · 替身拒收", pending_review: "待核实"};
+const GROUP_SEND_STATES = {submitted: "已提交 · 未核实送达", failed: "失败 · 通道明确拒绝", pending_review: "待核实", not_submitted: "未提交"};
+const GROUP_SEND_REASONS = {
+  manual_notice_disabled: "人工公告未启用",
+  manual_notice_configuration_incomplete: "缺少独立 SCRM 地址或凭据文件配置",
+  manual_notice_key_unavailable: "独立人工公告凭据不可用",
+  manual_notice_unauthorized: "SCRM 未认可独立机器凭据",
+  manual_notice_operator_not_allowed: "当前操作员未获 SCRM 人工公告授权",
+  manual_notice_no_production_route: "没有生效的正式群授权",
+  manual_notice_route_not_allowed: "目标群未授权或授权已撤销",
+  manual_notice_route_mismatch: "作用域、账号、绑定或群与 SCRM 当前路由不一致",
+  manual_notice_managed_route_unverified: "SCRM 无法核实当前受管路由",
+  manual_notice_receipt_contract_unverified: "提供方普通群文字回执契约未核实",
+  manual_notice_transport_disabled: "SCRM 人工外发被禁用",
+  local_inbox_read_only: "SCRM 仅允许只读收件",
+  manual_notice_lease_expired: "SCRM 设备授权缺失或过期",
+  manual_notice_binding_unverified: "当前企微绑定或会话未核实",
+  manual_notice_client_offline: "企微客户端已断连或账号不符",
+  manual_notice_identity_changed: "企微身份或会话在提交前改变",
+  manual_notice_expired: "本次公告请求已过期",
+  manual_notice_adapter_unavailable: "无法读取 SCRM 人工公告能力",
+  manual_notice_adapter_outcome_unknown: "SCRM 请求中断，是否提交须核实",
+  manual_notice_submission_uncertain: "请求已保留，尚无可核实的结果",
+  manual_notice_channel_outcome_unknown: "通道调用中断，是否提交须核实",
+  manual_notice_unverified_adapter_result: "SCRM 返回结果无法核实",
+  manual_notice_unverified_channel_result: "通道原始结果无法确认提交状态",
+  manual_notice_delivery_unverified: "通道确认提交，未核实收件人可见",
+  manual_notice_channel_rejected: "通道明确拒绝请求",
+  manual_targeted_reader_missing: "未装配独立的当前成员与原生 @ 权限来源",
+  manual_targeted_target_unverified: "当前完整名册或原生 @ 权限未核实",
+  manual_targeted_mapping_unverified: "完整名册中存在未核实的业务身份映射",
+  manual_targeted_mapping_ambiguous: "同一商户存在重复成员映射，无法确定唯一目标",
+  manual_targeted_target_changed: "目标或依据已变化，请刷新并重新核对",
+  manual_targeted_no_verified_merchant: "当前没有唯一获准且可原生 @ 的商户",
+};
+const groupSendReason = (reason) => GROUP_SEND_REASONS[reason] || GROUP_SEND_REASONS[String(reason).replace("manual_targeted_", "manual_notice_")]?.replaceAll("公告", "定向消息").replaceAll("普通群文字", "单人原生 @") || reason;
 const PATROL_MEMBERS_PATH = "/api/workbench/wecom-patrol-members";
+const PATROL_CONTROLS_PATH = "/api/workbench/wecom-patrol-controls";
+const PATROL_REMINDER_TEXT = "老板，这条商品帖不满足我们的要求，请重新发送。";
+const PATROL_CONTROL_LABELS = {patrol: "巡检", reminders: "整改提醒"};
+const PATROL_CONTROL_REASONS = {
+  posting_compliance_disabled: "部署尚未允许巡检",
+  posting_reminders_disabled: "部署尚未允许整改提醒",
+  posting_classifier_missing: "缺少发言识别能力",
+  posting_product_reader_missing: "缺少可信商品链接判据",
+  patrol_roster_unavailable: "当前群成员名单不可用",
+  patrol_roster_unconfirmed: "当前群员工名单尚未确认",
+  patrol_route_epoch_changed: "群授权已变化，请重新确认员工名单",
+  patrol_route_inactive: "当前群未在生效的白名单内",
+  patrol_not_enabled: "请先开启并核实巡检生效",
+  patrol_native_correction_21_missing: "原生整改提醒能力尚未就绪（21）",
+  native_quote_purpose_not_supported: "整改用途尚未独立授权",
+  native_quote_disabled: "原生通道部署开关已关闭",
+  native_quote_configuration_incomplete: "原生通道配置未齐备",
+  native_quote_capability_unverified: "整改组合能力尚未核实",
+  native_quote_transport_unavailable: "整改机器通道暂不可用",
+  native_quote_provider_contract_unverified: "整改提供方组合及受理合同尚未核实",
+  native_correction_target_reader_missing: "缺少当前原作者与可 @ 技术来源",
+  native_correction_target_unverified: "当前原作者或可 @ 权限尚未核实",
+  native_correction_target_changed: "原作者技术身份已变化，请重新核对",
+};
+export const patrolControlReason = (reason) => PATROL_CONTROL_REASONS[reason] || reason;
 const GROUP_WHITELIST_PATH = "/api/workbench/wecom-group-whitelist";
 const GROUP_WHITELIST_LABELS = {off: "不参与", test: "测试群", production: "正式群"};
 const GROUP_WHITELIST_MODES = {test: "测试模式", production: "正式模式"};
 const WECOM_RULE_PATH = "/api/workbench/wecom-group-rules";
-const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_followup: "同日到货推送与跨日跟进建议（离线）", new_seller: "新卖家首台未成交提醒（离线）"};
+const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_followup: "同日到货推送与跨日人工建议", new_seller: "新卖家首台未成交提醒"};
 const WECOM_RULE_FIELDS = {purchase_wait_minutes: "求购等待（分钟）", followup_hours: "跟进建议时限（小时）",
   new_seller_gap_days: "新卖家间隔（自然日）", new_seller_last_day: "新卖家最晚日（含）",
   work_start: "北京时间开始（HH:MM）", work_end: "北京时间结束（HH:MM）"};
-const WECOM_RULE_TEXTS = {matched_text: "有匹配文案", empty_text: "已核实无匹配文案", new_seller_text: "新卖家文案"};
 const WECOM_RULE_STATES = {waiting: "等待中", skipped: "有效引用回复，跳过", matched: "有匹配", empty: "已核实无匹配", unknown: "未知 / 待核实"};
 const PRODUCT_STATES = {available: "在售", sold: "已售完", unlisted: "未上架"};
 const ROLE_LABELS = {admin: "管理员", operator: "运营人员", reply_admin: "文案配置员", buyer: "买家", seller: "卖家", both: "买卖双方"};
@@ -118,10 +176,18 @@ function paused(ctx, kind, id) {
 
 function rangeState(ctx, kind, item) {
   if (paused(ctx, "global", "all")) return {label: "全局已暂停", tone: "warning"};
-  if (kind === "group" && accountIds(item).some((id) => paused(ctx, "account", id))) return {label: "账号已暂停", tone: "warning"};
   if (paused(ctx, kind, item.id)) return {label: "已暂停", tone: "warning"};
   if (ctx.state.policies?.values?.automation_enabled === false) return {label: "策略已停用", tone: "warning"};
-  return {label: "运行中", tone: "brand"};
+  const accounts = kind === "group" ? accountIds(item) : [];
+  const held = accounts.filter((id) => paused(ctx, "account", id));
+  if (held.length) return {label: held.length === accounts.length ? "账号已暂停" : "部分账号已暂停", tone: "warning"};
+  return {label: "未暂停", tone: "neutral"};
+}
+
+function rangeControlReasons(ctx, kind, item) {
+  const blockers = [...list(item.blocked_by), ...(kind === "group" ? Object.values(item.account_blockers || {}).flat() : [])];
+  return [...new Map(blockers.map((row) => [`${row.scope_type}:${row.scope_id}`, row])).values()]
+    .map((row) => `<span class="admin-cell-meta">${escape(ctx, `${({global: "全局", account: "账号", group: "群", policy: "策略"})[row.scope_type]} · ${row.scope_id} · ${row.reason} · v${row._version}`)}</span>`).join("");
 }
 
 function policyDraft(ctx) {
@@ -174,7 +240,7 @@ function applyReplyTemplates(store, values) {
     throw new Error("未收到可用的企微回复文案版本。");
   }
   store.values = values;
-  store.draft = {matched: values.matched, empty: values.empty};
+  store.draft = Object.fromEntries(Object.keys(WECOM_REPLY_FIELDS).map((name) => [name, values[name]]));
   store.conflicted = false;
 }
 
@@ -186,6 +252,7 @@ export async function loadWecomReplyTemplates(ctx, reload = false) {
   ctx.render();
   try {
     applyReplyTemplates(store, await ctx.api(WECOM_REPLY_PATH));
+    reflectGlobalReplies(ctx, store.values);
   } catch (error) {
     store.error = [404, 405, 501].includes(error.status)
       ? "当前服务暂不支持读取企微回复文案。原有贸易群策略不受影响。"
@@ -204,11 +271,11 @@ function renderReplyTemplates(ctx) {
   const switchAccount = ctx.session?.can_edit_wecom_reply_templates === false && !mobile()
     ? button(ctx, "使用文案配置账号", "admin-role-switch", {data: {role: "reply_admin"}}) : "";
   return `<form class="card admin-policy-card admin-reply-card" data-admin-form="wecom-reply-templates" aria-labelledby="wecom-reply-title">
-    <div class="admin-card-heading"><div><h2 id="wecom-reply-title">企微求购回复文案</h2><p class="muted">用同一条求购原消息做引用目标；工作台根据已核实的查询结果选择文案。</p></div>${version === undefined ? "" : ctx.badge(`v${version}`, "brand")}</div>
-    <p class="admin-help" id="wecom-reply-help"><code>{group_result}</code> 是本群结果，<code>{other_result}</code> 是可在本群披露的其他货源，两者各保留一次且本群在前。没有获准的其他结果时，系统会把后一个占位替换为空；有结果时自带分隔符。每份最多 ${WECOM_REPLY_LIMIT} 字，不加链接、写死的数量或可售承诺。</p>
+    <div class="admin-card-heading"><div><h2 id="wecom-reply-title">企微求购回复文案 · 全局默认</h2><p class="muted">仅对选择继承全局默认的群和文案分支生效。分群覆盖请在「企微授权群规则」核对。</p></div>${version === undefined ? "" : ctx.badge(`v${version}`, "brand")}</div>
+    <p class="admin-help" id="wecom-reply-help">有匹配和无匹配须按顺序各保留一次 <code>{group_result}</code>、<code>{other_result}</code>。未获准披露其他结果时，后一个占位替换为空。新卖家文案不用占位符。每份最多 ${WECOM_REPLY_LIMIT} 字，不加链接、写死的数量或可售承诺。</p>
     <p class="admin-help">「无匹配」只用于查数成功且范围完整的情况；查数未知、失败或引用未核实均不外发。样本回复由系统固定添加「仅供演练，不代表真实可售库存，不可下单」声明。</p>
     ${store.values ? `<div class="admin-field-grid">${Object.entries(WECOM_REPLY_FIELDS).map(([name, label]) => `<label class="field admin-field" for="wecom-reply-${name}"><span>${label}</span><textarea id="wecom-reply-${name}" name="${name}" rows="4" maxlength="${WECOM_REPLY_LIMIT}" aria-describedby="wecom-reply-help" data-action="admin-input" data-draft="wecom-reply-templates" required${readonly || busy ? " readonly" : ""}>
-${escape(ctx, store.draft[name])}</textarea></label>`).join("")}</div>` : ""}
+${escape(ctx, store.draft[name])}</textarea><span class="admin-cell-meta">已保存的全局默认 v${version}</span><span class="source-quote">${escape(ctx, store.values[name])}</span></label>`).join("")}</div>` : ""}
     ${busy || !store.values && !store.error ? `<p class="admin-help" role="status">${store.saving ? "正在保存企微回复文案…" : "正在读取企微回复文案…"}</p>` : ""}
     ${store.conflicted ? `<p class="form-error" role="alert">文案已有更新，本次未保存。草稿已保留；可先复制，再载入最新文案核对后重新编辑。</p>` : ""}
     ${store.error ? `<p class="form-error" role="alert">${escape(ctx, store.error)}</p>` : ""}
@@ -227,32 +294,118 @@ function selectRuleRoute(store, key) {
   const entry = list(store.snapshot?.routes).find((item) => groupSendKey(item.route) === key);
   store.route = entry ? key : "";
   store.draft = entry ? {...entry.settings} : null;
+  store.modes = entry?.reply_text ? Object.fromEntries(Object.entries(entry.reply_text).map(([branch, copy]) => [branch, copy.mode])) : null;
+  store.editGlobalVersion = entry?.global_reply_version;
+  store.conflicted = false;
+  store.dirty = false;
 }
 
-const FIRST_REPLY_STATES = {not_sent: "未发", submitted: "已提交（离线回执）", failed: "提交失败", unknown: "待核实", mixed: "见各动作结果"};
+function reflectGlobalReplies(ctx, values) {
+  const store = ruleState(ctx);
+  for (const entry of list(store.snapshot?.routes)) {
+    if (!entry.reply_text || values._version < entry.global_reply_version) continue;
+    entry.global_reply_version = values._version;
+    for (const [branch, copy] of Object.entries(entry.reply_text)) {
+      if (copy.mode === "inherit") Object.assign(copy, {text: values[branch], global_version: values._version});
+    }
+  }
+  if (!store.dirty) store.editGlobalVersion = list(store.snapshot?.routes).find((item) => groupSendKey(item.route) === store.route)?.global_reply_version;
+}
+
+function replyTextSource(copy) {
+  if (!copy) return "";
+  return copy.source === "group_override" ? `分群覆盖 v${copy.group_version}` : `全局默认 v${copy.global_version} · 分群 v${copy.group_version}`;
+}
+
+function renderRuleCopy(ctx, entry, store, disabled) {
+  return Object.entries(WECOM_REPLY_FIELDS).map(([branch, label]) => {
+    const name = `${branch}_text`;
+    const copy = entry.reply_text?.[branch];
+    const inherits = store.modes?.[branch] === "inherit";
+    const mode = copy ? select(ctx, `${label}来源`, `reply_mode_${branch}`, [
+      {value: "inherit", label: "继承全局默认"}, {value: "override", label: "分群覆盖"},
+    ], store.modes[branch], `data-action="admin-input" data-draft="wecom-rules"${disabled ? " disabled" : ""}`) : "";
+    return `<div>${mode}<label class="field admin-field"><span>${label}覆盖草稿</span><textarea name="${name}" rows="3" maxlength="2000" required data-action="admin-input" data-draft="wecom-rules"${disabled || inherits ? " disabled" : ""}>\n${escape(ctx, store.draft[name])}</textarea></label>${copy ? `
+      <p class="admin-cell-meta">已保存覆盖值：${escape(ctx, copy.saved_text ?? "未保存")}</p>
+      <p class="admin-cell-meta">当前有效 · ${escape(ctx, replyTextSource(copy))}</p><p class="source-quote">${escape(ctx, copy.text)}</p>` : ""}</div>`;
+  }).join("");
+}
+
+const FIRST_REPLY_STATES = {not_sent: "未发", submitted: "已提交 · 未核实送达", failed: "提交失败", unknown: "待核实", mixed: "见各动作结果"};
+const FIRST_REPLY_REASONS = {
+  native_quote_provider_contract_unverified: "提供方原生引用命令及受理合同未核实",
+  native_quote_purpose_not_supported: "当前通道未授权此用途",
+  native_quote_delivery_unverified: "提供方确认受理，收件端可见性待核实",
+  native_quote_provider_receipt_unverified: "提供方结果缺少可信引用受理依据，不重试",
+  native_quote_provider_outcome_unknown: "提供方调用中断，保留原动作待核实",
+  native_quote_receipt_unverified: "引用结果无法核实，保留原动作，不重发",
+  native_quote_source_unverified: "本次原生求购来源未核实",
+  native_quote_reply_handoff_pending: "引用回复尚在交接，暂不发送",
+  native_matched_target_reader_missing: "当前组合用途的成员来源未配置",
+  native_matched_target_unverified: "当前买家成员或原生 @ 权限未核实",
+  native_matched_target_changed: "成员、入群代次或 @ 权限变化，原动作未发送",
+  native_matched_mapping_unverified: "完整成员的商户映射未核实",
+  native_matched_mapping_ambiguous: "商户对应多个当前成员，原动作未发送",
+  native_matched_purchase_source_unverified: "原生 @ 目标与持久求购买家不一致",
+  plan_not_completed: "已冻结原目标，动作尚未完成；不补发或换帖",
+};
 
 function renderFirstReply(ctx, reply) {
   if (!reply) return "—";
   const label = ["silent_at_decision", "silent_at_attempt"].includes(reply.reason) ? "静默未发" : FIRST_REPLY_STATES[reply.status];
-  return `${escape(ctx, label)}<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.at)}</span>${list(reply.actions).map((action) =>
-    `<div>${escape(ctx, FIRST_REPLY_STATES[action.status])} · ${escape(ctx, action.product_id ?? action.quoted_message_id ?? action.target_event_id)}<span class="admin-cell-meta">${escape(ctx, action.receipt_id ?? action.reason)}</span></div>`).join("")}`;
+  return `${escape(ctx, label)}<span class="admin-cell-meta">${escape(ctx, FIRST_REPLY_REASONS[reply.reason] || reply.reason)} · ${time(ctx, reply.at)}</span>${renderNativeReplyActions(ctx, reply.actions)}`;
+}
+
+function renderNativeReplyActions(ctx, actions) {
+  return list(actions).map((action) => {
+    const target = action.decision?.target;
+    const operation = action.operation === "native_mention_and_quote" ? "同条原生 @ 与引用" : "原生引用";
+    const transport = action.transport === "scrm_wecom_native" ? action.contract?.domain === "synthetic"
+      ? `合成${operation}边界` : `SCRM ${operation}边界 · 提供方合同` : action.transport === "offline_fixture" ? "离线合成回执" : "运输来源未核实";
+    return `<div>${escape(ctx, FIRST_REPLY_STATES[action.status])} · ${escape(ctx, action.product_id ?? action.quoted_message_id ?? action.target_event_id)}
+      <span class="admin-cell-meta">${escape(ctx, transport)} · ${escape(ctx, action.contract?.source ?? "")} ${escape(ctx, action.contract?.version ?? "")}</span>
+      <span class="admin-cell-meta">动作 ${escape(ctx, action.id ?? action.action_key)} · ${escape(ctx, action.receipt_id ?? FIRST_REPLY_REASONS[action.reason] ?? action.reason)}</span>
+      ${action.purchase_event_id ? `<span class="admin-cell-meta">求购 ${escape(ctx, action.purchase_event_id)} · 买家 ${escape(ctx, action.buyer_id ?? "")}</span>` : ""}
+      ${target ? `<span class="admin-cell-meta">商户 ${escape(ctx, target.merchant_id)} · 原生成员 ${escape(ctx, target.member_id)} · 入群代次 ${escape(ctx, target.membership_id)}</span><span class="admin-cell-meta">目标代次 ${escape(ctx, target.target_epoch)} · 修订 ${escape(ctx, target.target_revision)} · ${escape(ctx, target.target_proof?.identity_source?.id)} ${escape(ctx, target.target_proof?.identity_source?.version)} · 名册 ${escape(ctx, target.target_proof?.roster_source?.version)} · 权限 ${escape(ctx, target.target_proof?.mentions_source?.version)}</span>` : ""}
+      ${action.purpose ? `<span class="admin-cell-meta">用途 ${escape(ctx, action.purpose)} · ${escape(ctx, operation)}</span>` : ""}
+      ${action.quote ? `<details><summary>引用原生消息 ${escape(ctx, action.quote.message_id)}</summary><span class="admin-cell-meta">${escape(ctx, action.quote.event_id)} · 作者 ${escape(ctx, action.quote.sender_id)}</span><pre class="source-quote">${escape(ctx, action.quote.text)}</pre><span class="admin-cell-meta">本次实际正文 · ${escape(ctx, replyTextSource(action.reply_text))}</span><p class="source-quote">${escape(ctx, action.text)}</p></details>` : action.original_text || action.text ? `<span class="admin-cell-meta">引用 ${escape(ctx, action.quoted_message_id)} · ${escape(ctx, action.original_text)}</span><p class="source-quote">${escape(ctx, action.text)}</p>` : ""}</div>`;
+  }).join("");
 }
 
 function renderCsvReply(ctx, preview, reply) {
   const label = ({submitted: "已提交 · 未验证送达", unknown: "结果待核实 · 不重试", not_sent: "未发送"})[reply?.status] ?? "未发送";
-  return `<strong>CSV 演练 · ${escape(ctx, label)}</strong>${reply ? `<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.updated_at)}</span>` : ""}<details><summary>引用求购原消息 ${escape(ctx, preview.quote?.message_id)}</summary>
-    <pre class="source-quote">${escape(ctx, preview.quote?.text)}</pre><p>${escape(ctx, preview.text)}</p></details>`;
+  return `<strong>${preview.source === "sample-miniapp-json" ? "JSON 样本" : "CSV 演练"} · ${escape(ctx, label)}</strong>${reply ? `<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.updated_at)}</span>` : ""}<details><summary>引用求购原消息 ${escape(ctx, preview.quote?.message_id)}</summary>
+    <pre class="source-quote">${escape(ctx, preview.quote?.text)}</pre><span class="admin-cell-meta">${escape(ctx, replyTextSource(preview.reply_text))}</span><p class="source-quote">${escape(ctx, preview.text)}</p></details>`;
 }
 
 function renderArrivalPush(ctx, push) {
   if (!push) return "—";
   const label = ({ready: "待复核", waiting: "静默待开工", suggested: "已转跨日人工建议"})[push.status] ?? FIRST_REPLY_STATES[push.status];
   return `${escape(ctx, label)}<span class="admin-cell-meta">${escape(ctx, push.reason)} · ${time(ctx, push.due_at ?? push.at)}</span>
-    <div>原无匹配：${time(ctx, push.empty?.decided_at)} · 触发原帖 ${escape(ctx, push.trigger?.message_id)}
+    ${push.purchase ? `<details><summary>原求购 ${escape(ctx, push.purchase.message_id)}</summary><span class="admin-cell-meta">求购 ${escape(ctx, push.purchase.event_id)} · 买家 ${escape(ctx, push.purchase.sender_id)}</span><pre class="source-quote">${escape(ctx, push.purchase.text)}</pre></details>` : ""}
+    <div>原无匹配：${time(ctx, push.empty?.decided_at)}${push.empty?.version !== undefined ? `<span class="admin-cell-meta">原事实 v${escape(ctx, push.empty.version)} · 条件 v${escape(ctx, push.empty.condition_version)} · 剩余 ${escape(ctx, push.empty.quantity)}</span><span class="admin-cell-meta">${escape(ctx, push.empty.reason)} · 求购事项 ${escape(ctx, push.empty.demand_id)}</span>` : ""}
     <span class="admin-cell-meta">${escape(ctx, push.transition_reason)} · ${time(ctx, push.at)} · ${escape(ctx, push.merchant_id)}</span></div>
-    ${list(push.actions).map((action) => `<div>${escape(ctx, FIRST_REPLY_STATES[action.status])} · ${escape(ctx, action.product_id)} · 引用 ${escape(ctx, action.quoted_message_id)}
-      <span class="admin-cell-meta">${escape(ctx, action.text)} · ${escape(ctx, action.original_text)}</span>
-      <span class="admin-cell-meta">${escape(ctx, action.receipt_id ?? action.reason)}</span></div>`).join("")}`;
+    <details><summary>触发原帖 ${escape(ctx, push.trigger?.message_id)}</summary><span class="admin-cell-meta">${escape(ctx, push.trigger?.event_id)} · 商品 ${escape(ctx, push.trigger?.product_id)} · 商户 ${escape(ctx, push.trigger?.merchant_id)}</span><pre class="source-quote">${escape(ctx, push.trigger?.text)}</pre><span class="admin-cell-meta">${escape(ctx, push.trigger?.short_link)}</span></details>
+    ${renderNativeReplyActions(ctx, push.actions)}`;
+}
+
+function newSellerTime(ctx, value) {
+  return typeof value === "number" ? escape(ctx, new Date(value * 1000).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai", hour12: false})) : "—";
+}
+
+function renderNewSellerHistory(ctx, record) {
+  const names = {originals: "合规原帖", claims: "认领", orders: "订单 / 发货"};
+  const coverage = Object.entries(record.coverage || {}).map(([name, proof]) => `<div>${escape(ctx, names[name] || name)} · ${escape(ctx, proof.domain === "synthetic" ? "合成来源" : proof.domain === "provider" ? "提供方来源" : "来源未核实")}
+    <span class="admin-cell-meta">${escape(ctx, proof.id ?? "来源缺失")} · ${escape(ctx, proof.revision ?? "修订缺失")} · 源观测 ${newSellerTime(ctx, proof.observed_at)}</span>
+    <span class="admin-cell-meta">${proof.complete ? "完整区间" : "覆盖未核实"} ${newSellerTime(ctx, proof.complete_from)}–${newSellerTime(ctx, proof.complete_through)}</span></div>`).join("");
+  const first = record.first_sale?.evidence;
+  const negative = first ? `<div>${escape(ctx, first.kind === "claim" ? "已认领 · 不代表成交" : first.kind === "shipment" ? "已有发货证据" : first.kind)} · ${escape(ctx, first.source ?? "")}</div>` : "";
+  const body = record.quote ? renderFirstReply(ctx, {status: record.status, reason: record.reason, actions: [{
+    ...record.receipt, status: record.status, reason: record.reason, id: record.decision?.evidence_revision,
+    quote: record.quote, text: record.text, reply_text: record.reply_text, contract: record.contract,
+    transport: record.receipt?.transport || (record.purpose === "new_seller" ? "scrm_wecom_native" : "offline_fixture"),
+  }]}) : record.text ? `<details><summary>本次文案依据</summary><span class="admin-cell-meta">${escape(ctx, replyTextSource(record.reply_text))}</span><p class="source-quote">${escape(ctx, record.text)}</p></details>` : "";
+  return `${escape(ctx, list(record.gaps).join(" · "))}${negative}${coverage}${body}${!record.quote && record.receipt?.receipt_id ? `<span class="admin-cell-meta">${escape(ctx, record.receipt.receipt_id)}</span>` : ""}`;
 }
 
 function renderWecomRules(ctx) {
@@ -267,26 +420,26 @@ function renderWecomRules(ctx) {
   const rows = list(entry?.records).map((record) => [
     `${escape(ctx, record.message_id)}<span class="admin-cell-meta">${escape(ctx, record.event_id)}</span>`,
     escape(ctx, record.merchant_id), time(ctx, record.occurred_at), escape(ctx, WECOM_RULE_STATES[record.state]),
-    `${escape(ctx, record.reason)}<span class="admin-cell-meta">${time(ctx, record.decided_at)}</span>`,
+    `${escape(ctx, record.reason)}<span class="admin-cell-meta">${time(ctx, record.decided_at)}</span>${record.lookup_wait ? `<span class="admin-cell-meta">实际等待 ${escape(ctx, record.lookup_wait.minutes)} 分钟 · 参数 v${escape(ctx, record.lookup_wait.settings_version)}</span><span class="admin-cell-meta">原消息 ${time(ctx, record.lookup_wait.source_occurred_at)} · 到期 ${time(ctx, record.lookup_wait.due_at)}</span>` : ""}`,
     record.reply ? `${escape(ctx, record.reply.message_id)} · ${time(ctx, record.reply.occurred_at)}<span class="admin-cell-meta">${escape(ctx, record.reply.text)}</span>` : "—",
     list(record.matches).map((post) => `<div>${escape(ctx, post.product_id)} · ${escape(ctx, post.message_id)}<span class="admin-cell-meta">${escape(ctx, post.short_link)}</span></div>`).join("") || "—",
     record.reply_preview ? renderCsvReply(ctx, record.reply_preview, record.test_quote_reply) : renderFirstReply(ctx, record.first_reply),
     renderArrivalPush(ctx, record.arrival_push),
   ]);
   const sellerRows = list(entry?.new_seller_records).map((record) => [
-    escape(ctx, record.merchant_id),
-    record.first_post ? `${escape(ctx, record.first_post.message_id)} · ${time(ctx, record.first_post.occurred_at)}` : "—",
-    `${escape(ctx, record.trigger.message_id)} · ${time(ctx, record.trigger.occurred_at)}`,
+    `${escape(ctx, record.merchant_id)}${record.membership ? `<span class="admin-cell-meta">入群 ${newSellerTime(ctx, record.membership.joined_at)} · 代次 ${escape(ctx, record.membership.membership_epoch)}</span><span class="admin-cell-meta">${escape(ctx, record.membership.source?.id ?? "入群来源缺失")} · 源观测 ${newSellerTime(ctx, record.membership.source?.observed_at)}</span>` : ""}`,
+    record.first_post ? `${escape(ctx, record.first_post.message_id)} · ${newSellerTime(ctx, record.first_post.occurred_at)}` : "—",
+    `${escape(ctx, record.trigger.message_id)} · ${newSellerTime(ctx, record.trigger.occurred_at)}`,
     `${record.window ? `${escape(ctx, record.day ?? "—")} / ${escape(ctx, record.window.first_day)}–${escape(ctx, record.window.last_day)} 日` : "—"}
      ${record.work_window ? `<span class="admin-cell-meta">原帖工作窗 ${escape(ctx, record.work_window.work_start)}–${escape(ctx, record.work_window.work_end)}</span>` : ""}`,
     `${escape(ctx, FIRST_REPLY_STATES[record.status] ?? "待复核")}<span class="admin-cell-meta">${escape(ctx, record.reason ?? "")}</span>`,
-    `${escape(ctx, list(record.gaps).join(" · ") || record.first_sale?.evidence?.kind || "—")}
-      <span class="admin-cell-meta">${escape(ctx, record.receipt?.receipt_id ?? "")}</span>`,
+    renderNewSellerHistory(ctx, record),
   ]);
   return `<section class="card admin-policy-card admin-wecom-rule-card" aria-labelledby="wecom-group-rules-title">
     <div class="admin-card-heading"><div><h2 id="wecom-group-rules-title">企微授权群规则</h2><p class="muted">默认停用；保存参数不启用规则。工作时间只约束自动外发；已提交不是已送达。</p></div>
     ${button(ctx, store.snapshot ? "刷新设置与判定" : "读取授权群规则", "admin-wecom-rules-read", {disabled: busy, disabledReason: "正在处理请求"})}</div>
     ${store.error ? notice(ctx, store.error, "warning") : ""}
+    ${store.conflicted ? notice(ctx, "配置已有更新，本次未保存。草稿已保留；请先复制需要保留的内容，再刷新载入最新版本。", "warning") : ""}
     ${store.snapshot && !entries.length ? notice(ctx, "没有已核实的企微规则授权路由。") : ""}
     ${entry?.inventory_source === "group-test-csv" ? notice(ctx, entry.test_quote_configured
       ? "当前只查本群 CSV 样本库存。首查规则启用后，符合条件的新求购会在此测试群原生引用回复一次。"
@@ -294,8 +447,11 @@ function renderWecomRules(ctx) {
     ${entry ? `${select(ctx, "授权路由", "rule_route", options, store.route, `data-action="admin-input" data-draft="wecom-rules"${busy ? " disabled" : ""}`)}
       <form class="admin-wecom-rule-form">
         <div class="admin-field-grid">${Object.entries(WECOM_RULE_FIELDS).map(([name, label]) => field(ctx, label, name, store.draft[name], {type: name.startsWith("work_") ? "text" : "number", required: true, min: name.startsWith("work_") ? undefined : 1, disabled, draft: "wecom-rules"})).join("")}</div>
-        <div class="admin-field-grid">${Object.entries(WECOM_RULE_TEXTS).map(([name, label]) => `<label class="field admin-field"><span>${label}</span><textarea name="${name}" rows="3" maxlength="2000" required data-action="admin-input" data-draft="wecom-rules"${disabled ? " disabled" : ""}>\n${escape(ctx, store.draft[name])}</textarea></label>`).join("")}</div>
-        ${editable ? button(ctx, "保存参数（不启用）", "admin-wecom-rules-save", {className: "primary", disabled: busy, disabledReason: "正在处理请求"}) : ""}
+        <p class="admin-help">首查运行时采用当前已保存的等待参数；下方显示实际使用的分钟数、参数版本和原消息到期依据。</p>
+        <p class="admin-help">跟进建议时限默认 12 小时，从最新有效求购原消息起算；缩短立即生效，延长不会延寿已有建议。它不改变求购生命周期。跨日人工建议不依赖发送开关、原生通道或自动工作窗口。</p>
+        ${entry.reply_text ? `<p class="admin-help">群参数 v${escape(ctx, entry.settings_version)}。分群覆盖使用普通正文，不用占位符；每份新文案最多 ${WECOM_REPLY_LIMIT} 字。切换来源只更新草稿，保存后生效。</p>` : ""}
+        <div class="admin-field-grid">${renderRuleCopy(ctx, entry, store, disabled)}</div>
+        ${editable ? button(ctx, "保存参数（不启用）", "admin-wecom-rules-save", {className: "primary", disabled: busy || store.conflicted, disabledReason: store.conflicted ? "请载入最新版本" : "正在处理请求"}) : ""}
       </form>
       <div class="admin-wecom-rule-toggles">${list(store.snapshot.rules).filter((rule) => Object.hasOwn(WECOM_RULE_LABELS, rule)).map((rule) => {
         const active = entry.activation?.[rule];
@@ -304,7 +460,7 @@ function renderWecomRules(ctx) {
       }).join("")}</div>
       ${table(ctx, ["原生消息 / 事件", "求购商户", "来源时间", "状态", "判定依据 / 时间", "引用回复证据", "本群匹配原帖", "首次结果回复 / 回执", "同日到货 / 回执"], rows, "该路由暂无求购规则判定")}
       <h3>新卖家首台未成交提醒</h3>
-      ${table(ctx, ["卖家", "首帖", "触发原帖", "北京时间自然日 / 窗口", "状态 / 未发原因", "证据缺项 / 离线回执"], sellerRows, "该路由暂无新卖家提醒记录")}` : ""}
+      ${table(ctx, ["卖家 / 入群", "首帖", "触发原帖", "北京时间自然日 / 窗口", "状态 / 未发原因", "分类历史 / 实际正文 / 回执"], sellerRows, "该路由暂无新卖家提醒记录")}` : ""}
   </section>`;
 }
 
@@ -315,10 +471,11 @@ async function useWecomRules(ctx, action, element) {
   if (action !== "admin-wecom-rules-read" && (!entry || !admin(ctx) || mobile())) return;
   let request = null;
   if (action === "admin-wecom-rules-save") {
-    if (!element.closest("form")?.reportValidity()) return;
+    if (store.conflicted || !element.closest("form")?.reportValidity()) return;
     const settings = {...store.draft};
     for (const key of Object.keys(WECOM_RULE_FIELDS).filter((key) => !key.startsWith("work_"))) settings[key] = Number(settings[key]);
-    request = ["/settings", {route: entry.route, settings}];
+    request = ["/settings", {route: entry.route, settings, ...(store.modes ? {reply_modes: {...store.modes},
+      expected_version: entry.settings_version, expected_global_version: store.editGlobalVersion} : {})}];
   } else if (action === "admin-wecom-rules-activate" && Object.hasOwn(WECOM_RULE_LABELS, element.dataset.rule)) {
     request = ["/activation", {route: entry.route, rule: element.dataset.rule, enabled: element.dataset.enabled === "true"}];
   }
@@ -331,8 +488,8 @@ async function useWecomRules(ctx, action, element) {
       const [suffix, body] = request;
       const saved = await ctx.api(WECOM_RULE_PATH + suffix, {method: "PUT", body});
       if (suffix === "/settings") {
-        entry.settings = saved.settings;
-        store.draft = {...saved.settings};
+        Object.assign(entry, saved);
+        selectRuleRoute(store, store.route);
         ctx.toast("规则参数已保存；启用状态未改变。");
       } else {
         entry.activation = saved.activation;
@@ -345,7 +502,8 @@ async function useWecomRules(ctx, action, element) {
       selectRuleRoute(store, selected ? groupSendKey(selected.route) : "");
     }
   } catch (error) {
-    store.error = error.message || "未能确认规则操作，请刷新核对。";
+    if (request?.[0] === "/settings" && error.status === 409) store.conflicted = true;
+    else store.error = error.message || "未能确认规则操作，请刷新核对。";
   } finally {
     store.busy = false;
     ctx.render();
@@ -411,7 +569,7 @@ function accountTable(ctx) {
     const env = environment(ctx);
     const source = env.connected ? syntheticItem(ctx, item) ? "原中台合成账号" : "原中台观测账号" : "本地演练账号";
     const connection = env.connected ? syntheticItem(ctx, item) ? "合成接入" : item.status === "observed" ? "已观察到消息" : item.status === "offline" ? "离线记录" : "接入状态未核实" : item.status === "offline" ? "模拟离线" : "模拟接入";
-    return [`<strong>${escape(ctx, item.name || item.id)}</strong><span class="admin-cell-meta">${escape(ctx, item.id)} · ${source}</span>`, groups.map((group) => `${escape(ctx, group.id)} · ${escape(ctx, group.name)}`).join("<br>") || "尚未关联群", ctx.badge(connection, "neutral"), ctx.badge(status.label, status.tone), time(ctx, item.updated_at), directoryActions(ctx, "account", item)];
+    return [`<strong>${escape(ctx, item.name || item.id)}</strong><span class="admin-cell-meta">${escape(ctx, item.id)} · ${source}</span>`, groups.map((group) => `${escape(ctx, group.id)} · ${escape(ctx, group.name)}`).join("<br>") || "尚未关联群", ctx.badge(connection, "neutral"), ctx.badge(status.label, status.tone) + rangeControlReasons(ctx, "account", item), time(ctx, item.updated_at), directoryActions(ctx, "account", item)];
   });
   return `<section class="card admin-directory-card"><div class="admin-table-heading"><h2>接入账号</h2><p class="muted">账号负责接入，商户代表买卖双方身份；观测记录不代表当前在线。</p></div>${table(ctx, ["接入账号", "关联群", "接入状态", "自动化状态", "更新时间", "操作"], rows, "暂无接入账号记录")}</section>`;
 }
@@ -420,7 +578,7 @@ function groupTable(ctx) {
   const rows = rowsFor(ctx, "groups").map((item) => {
     const members = list(item.member_ids).length ? item.member_ids : rowsFor(ctx, "merchants").filter((merchant) => list(merchant.groups).includes(item.id)).map((merchant) => merchant.id);
     const status = rangeState(ctx, "group", item);
-    return [`<strong>${escape(ctx, item.name || item.id)}</strong><span class="admin-cell-meta">${escape(ctx, item.id)} · 关联账号 ${escape(ctx, accountIds(item).join("、") || "未提供")}</span>`, members.map((id) => escape(ctx, id)).join(" · ") || "暂无成员记录", `${members.length} 位商户`, ctx.badge(status.label, status.tone), button(ctx, "商户权限", "admin-permissions", {className: "ghost", data: {id: item.id}}), directoryActions(ctx, "group", item)];
+    return [`<strong>${escape(ctx, item.name || item.id)}</strong><span class="admin-cell-meta">${escape(ctx, item.id)} · 关联账号 ${escape(ctx, accountIds(item).join("、") || "未提供")}</span>`, members.map((id) => escape(ctx, id)).join(" · ") || "暂无成员记录", `${members.length} 位商户`, ctx.badge(status.label, status.tone) + rangeControlReasons(ctx, "group", item), button(ctx, "商户权限", "admin-permissions", {className: "ghost", data: {id: item.id}}), directoryActions(ctx, "group", item)];
   });
   return `<section class="card admin-directory-card"><div class="admin-table-heading"><h2>群与运行范围</h2><p class="muted">${environment(ctx).connected && !environment(ctx).synthetic ? "目录来自已观察到的消息，群关系不代表当前成员或货源授权。" : "暂停期间仍然接收并记录入站消息。"}</p></div>${table(ctx, ["群 / 接入账号", "商户关系", "成员", "运行状态", "可见范围", "操作"], rows, "暂无群档案记录")}</section>`;
 }
@@ -462,7 +620,7 @@ const currentPatrolState = (ctx, store) => canReadPatrolMembers(ctx) && ctx.sess
 const patrolCanEdit = (ctx, store) => currentPatrolState(ctx, store) && store.role === "admin" && !mobile()
   && Boolean(store.snapshot) && !store.busy && !store.stale;
 const patrolHasChanges = (store) => Boolean(store.snapshot?.members.some((member) => member.employee !== store.selected.has(member.member_id)));
-const patrolCanConfirm = (ctx, store) => patrolCanEdit(ctx, store) && (store.snapshot.version === 0
+const patrolCanConfirm = (ctx, store) => patrolCanEdit(ctx, store) && (store.snapshot.version === 0 || store.snapshot.confirmed_at === null
   || store.snapshot.members.some((member) => !member.confirmed) || patrolHasChanges(store));
 const patrolSelectionText = (store) => `已勾选 ${store.selected.size} 人为员工${patrolHasChanges(store) ? " · 尚未保存" : ""}`;
 const patrolSearchValue = (member) => `${member.nickname} ${member.member_id}`.toLowerCase();
@@ -663,6 +821,144 @@ function confirmPatrolMembers(ctx) {
     }});
 }
 
+function patrolControlsState(ctx) {
+  const settings = ui(ctx);
+  const session = ctx.session;
+  if (settings.patrolControls?.session !== session || settings.patrolControls?.role !== session.role) {
+    settings.patrolControls = {session, role: session.role, routeKey: ""};
+  }
+  return settings.patrolControls;
+}
+
+const currentPatrolControls = (ctx, store) => canReadPatrolMembers(ctx) && environment(ctx).connected
+  && ctx.session === store.session && ctx.session.role === store.role && ctx.ui.admin?.patrolControls === store;
+const selectedPatrolControl = (store) => store.snapshot?.routes.find((entry) => groupSendKey(entry.route) === store.routeKey);
+const canEditPatrolControls = (ctx, store) => currentPatrolControls(ctx, store) && store.role === "admin" && !mobile()
+  && store.snapshot?.managed === true && Boolean(selectedPatrolControl(store)) && !store.busy && !store.stale;
+
+function readPatrolControlEntry(value) {
+  const route = patrolRoute(value?.route);
+  if (!route || !route.group_id.startsWith("R:") || route.group_id.length <= 2 || typeof value.name !== "string"
+      || !Number.isSafeInteger(value.version) || value.version < 0) return null;
+  const epoch = value.route_epoch;
+  if (epoch !== null && (!patrolIdentifier(epoch?.id) || !Number.isFinite(epoch.started_at) || epoch.started_at < 0)) return null;
+  for (const target of Object.keys(PATROL_CONTROL_LABELS)) {
+    const setting = value[target];
+    if (!setting || ["enabled", "saved_enabled", "effective"].some((field) => typeof setting[field] !== "boolean")
+        || setting.activation_id !== null && !patrolIdentifier(setting.activation_id)
+        || setting.started_at !== null && (!Number.isFinite(setting.started_at) || setting.started_at < 0)
+        || setting.operator !== null && typeof setting.operator !== "string"
+        || !Array.isArray(setting.blocked_by) || setting.blocked_by.some((reason) => !patrolIdentifier(reason))) return null;
+  }
+  return {...value, route};
+}
+
+function readPatrolControls(value) {
+  if (typeof value?.managed !== "boolean" || !Array.isArray(value.routes) || value.reminder_text !== PATROL_REMINDER_TEXT) return null;
+  const routes = value.routes.map(readPatrolControlEntry);
+  if (routes.some((entry) => !entry) || new Set(routes.map((entry) => groupSendKey(entry.route))).size !== routes.length) return null;
+  return {managed: value.managed, routes, reminder_text: value.reminder_text};
+}
+
+function renderPatrolControlSetting(ctx, store, entry, target) {
+  const setting = entry[target];
+  const label = PATROL_CONTROL_LABELS[target];
+  const enabled = !setting.saved_enabled;
+  const blocked = enabled && setting.blocked_by.length > 0;
+  const editable = canEditPatrolControls(ctx, store);
+  const effectiveLabel = store.stale ? setting.effective ? "上次生效" : "上次未生效" : setting.effective ? "当前生效" : "当前不生效";
+  return `<div class="stack"><h3>${label}</h3><p>${ctx.badge(setting.saved_enabled ? "已保存开启" : "已保存关闭", setting.saved_enabled ? "brand" : "neutral")} ${ctx.badge(effectiveLabel, setting.effective && !store.stale ? "success" : "neutral")}</p>
+    <p class="admin-help">启用起点 ${time(ctx, setting.started_at)} · 操作人 ${escape(ctx, setting.operator || "—")}</p>
+    ${setting.blocked_by.length ? notice(ctx, setting.blocked_by.map(patrolControlReason).join("；"), "warning") : ""}
+    ${store.role === "admin" && !mobile() ? button(ctx, `${enabled ? "开启" : "关闭"}${label}`, "admin-patrol-controls-toggle", {className: "secondary admin-desktop-write", data: {target}, disabled: !editable || blocked,
+      disabledReason: store.stale ? "请先刷新逐群巡检设置" : blocked ? setting.blocked_by.map(patrolControlReason).join("；") : "正在处理请求"}) : ""}</div>`;
+}
+
+function renderPatrolControls(ctx) {
+  if (!canReadPatrolMembers(ctx) || !environment(ctx).connected) return "";
+  const store = patrolControlsState(ctx);
+  const {snapshot, busy, feedback} = store;
+  const entry = selectedPatrolControl(store);
+  const options = [{value: "", label: "请选择群"}, ...list(snapshot?.routes).map(({route, name}) => ({value: groupSendKey(route),
+    label: `${name ? `${name} · ` : ""}${route.group_id} · ${route.account_id} / ${route.binding_id} / ${route.scope}`}))];
+  const status = busy === "read" ? "正在读取逐群巡检设置…" : busy === "save" ? "正在核对启停结果…"
+    : snapshot ? `${store.stale ? "上次核实" : "当前核实"} ${snapshot.routes.length} 个授权群${snapshot.managed ? "" : "；当前部署未提供逐群巡检控制"}。`
+      : "尚未读取逐群巡检设置。";
+  return `<div class="admin-directory-card"><section class="card admin-policy-card admin-patrol-controls" aria-labelledby="admin-patrol-controls-title" aria-busy="${Boolean(busy)}">
+    <div class="admin-card-heading"><div><h2 id="admin-patrol-controls-title">逐群巡检与整改提醒</h2><p class="muted">确认员工与开启巡检分别操作；巡检和整改提醒独立启用，默认均关闭。</p></div>
+    ${button(ctx, snapshot || feedback ? "刷新逐群巡检设置" : "读取逐群巡检设置", "admin-patrol-controls-read", {disabled: busy, disabledReason: "正在处理请求"})}</div>
+    <p class="admin-help" role="status">${status}</p>${feedback ? `<div role="status">${notice(ctx, feedback.text, feedback.tone)}</div>` : ""}
+    ${snapshot?.routes.length ? select(ctx, "巡检设置的授权群", "patrol_control_route", options, store.routeKey, `data-action="admin-input" data-draft="patrol-controls-group"${busy ? " disabled" : ""}`) : snapshot?.managed ? '<p class="admin-help">当前没有可配置的授权群。</p>' : ""}
+    ${entry ? `${patrolScope(ctx, entry.route)}<p class="admin-help">${store.stale ? "上次核实" : "当前"}版本 ${entry.version} · 群授权代次 ${escape(ctx, entry.route_epoch?.id || "未生效")}</p>
+      ${Object.keys(PATROL_CONTROL_LABELS).map((target) => renderPatrolControlSetting(ctx, store, entry, target)).join("")}` : ""}
+    <div class="stack"><h3>整改提醒固定正文预览</h3><p class="source-quote">${escape(ctx, PATROL_REMINDER_TEXT)}</p><p class="admin-help">整改提醒在原群同一条消息中引用商品帖并原生 @ 作者；保存或启用不会发送，也不补发旧帖，仅处理启用后的新消息。</p></div>
+    ${store.role !== "admin" || mobile() ? '<p class="admin-help">仅电脑端管理员可以修改巡检和整改提醒开关。</p>' : ""}
+  </section></div>`;
+}
+
+async function loadPatrolControls(ctx, store) {
+  if (!currentPatrolControls(ctx, store) || store.busy) return;
+  store.busy = "read";
+  store.feedback = null;
+  ctx.render();
+  try {
+    const snapshot = readPatrolControls(await ctx.api(PATROL_CONTROLS_PATH));
+    if (!currentPatrolControls(ctx, store)) return;
+    if (!snapshot) throw new Error("unverified patrol controls");
+    store.snapshot = snapshot;
+    if (!selectedPatrolControl(store)) store.routeKey = "";
+    store.stale = false;
+  } catch {
+    if (!currentPatrolControls(ctx, store)) return;
+    store.stale = true;
+    store.feedback = {text: "未能核实逐群巡检设置，请检查连接后刷新。", tone: "warning"};
+  } finally {
+    store.busy = "";
+    if (currentPatrolControls(ctx, store)) ctx.render();
+  }
+}
+
+function confirmPatrolControl(ctx, store, target) {
+  if (!canEditPatrolControls(ctx, store) || !Object.hasOwn(PATROL_CONTROL_LABELS, target)) return;
+  const snapshot = store.snapshot;
+  const entry = selectedPatrolControl(store);
+  const routeKey = store.routeKey;
+  const enabled = !entry[target].saved_enabled;
+  if (enabled && entry[target].blocked_by.length) return;
+  const label = `${enabled ? "开启" : "关闭"}${PATROL_CONTROL_LABELS[target]}`;
+  const body = {route: entry.route, expected_version: entry.version, route_epoch: entry.route_epoch?.id || null, target, enabled};
+  const explanation = target === "patrol" ? enabled ? "仅巡检本次启用起点之后的新消息；不会补查历史，也不会自动开启整改提醒。"
+    : "关闭巡检将同时关闭整改提醒；重新开启巡检后，提醒仍保持关闭。" : enabled ? "仅对后续符合条件的商品帖生成固定正文的原生整改提醒。" : "关闭后不再为后续消息生成整改提醒。";
+  ctx.openModal({title: `确认${label}`, body: patrolScope(ctx, entry.route) + notice(ctx, explanation, "warning"), footer: footer(ctx, `确认${label}`), onSubmit: async () => {
+    if (!canEditPatrolControls(ctx, store) || store.snapshot !== snapshot || store.routeKey !== routeKey || selectedPatrolControl(store) !== entry) {
+      throw new Error("逐群设置、所选群或会话已变化，请关闭后重新核对。");
+    }
+    store.busy = "save";
+    store.feedback = null;
+    ctx.closeModal();
+    ctx.render();
+    try {
+      const saved = readPatrolControlEntry(await ctx.api(PATROL_CONTROLS_PATH, {method: "PUT", body}));
+      if (!currentPatrolControls(ctx, store)) return;
+      if (!saved || groupSendKey(saved.route) !== routeKey || saved.version <= entry.version || (saved.route_epoch?.id || null) !== body.route_epoch
+          || saved[target].saved_enabled !== enabled || target === "patrol" && !enabled && saved.reminders.saved_enabled) throw new Error("unverified patrol control save");
+      store.snapshot = {...snapshot, routes: snapshot.routes.map((route) => route === entry ? saved : route)};
+      store.feedback = {text: `已核实${label}，当前版本 ${saved.version}。`, tone: "brand"};
+    } catch (error) {
+      if (!currentPatrolControls(ctx, store)) return;
+      store.stale = true;
+      const text = error?.status === 409 ? "版本或群授权已变化，本次未保存。请刷新后重新核对。"
+        : error?.status === 403 ? "当前会话无权修改，请核对管理员身份后刷新。"
+          : error?.status === 503 ? "启用条件尚未满足，本次未开启。请刷新查看当前缺项。"
+            : "未能核实启停结果。请刷新查看已保存状态，不要直接重试。";
+      store.feedback = {text, tone: "warning"};
+    } finally {
+      store.busy = "";
+      if (currentPatrolControls(ctx, store)) ctx.render();
+    }
+  }});
+}
+
 function groupWhitelistState(ctx) {
   const settings = ui(ctx);
   const session = ctx.session;
@@ -840,7 +1136,7 @@ function renderAccounts(ctx) {
   const tabs = [["accounts", "接入账号"], ["groups", "群与范围"], ["merchants", "商户与成员"]];
   const firstAccount = rowsFor(ctx, "accounts")[0];
   const summary = rowsFor(ctx, "merchants").map((item) => `${item.id} ${list(item.groups).join(" / ") || "未关联群"}`).join("；");
-  return `${mobileNotice(ctx)}${heading(ctx, "账号与群", "管理接入账号、群范围和商户关系，明确每个自动动作的归属。", firstAccount ? button(ctx, "编辑本地档案", "admin-directory-edit", {disabled: !admin(ctx), className: "secondary admin-desktop-write", data: {kind: "account", id: firstAccount.id}}) : "")}${!admin(ctx) ? notice(ctx, "运营人员可查看档案和当前权限；编辑档案、权限及大范围控制需要管理员身份。") : ""}${renderGroupWhitelist(ctx)}${renderPatrolMembers(ctx)}<nav class="tabs admin-directory-tabs" aria-label="档案分类">${tabs.map(([value, label]) => `<button type="button" class="${value === selected ? "active" : ""}" data-action="admin-directory-tab" data-tab="${value}" aria-current="${value === selected ? "page" : "false"}">${label}</button>`).join("")}</nav>${notice(ctx, active.length ? `${active.map((item) => `${item.scope_type === "global" ? "全局" : item.scope_id} 已暂停`).join("；")}。入站照常记录，其他获准且未暂停的范围可以继续。` : "暂停群或账号仅限制对应范围的自动动作；入站继续记录，其他获准范围可以继续。", active.length ? "warning" : "brand")}${selected === "merchants" ? merchantTable(ctx) : selected === "groups" ? groupTable(ctx) : `${accountTable(ctx)}${groupTable(ctx)}`}<footer class="admin-directory-footer"><div><strong>商户是独立业务身份</strong><p class="muted">${escape(ctx, summary || "尚无商户与群关联。")}</p></div>${button(ctx, "查看商户与权限", "admin-directory-tab", {data: {tab: "merchants"}})}</footer>`;
+  return `${mobileNotice(ctx)}${heading(ctx, "账号与群", "管理接入账号、群范围和商户关系，明确每个自动动作的归属。", firstAccount ? button(ctx, "编辑本地档案", "admin-directory-edit", {disabled: !admin(ctx), className: "secondary admin-desktop-write", data: {kind: "account", id: firstAccount.id}}) : "")}${!admin(ctx) ? notice(ctx, "运营人员可查看档案和当前权限；编辑档案、权限及大范围控制需要管理员身份。") : ""}${renderGroupWhitelist(ctx)}${renderPatrolMembers(ctx)}${renderPatrolControls(ctx)}<nav class="tabs admin-directory-tabs" aria-label="档案分类">${tabs.map(([value, label]) => `<button type="button" class="${value === selected ? "active" : ""}" data-action="admin-directory-tab" data-tab="${value}" aria-current="${value === selected ? "page" : "false"}">${label}</button>`).join("")}</nav>${notice(ctx, active.length ? `${active.map((item) => `${item.scope_type === "global" ? "全局" : item.scope_id} 已暂停`).join("；")}。入站照常记录，其他获准且未暂停的范围可以继续。` : "暂停群或账号仅限制对应范围的自动动作；入站继续记录，其他获准范围可以继续。", active.length ? "warning" : "brand")}${selected === "merchants" ? merchantTable(ctx) : selected === "groups" ? groupTable(ctx) : `${accountTable(ctx)}${groupTable(ctx)}`}<footer class="admin-directory-footer"><div><strong>商户是独立业务身份</strong><p class="muted">${escape(ctx, summary || "尚无商户与群关联。")}</p></div>${button(ctx, "查看商户与权限", "admin-directory-tab", {data: {tab: "merchants"}})}</footer>`;
 }
 
 const canGroupSend = (ctx) => ["admin", "operator"].includes(ctx.session?.role);
@@ -848,6 +1144,16 @@ const groupSendKey = (target) => JSON.stringify(GROUP_SEND_ADDRESS.map((field) =
 const emptyGroupSend = () => ({kind: "group_notice", target: "", merchant_id: "", merchant_query: "", text: ""});
 const GROUP_SEND_PLACEHOLDER = {value: "", label: "请选择"};
 const groupSendTarget = (store) => list(store.snapshot?.targets).find((item) => groupSendKey(item) === store.draft.target);
+const groupSendKinds = (store, target = null) => target?.operations || (store.snapshot?.operations
+  ? Object.keys(GROUP_SEND_KINDS).filter((kind) => store.snapshot.operations[kind]?.available)
+  : store.snapshot?.channel === "wecom_manual_notice" ? ["group_notice"] : Object.keys(GROUP_SEND_KINDS));
+
+function groupSendTargetEvidence(ctx, member) {
+  if (!member?.evidence) return "";
+  const evidence = member.evidence;
+  const sources = [["业务身份", evidence.identity_source], ["当前完整名册", evidence.roster_source], ["原生 @ 权限", evidence.mentions_source]];
+  return `<div class="admin-group-send-target-evidence"><strong>已核目标 ${escape(ctx, member.merchant_id)}</strong><p>入群代次 ${escape(ctx, evidence.membership_id)}</p>${sources.map(([label, source]) => `<p>${label} · ${source?.domain === "synthetic" ? "合成来源" : "提供方来源"} · ${escape(ctx, source?.id)} · ${escape(ctx, source?.version)} · 源观测 ${time(ctx, source?.observed_at)}</p>`).join("")}<p class="muted">目标依据版本 ${escape(ctx, member.target_revision)}</p></div>`;
+}
 
 function groupSendMerchantOptions(ctx, target, query) {
   const search = query.trim().toLowerCase();
@@ -863,8 +1169,20 @@ const groupSendSearchFeedback = (options) => options.length ? "" : "没有匹配
 function groupSendState(ctx) {
   const identity = JSON.stringify([ctx.session?.operator, ctx.session?.role]);
   const state = ui(ctx);
-  if (state.groupSend?.identity !== identity) state.groupSend = {identity, draft: emptyGroupSend()};
+  if (state.groupSend?.identity !== identity) {
+    const store = {identity, draft: emptyGroupSend()};
+    try {
+      const saved = JSON.parse(globalThis.sessionStorage?.getItem(`workbench.group-send:${identity}`));
+      if (saved?.active?.request_id) store.active = saved.active;
+      if (saved?.draft && typeof saved.draft.text === "string") store.draft = {...store.draft, ...saved.draft};
+    } catch {}
+    state.groupSend = store;
+  }
   return state.groupSend;
+}
+
+function saveGroupSend(store) {
+  globalThis.sessionStorage?.setItem(`workbench.group-send:${store.identity}`, JSON.stringify({active: store.active, draft: store.draft}));
 }
 
 function renderGroupSends(ctx) {
@@ -873,40 +1191,45 @@ function renderGroupSends(ctx) {
   const {draft, snapshot, active, reading, sending, readError, submitError} = store;
   const options = list(snapshot?.targets);
   const target = groupSendTarget(store);
+  const connected = snapshot?.channel === "wecom_manual_notice" || (!snapshot?.available && ctx.state?.mode === "connected");
   const targeted = draft.kind === "targeted_group_message" && target;
+  const selectedMember = list(target?.members).find((member) => member.merchant_id === draft.merchant_id);
+  const kinds = groupSendKinds(store, target);
   const merchantOptions = targeted ? groupSendMerchantOptions(ctx, target, draft.merchant_query) : [];
   const locked = Boolean(active || reading || sending || readError);
   const attributes = `data-action="admin-input" data-draft="group-send" required${locked ? " disabled" : ""}`;
   const status = sending ? "提交中…" : active ? (GROUP_SEND_STATES[active.status] || "待核实") : "未提交";
   const rows = list(snapshot?.records).map((record) => [
-    `${escape(ctx, record.group_name || record.group_id)}<span class="admin-cell-meta">${escape(ctx, record.group_id)} · ${escape(ctx, record.account_id)} / ${escape(ctx, record.binding_id)}</span>`,
-    `${escape(ctx, GROUP_SEND_KINDS[record.kind])}<span class="admin-cell-meta">${escape(ctx, record.merchant_id || "无 @ 对象")}</span>`,
+    `${escape(ctx, record.group_name || record.group_id)}<span class="admin-cell-meta">${escape(ctx, record.group_id)} · ${escape(ctx, record.account_id)} / ${escape(ctx, record.binding_id)} · ${escape(ctx, record.scope)}</span>`,
+    `${escape(ctx, GROUP_SEND_KINDS[record.kind])}<span class="admin-cell-meta">${escape(ctx, record.merchant_id || "无 @ 对象")}${record.member_id ? ` · 实际成员 ${escape(ctx, record.member_id)} · 入群代次 ${escape(ctx, record.membership_id)}` : ""}</span>`,
     `${escape(ctx, record.operator)}<span class="admin-cell-meta">${time(ctx, record.created_at)}</span>`,
     escape(ctx, record.text), escape(ctx, GROUP_SEND_STATES[record.status] || "待核实"),
-    `${escape(ctx, record.receipt?.submission_id || "无可核对回执编号")}<span class="admin-cell-meta">动作 ${escape(ctx, record.request_id)}</span>`,
+    `${escape(ctx, record.receipt?.submission_id || groupSendReason(record.receipt?.reason) || "无可核对回执编号")}<span class="admin-cell-meta">动作 ${escape(ctx, record.request_id)} · ${escape(ctx, record.receipt?.channel || "来源未核实")}</span>${record.receipt?.result_at ? `<span class="admin-cell-meta">通道结果 ${time(ctx, record.receipt.result_at)}</span>` : ""}${record.receipt?.raw_result != null ? `<details><summary>原始通道结果（脱敏）</summary><pre>${escape(ctx, JSON.stringify(record.receipt.raw_result, null, 2))}</pre></details>` : ""}`,
   ]);
   return `<section class="card admin-policy-card admin-group-send" aria-labelledby="admin-group-send-title">
-    <div class="admin-card-heading"><div><h2 id="admin-group-send-title">人工群消息</h2><p class="muted">仅离线 SCRM 替身。无需求购或原帖，不发送私聊，不代表实际送达。</p></div>
+    <div class="admin-card-heading"><div><h2 id="admin-group-send-title">人工群消息</h2><p class="muted">${connected ? "企微 SCRM 的群公告与单商户原生 @ 分别授权。" : snapshot?.available ? "离线 SCRM 替身，仅供演练。" : "读取授权群后显示当前通道。"}无需求购或原帖，不发送私聊；提交不代表实际送达。</p></div>
     ${button(ctx, snapshot ? "刷新回执与名录" : "读取授权群与回执", "admin-group-send-read", {disabled: reading || sending, disabledReason: "正在处理请求"})}</div>
     ${reading ? '<p role="status">正在读取授权群与回执…</p>' : ""}
     ${readError ? notice(ctx, readError, "warning") : ""}
-    ${snapshot?.available === false ? notice(ctx, "未配置离线通道；真实企微发送不可用。") : ""}
-    ${snapshot?.available && !options.length ? notice(ctx, "当前身份没有获准的离线发送群。") : ""}
+    ${snapshot?.operations ? Object.entries(snapshot.operations).map(([kind, operation]) => `<p>${escape(ctx, GROUP_SEND_KINDS[kind])}：${operation.available ? "可用" : `${operation.configured ? "已配置，当前不可用" : "不可用"} · ${escape(ctx, groupSendReason(operation.reason))}`}</p>`).join("") : ""}
+    ${snapshot?.available === false ? notice(ctx, `${snapshot.configured ? "已配置，当前不可用" : "当前不可用"}：${groupSendReason(snapshot.reason) || "未启用人工消息通道"}。`) : ""}
+    ${snapshot?.available && !options.length ? notice(ctx, "当前身份没有获准的发送群。") : ""}
     ${targeted ? `${field(ctx, "按商户名称查找", "merchant_query", draft.merchant_query, {type: "search", autocomplete: "off", disabled: locked, draft: "group-send"})}
       <span class="admin-field-hint" role="status" data-group-send-search-feedback>${groupSendSearchFeedback(merchantOptions)}</span>` : ""}
     ${options.length || active ? `<form class="admin-group-send-form">
       <div class="admin-field-grid">
         ${select(ctx, "授权群", "target", [GROUP_SEND_PLACEHOLDER, ...options.map((item) => ({value: groupSendKey(item), label: `${item.name} · ${item.group_id} · ${item.account_id} / ${item.binding_id}`}))], draft.target, attributes)}
-        ${select(ctx, "动作", "kind", Object.entries(GROUP_SEND_KINDS).map(([value, label]) => ({value, label})), draft.kind, attributes)}
+        ${select(ctx, "动作", "kind", Object.entries(GROUP_SEND_KINDS).filter(([value]) => kinds.includes(value) || active && value === draft.kind).map(([value, label]) => ({value, label})), draft.kind, attributes)}
         ${targeted ? select(ctx, "已核实商户登记 ID", "merchant_id", [GROUP_SEND_PLACEHOLDER, ...merchantOptions], draft.merchant_id, attributes) : ""}
       </div>
+      ${targeted ? groupSendTargetEvidence(ctx, selectedMember) : ""}
       <label class="field admin-field"><span>消息文案</span><textarea name="text" rows="3" maxlength="2000" ${attributes}>\n${escape(ctx, draft.text)}</textarea></label>
       <p role="status">${status}${active ? ` · 动作 ${escape(ctx, active.request_id)}` : ""}</p>
       ${submitError ? notice(ctx, submitError, "warning") : ""}
-      <div class="actions">${button(ctx, "提交到离线替身", "admin-group-send-submit", {className: "primary", disabled: locked || !target, disabledReason: "请核对回执或选择授权群"})}
+      <div class="actions">${button(ctx, connected ? draft.kind === "targeted_group_message" ? "提交单商户原生 @" : "提交群公告" : "提交到离线替身", "admin-group-send-submit", {className: "primary", disabled: locked || !target || !kinds.includes(draft.kind), disabledReason: "请核对回执或选择获准的群及动作"})}
       ${active?.recorded ? button(ctx, "另建动作", "admin-group-send-new", {disabled: reading || sending, disabledReason: "正在处理请求"}) : ""}</div>
     </form>` : ""}
-    ${snapshot ? table(ctx, ["目标群 / 接收账号 / 绑定", "动作 / 商户", "操作人", "文案", "状态", "替身回执"], rows, "暂无本账号的提交记录") : ""}
+    ${snapshot ? table(ctx, ["目标群 / 接收账号 / 绑定 / 作用域", "动作 / 商户", "操作人", "文案", "状态", "通道回执"], rows, "暂无本账号的提交记录") : ""}
   </section>`;
 }
 
@@ -917,11 +1240,14 @@ async function readGroupSends(ctx, store) {
   ctx.render();
   try {
     store.snapshot = await ctx.api(GROUP_SEND_PATH);
+    const kinds = groupSendKinds(store, groupSendTarget(store));
+    if (!store.active && kinds.length && !kinds.includes(store.draft.kind)) store.draft.kind = kinds[0];
     const found = list(store.snapshot?.records).find((item) => item.request_id === store.active?.request_id);
     if (found) {
       store.active = {request_id: found.request_id, status: found.status, recorded: true};
       store.submitError = "";
     }
+    saveGroupSend(store);
   } catch {
     store.readError = "暂时无法读取授权群或回执；请刷新核对。";
   } finally {
@@ -935,7 +1261,8 @@ async function submitGroupSend(ctx, element, store) {
   const {draft} = store;
   const target = groupSendTarget(store);
   const text = draft.text.trim();
-  if (!target || !text || !Object.hasOwn(GROUP_SEND_KINDS, draft.kind)
+  const member = list(target?.members).find((item) => item.merchant_id === draft.merchant_id);
+  if (!target || !text || !groupSendKinds(store, target).includes(draft.kind)
       || draft.kind === "targeted_group_message" && !groupSendMerchantOptions(ctx, target, draft.merchant_query).some((item) => item.value === draft.merchant_id)) {
     store.submitError = "请选择有效的授权群和定向对象，并填写非空文案。";
     ctx.render();
@@ -944,8 +1271,17 @@ async function submitGroupSend(ctx, element, store) {
   const requestId = crypto.randomUUID();
   const body = {...Object.fromEntries(GROUP_SEND_ADDRESS.map((field) => [field, target[field]])),
     request_id: requestId, kind: draft.kind, text,
-    ...(draft.kind === "targeted_group_message" ? {merchant_id: draft.merchant_id} : {})};
+    ...(draft.kind === "targeted_group_message" ? {merchant_id: draft.merchant_id,
+      ...(store.snapshot?.operations ? {target_revision: member.target_revision} : {})} : {})};
   store.active = {request_id: requestId};
+  try {
+    saveGroupSend(store);
+  } catch {
+    store.active = null;
+    store.submitError = "无法保留本次动作编号，未提交。";
+    ctx.render();
+    return;
+  }
   store.sending = true;
   store.submitError = "";
   ctx.render();
@@ -963,6 +1299,7 @@ async function submitGroupSend(ctx, element, store) {
     }
   } finally {
     store.sending = false;
+    try { saveGroupSend(store); } catch {}
     ctx.render();
   }
 }
@@ -1068,6 +1405,51 @@ function channelState(mode, configured) {
   return configuration(configured);
 }
 
+const RUNTIME_MODES = {full: "完整业务入口", sample_purchase: "本机样本求购专项", purchase_acceptance: "限定求购验收入口", historical_hold: "仅收件 / 历史运行保留", legacy: "既有执行入口（非完整业务模式）", sandbox: "隔离沙盒"};
+const RUNTIME_SOURCES = {synthetic: "合成", sample_inventory: "样本库存", restricted_input: "限定接入", deployment_unverified: "部署输入 · 未独立核验"};
+const RUNTIME_RUNNERS = {internal_run: "经认证的内部执行入口", business_poll: "本地业务轮询", sample_purchase_poll: "专项求购轮询", notifications: "通知投递线程", orchestrator_outbox: "编排转发线程"};
+const RUNTIME_STATUS = {stopped: "已停止", executing: "执行中", starting: "已启动，尚无心跳", not_observed: "尚无执行记录", stale: "心跳超期", error: "最近执行出错", heartbeat: "线程有近期心跳", observed_invocation: "观察到调用（不是线程心跳）"};
+const RUNTIME_MODULES = {batches: "批次识别", maintenance: "商品事项维护", refresh: "货源刷新", followups: "普通跟进", dispatch: "消息 / 平台动作派发", coalesce: "卖家链接合并", reconciliation: "回执核对", patrol: "巡检", first_lookup: "首查", first_reply: "首次结果回复", arrivals: "到货", new_seller: "新卖家", notifications: "站内待办 / 飞书投递", orchestrator_outbox: "编排交接"};
+const RUNTIME_DEPS = {platform: "平台与身份", recognizer: "业务识别器", phone_catalog: "机型目录", message_channel: "普通消息通道", automatic_followup_channel: "独立普通跟进通道", route_catalog: "授权群目录", posting_classifier: "巡检分类器", roster: "群成员名单来源", group_catalog: "群货盘覆盖", product_evidence: "原帖商品证据", native_quote_channel: "原生引用适配器", native_mention_quote_channel: "同条 @ 与引用适配器", first_lookup_empty_contract: "首查无匹配引用的提供方合同", first_lookup_matched_contract: "首查有匹配组合的独立提供方合同", matched_target_reader: "当前完整成员及买家映射来源", same_day_arrival_contract: "同日到货组合的独立提供方合同", arrival_target_reader: "同日到货当前完整成员及买家映射来源", posting_correction_target_reader: "整改当前原作者与可 @ 技术来源", posting_publication_correction_contract: "整改独立组合及受理合同", seller_history: "卖家入群、原帖与发货证据", seller_history_contract: "正式入群与三类历史来源", new_seller_contract: "新卖家独立用途的提供方合同", notification_destination: "飞书目的地及凭据", orchestrator: "编排交接适配器", no_enabled_group: "无生效群"};
+
+function renderRuntime(ctx, runtime) {
+  if (!runtime) return '<section class="card admin-directory-card"><h2>实际执行状态</h2><p class="muted">上游未提供运行观测；连接成功不代表已运行。</p></section>';
+  const display = (value) => escape(ctx, value ?? "—");
+  const date = (value) => typeof value !== "number" ? "—" : escape(ctx, new Date(value * 1000).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai", hour12: false}));
+  const failure = (row) => row.last_error ? `${display(row.last_error)} · ${date(row.last_error_at)}` : "—";
+  const runners = Object.entries(runtime.runners || {}).map(([name, row]) => [display(RUNTIME_RUNNERS[name] || name),
+    display(RUNTIME_STATUS[row.status] || row.status), date(row.last_finished_at), failure(row)]);
+  const functionLabels = {manual_suggestions: "跨日人工建议", same_day_push: "同日自动到货", empty_quote: "无匹配原生引用", matched_recommendations: "有匹配原生 @ 加引用", posting_correction: "商品帖原生整改提醒"};
+  const entries = Object.entries(runtime.modules || {}).flatMap(([name, row]) => [[name, row],
+    ...Object.entries(row.functions || {}).map(([key, value]) => [key, {...value, shared_observation: name}]),
+    ...(name === "patrol" && row.reminders ? [["posting_correction", {...row.reminders, shared_observation: name}]] : [])]);
+  const moduleRows = entries.map(([name, row]) => {
+    const dependencies = Object.entries(row.dependencies || {}).map(([key, info]) => `${RUNTIME_DEPS[key] || key}：${info.deployment_configured ? "已声明" : "无部署声明"} / ${info.adapter_loaded ? "已载入，待核验" : "缺项"}`);
+    const groups = (row.groups || []).map((group) => `${group}${runtime.blocked_groups?.[group]?.length ? "（暂停）" : ""}`);
+    return [display(functionLabels[name] || RUNTIME_MODULES[name] || name), row.switch_on === undefined ? "—" : row.switch_on ? "开" : "关",
+      display(groups.join("、") || "—"), display(dependencies.join("；") || "—"),
+      display((row.missing || []).map((key) => RUNTIME_DEPS[key] || key).join("、") || "—"),
+      row.shared_observation ? `沿用${RUNTIME_MODULES[row.shared_observation] || row.shared_observation}模块观测` : date(row.last_finished_at), failure(row)];
+  });
+  const latest = runtime.verification?.latest_ledger_result;
+  const automatic = runtime.automatic_group_followup;
+  const automaticReasons = {automatic_followup_disabled: "独立部署开关已关闭", automatic_followup_key_unavailable: "独立机器凭据未就绪", automatic_followup_configuration_incomplete: "独立通道地址或配置未就绪", automatic_followup_adapter_missing: "独立适配器未装配", automatic_followup_receipt_contract_unverified: "提供方受理合同待核实"};
+  const automaticHelp = automatic ? `<p class="admin-help" aria-label="普通跟进通道">普通跟进独立通道：${automatic.configured ? "已配置" : "未就绪"} / ${automatic.adapter_loaded ? "已装配" : "未装配"}。${escape(ctx, automaticReasons[automatic.reason] || "当前部署状态待核对")}；正式通道与收件人效果尚未独立验收。</p>` : "";
+  const arrivalHelp = runtime.modules?.arrivals?.functions
+    ? '<p class="admin-help">跨日人工建议不依赖发送开关、原生通道或自动工作窗口；同日自动到货仍需独立外发能力。两者沿用到货模块观测，不代表各自已有独立心跳或完成验收。</p>' : '';
+  const native = runtime.native_channel;
+  const nativePurposeLabels = {first_lookup_empty: "首查无匹配", first_lookup_matched: "首查有匹配（同条原生 @ 与引用）", new_seller: "新卖家", same_day_arrival: "同日到货（同条原生 @ 与引用）", posting_publication_correction: "商品帖整改（同条原生 @ 与引用）"};
+  const configuredNativePurposes = list(native?.purposes).filter((purpose) => Object.hasOwn(nativePurposeLabels, purpose));
+  const nativePurposes = configuredNativePurposes.length === 1 && configuredNativePurposes[0] === "first_lookup_empty"
+    ? "当前仅授权首查已核实无匹配的原生引用，不包含原生 @ 或其它业务用途。"
+    : configuredNativePurposes.length ? `已配置${configuredNativePurposes.map((purpose) => nativePurposeLabels[purpose]).join(configuredNativePurposes.length === 2 ? "与" : "、")}${configuredNativePurposes.length === 2 ? "两个" : configuredNativePurposes.length === 3 ? "三个" : configuredNativePurposes.length === 4 ? "四个" : ""}独立用途。${configuredNativePurposes.includes("new_seller") ? "新卖家还需双端许可和完整历史证据。" : ""}${configuredNativePurposes.includes("first_lookup_matched") ? "首查有匹配还需独立组合合同和当前买家成员证据。" : ""}${configuredNativePurposes.includes("same_day_arrival") ? "同日到货还需独立用途许可、组合合同和当前买家成员证据。" : ""}` : "用途与提供方合同待核对。";
+  const nativeHelp = native ? `<p class="admin-help">原生引用：${native.deployment_configured ? "已配置" : "未配置"} / ${native.adapter_loaded ? "已装配" : "未装配"}。${nativePurposes}${list(native.observed_capabilities).map((proof) => ` ${escape(ctx, proof.route?.group_id)} · ${escape(ctx, list(proof.purposes).map((purpose) => nativePurposeLabels[purpose] || "用途待核对").join("、") || "用途待核对")} · ${proof.contract?.domain === "synthetic" ? "合成合同" : "提供方合同"} · ${escape(ctx, proof.contract?.source)} ${escape(ctx, proof.contract?.version)}`).join("")}正式通道与收件端效果尚未独立验收。</p>` : "";
+  const evidence = latest ? `最近账本结果：${display(latest.kind)} / ${display(latest.state)} · ${date(latest.recorded_at)}。` : "没有可展示的账本动作结果。";
+  const assets = runtime.assets_match === true ? "前端资产与后端发布快照匹配" : runtime.assets_match === false ? "前端资产与后端发布快照不匹配" : "前端资产版本未核对";
+  const paused = runtime.policy?.values?.automation_enabled === false || runtime.controls?.some((row) => row.scope_type === "global" && row.paused);
+  return `<section class="card admin-directory-card"><div class="admin-table-heading"><h2>实际执行状态</h2><p>${display(RUNTIME_MODES[runtime.mode] || runtime.mode)} · ${display(RUNTIME_SOURCES[runtime.source] || runtime.source)}</p></div><p>版本 ${display(runtime.version || "未声明")} · 启动 ${date(runtime.started_at)} · 观测 ${date(runtime.observed_at)}（北京时间）</p><p class="admin-help">后端源码指纹 ${display(runtime.source_fingerprint)} · ${assets}</p>${paused ? '<p class="admin-help">全局自动化已暂停</p>' : ""}${table(ctx, ["执行入口 / 线程", "观测状态", "最近完成", "最近错误"], runners)}${automaticHelp}${nativeHelp}${arrivalHelp}${moduleRows.length ? table(ctx, ["模块", "配置开关", "启用群范围", "部署声明 / 适配器", "缺项", "最近检查", "最近错误"], moduleRows) : ""}<p class="admin-help">${evidence}实际通道尚未独立验收。线程心跳、模块检查或账本受理均不代表收件端送达；历史结果不证明当前版本。部署地址及凭据不在此编辑。</p></section>`;
+}
+
 function renderSettings(ctx) {
   const env = environment(ctx);
   const readiness = ctx.state.readiness || {};
@@ -1080,7 +1462,9 @@ function renderSettings(ctx) {
     [`<strong>管理员</strong><span class="admin-cell-meta">admin · 本地工作台身份</span>`, "包含运营全部能力", "策略 / 档案 / 范围", ctx.badge("完整管理", "brand"), currentRole === "admin" ? "当前角色" : "需管理员凭据"],
   ];
   const recognition = env.connected ? `原中台识别 · ${configuration(readiness.recognizer_configured)}` : readiness.recognizer === "finite_local_rules" ? "有限规则模拟识别" : "未提供";
-  const worker = readiness.worker_path === "local_trade_runner" ? "本机业务处理" : orchestratorState(ctx);
+  const runtime = readiness.runtime;
+  const worker = runtime?.mode === "full" ? ({local_poll: "本地业务轮询", orchestrator: "由现有编排触发", authenticated_internal_run_only: "仅接受经认证的内部调用"}[runtime.business_trigger] || "待核对")
+    : readiness.worker_path === "local_trade_runner" ? "本机样本求购处理" : orchestratorState(ctx);
   const modelFields = env.connected ? `${field(ctx, "文本模型", "text_model", readiness.text_model || "未提供", {readonly: true, hint: `视觉模型：${readiness.vision_model || "未提供"}`})}${field(ctx, "模型请求 / 预算", "model_budget", `${readiness.model_requests ?? "未提供"} / ${readiness.model_request_budget ?? "未提供"}`, {readonly: true})}${field(ctx, "业务 Worker", "orchestrator", worker, {readonly: true, hint: `Autoloop：${orchestratorState(ctx)}`})}` : "";
   const channels = `平台：${channelState(readiness.platform_mode, readiness.platform_configured)} / 消息：${channelState(readiness.messenger_mode, readiness.messenger_configured)}`;
   const stock = readiness.inventory_data_source === "sample" ? field(ctx, "当前库存来源", "inventory_source", "样本库存", {readonly: true, hint: readiness.inventory_dataset_id}) : "";
@@ -1091,7 +1475,7 @@ function renderSettings(ctx) {
 }
 
 export function renderAdminPage(page, ctx) {
-  const renderers = {policies: (ctx) => renderPolicies(ctx) + renderWecomRules(ctx), accounts: (ctx) => renderAccounts(ctx) + renderGroupSends(ctx), simulation: renderSimulation, settings: renderSettings};
+  const renderers = {policies: (ctx) => renderPolicies(ctx) + renderWecomRules(ctx), accounts: (ctx) => renderAccounts(ctx) + renderGroupSends(ctx), simulation: renderSimulation, settings: (ctx) => renderSettings(ctx) + (environment(ctx).connected ? renderRuntime(ctx, ctx.state.readiness?.runtime) : "")};
   return renderers[page] ? `<div class="admin-page">${renderers[page](ctx)}</div>` : "";
 }
 
@@ -1127,16 +1511,15 @@ export async function saveWecomReplyTemplates(ctx, form) {
   if (!canEditReplyTemplates(ctx)) throw new Error("此操作需要文案配置权限");
   const store = replyTemplatesState(ctx);
   if (!store.values || store.loading || store.saving || store.conflicted) return;
-  const {matched, empty} = formData(form);
-  store.draft = {matched, empty};
+  store.draft = formData(form);
   store.error = "";
   const [groupResult, otherResult] = WECOM_REPLY_RESULTS;
   for (const [name, label] of Object.entries(WECOM_REPLY_FIELDS)) {
     const template = (store.draft[name] || "").trim();
     if (!template || [...template].length > WECOM_REPLY_LIMIT) {
       store.error = `「${label}」文案须填写 1 至 ${WECOM_REPLY_LIMIT} 字。`;
-    } else if (template.split(groupResult).length !== 2 || template.split(otherResult).length !== 2
-        || template.indexOf(groupResult) > template.indexOf(otherResult)) {
+    } else if (name !== "new_seller" && (template.split(groupResult).length !== 2 || template.split(otherResult).length !== 2
+        || template.indexOf(groupResult) > template.indexOf(otherResult))) {
       store.error = `「${label}」文案须按 {group_result}、{other_result} 的顺序各保留一次。`;
     }
     if (store.error) { ctx.render(); return; }
@@ -1144,8 +1527,10 @@ export async function saveWecomReplyTemplates(ctx, form) {
   store.saving = true;
   ctx.render();
   try {
-    const body = {matched: matched.trim(), empty: empty.trim(), expected_version: store.values._version};
+    const body = {...Object.fromEntries(Object.keys(WECOM_REPLY_FIELDS).map((name) => [name, store.draft[name].trim()])),
+      expected_version: store.values._version};
     applyReplyTemplates(store, await ctx.api(WECOM_REPLY_PATH, {method: "PUT", body}));
+    reflectGlobalReplies(ctx, store.values);
     ctx.toast("企微回复文案已保存；未启用或执行外发。");
   } catch (error) {
     if (error.status === 409) store.conflicted = true;
@@ -1269,10 +1654,12 @@ function openControl(ctx, element) {
   const pause = element.dataset.paused === "true";
   const item = entity(ctx, kind === "account" ? "accounts" : "groups", id);
   if (!item) throw new Error("未找到此运行范围，请刷新后重试。");
-  const parent = paused(ctx, "global", "all") || kind === "group" && accountIds(item).some((accountId) => paused(ctx, "account", accountId));
+  const expectedVersion = controls(ctx).find((row) => row.scope_type === kind && row.scope_id === id)?._version ?? 0;
+  const parent = paused(ctx, "global", "all") || ctx.state.policies?.values?.automation_enabled === false
+    || kind === "group" && accountIds(item).some((accountId) => paused(ctx, "account", accountId));
   ctx.openModal({
     title: `${pause ? "暂停" : "恢复"}${kind === "account" ? "账号" : "群"}自动化`,
-    subtitle: `${item.name || id} · ${id}`,
+    subtitle: `${item.name || id} · ${id} · v${expectedVersion}`,
     body: `${notice(ctx, pause ? "只暂停所选范围的新自动动作，继续接收并记录入站消息。其他获准范围可以继续。" : "恢复后按最新业务状态重新判断，不补发过期动作；已提交和结果未知的动作继续核对。", "warning")}${!pause && parent ? notice(ctx, "仍有上级范围暂停。解除当前暂停不会绕过账号或全局约束。", "warning") : ""}${field(ctx, "操作原因", "reason", "", {required: true, maxlength: 500})}`,
     footer: footer(ctx, pause ? "确认暂停" : "确认恢复", {danger: pause}),
     onSubmit: async (data) => {
@@ -1280,10 +1667,19 @@ function openControl(ctx, element) {
       requireAdmin(ctx);
       const reason = String(data.reason || "").trim();
       if (!reason) throw new Error("请填写操作原因。");
-      await ctx.api("/api/workbench/controls", {method: "POST", body: {scope_type: kind, scope_id: id, paused: pause, reason}});
+      let result;
+      try {
+        result = await ctx.api("/api/workbench/controls", {method: "POST", body: {scope_type: kind, scope_id: id, paused: pause, reason, expected_version: expectedVersion}});
+      } catch (error) {
+        if (error.status !== 409) throw error;
+        ctx.closeModal();
+        await ctx.refresh();
+        ctx.toast("控制版本已变化，请核对当前状态后重新操作。");
+        return;
+      }
       ctx.closeModal();
       await ctx.refresh();
-      ctx.toast(`${id} 的${pause ? "暂停" : "恢复"}决定已保存${!pause && parent ? "，仍受上级暂停约束" : ""}。`);
+      ctx.toast(`${id} 的${pause ? "暂停" : "恢复"}决定已保存（v${result._version}）${!pause && result.blocked_by?.length ? "，仍受上级控制约束" : ""}。`);
     },
   });
 }
@@ -1409,6 +1805,15 @@ async function exportRun(ctx) {
 
 function updateDraft(ctx, element) {
   const value = element.type === "checkbox" ? element.checked : element.value;
+  if (element.dataset.draft === "patrol-controls-group") {
+    if (!canReadPatrolMembers(ctx) || !environment(ctx).connected) return;
+    const store = patrolControlsState(ctx);
+    if (store.busy || typeof value !== "string" || value && !store.snapshot?.routes.some((entry) => groupSendKey(entry.route) === value)) return;
+    store.routeKey = value;
+    store.feedback = null;
+    ctx.render();
+    return;
+  }
   if (element.dataset.draft === "patrol-group") {
     choosePatrolGroup(ctx, element, value);
     return;
@@ -1447,8 +1852,13 @@ function updateDraft(ctx, element) {
     if (element.name === "rule_route") {
       selectRuleRoute(store, value);
       ctx.render();
+    } else if (admin(ctx) && !mobile() && store.modes && Object.hasOwn(store.modes, element.name.replace(/^reply_mode_/, ""))) {
+      store.modes[element.name.slice("reply_mode_".length)] = value;
+      store.dirty = true;
+      ctx.render();
     } else if (admin(ctx) && !mobile() && store.draft && Object.hasOwn(store.draft, element.name)) {
       store.draft[element.name] = value;
+      store.dirty = true;
     }
   }
   if (element.dataset.draft === "group-send" && canGroupSend(ctx)) {
@@ -1458,6 +1868,10 @@ function updateDraft(ctx, element) {
     if (["kind", "target"].includes(element.name)) {
       store.draft.merchant_id = "";
       store.draft.merchant_query = "";
+      const kinds = groupSendKinds(store, groupSendTarget(store));
+      if (kinds.length && !kinds.includes(store.draft.kind)) store.draft.kind = kinds[0];
+      ctx.render();
+    } else if (element.name === "merchant_id") {
       ctx.render();
     } else if (element.name === "merchant_query") {
       const options = groupSendMerchantOptions(ctx, groupSendTarget(store), value);
@@ -1468,6 +1882,7 @@ function updateDraft(ctx, element) {
       if (merchant) merchant.innerHTML = renderOptions(ctx, [GROUP_SEND_PLACEHOLDER, ...options], store.draft.merchant_id);
       if (feedback) feedback.textContent = groupSendSearchFeedback(options);
     }
+    try { saveGroupSend(store); } catch {}
   }
   if (element.dataset.draft === "wecom-reply-templates" && canEditReplyTemplates(ctx) && !mobile()) {
     const store = replyTemplatesState(ctx);
@@ -1515,6 +1930,13 @@ export async function handleAdminAction(action, element, ctx) {
     if (action === "admin-patrol-members-confirm") confirmPatrolMembers(ctx);
     return true;
   }
+  if (action.startsWith("admin-patrol-controls-")) {
+    if (!canReadPatrolMembers(ctx) || !environment(ctx).connected) return true;
+    const store = patrolControlsState(ctx);
+    if (action === "admin-patrol-controls-read") await loadPatrolControls(ctx, store);
+    if (action === "admin-patrol-controls-toggle") confirmPatrolControl(ctx, store, element.dataset.target);
+    return true;
+  }
   if (action.startsWith("admin-wecom-rules-")) {
     await useWecomRules(ctx, action, element);
     return true;
@@ -1528,6 +1950,7 @@ export async function handleAdminAction(action, element, ctx) {
       store.active = null;
       store.submitError = "";
       store.draft = emptyGroupSend();
+      try { saveGroupSend(store); } catch {}
       ctx.render();
     }
     return true;

@@ -1,10 +1,14 @@
-"""Offline one-shot reminders driven only by newly admitted product originals."""
+"""One-shot reminders driven only by newly admitted and verified seller originals."""
 
+from copy import deepcopy
 from datetime import datetime
 
 from .posting_compliance import CLAIM_TEXT, valid_id
+from .wecom_group_channel import NEW_SELLER_PURPOSE, ScrmWeComGroupChannel
 from .wecom_group_outbound import outbound_key
 from .wecom_group_rules import BEIJING, EVIDENCE_ERRORS, _coordinates, _minutes, route_key
+from .wecom_inventory_reply import render_reply_text
+from .wecom_new_seller_evidence import history_revision, seller_history
 
 
 def city_time(timestamp):
@@ -59,6 +63,7 @@ class WeComNewSeller:
                   "silent_at_admission" if not live["in_window"] else None)
         self.store.put(self.kind, key, {"route": route, "merchant_id": original["merchant_id"],
             "sender_id": original["sender_id"], "trigger": post_reference(original), "gate": gate,
+            "route_epoch": self.trade.group_whitelist.epoch(route),
             "received_at": source["created_at"], "status": "not_sent" if reason else "ready",
             "reason": reason, "gaps": []}, expected_version=0)
 
@@ -66,6 +71,8 @@ class WeComNewSeller:
         route = row["route"]
         if self.rules.routes.get(route_key(route)) != route:
             return "route_not_authorized"
+        if self.trade.group_whitelist.epoch(route) != row.get("route_epoch"):
+            return "route_epoch_changed"
         live = self.rules.automatic_window(route, "new_seller")
         if live.get("activation_id") != row["gate"]["activation_id"] or live.get("enabled") is not True:
             return "activation_changed"
@@ -79,6 +86,38 @@ class WeComNewSeller:
             return "offline_channel_unavailable"
         return None
 
+    def _context(self, row):
+        route = row["route"]
+        key = route_key(route)
+        settings = self.store.get(self.rules.settings_kind, key)
+        config = self.rules._settings(key)
+        return {"route_epoch": self.trade.group_whitelist.epoch(route),
+                "activation": self.rules._activation(key).get("new_seller", {}),
+                "settings_version": settings["_version"] if settings else 0,
+                "window": {"first_day": config["new_seller_gap_days"] + 1, "last_day": config["new_seller_last_day"]},
+                "work_window": {field: config[field] for field in ("work_start", "work_end")},
+                "reply_text": self.rules.effective_reply_text(route, "new_seller")}
+
+    def _identity_current(self, row):
+        try:
+            member = self.trade._resolve(row["sender_id"], row["route"]["group_id"])
+        except EVIDENCE_ERRORS:
+            return False
+        return (member.get("approved") is True and member.get("member_role") == "merchant"
+                and member.get("membership_state") != "left" and member.get("merchant_id") == row["merchant_id"])
+
+    def _context_reason(self, row, expected):
+        if reason := self._live(row):
+            return reason
+        if not self._identity_current(row):
+            return "membership_identity_unverified"
+        current = self._context(row)
+        if current["reply_text"] != expected["reply_text"]:
+            return "new_seller_text_changed"
+        if current != expected:
+            return "new_seller_context_changed"
+        return None
+
     def _source(self, route, post):
         stored = self.store.event_record(post["event_id"])
         source = stored["payload"] if stored else None
@@ -90,39 +129,30 @@ class WeComNewSeller:
 
     def _history(self, row, trigger):
         key = {field: row[field] for field in ("route", "merchant_id", "sender_id")}
-        since = int(self.trade.clock())
-        proof = self.reader({**key, "route": dict(key["route"])}) if self.reader is not None else None
-        if not isinstance(proof, dict) or not valid_id(proof.get("source")):
-            return None, [], "membership_source_unavailable"
-        if proof.get("key") != key:
-            return None, [], "membership_identity_unverified"
-        joined = proof.get("joined_at")
-        if type(joined) is not int or not 0 < joined <= since:
-            return None, [], "join_time_unverified"
+        proof, gaps = seller_history(self.reader, key, after=int(self.trade.clock()), clock=self.trade.clock)
+        membership = proof["membership"]
+        if membership is None:
+            return proof, [], gaps
+        joined = membership["joined_at"]
         if trigger["occurred_at"] < joined:
-            return None, [], "trigger_before_join"
-        through = proof.get("complete_through")
-        if (type(proof.get("complete_from")) is not int or proof["complete_from"] != joined
-                or type(through) is not int or not max(since, trigger["occurred_at"]) <= through <= int(self.trade.clock())):
-            return None, [], "original_history_uncovered"
-        first, identifiers = proof.get("first_event_id"), proof.get("event_ids")
-        if not valid_id(first):
-            return None, [], "first_original_unverified"
-        if (not isinstance(identifiers, list) or not all(valid_id(identifier) for identifier in identifiers)
-                or len(set(identifiers)) != len(identifiers)):
-            return None, [], "original_set_unverified"
+            gaps.append("trigger_before_join")
+        through = proof["coverage"]["originals"]["complete_through"]
+        if through is None:
+            return proof, [], gaps
         history = [post for post in self.store.list(self.posts.kind) if post["merchant_id"] == row["merchant_id"]
                    and _coordinates({**post, "scope": self.store.scope}) == row["route"]
                    and joined <= post["occurred_at"] <= through]
-        if (set(identifiers) != {post["event_id"] for post in history} or trigger["event_id"] not in identifiers
+        if (set(proof["event_ids"]) != {post["event_id"] for post in history} or trigger["event_id"] not in proof["event_ids"]
                 or any(post["sender_id"] != row["sender_id"] or not self._source(row["route"], post) for post in history)):
-            return None, [], "original_set_unverified"
-        earliest = min(post["occurred_at"] for post in history)
-        first_post = next((post for post in history if post["event_id"] == first and post["occurred_at"] == earliest), None)
+            gaps.append("original_set_unverified")
+        earliest = min((post["occurred_at"] for post in history), default=None)
+        first_post = next((post for post in history if post["event_id"] == proof["first_event_id"]
+                           and post["occurred_at"] == earliest), None)
         if first_post is None:
-            return None, [], "first_original_unverified"
-        return {"source": proof["source"], "joined_at": joined, "complete_through": through,
-                "first_post": post_reference(first_post), "event_ids": sorted(identifiers)}, history, None
+            gaps.append("first_original_unverified")
+        else:
+            proof["first_post"] = post_reference(first_post)
+        return proof, history, gaps
 
     def _pending_claim(self, route, history):
         originals = {post["message_id"]: post for post in history}
@@ -148,7 +178,7 @@ class WeComNewSeller:
 
     def _evaluate(self, row):
         facts = {"gaps": [], "first_post": None, "day": None, "window": None,
-                 "membership": None, "first_sale": None, "sale_coverage": {}}
+                 "membership": None, "coverage": {}, "first_sale": None, "sale_coverage": {}}
         if reason := self._live(row):
             return None, reason, facts
         route = row["route"]
@@ -156,50 +186,87 @@ class WeComNewSeller:
         source = self._source(route, trigger) if trigger else None
         if not source or post_reference(trigger) != row["trigger"] or trigger["merchant_id"] != row["merchant_id"]:
             return None, "native_quote_unverified", facts
-        config = self.rules._settings(route_key(route))
-        facts["window"] = {"first_day": config["new_seller_gap_days"] + 1, "last_day": config["new_seller_last_day"]}
-        membership, history, gap = self._history(row, trigger)
-        if gap:
-            facts["gaps"] = [gap]
-            return None, "membership_history_unverified", facts
-        facts.update(membership=membership, first_post=membership["first_post"])
-        first_date = city_time(membership["first_post"]["occurred_at"]).date()
-        day = (city_time(trigger["occurred_at"]).date() - first_date).days + 1
-        live_day = (city_time(self.trade.clock()).date() - first_date).days + 1
-        facts["day"] = day
-        if not facts["window"]["first_day"] <= day <= live_day <= facts["window"]["last_day"]:
-            return None, "outside_new_seller_days", facts
+        if not self._identity_current(row):
+            return None, "membership_identity_unverified", facts
+        context = self._context(row)
+        facts.update(context=context, window=context["window"], settings_version=context["settings_version"],
+                     reply_text=context["reply_text"], text=render_reply_text(context["reply_text"]))
+        proof, history, gaps = self._history(row, trigger)
+        facts.update(membership=proof["membership"], coverage=proof["coverage"], first_post=proof.get("first_post"))
+        if reason := self._context_reason(row, context):
+            facts["gaps"] = sorted(set(gaps))
+            return None, reason, facts
+        known = [post for post in self.store.list(self.posts.kind) if post["merchant_id"] == row["merchant_id"]
+                 and post["sender_id"] == row["sender_id"]
+                 and _coordinates({**post, "scope": self.store.scope}) == route]
         target = None
-        for original in history:
+        negatives, revisions = [], {}
+        for original in known:
             since = int(self.trade.clock())
             evidence = self.posts.recheck(original["event_id"])
             sale = evidence["first_sale"]
             facts["sale_coverage"][original["event_id"]] = sale["coverage"]
-            if sale["state"] == "confirmed":
-                facts["first_sale"] = {"post": post_reference(original), "evidence": sale["first"]}
-                return None, "first_sale_confirmed", facts
-            if not sale["coverage"].get("claims_complete"):
-                facts["gaps"].append("claims_uncovered")
-            if not sale["coverage"].get("orders_complete"):
-                facts["gaps"].append("shipment_history_uncovered")
-            checked = sale["coverage"].get("observed_at")
-            if type(checked) is not int or not since <= checked <= int(self.trade.clock()):
-                facts["gaps"].append("sale_coverage_stale")
+            if sale["state"] in ("confirmed", "claimed"):
+                negatives.append((sale["state"], {"post": post_reference(original), "evidence": sale["first"]}))
+            if original["event_id"] in proof["event_ids"]:
+                if not sale["coverage"].get("claims_complete"):
+                    gaps.append("claims_uncovered")
+                if not sale["coverage"].get("orders_complete"):
+                    gaps.append("shipment_history_uncovered")
+                checked = sale["coverage"].get("observed_at")
+                if type(checked) is not int or not since <= checked <= int(self.trade.clock()):
+                    gaps.append("sale_coverage_stale")
+                revisions[original["event_id"]] = {"recommendation": {field: evidence["recommendation"][field]
+                    for field in ("state", "reasons", "product_id", "evidence")},
+                    "source": sale["coverage"].get("source"), "sale_state": sale["state"]}
             if original["event_id"] == trigger["event_id"]:
                 target = evidence["recommendation"]
-        if self._pending_claim(route, history):
-            facts["gaps"].append("accepted_claim_pending")
-        facts["gaps"] = sorted(set(facts["gaps"]))
+        if self._pending_claim(route, known):
+            gaps.append("accepted_claim_pending")
+        facts["gaps"] = sorted(set(gaps))
+        if negatives:
+            state, negative = min(negatives, key=lambda item: (item[0] != "confirmed", item[1]["post"]["occurred_at"]))
+            facts["first_sale"] = negative
+            return None, "first_sale_confirmed" if state == "confirmed" else "transaction_claimed", facts
+        if proof.get("first_post"):
+            first_date = city_time(proof["first_post"]["occurred_at"]).date()
+            day = (city_time(trigger["occurred_at"]).date() - first_date).days + 1
+            live_day = (city_time(self.trade.clock()).date() - first_date).days + 1
+            facts["day"] = day
         if facts["gaps"]:
-            return None, "first_sale_unverified", facts
+            history_gaps = set(facts["gaps"]) - {"claims_uncovered", "shipment_history_uncovered", "sale_coverage_stale", "accepted_claim_pending"}
+            return None, "membership_history_unverified" if history_gaps else "first_sale_unverified", facts
+        if trigger["event_id"] == proof["first_event_id"]:
+            return None, "first_post", facts
+        if not facts["window"]["first_day"] <= day <= live_day <= facts["window"]["last_day"]:
+            return None, "outside_new_seller_days", facts
         if target["state"] != "recommendable":
             facts["gaps"] = target["reasons"]
             return None, "trigger_not_recommendable", facts
+        if reason := self._context_reason(row, context):
+            return None, reason, facts
+        revision = outbound_key(history_revision(proof), revisions, context, row["trigger"], row["merchant_id"], row["sender_id"])
+        effective = context["reply_text"]
+        decision = {"kind": NEW_SELLER_PURPOSE, "trigger_event_id": trigger["event_id"], "merchant_id": row["merchant_id"],
+            "membership_epoch": proof["membership"]["membership_epoch"], "first_event_id": proof["first_event_id"],
+            "day": day, "window": facts["window"], "settings_version": context["settings_version"],
+            "reply_text_version": {"group": effective["group_version"], "global": effective["global_version"]},
+            "evidence_revision": revision}
+        native = type(self.outbound.channel) is ScrmWeComGroupChannel
         action, reason = self.outbound.native_action(key=row["id"], route=route, quote={**source, "text": trigger["text"]},
-            text=config["new_seller_text"], merchant=row["merchant_id"], sender=row["sender_id"], mention=False)
-        if action and self._pending_claim(route, history):
+            text=facts["text"], merchant=None if native else row["merchant_id"], sender=row["sender_id"], mention=False,
+            purpose=NEW_SELLER_PURPOSE if native else None, decision=decision if native else None)
+        facts.update(evidence_revision=revision, decision=decision)
+        if action:
+            current_history, _history, changed_gaps = self._history(row, trigger)
+            if changed_gaps or history_revision(current_history) != history_revision(proof):
+                facts["gaps"] = sorted(set([*facts["gaps"], *changed_gaps, "seller_history_changed"]))
+                return None, "new_seller_evidence_changed", facts
+        if action and self._pending_claim(route, known):
             facts["gaps"] = ["accepted_claim_pending"]
             return None, "first_sale_unverified", facts
+        if action and (reason := self._context_reason(row, context)):
+            return None, reason, facts
         return action, reason, facts
 
     def _consumed(self, row):
@@ -218,15 +285,23 @@ class WeComNewSeller:
             return None, "preflight_evidence_unavailable", {"gaps": ["evidence_reader_unavailable"]}
 
     def _prepare(self, row):
+        if reason := self._context_reason(row, row["context"]):
+            return None, reason
         action, reason, facts = self._evaluate_safely(row)
         reason = reason or self._live(row)
-        self.store.put(self.kind, row["id"], {**row, **facts, "reason": reason})
+        if action and action != row["action"]:
+            action, reason = None, "new_seller_evidence_changed"
+        self.store.put(self.kind, row["id"], {**row, "last_check": facts, "reason": reason,
+            "gaps": facts.get("gaps", row["gaps"]), "first_sale": facts.get("first_sale", row.get("first_sale"))})
         return (None if reason else action), reason
 
     def run(self):
         if not self.rules.routes:
             return
         for saved in self.store.list(self.kind):
+            if saved["status"] == "planned":
+                self.outbound.reconcile(saved["id"])
+                continue
             if saved["status"] != "ready":
                 continue
             with self.store.transaction():
@@ -238,9 +313,12 @@ class WeComNewSeller:
                 else:
                     action, reason, facts = self._evaluate_safely(row)
                 row = self.store.put(self.kind, row["id"], {**row, **facts, "reason": reason,
-                    "status": "planned" if action else "not_sent"}, expected_version=row["_version"])
+                    "action": action, "status": "planned" if action else "not_sent"}, expected_version=row["_version"])
             if action:
                 identity = {field: row[field] for field in ("route", "merchant_id", "trigger")}
+                identity.update(action=deepcopy(action), text=action["text"], quote=action["quote"],
+                    reply_text=row["reply_text"], receiver_visible=False,
+                    **{field: action[field] for field in ("purpose", "contract", "decision") if field in action})
                 self.outbound.attempt(row["id"], identity, lambda: self._prepare(row))
 
     def snapshot(self, route):
@@ -250,11 +328,16 @@ class WeComNewSeller:
                 continue
             receipt = self.store.get(self.outbound.kind, row["id"]) if row["status"] == "planned" else None
             review = {field: row.get(field) for field in ("merchant_id", "trigger", "first_post", "day", "window",
-                "first_sale", "status", "reason", "gaps", "received_at")}
+                "first_sale", "status", "reason", "gaps", "received_at", "membership", "coverage", "sale_coverage",
+                "settings_version", "reply_text", "text", "decision", "evidence_revision")}
+            action = row.get("action") or {}
+            if action.get("purpose") == NEW_SELLER_PURPOSE:
+                review.update({field: action[field] for field in ("purpose", "contract", "quote")})
             review["work_window"] = {field: row["gate"][field] for field in ("work_start", "work_end")}
             if receipt and all(receipt[field] == row[field] for field in ("route", "merchant_id", "trigger")):
                 review.update(status=receipt["status"], reason=receipt["reason"], receipt={field: receipt[field]
-                    for field in ("status", "receipt_id", "attempted_at", "quoted_message_id", "mention_member_ids")
+                    for field in ("status", "reason", "receipt_id", "reserved_at", "attempted_at", "quoted_message_id",
+                                  "mention_member_ids", "receiver_visible", "transport", "contract", "purpose")
                     if field in receipt})
             elif row["status"] == "planned":
                 review.update(status="unknown", reason="attempt_not_reconciled")

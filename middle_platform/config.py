@@ -63,7 +63,25 @@ class Settings:
     wecom_test_quote_enabled: bool = False
     wecom_test_quote_url: str = ""
     wecom_test_quote_key_file: str = ""
+    wecom_group_native_enabled: bool = False
+    wecom_group_native_url: str = ""
+    wecom_group_native_key_file: str = ""
+    wecom_new_seller_native_enabled: bool = False
+    wecom_matched_native_enabled: bool = False
+    wecom_arrival_native_enabled: bool = False
+    wecom_correction_native_enabled: bool = False
+    manual_group_notice_enabled: bool = False
+    manual_group_notice_url: str = ""
+    manual_group_notice_key_file: str = ""
+    manual_group_targeted_enabled: bool = False
+    manual_group_targeted_url: str = ""
+    manual_group_targeted_key_file: str = ""
+    automatic_group_followup_enabled: bool = False
+    automatic_group_followup_url: str = ""
+    automatic_group_followup_key_file: str = ""
     api_key_file: str = ""
+    catalog_key_file: str = ""
+    membership_key_file: str = ""
     internal_key_file: str = ""
     operator_key_file: str = ""
     operator_id: str = "pilot-operator"
@@ -94,6 +112,10 @@ class Settings:
     autoloop_source_key_file: str = ""
     autoloop_owner_key_file: str = ""
     background_enabled: bool = True
+    runtime_mode: str = "legacy"
+    runtime_version: str = ""
+    runtime_source: str = "deployment_unverified"
+    runtime_poll_seconds: float = 1.0
     sandbox_enabled: bool = False
     sandbox_model_allowed_url: str = ""
     sandbox_model_max_requests: int = USER_CONFIG["sandbox_model_max_requests"]
@@ -101,6 +123,12 @@ class Settings:
     sandbox_source_url: str = ""
 
     def __post_init__(self):
+        if (self.runtime_mode not in {"legacy", "full"} or self.runtime_source not in {"deployment_unverified", "synthetic"}
+                or not re.fullmatch(r"[A-Za-z0-9_.+-]{0,100}", self.runtime_version)
+                or not 0 < self.runtime_poll_seconds <= 60):
+            raise ValueError("invalid business runtime configuration")
+        if self.runtime_mode == "full" and (self.sandbox_enabled or self.group_test_inventory_file or self.wecom_test_quote_enabled):
+            raise ValueError("sample runtimes cannot be started in full business mode")
         if type(self.publication_links_required) is not bool:
             raise ValueError("publication_links_required must be a boolean")
         if type(self.reply_planning_enabled) is not bool:
@@ -125,6 +153,44 @@ class Settings:
             raise ValueError("CSV test inventory is preview-only by default; ordinary sends, reminders and production mode must be off")
         if type(self.wecom_test_quote_enabled) is not bool:
             raise ValueError("invalid WeCom test purchase quote switch")
+        if type(self.manual_group_notice_enabled) is not bool:
+            raise ValueError("invalid manual WeCom group notice switch")
+        if type(self.manual_group_targeted_enabled) is not bool:
+            raise ValueError("invalid manual WeCom targeted group switch")
+        if type(self.automatic_group_followup_enabled) is not bool:
+            raise ValueError("automatic WeCom group followup switch must be a boolean")
+        if self.automatic_group_followup_enabled:
+            origin = (re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/?", self.automatic_group_followup_url)
+                      if isinstance(self.automatic_group_followup_url, str) else None)
+            if (self.sandbox_enabled or not origin or not 1 <= int(origin[1]) <= 65535
+                    or not isinstance(self.automatic_group_followup_key_file, str)
+                    or not Path(self.automatic_group_followup_key_file).is_absolute()):
+                raise ValueError("automatic WeCom group followups require a loopback origin and independent private key file")
+        if type(self.wecom_group_native_enabled) is not bool:
+            raise ValueError("invalid WeCom native group quote switch")
+        if type(self.wecom_new_seller_native_enabled) is not bool:
+            raise ValueError("invalid WeCom new seller quote switch")
+        if self.wecom_new_seller_native_enabled and not self.wecom_group_native_enabled:
+            raise ValueError("WeCom new seller quotes require the native group transport")
+        if type(self.wecom_matched_native_enabled) is not bool:
+            raise ValueError("invalid WeCom matched native switch")
+        if self.wecom_matched_native_enabled and not self.wecom_group_native_enabled:
+            raise ValueError("WeCom matched replies require the native group transport")
+        if type(self.wecom_arrival_native_enabled) is not bool:
+            raise ValueError("invalid WeCom arrival native switch")
+        if self.wecom_arrival_native_enabled and not self.wecom_group_native_enabled:
+            raise ValueError("WeCom arrivals require the native group transport")
+        if type(self.wecom_correction_native_enabled) is not bool:
+            raise ValueError("invalid WeCom correction native switch")
+        if self.wecom_correction_native_enabled and not self.wecom_group_native_enabled:
+            raise ValueError("WeCom corrections require the native group transport")
+        if self.wecom_group_native_enabled:
+            origin = (re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/?", self.wecom_group_native_url)
+                      if isinstance(self.wecom_group_native_url, str) else None)
+            if (self.sandbox_enabled or not origin or not 1 <= int(origin[1]) <= 65535
+                    or not isinstance(self.wecom_group_native_key_file, str)
+                    or not Path(self.wecom_group_native_key_file).is_absolute()):
+                raise ValueError("WeCom native group quotes require a loopback origin and independent private key file")
         if self.wecom_test_quote_enabled:
             origin = (re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/?", self.wecom_test_quote_url)
                       if isinstance(self.wecom_test_quote_url, str) else None)
@@ -169,13 +235,16 @@ class Settings:
             value = environment[variable]
             if field in {"send_enabled", "reply_planning_enabled", "background_enabled", "feishu_enabled", "sandbox_enabled",
                          "publication_links_required", "posting_compliance_enabled", "posting_reminders_enabled",
-                         "wecom_test_quote_enabled"}:
+                         "wecom_test_quote_enabled", "manual_group_notice_enabled", "manual_group_targeted_enabled", "wecom_group_native_enabled",
+                         "automatic_group_followup_enabled",
+                         "wecom_new_seller_native_enabled", "wecom_matched_native_enabled", "wecom_arrival_native_enabled",
+                         "wecom_correction_native_enabled"}:
                 if value.lower() not in {"true", "false", "1", "0"}:
                     raise ValueError("invalid boolean configuration: " + variable)
                 value = value.lower() in {"true", "1"}
             elif field in integer_fields:
                 value = int(value)
-            elif field in {"batch_seconds", "aggregate_seconds"}:
+            elif field in {"batch_seconds", "aggregate_seconds", "runtime_poll_seconds"}:
                 value = float(value)
             values[field] = value
         if not values.get("wecom_group_mode") and not values.get("sandbox_enabled"):
@@ -195,6 +264,8 @@ class Settings:
             "feishu_configured": bool(self.feishu_app_id and self.feishu_secret_file and self.feishu_chat_id and self.workbench_url),
             "feishu_enabled": self.feishu_enabled,
             "messenger_configured": bool(self.messenger_url and self.messenger_key_file),
+            "automatic_group_followup_configured": bool(self.automatic_group_followup_enabled
+                and self.automatic_group_followup_url and self.automatic_group_followup_key_file),
             "cloud_customer_service_configured": bool(self.customer_service_url and self.customer_service_key_file),
             "orchestrator_configured": bool(self.autoloop_url and self.autoloop_source_key_file),
             "sending_enabled": self.send_enabled,

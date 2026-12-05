@@ -1,4 +1,6 @@
 """Keep sample inventory bound to its authorized WeCom group and data source."""
+import hashlib
+import importlib.util
 import json
 from pathlib import Path
 
@@ -58,6 +60,59 @@ def test_apple_inventory_uses_canonical_matching_and_unchanged_loaded_rows(backe
     product["quantity"] = 0
     current, = backend.query_goods(viewer_id, criteria, seller_id=product["seller_id"])["products"]
     assert current["quantity"] == 4
+
+
+@pytest.mark.parametrize("group_id,select_seller", [("", False), (GROUP, False), ("", True), (GROUP, True)])
+def test_query_receipt_binds_normalized_conditions_scope_and_immutable_sample_source(backend, group_id, select_seller):
+    viewer_id = buyer_for(backend)
+    filters = {"model": "15pro", "capacity": "256gb", "condition": "靓机", "price_max": 3000}
+    product, = backend.query_goods(viewer_id, filters)["products"]
+    seller_id = product["seller_id"] if select_seller else ""
+    snapshot = backend.query_goods(viewer_id, filters, group_id=group_id, seller_id=seller_id)
+    assert len(snapshot["products"]) == 1 and snapshot["complete"] is True
+    assert snapshot["query_evidence"] == {
+        "query": {"viewer_id": viewer_id,
+                  "filters": {"model": "15 Pro", "capacity": "256G", "condition": "靓机", "price_max": 3000},
+                  "group_id": group_id, "seller_id": seller_id},
+        "source": {"id": "scoped-inventory", "domain": "sample", "dataset_id": "q13-on-shelf-v1",
+                   "version": "sha256:58eba10768dc4af5b39af9f71650c0936a1458e90aac49c70e619b6f0b6c5854",
+                   "observed_at": None},
+        "coverage": {"complete": True, "basis": "full_enumeration"},
+    }
+
+
+@pytest.mark.parametrize("group_id", ["", GROUP])
+def test_local_sample_query_receipt_preserves_file_fingerprint_and_actual_source(group_id):
+    module_path = Path(__file__).resolve().parents[1] / ".scratch/workbench-main-switch/sample_inventory.py"
+    module_spec = importlib.util.spec_from_file_location("local_sample_query_receipt", module_path)
+    local_sample = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(local_sample)
+    route = {"scope": SCOPE, "group_id": GROUP, "account_id": "synthetic-account", "binding_id": "synthetic-binding"}
+    roles = {"schema_version": 1, "data_source": "sample", "dataset_id": "synthetic-roles-v1", "route": route,
+             "members": {route["account_id"]: "employee", SENDER: "merchant"}}
+    fingerprint = hashlib.sha256(MANIFEST.read_bytes()).hexdigest()
+
+    def current_members(request_route):
+        return {"route": dict(request_route), "members": [{"member_id": SENDER, "membership_id": "synthetic-join",
+                                                         "verified": True, "current": True}]}
+
+    backend = local_sample.LocalSampleInventoryBackend(MANIFEST, fingerprint, route, roles, current_members)
+    viewer_id = buyer_for(backend)
+    filters = {"model": "15pro", "capacity": "256gb", "condition": "靓机", "price_max": 3000}
+    snapshot = backend.query_goods(viewer_id, filters, group_id=group_id)
+    assert len(snapshot["products"]) == 1 and snapshot["complete"] is True
+    assert snapshot["source"] == "sample-miniapp-json" and snapshot["data_source"] == "sample"
+    assert snapshot["query_evidence"] == {
+        "query": {"viewer_id": viewer_id,
+                  "filters": {"model": "15 Pro", "capacity": "256G", "condition": "靓机", "price_max": 3000},
+                  "group_id": group_id, "seller_id": ""},
+        "source": {"id": "sample-miniapp-json", "domain": "sample", "dataset_id": "q13-on-shelf-v1",
+                   "version": "sha256:" + fingerprint, "observed_at": None},
+        "coverage": {"complete": True, "basis": "full_enumeration"},
+    }
+    reopened = local_sample.LocalSampleInventoryBackend(MANIFEST, fingerprint, route, roles, current_members)
+    assert buyer_for(reopened) == viewer_id
+    assert reopened.query_goods(viewer_id, filters, group_id=group_id) == snapshot
 
 
 def test_forged_ids_and_wrong_group_or_seller_have_no_access(backend):

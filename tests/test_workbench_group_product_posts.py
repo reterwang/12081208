@@ -90,6 +90,49 @@ def test_batch_keeps_separate_originals_and_rejects_ambiguous_product_mapping(tr
     assert not tray.messenger.sends
 
 
+def test_one_original_with_two_extracted_items_is_retained_for_visible_review(tray):
+    event = offer(tray, "iPhone 15 Pro 报价3000 数量2台；iPhone 16 Pro 报价4000 数量3台 " + LINK)
+    receipt = tray.ingest(event)
+    batch = tray.store.get("batch", receipt["batch_id"])
+    items = [{"intent_index": index, "source_message_ids": [event["event_id"]], "source_links": [LINK],
+              "source_text": event["content"]["text"], "status": "recognized", "reasons": [],
+              "raw_intent": {"intent": "sell", "item_text": text, "quoted_price": price, "quantity": quantity},
+              "effective_intent": {"intent": "sell", "source_message_ids": [event["event_id"]], "source_links": [LINK]}}
+             for index, text, price, quantity in ((0, "iPhone 15 Pro 报价3000 数量2台", 3000, 2),
+                                                  (1, "iPhone 16 Pro 报价4000 数量3台", 4000, 3))]
+    tray.store.put("batch", batch["id"], {**batch, "recognition": {"intents": [item["effective_intent"] for item in items],
+        "seller_intake": {"status": "recognized", "model": "synthetic", "items": items, "reasons": []}}})
+    tray.run()
+    original, = posts(tray)
+    assert original["message_id"] == event["message_id"] and original["seller_items"] == items
+    assert original["seller_status"] == "needs_review"
+    assert "multiple_products_need_review" in original["seller_reasons"]
+    assert original["recommendation"]["state"] != "recommendable"
+    service = tray.client.application.extensions["trade_service"]
+    reads = []
+    proof = lambda key: reads.append(key)
+    assert service.group_product_posts.recheck(event["event_id"], reader=proof)["recommendation"]["state"] == "unknown"
+    assert len(reads) == 1 and reads[0]["event_id"] == event["event_id"]
+    current = tray.store.get("batch", batch["id"])
+    assert current["state"] == "blocked" and current["seller_intake"]["status"] == "needs_review"
+    assert any(issue["subject_id"] == batch["id"] and issue["reason"] == "seller_conditions_need_review"
+               for issue in tray.state()["issues"])
+    detail = service.detail("batch", batch["id"])
+    assert detail["source_batches"][0]["seller_intake"]["collection_failures"][0]["reason"] == "multiple_products_need_review"
+    assert not tray.state()["publications"] and not tray.backend.queries and not tray.messenger.sends
+    service.decide("batch", batch["id"], {"decision": "resume", "expected_version": current["_version"],
+                                          "reason": "重新检查来源仍不得把多件当一件"}, "operator")
+    tray.run()
+    assert tray.store.get("batch", batch["id"])["state"] == "blocked"
+    assert len(posts(tray)) == 1 and posts(tray)[0]["recommendation"]["state"] == "unknown"
+    claim = tray.event("1", sender="another-seller", quote_status="linked", quoted=event)
+    tray.ingest(claim)
+    tray.run()
+    recommendation = posts(tray)[0]["recommendation"]
+    assert recommendation["state"] == "excluded" and recommendation["product_id"] is None
+    assert {"claim", "multiple_products_need_review"} <= set(recommendation["reasons"])
+
+
 def test_verified_repeat_is_not_a_new_post_but_similar_text_is_not_proof(tray):
     first = offer(tray)
     tray.ingest(first)

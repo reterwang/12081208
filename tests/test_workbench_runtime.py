@@ -206,10 +206,16 @@ class WorkbenchRuntimeTests(unittest.TestCase):
             detail = self.runtime.detail("demand", child["id"])
             self.assertIn(BUY, [event["content"]["text"] for batch in detail["source_batches"] for event in batch["events"]])
         primary, other = children
-        merge = {"demand_ids": [other["id"]], "filters": demand["filters"]}
+        merge = {"demand_ids": [other["id"]], "filters": demand["filters"], "quantity": 5}
         for versions in ({}, {other["id"]: other["_version"] - 1}, {other["id"]: True}):
             with self.subTest(versions=versions), self.assertRaises((TradeConflict, ValueError)):
                 self.decide("demand", primary, "merge", expected_versions=versions, **merge)
+        without_quantity = {key: value for key, value in merge.items() if key != "quantity"}
+        for changes in ({}, {"quantity": 6}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.decide("demand", primary, "merge", expected_versions={other["id"]: other["_version"]},
+                            **without_quantity, **changes)
+            self.assertEqual(children, [self.runtime.store.get("demand", child["id"]) for child in children])
         self.decide("demand", primary, "merge", expected_versions={other["id"]: other["_version"]}, **merge)
         merged = next(item for item in self.state()["demands"] if item.get("merged_from"))
         self.assertEqual(5, merged["quantity"])
@@ -263,17 +269,38 @@ class WorkbenchRuntimeTests(unittest.TestCase):
         self.runtime.catalog({"products": []})
         original = self.buy()
         self.control("group", "G01", True)
-        self.buy(group="G02", account="A02")
-        self.assertEqual(original["id"], self.demand()["id"])
-        self.assertEqual(2, len(self.demand()["source_batch_ids"]))
+        second = self.send(group="G02", account="A02")
+        self.runtime.advance(31)
+        demands = self.state()["demands"]
+        self.assertEqual(2, len(demands))
+        by_group = {item["group_id"]: item for item in demands}
+        self.assertEqual({"G01", "G02"}, set(by_group))
+        current, other = by_group["G01"], by_group["G02"]
+        self.assertEqual(original["id"], current["id"])
+        self.assertEqual(original["source_batch_ids"], current["source_batch_ids"])
+        self.assertEqual(original["filters"], current["filters"])
+        self.assertEqual(original["condition_version"], current["condition_version"])
+        self.assertEqual(5, current["quantity"])
+        self.assertNotEqual(original["id"], other["id"])
+        self.assertEqual("M01", other["merchant_id"])
+        self.assertEqual("G02", other["conversation_id"])
+        self.assertEqual([second["batch_id"]], other["source_batch_ids"])
+        self.assertEqual(original["filters"], other["filters"])
+        self.assertEqual(5, other["quantity"])
         sent = self.runtime.sandbox.snapshot()["inbox"]
         self.assertTrue(any(item["payload"]["conversation_id"] == "G02" for item in sent))
         paused_count = len([item for item in sent if item["payload"]["conversation_id"] == "G01"])
         self.runtime.catalog({"products": [product("P-G02", group="G02", seller="M04")]})
         self.runtime.advance(1801)
-        self.assertTrue(self.demand()["current_matches"])
+        matches = self.runtime.store.get("demand", other["id"])["current_matches"]
+        self.assertEqual({"stock-P-G02"}, set(matches))
+        self.assertEqual(3, matches["stock-P-G02"]["quantity"])
+        self.assertEqual(original["current_matches"], self.runtime.store.get("demand", original["id"])["current_matches"])
         after = self.runtime.sandbox.snapshot()["inbox"]
         self.assertEqual(paused_count, len([item for item in after if item["payload"]["conversation_id"] == "G01"]))
+        followups = [item for item in after[len(sent):] if item["payload"]["followup"]]
+        self.assertTrue(followups)
+        self.assertTrue(all(entry["demand_id"] == other["id"] for item in followups for entry in item["payload"]["entries"]))
 
     def test_policy_preview_is_read_only_and_save_retimes_unprocessed_batches(self):
         self.send()

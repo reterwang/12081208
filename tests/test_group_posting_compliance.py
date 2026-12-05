@@ -351,7 +351,7 @@ def test_only_approved_merchant_messages_from_the_exact_binding_account_and_grou
 
 
 @pytest.mark.parametrize("scope_type,scope_id", [("global", "all"), ("group", GROUP), ("account", ACCOUNT)])
-def test_pause_blocks_posting_reminders_until_resumed_in_the_same_activation(posting, scope_type, scope_id):
+def test_resume_allows_only_fresh_posting_reminders_in_the_same_activation(posting, scope_type, scope_id):
     posting.start()
     posting.ingest(posting.event(PUBLICATION, sender="employee"))
     posting.pause(True, scope_type, scope_id)
@@ -363,7 +363,21 @@ def test_pause_blocks_posting_reminders_until_resumed_in_the_same_activation(pos
     posting.pause(False, scope_type, scope_id)
     posting.run()
     record, = posting.state()["posting_compliance"]["records"]
-    assert record["event_id"] == event["event_id"] and len(posting.messenger.sends) == 1
+    assert record["event_id"] == event["event_id"]
+    assert posting.messenger.sends == []
+
+    posting.clock.advance(1)
+    fresh_event = posting.event()
+    assert fresh_event["event_id"] != event["event_id"]
+    assert posting.ingest(fresh_event)["status"] == "accepted"
+    posting.run()
+    (payload, action_key), = posting.messenger.sends
+    assert payload["source_event_id"] == fresh_event["event_id"]
+    assert (payload["group_id"], payload["conversation_id"]) == (GROUP, GROUP)
+
+    assert posting.ingest(fresh_event)["status"] == "duplicate"
+    posting.run()
+    assert posting.messenger.sends == [(payload, action_key)]
 
 
 def test_posting_work_paused_in_a_prior_activation_never_replays_after_restart(posting):

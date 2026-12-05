@@ -6,14 +6,17 @@ import time
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from middle_platform.business import BEIJING, TradeService
 from middle_platform.config import Settings
 from middle_platform.sandbox_runtime import SandboxClock
 from middle_platform.sandbox_state import SandboxState
 from middle_platform.store import TradeConflict, TradeStore
+from middle_platform.workbench_runtime import WorkbenchRuntime
 from tests.test_trade_business import Recognizer
 from tests.test_trade_sandbox_state import product
+from tests.test_workbench_runtime import ADMIN, BUY, OPERATOR, product as workbench_product
 
 
 INITIAL_TIMESTAMP = 1794794400.4886749
@@ -181,6 +184,119 @@ class FollowupClockTests(unittest.TestCase):
                     self.assertEqual(1, len([item for item in self.state.snapshot()["attempts"]
                                              if item["action_key"] == action["action_key"]]))
                     self.assertFalse(self.followups())
+
+
+class FollowupRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        for target in ("urllib.request.urlopen", "urllib.request.build_opener"):
+            blocker = patch(target, side_effect=AssertionError("followup recovery must remain offline"))
+            blocker.start()
+            self.addCleanup(blocker.stop)
+        self.runtime = WorkbenchRuntime(Path(directory.name) / "workbench", initial_scenario="empty")
+        self.runtime.save_policy({"expected_version": 1, "values": {
+            "aggregate_seconds": 1, "followup_daily_limit": 6, "unanswered_limit": 1},
+            "reason": "Exercise normal followup limits"}, ADMIN)
+        self.runtime.catalog({"products": []})
+        self.send(BUY)
+        self.runtime.advance(31)
+
+    def demand(self):
+        return self.runtime.snapshot(ADMIN)["demands"][0]
+
+    def send(self, text):
+        return self.runtime.message({"text": text, "sender_id": "M01", "group_id": "G01", "account_id": "A01"})
+
+    def decide(self, decision):
+        current = self.demand()
+        return self.runtime.decide("demand", current["id"], {"decision": decision,
+            "expected_version": current["_version"], "reason": "Review current demand"}, OPERATOR)
+
+    def test_auto_pause_can_resume_twice_after_an_existing_manual_resume(self):
+        self.decide("pause")
+        self.decide("resume")
+        previous_start = self.demand()["automation_after"]
+        for cycle in range(2):
+            with self.subTest(cycle=cycle):
+                self.runtime.advance(1)
+                self.send("修改求购 2900以内 " + str(6 + cycle) + "台")
+                self.runtime.advance(31)
+                self.runtime.catalog({"products": [workbench_product(price=2800 - cycle * 100)]})
+                self.runtime.advance(2)
+                paused = self.demand()
+                self.assertEqual("paused", paused["state"])
+                self.assertEqual("no_response", paused["pause_reason"])
+                self.assertFalse(paused.get("human_paused"))
+                self.assertEqual(1, paused["unanswered"])
+                count = len(self.runtime.sandbox.snapshot()["inbox"])
+
+                self.decide("resume")
+                resumed = self.demand()
+                self.assertEqual("active", resumed["state"])
+                self.assertEqual("", resumed["pause_reason"])
+                self.assertEqual(0, resumed["unanswered"])
+                self.assertGreater(resumed["automation_after"], previous_start)
+                previous_start = resumed["automation_after"]
+                self.runtime.advance(2)
+                self.assertEqual(count, len(self.runtime.sandbox.snapshot()["inbox"]))
+
+    def test_operator_inspection_releases_only_proven_unexecuted_followup_once(self):
+        self.runtime.catalog({"products": [workbench_product()], "faults": {
+            "send": {"next": "unknown", "apply": False}, "inspect": "unknown"}})
+        self.runtime.advance(2)
+        action = next(item for item in self.runtime.snapshot(ADMIN)["actions"] if item["payload"].get("followup"))
+        self.assertEqual("unknown", action["state"])
+        held = self.demand()
+        self.assertEqual(1, sum(held["quota"].values()))
+        self.assertEqual(1, held["unanswered"])
+        self.assertEqual(action["action_key"], held["pending_notification"])
+
+        def inspect():
+            current = self.runtime.store.action(action["action_key"])
+            return self.runtime.inspect_action(action["action_key"], {"expected_version": current["_version"],
+                "reason": "Inspect only the original action"}, OPERATOR)
+
+        inspect()
+        self.assertEqual(held, self.demand())
+        for uncertain_state in ("unknown", "submitted"):
+            with patch.object(self.runtime.service.messenger, "inspect", return_value={
+                    "state": uncertain_state, "definitely_not_sent": True}):
+                inspect()
+            self.assertEqual("unknown", self.runtime.store.action(action["action_key"])["state"])
+            self.assertEqual(held, self.demand())
+        self.runtime.catalog({"faults": {"inspect": "not_executed"}})
+        result = inspect()
+        self.assertEqual("blocked", result["state"])
+        self.assertTrue(result["outcome"]["definitely_not_sent"])
+        released = self.demand()
+        self.assertEqual(0, sum(released["quota"].values()))
+        self.assertEqual(0, released["unanswered"])
+        self.assertEqual("", released["pending_notification"])
+        self.assertEqual("active", released["state"])
+        inspect()
+        self.assertEqual(released, self.demand())
+
+    def test_auto_pause_is_visible_and_item_resume_preserves_upper_scope_pause(self):
+        self.runtime.catalog({"products": [workbench_product()]})
+        self.runtime.advance(2)
+        paused = self.demand()
+        self.assertEqual("paused", paused["state"])
+        self.assertEqual("no_response", paused["pause_reason"])
+        self.assertFalse(paused.get("human_paused"))
+        self.assertTrue(paused["effective_paused"])
+        detail = self.runtime.detail("demand", paused["id"])
+        self.assertTrue(detail["effective_paused"])
+        self.assertTrue(any(control["scope_type"] == "item" and control.get("pause_reason") == "no_response"
+                            for control in detail["blocked_by"]))
+        self.runtime.control({"scope_type": "global", "scope_id": "all", "paused": True,
+            "reason": "Keep the global pause after item resume"}, ADMIN)
+        self.decide("resume")
+        resumed = self.demand()
+        self.assertEqual("active", resumed["state"])
+        self.assertEqual(0, resumed["unanswered"])
+        self.assertTrue(resumed["effective_paused"])
+        self.assertEqual(["global"], [control["scope_type"] for control in resumed["blocked_by"]])
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ from itsdangerous import BadData, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
 
 from .contracts import IntegrationUnavailable
+from .runtime_readiness import workbench_asset_fingerprint
 from .store import TradeConflict
 from .workbench_group_send import authorize_operator, simulation_group_sends
 
@@ -31,6 +32,11 @@ REPLY_TEMPLATE_EDITORS = frozenset({"admin", "reply_admin"})
 REMEMBER_COOKIE = "trade_workbench_remember"
 REMEMBER_PATH = "/api/session/remembered"
 REMEMBER_LIFETIME = 30 * 24 * 60 * 60
+
+
+class BuyerAuthenticationError(Exception):
+    def __init__(self, code):
+        self.code = code
 
 
 def _loopback(value):
@@ -65,9 +71,11 @@ def _users(values):
 
 def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation", remote_url="http://127.0.0.1:19460",
                remote_username="e2e-operator", remote_password_file="",
-               remote_timeout=20, runtime=None, remember_login_key_file=None) -> Flask:
+               remote_timeout=20, runtime=None, remember_login_key_file=None, buyer_credential_reader=None) -> Flask:
     if mode not in {"simulation", "connected"}:
         raise ValueError("unsupported workbench mode")
+    if buyer_credential_reader is not None and not callable(buyer_credential_reader):
+        raise ValueError("buyer credential reader must be an explicit callable")
     accounts = _users(users)
     has_reply_admin = any(account["role"] == "reply_admin" for account in accounts.values())
     remember_signer = None
@@ -100,6 +108,7 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
 
             runtime = WorkbenchRuntime(data_dir, initial_scenario=initial_scenario)
     runtime_mode = getattr(runtime, "mode", "simulation")
+    asset_fingerprint = workbench_asset_fingerprint() if runtime_mode == "connected" else None
     offline_group_sends = (simulation_group_sends(data_dir, (name for name, account in accounts.items()
                                                            if account["role"] in {"admin", "operator"}))
                            if runtime_mode == mode == "simulation" else None)
@@ -185,6 +194,12 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
         return payload
 
     def call_runtime(name, *arguments):
+        patrol_decision = (name == "decide" and arguments[0] == "issue" and isinstance(arguments[2], dict)
+                           and arguments[2].get("decision") == "mark_false_positive")
+        if (getattr(runtime, "concurrent_patrol_controls", False) and (patrol_decision or name in {
+                "posting_roster", "confirm_posting_roster", "posting_controls", "save_posting_control",
+                "wecom_group_whitelist", "save_wecom_group_whitelist"})):
+            return jsonify(getattr(runtime, name)(*arguments))
         with runtime.lock:
             return jsonify(getattr(runtime, name)(*arguments))
 
@@ -200,12 +215,25 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
             if selected is not None and (not selected or selected != selected.strip() or len(selected) > 200
                                          or any(ord(character) < 32 or 127 <= ord(character) <= 159 for character in selected)):
                 raise ValueError("invalid viewer identity")
-            authorization = request.headers.get("Authorization", "")
-            credential = ""
-            if authorization:
+            authorization = request.headers.get("Authorization")
+            if authorization is not None:
                 scheme, separator, credential = authorization.partition(" ")
-                if scheme.casefold() != "bearer" or not separator or not credential or any(character.isspace() or ord(character) < 32 for character in credential):
-                    raise PermissionError("buyer bearer credential required")
+                if scheme.casefold() != "bearer" or not separator:
+                    raise BuyerAuthenticationError("buyer_auth_failed")
+            else:
+                if buyer_credential_reader is None:
+                    raise BuyerAuthenticationError("buyer_auth_unavailable")
+                try:
+                    credential = buyer_credential_reader(request)
+                except PermissionError:
+                    raise BuyerAuthenticationError("buyer_auth_failed") from None
+                except Exception:
+                    raise BuyerAuthenticationError("buyer_auth_unavailable") from None
+                if credential is None or credential == "":
+                    raise BuyerAuthenticationError("buyer_auth_required")
+            if (not isinstance(credential, str) or not credential or len(credential) > 8192
+                    or any(ord(character) < 33 or ord(character) > 126 for character in credential)):
+                raise BuyerAuthenticationError("buyer_auth_failed")
             return {"credential": credential, "viewer_id": selected}
         if len(request.args.getlist("viewer_id")) > 1:
             raise ValueError("one synthetic viewer required")
@@ -265,6 +293,13 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
     def denied(_error):
         return jsonify(error="无权访问此事项或范围"), 403
 
+    @application.errorhandler(BuyerAuthenticationError)
+    def buyer_authentication_failed(error):
+        status, message = {"buyer_auth_unavailable": (503, "买家认证接入未就绪"),
+                           "buyer_auth_required": (403, "须通过已认证买家入口"),
+                           "buyer_auth_failed": (403, "买家认证未通过")}[error.code]
+        return jsonify(error=message, error_code=error.code), status
+
     @application.errorhandler(KeyError)
     def absent(_error):
         return jsonify(error="事项或资源不存在"), 404
@@ -276,6 +311,8 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
 
     @application.errorhandler(IntegrationUnavailable)
     def unavailable(_error):
+        if str(_error) == "patrol_native_correction_21_missing":
+            return jsonify(error="原生整改提醒21尚未交付，已保存开关保持不变", reason="patrol_native_correction_21_missing"), 503
         message = "中台连接暂不可用，请检查连接状态" if runtime_mode == "connected" else "本地演练结果暂不可用，请查看事项记录"
         return jsonify(error=message), 503
 
@@ -377,14 +414,24 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
     @application.get("/api/state")
     @require()
     def state():
-        return call_runtime("snapshot", current_operator())
+        with runtime.lock:
+            return jsonify(with_asset_version(runtime.snapshot(current_operator())))
+
+    def with_asset_version(snapshot):
+        readiness = snapshot.get("readiness", {})
+        report = readiness.get("runtime")
+        if asset_fingerprint is None or not isinstance(report, dict):
+            return snapshot
+        expected = report.get("expected_asset_fingerprint")
+        return {**snapshot, "readiness": {**readiness, "runtime": {**report,
+            "frontend_asset_fingerprint": asset_fingerprint, "assets_match": asset_fingerprint == expected if expected else None}}}
 
     if runtime_mode == "connected":
         @application.get("/api/workbench/connection")
         @require()
         def connection():
             with runtime.lock:
-                snapshot = runtime.snapshot(current_operator())
+                snapshot = with_asset_version(runtime.snapshot(current_operator()))
                 return jsonify(mode=runtime_mode, connection=snapshot.get("connection", {}), readiness=snapshot.get("readiness", {}))
 
     @application.get("/api/matters/<kind>/<identifier>")
@@ -439,6 +486,15 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
         operator = current_operator()
         authorize_operator(operator)
         return call_runtime("wecom_group_arrivals", operator)
+
+    @application.post("/api/workbench/group-product-posts/<identifier>/recheck")
+    @require()
+    def recheck_group_product_post(identifier):
+        operator = current_operator()
+        authorize_operator(operator)
+        if runtime_mode != "connected":
+            raise IntegrationUnavailable("群货盘受控复核在 connected 接入模式提供")
+        return call_runtime("recheck_group_product_post", identifier, body(), operator)
 
     @application.post("/api/workbench/wecom-group-arrivals/<identifier>/followed")
     @require()
@@ -507,6 +563,21 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
         if "_operator" in payload:
             raise ValueError("operator identity must come from the local session")
         return call_runtime("confirm_posting_roster", payload, current_operator())
+
+    @application.get("/api/workbench/wecom-patrol-controls")
+    @require()
+    def posting_controls():
+        operator = current_operator()
+        authorize_operator(operator)
+        return call_runtime("posting_controls", operator)
+
+    @application.put("/api/workbench/wecom-patrol-controls")
+    @require("admin")
+    def save_posting_control():
+        payload = body()
+        if "_operator" in payload:
+            raise ValueError("operator identity must come from the local session")
+        return call_runtime("save_posting_control", payload, current_operator())
 
     @application.get("/api/workbench/group-sends")
     @require()
@@ -578,10 +649,16 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
 
     @application.get("/api/buyer/results/<identifier>")
     def buyer_result(identifier):
-        return call_runtime("buyer_result", identifier, viewer())
+        try:
+            return call_runtime("buyer_result", identifier, viewer())
+        except PermissionError:
+            raise BuyerAuthenticationError("buyer_auth_failed") from None
 
     @application.get("/api/buyer/goods/<identifier>")
     def buyer_goods(identifier):
-        return call_runtime("buyer_goods", identifier, viewer())
+        try:
+            return call_runtime("buyer_goods", identifier, viewer())
+        except PermissionError:
+            raise BuyerAuthenticationError("buyer_auth_failed") from None
 
     return application

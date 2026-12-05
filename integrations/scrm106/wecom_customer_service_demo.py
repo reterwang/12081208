@@ -26,6 +26,7 @@ from collections import OrderedDict
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
@@ -52,12 +53,17 @@ from scrm_personal_inbox import personal_event_key
 from scrm_middle_platform import (
     MIDDLE_PLATFORM_DEFAULTS, WECOM_UNOWNED_MESSAGE_SQL, ChannelExecutionError, MiddlePlatformBridge, MiddlePlatformExecutor,
     WECOM_CONTINUOUS, WECOM_INGRESS_FLAG, WECOM_INGRESS_MODE, apply_middle_platform_environment,
-    ensure_middle_platform_schema, middle_platform_url,
+    ensure_middle_platform_schema, middle_platform_url, _wecom_positive_int,
 )
 from scrm_trade_inbox import (
     TradeInbox, TradeInboxError, TradeInboxRoute, ensure_trade_inbox_schema, trade_inbox_callback_allowed,
     trade_inbox_enabled, wecom_message_time,
 )
+from scrm_manual_group_send import (ManualGroupNotice, ManualGroupTargeted, PATH as MANUAL_NOTICE_PATH, PREFIX as MANUAL_NOTICE_PREFIX,
+                                    TARGETED_PATH as MANUAL_TARGETED_PATH, TARGETED_PREFIX as MANUAL_TARGETED_PREFIX,
+                                    AutomaticGroupFollowup, AUTOMATIC_FOLLOWUP_PATH, AUTOMATIC_FOLLOWUP_PREFIX,
+                                    automatic_followup_json)
+from scrm_wecom_group_native import NativeGroupQuote, PATH as WECOM_NATIVE_PATH, PREFIX as WECOM_NATIVE_PREFIX
 from scrm_weling_clients import WelingDirectoryError, probe_client
 from scrm_wecom_test_quote import (ENABLED as WECOM_TEST_QUOTE_ENABLED, GROUP as WECOM_TEST_QUOTE_GROUP,
                                    KEY_FILE as WECOM_TEST_QUOTE_KEY_FILE, PATH as WECOM_TEST_QUOTE_PATH,
@@ -914,6 +920,29 @@ STATE = load_json(STATE_PATH, DEFAULT_STATE)
 STATE_LOCK = threading.RLock()
 CONFIG_LOCK = threading.RLock()
 WECOM_QUOTE_SESSION = WeComQuoteSession()
+MANUAL_NOTICE_SESSION = WeComQuoteSession()
+MANUAL_NOTICE_RECEIPT_VERIFIER = None
+MANUAL_TARGETED_SESSION = WeComQuoteSession()
+MANUAL_TARGETED_READER = None
+MANUAL_TARGETED_RECEIPT_VERIFIER = None
+AUTOMATIC_GROUP_FOLLOWUP_SESSION = WeComQuoteSession()
+AUTOMATIC_GROUP_FOLLOWUP_RECEIPT_VERIFIER = None
+WECOM_NATIVE_SESSION = WeComQuoteSession()
+WECOM_NATIVE_QUOTE_SENDER = None
+WECOM_NATIVE_QUOTE_VERIFIER = None
+WECOM_NATIVE_QUOTE_CONTRACT = None
+WECOM_NATIVE_MATCHED_SENDER = None
+WECOM_NATIVE_MATCHED_VERIFIER = None
+WECOM_NATIVE_MATCHED_CONTRACT = None
+WECOM_NATIVE_MATCHED_TARGET_READER = None
+WECOM_NATIVE_ARRIVAL_SENDER = None
+WECOM_NATIVE_ARRIVAL_VERIFIER = None
+WECOM_NATIVE_ARRIVAL_CONTRACT = None
+WECOM_NATIVE_ARRIVAL_TARGET_READER = None
+WECOM_NATIVE_CORRECTION_SENDER = None
+WECOM_NATIVE_CORRECTION_VERIFIER = None
+WECOM_NATIVE_CORRECTION_CONTRACT = None
+WECOM_NATIVE_CORRECTION_TARGET_READER = None
 REVIEW_SEND_LOCK = threading.RLock()
 WELING_START_LOCK = threading.Lock()
 _WELING_SEND_START_ATTEMPTED = False
@@ -6978,6 +7007,17 @@ def trade_inbox_can_send():
             and AUTH_CONTROLLER.device_lease_authorized())
 
 
+def trade_inbox_draft_scope(route):
+    if not route or trade_inbox_local_read_only():
+        return ""
+    user = AUTH_CONTROLLER._user()
+    operator = user.get("id") or user.get("username")
+    if not operator:
+        return ""
+    identity = json.dumps((str(Path(DB_PATH).resolve()), operator, *route.coordinates, route.start_at))
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
 def trade_inbox_index(inbox):
     local = trade_inbox_local_read_only()
     client = None if local else trade_inbox_connected_client(inbox.route)
@@ -6986,8 +7026,9 @@ def trade_inbox_index(inbox):
     except ValueError:
         workbench_url = ""
     state = "online" if client else "offline" if inbox.route and not local else "unknown"
-    return {"groups": inbox.groups(), "wecom": {"state": state,
-                                              "can_send": bool(client and trade_inbox_can_send())},
+    draft_scope = trade_inbox_draft_scope(inbox.route)
+    return {"groups": inbox.groups(), "draft_scope": draft_scope, "wecom": {"state": state,
+                                              "can_send": bool(client and draft_scope and trade_inbox_can_send())},
             "workbench": middle_platform_bridge().trade_inbox_status(), "workbench_url": workbench_url,
             "reply_limits": trade_inbox_reply_limits()}
 
@@ -7052,7 +7093,7 @@ def trade_inbox_send_part(route, client_id, kind, content, suffix):
         else:
             result = weiling_exec_command(11030, {"conversation_id": route.group, "file": image["file_path"]},
                                           timeout=30, client_id=client_id, bound_only=True)
-    except (OSError, ValueError, TypeError):
+    except (HTTPException, OSError, ValueError, TypeError):
         result = None
     if MiddlePlatformExecutor._wecom_submitted(result):
         status, reason = "submitted", ""
@@ -7073,9 +7114,21 @@ def trade_inbox_send_part(route, client_id, kind, content, suffix):
     return status, reason
 
 
-def trade_inbox_reply(inbox, payload):
+def trade_inbox_reply(inbox, payload, cookie_header):
     inbox.group(payload.get("group"))
     parts = trade_inbox_reply_parts(payload)
+    draft_scope = payload.get("draft_scope")
+
+    def still_authorized():
+        return (AUTH_CONTROLLER.enabled and AUTH_CONTROLLER.browser_authorized(cookie_header)
+                and trade_inbox_can_send())
+
+    def same_target():
+        return bool(draft_scope and managed_trade_inbox_route() == inbox.route
+                    and trade_inbox_draft_scope(inbox.route) == draft_scope)
+
+    if not same_target():
+        raise TradeInboxError("reply_target_changed", 409)
     if not trade_inbox_can_send():
         raise TradeInboxError("reply_not_enabled", 409)
     if not TRADE_INBOX_REPLY_LOCK.acquire(blocking=False):
@@ -7085,16 +7138,18 @@ def trade_inbox_reply(inbox, payload):
         for kind, index, content, suffix in parts:
             if responses and responses[-1]["status"] != "submitted":
                 status, reason = "failed", "not_attempted"
+            elif not still_authorized() or not same_target():
+                status, reason = "failed", "not_attempted"
             else:
                 client = trade_inbox_connected_client(inbox.route, refresh=True)
                 if not client and not responses:
                     raise TradeInboxError("wecom_offline", 409)
-                if not client or not trade_inbox_can_send() or managed_trade_inbox_route() != inbox.route:
+                if not client or not still_authorized() or not same_target():
                     status, reason = "failed", "not_attempted"
                 else:
                     status, reason = trade_inbox_send_part(inbox.route, client, kind, content, suffix)
             responses.append({"kind": kind, "index": index, "status": status, "reason": reason})
-        return {"parts": responses}
+        return {"group": inbox.route.group, "parts": responses}
     finally:
         TRADE_INBOX_REPLY_LOCK.release()
 
@@ -7130,6 +7185,123 @@ def wecom_test_quote_executor():
                                   lease_authorized=lambda: (trade_inbox_local_quote_authorized() if trade_inbox_local_read_only()
                                                            else AUTH_CONTROLLER.enabled and AUTH_CONTROLLER.device_lease_authorized()),
                                   cutoff=lambda: WECOM_QUOTE_SESSION.live_since, command=command, clock=now_ts)
+
+
+def manual_notice_executor():
+    return _manual_group_executor(targeted=False)
+
+
+def manual_targeted_executor():
+    return _manual_group_executor(targeted=True)
+
+
+def automatic_followup_executor():
+    return _manual_group_executor(targeted=False, automatic=True)
+
+
+def _manual_group_executor(*, targeted, automatic=False):
+    reason_prefix = "automatic_followup" if automatic else "manual_targeted" if targeted else "manual_notice"
+    current_session = AUTOMATIC_GROUP_FOLLOWUP_SESSION if automatic else MANUAL_TARGETED_SESSION if targeted else MANUAL_NOTICE_SESSION
+
+    def identity():
+        if trade_inbox_local_read_only():
+            raise ChannelExecutionError("local_inbox_read_only", 403)
+        if CONFIG.get("messaging_channel") != "wecom" or CONFIG.get("send_mode") != "live":
+            raise ChannelExecutionError(reason_prefix + "_transport_disabled", 403)
+        if not AUTH_CONTROLLER.enabled or not AUTH_CONTROLLER.device_lease_authorized():
+            raise ChannelExecutionError(reason_prefix + "_lease_expired", 403)
+        route = managed_trade_inbox_route()
+        cutoff = current_session.live_since
+        if route is None:
+            raise ChannelExecutionError(reason_prefix + "_managed_route_unverified", 403)
+        try:
+            bridge = middle_platform_bridge()
+            state = bridge._wecom_client_state(route.binding, route.account)
+            client = _wecom_positive_int(state.get("client_id"), "client")
+            updated_at = _wecom_positive_int(state.get("updated_at"), "updated_at")
+            endpoint = CONFIG.get("wecom_api")
+            vendor = urlparse(endpoint) if isinstance(endpoint, str) else None
+            if (cutoff is None or cutoff > now_ts() or updated_at > now_ts() or route.start_at > now_ts()
+                    or vendor is None or vendor.scheme != "http" or vendor.hostname != "127.0.0.1"
+                    or not 0 < (vendor.port or 0) <= 65535 or vendor.path.lower() != "/api/client/execcommand"
+                    or vendor.username is not None or vendor.password is not None or vendor.query or vendor.fragment):
+                raise ValueError
+        except (OSError, ValueError, TypeError, KeyError):
+            raise ChannelExecutionError(reason_prefix + "_binding_unverified", 403) from None
+        return (route.scope, route.account, route.binding, route.group), (client, updated_at, cutoff, endpoint, route.start_at)
+
+    def probe(active, account):
+        try:
+            state = probe_client(active[3], active[0], timeout=1.5)
+            return isinstance(state, dict) and state.get("user_id") == account
+        except (WelingDirectoryError, OSError, ValueError, TypeError):
+            return False
+
+    def command(active, group, text, member_id=None):
+        data = {"conversation_id": group, "content": text}
+        if targeted:
+            data["at_list"] = [member_id]
+        return weiling_exec_command(11069 if targeted else 11029, data, client_id=active[0], bound_only=True)
+
+    if targeted:
+        return ManualGroupTargeted(db_connect, lambda: db_connect(mode="ro"), identity, probe, command, CONFIG_LOCK,
+            verifier=MANUAL_TARGETED_RECEIPT_VERIFIER, target_reader=MANUAL_TARGETED_READER, clock=now_ts)
+    if automatic:
+        return AutomaticGroupFollowup(db_connect, lambda: db_connect(mode="ro"), identity, probe, command, CONFIG_LOCK,
+                                      verifier=AUTOMATIC_GROUP_FOLLOWUP_RECEIPT_VERIFIER, clock=now_ts)
+    return ManualGroupNotice(db_connect, lambda: db_connect(mode="ro"), identity, probe, command, CONFIG_LOCK,
+                             verifier=MANUAL_NOTICE_RECEIPT_VERIFIER, clock=now_ts)
+
+
+def native_group_quote_executor():
+    def identity():
+        if trade_inbox_local_read_only():
+            raise ChannelExecutionError("local_inbox_read_only", 403)
+        if CONFIG.get("messaging_channel") != "wecom" or CONFIG.get("send_mode") != "live":
+            raise ChannelExecutionError("native_quote_transport_disabled", 403)
+        if not AUTH_CONTROLLER.enabled or not AUTH_CONTROLLER.device_lease_authorized():
+            raise ChannelExecutionError("native_quote_lease_expired", 403)
+        route = managed_trade_inbox_route()
+        cutoff = WECOM_NATIVE_SESSION.live_since
+        if route is None:
+            raise ChannelExecutionError("native_quote_managed_route_unverified", 403)
+        try:
+            state = middle_platform_bridge()._wecom_client_state(route.binding, route.account)
+            client = _wecom_positive_int(state.get("client_id"), "client")
+            updated_at = _wecom_positive_int(state.get("updated_at"), "updated_at")
+            endpoint = CONFIG.get("wecom_api")
+            vendor = urlparse(endpoint) if isinstance(endpoint, str) else None
+            if (cutoff is None or cutoff > now_ts() or updated_at > now_ts() or route.start_at > now_ts()
+                    or vendor is None or vendor.scheme != "http" or vendor.hostname != "127.0.0.1"
+                    or not 0 < (vendor.port or 0) <= 65535 or vendor.path.lower() != "/api/client/execcommand"
+                    or vendor.username is not None or vendor.password is not None or vendor.query or vendor.fragment):
+                raise ValueError
+        except (OSError, ValueError, TypeError, KeyError):
+            raise ChannelExecutionError("native_quote_binding_unverified", 403) from None
+        return (route.scope, route.account, route.binding, route.group), (client, updated_at, cutoff, endpoint, route.start_at)
+
+    def probe(active, account):
+        try:
+            state = probe_client(active[3], active[0], timeout=1.5)
+            return isinstance(state, dict) and state.get("user_id") == account
+        except (WelingDirectoryError, OSError, ValueError, TypeError):
+            return False
+
+    return NativeGroupQuote(db_connect, lambda: db_connect(mode="ro"), identity, probe, CONFIG_LOCK,
+        provider=lambda: {"sender": WECOM_NATIVE_QUOTE_SENDER, "verifier": WECOM_NATIVE_QUOTE_VERIFIER,
+            "contract": WECOM_NATIVE_QUOTE_CONTRACT},
+        matched_provider=lambda: {"sender": WECOM_NATIVE_MATCHED_SENDER, "verifier": WECOM_NATIVE_MATCHED_VERIFIER,
+            "contract": WECOM_NATIVE_MATCHED_CONTRACT},
+        target_reader=lambda route: WECOM_NATIVE_MATCHED_TARGET_READER(route)
+            if callable(WECOM_NATIVE_MATCHED_TARGET_READER) else None,
+        arrival_provider=lambda: {"sender": WECOM_NATIVE_ARRIVAL_SENDER, "verifier": WECOM_NATIVE_ARRIVAL_VERIFIER,
+            "contract": WECOM_NATIVE_ARRIVAL_CONTRACT},
+        arrival_target_reader=lambda route: WECOM_NATIVE_ARRIVAL_TARGET_READER(route)
+            if callable(WECOM_NATIVE_ARRIVAL_TARGET_READER) else None,
+        correction_provider=lambda: {"sender": WECOM_NATIVE_CORRECTION_SENDER, "verifier": WECOM_NATIVE_CORRECTION_VERIFIER,
+            "contract": WECOM_NATIVE_CORRECTION_CONTRACT},
+        correction_target_reader=lambda route: WECOM_NATIVE_CORRECTION_TARGET_READER(route)
+            if callable(WECOM_NATIVE_CORRECTION_TARGET_READER) else None, clock=now_ts)
 
 
 def personal_directory_scope() -> tuple[str, str]:
@@ -23246,7 +23418,7 @@ class CallbackHandler(BaseHTTPRequestHandler):
                 inbox.mark_read(payload.get("group"), payload.get("through"))
                 self.write_json({"ok": True})
             else:
-                self.write_json(trade_inbox_reply(inbox, payload))
+                self.write_json(trade_inbox_reply(inbox, payload, self.headers.get("Cookie")))
         except TradeInboxError as exc:
             self.write_json({"error": str(exc)}, status=exc.status)
         except (ValueError, RecursionError):
@@ -23283,10 +23455,108 @@ class CallbackHandler(BaseHTTPRequestHandler):
         operator, _role = self.current_operator(cookie_header)
         return operator
 
+    def manual_notice_request(self, parsed):
+        self._manual_group_request(parsed, targeted=False)
+
+    def manual_targeted_request(self, parsed):
+        self._manual_group_request(parsed, targeted=True)
+
+    def automatic_followup_request(self, parsed):
+        self._manual_group_request(parsed, targeted=False, automatic=True)
+
+    def _manual_group_request(self, parsed, *, targeted, automatic=False):
+        reason_prefix = "automatic_followup" if automatic else "manual_targeted" if targeted else "manual_notice"
+        machine_path = AUTOMATIC_FOLLOWUP_PATH if automatic else MANUAL_TARGETED_PATH if targeted else MANUAL_NOTICE_PATH
+        if self.client_address[0] not in {"127.0.0.1", "::1"} or any(
+                name.lower() in {"origin", "referer", "cookie", "transfer-encoding"} or name.lower().startswith("sec-fetch-")
+                for name in self.headers):
+            self.write_json({"error": reason_prefix + "_requires_machine_loopback"}, status=403)
+            return
+        try:
+            executor = automatic_followup_executor() if automatic else manual_targeted_executor() if targeted else manual_notice_executor()
+            headers = self.headers.get_all("Authorization", [])
+            authorization = headers[0] if len(headers) == 1 else None
+            executor.authorize(authorization)
+            if self.command == "GET":
+                fields = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=8)
+                if any(len(value) != 1 for value in fields.values()):
+                    raise ValueError
+                result = executor.get({name: value[0] for name, value in fields.items()}, authorization)
+            else:
+                lengths = self.headers.get_all("Content-Length", [])
+                if self.path != machine_path or len(lengths) != 1 or not 0 < int(lengths[0]) <= 32768:
+                    raise ValueError
+                raw = self.rfile.read(int(lengths[0])).decode("utf-8")
+                payload = automatic_followup_json(raw) if automatic else json.loads(raw)
+                result = executor.send(payload, authorization)
+            self.write_json(result)
+        except ChannelExecutionError as error:
+            self.write_json({"error": error.code}, status=error.status)
+        except (ValueError, TypeError, RecursionError):
+            self.write_json({"error": reason_prefix + "_invalid_request"}, status=400)
+        except Exception as error:
+            log_event(reason_prefix + "_endpoint_error", {"error_type": type(error).__name__})
+            self.write_json({"error": reason_prefix + "_endpoint_outcome_unknown"}, status=503)
+
+    def native_group_quote_request(self, parsed):
+        if self.client_address[0] not in {"127.0.0.1", "::1"} or any(
+                name.lower() in {"origin", "referer", "cookie", "transfer-encoding"} or name.lower().startswith("sec-fetch-")
+                for name in self.headers):
+            self.write_json({"error": "native_quote_requires_machine_loopback"}, status=403)
+            return
+        try:
+            executor = native_group_quote_executor()
+            headers = self.headers.get_all("Authorization", [])
+            authorization = headers[0] if len(headers) == 1 else None
+            executor.authorize(authorization)
+            if self.command == "GET":
+                fields = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=7)
+                if any(len(value) != 1 for value in fields.values()):
+                    raise ValueError
+                result = executor.get({name: value[0] for name, value in fields.items()}, authorization)
+            else:
+                lengths = self.headers.get_all("Content-Length", [])
+                if self.path != WECOM_NATIVE_PATH or len(lengths) != 1 or not 0 < int(lengths[0]) <= 65536:
+                    raise ValueError
+                payload = json.loads(self.rfile.read(int(lengths[0])).decode("utf-8"))
+                result = executor.send(payload, authorization)
+            self.write_json(result)
+        except ChannelExecutionError as error:
+            self.write_json({"error": error.code}, status=error.status)
+        except (ValueError, TypeError, RecursionError):
+            self.write_json({"error": "native_quote_invalid_request"}, status=400)
+        except Exception as error:
+            log_event("native_quote_endpoint_error", {"error_type": type(error).__name__})
+            self.write_json({"error": "native_quote_endpoint_outcome_unknown"}, status=503)
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        if path == AUTOMATIC_FOLLOWUP_PATH:
+            if trade_inbox_local_read_only():
+                self.write_json({"error": "local_inbox_read_only"}, status=403)
+            else:
+                self.automatic_followup_request(parsed)
+            return
+        if path == WECOM_NATIVE_PATH:
+            if trade_inbox_local_read_only():
+                self.write_json({"error": "local_inbox_read_only"}, status=403)
+            else:
+                self.native_group_quote_request(parsed)
+            return
+        if path == MANUAL_NOTICE_PATH:
+            if trade_inbox_local_read_only():
+                self.write_json({"error": "local_inbox_read_only"}, status=403)
+            else:
+                self.manual_notice_request(parsed)
+            return
+        if path == MANUAL_TARGETED_PATH:
+            if trade_inbox_local_read_only():
+                self.write_json({"error": "local_inbox_read_only"}, status=403)
+            else:
+                self.manual_targeted_request(parsed)
+            return
         if trade_inbox_local_read_only():
             self.trade_inbox_local_get(path, query)
             return
@@ -24044,6 +24314,19 @@ class CallbackHandler(BaseHTTPRequestHandler):
                             or len(self.headers.get_all("Content-Length", [])) != 1
                             or self.headers.get_all("Transfer-Encoding")):
             self.write_json({"error": "invalid_wecom_test_quote_headers"}, status=403)
+            return
+
+        if path == WECOM_NATIVE_PATH:
+            self.native_group_quote_request(parsed)
+            return
+        if path == AUTOMATIC_FOLLOWUP_PATH:
+            self.automatic_followup_request(parsed)
+            return
+        if path == MANUAL_NOTICE_PATH:
+            self.manual_notice_request(parsed)
+            return
+        if path == MANUAL_TARGETED_PATH:
+            self.manual_targeted_request(parsed)
             return
 
         if trade_inbox_enabled(CONFIG):
@@ -24855,6 +25138,14 @@ class CallbackHandler(BaseHTTPRequestHandler):
                     if (path == "/wecom" and local_callback and os.environ.get(WECOM_TEST_QUOTE_ENABLED) == "true"
                             and event.get("type") in (11024, 11026, 11027, 11179)):
                         WECOM_QUOTE_SESSION.observe(event)
+                    if path == "/wecom" and local_callback and os.environ.get(MANUAL_NOTICE_PREFIX + "ENABLED") == "true":
+                        MANUAL_NOTICE_SESSION.observe(event)
+                    if path == "/wecom" and local_callback and os.environ.get(MANUAL_TARGETED_PREFIX + "ENABLED") == "true":
+                        MANUAL_TARGETED_SESSION.observe(event)
+                    if path == "/wecom" and local_callback and os.environ.get(AUTOMATIC_FOLLOWUP_PREFIX + "ENABLED") == "true":
+                        AUTOMATIC_GROUP_FOLLOWUP_SESSION.observe(event)
+                    if path == "/wecom" and local_callback and os.environ.get(WECOM_NATIVE_PREFIX + "ENABLED") == "true":
+                        WECOM_NATIVE_SESSION.observe(event)
                     owned, source_payload = middle_platform_bridge().wecom_source_event(event, recordable=recordable_message)
                     result = (record_message(event, wecom_handoff=source_payload)
                               if local_callback and source_payload is not None else None)

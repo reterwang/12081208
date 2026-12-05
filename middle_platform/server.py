@@ -24,6 +24,8 @@ from .notifications import FeishuIssueNotifier, IssueNotificationDispatcher
 from .phone_catalog import PhoneCatalog
 from .posting_compliance import ISSUE_REASON, PostingTextClassifier
 from .recognition import CloudCustomerService, ControlledRecognizer, TradeRecognizer
+from .runtime_readiness import RuntimeReadiness
+from .scoped_inventory import ScopedInventoryBackend
 from .store import TradeConflict, TradeStore
 
 
@@ -31,14 +33,39 @@ LOGGER = logging.getLogger(__name__)
 KINDS = frozenset({"demand", "publication", "batch", "issue", "action"})
 
 
-def create_app(settings: Settings | None = None, *, service=None, autoloop=None, dispatcher=None, notifications=None) -> Flask:
+def create_app(settings: Settings | None = None, *, service=None, autoloop=None, dispatcher=None, notifications=None,
+               trade_adapters=None, runtime_profile=None, manual_target_reader=None, native_target_reader=None) -> Flask:
     """Dependency injection keeps acceptance independent of customer systems."""
     settings = settings or Settings.from_env()
+    full = settings.runtime_mode == "full"
+    if full and runtime_profile is not None:
+        raise ValueError("full mode cannot be mixed with a restricted runtime profile")
+    if trade_adapters and (service is not None or settings.sandbox_enabled):
+        raise ValueError("trade adapters require the standard business service")
     api_key = read_secret(settings.api_key_file)
     internal_key = read_secret(settings.internal_key_file)
     operator_key = read_secret(settings.operator_key_file)
     if min(map(len, (api_key, internal_key, operator_key))) < 32 or len({api_key, internal_key, operator_key}) != 3:
         raise ValueError("three distinct service and operator credentials of at least 32 characters are required")
+    message_types = ("wechat.message", SCRM_HANDOFF_PROBE)
+    if settings.sandbox_enabled:
+        message_types += ("catalog.changed", "membership.changed")
+    source_credentials = [(api_key, message_types)]
+    source_files = ((settings.catalog_key_file, "catalog.changed"), (settings.membership_key_file, "membership.changed"))
+    reserved_credentials = {api_key, internal_key, operator_key}
+    if any(filename for filename, _event_type in source_files):
+        reserved_credentials.update(read_secret(getattr(settings, field)) for field in settings.__dataclass_fields__
+            if (field.endswith("_key_file") or field == "feishu_secret_file") and field not in {
+                "api_key_file", "internal_key_file", "operator_key_file", "catalog_key_file", "membership_key_file"}
+            and getattr(settings, field))
+    for filename, event_type in source_files:
+        if filename:
+            credential = read_secret(filename)
+            if (not 32 <= len(credential) <= 256 or credential in reserved_credentials
+                    or any(not 33 <= ord(character) <= 126 for character in credential)):
+                raise ValueError("business event sources require distinct private machine credentials")
+            reserved_credentials.add(credential)
+            source_credentials.append((credential, (event_type,)))
     if settings.wecom_test_quote_enabled:
         quote_key = read_secret(settings.wecom_test_quote_key_file)
         if (quote_key in {api_key, internal_key, operator_key} or not 32 <= len(quote_key) <= 256
@@ -59,7 +86,7 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
     if service is None:
         directory = Path(settings.data_dir)
         directory.mkdir(parents=True, exist_ok=True)
-        store = TradeStore(directory / "trade.sqlite3", settings.scope)
+        store = TradeStore(directory / "trade.sqlite3", settings.scope, clock=(trade_adapters or {}).get("clock", time.time))
         endpoint = lambda url, key: JsonEndpoint(url, key, timeout=settings.request_timeout_seconds)
         backend = SemanticTradeBackend(endpoint(settings.platform_url, settings.platform_key_file), settings.scope) if settings.platform_url else MissingTradeBackend()
         messenger = Messenger(endpoint(settings.messenger_url, settings.messenger_key_file), settings.scope, settings.send_enabled,
@@ -70,9 +97,38 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
         controlled = ControlledRecognizer(endpoint(settings.model_url, settings.model_key_file), settings.model_name,
                                           max_calls=settings.model_max_calls, media_resolver=media,
                                           vision_model=settings.vision_model_name, max_tokens=settings.model_max_tokens)
-        recognizer = TradeRecognizer(controlled, backend, store, customer)
+        catalog = None
+        catalog_status = {"state": "not_configured"}
+        if settings.phone_catalog_file:
+            try:
+                catalog = PhoneCatalog.from_file(settings.phone_catalog_file)
+            except (OSError, ValueError, TypeError, AttributeError):
+                catalog_status = {"state": "unavailable", "reason": "phone_catalog_load_failed"}
+            else:
+                catalog_status = {"state": "ready", "sha256": catalog.sha256}
+                application.extensions["phone_catalog"] = catalog
+        application.extensions["phone_catalog_status"] = catalog_status
+        recognizer = TradeRecognizer(controlled, (trade_adapters or {}).get("backend", backend), store, customer,
+                                     catalog=catalog, require_catalog=full, catalog_status=catalog_status)
         posting_classifier = PostingTextClassifier(endpoint(settings.model_url, settings.model_key_file), settings.model_name)
-        service = TradeService(store, backend, messenger, recognizer, settings, posting_classifier=posting_classifier)
+        adapters = {"backend": backend, "messenger": messenger, "recognizer": recognizer,
+                    "posting_classifier": posting_classifier, **(trade_adapters or {})}
+        if settings.wecom_group_native_enabled:
+            from .wecom_group_channel import ScrmWeComGroupChannel
+            if "group_rule_outbound" in adapters or "posting_outbound" in adapters:
+                raise ValueError("the configured native group channel cannot be replaced by another adapter")
+            channel = ScrmWeComGroupChannel(settings, target_reader=native_target_reader,
+                backend=adapters["backend"], clock=adapters.get("clock", time.time))
+            channel.configuration()
+            adapters["group_rule_outbound"] = channel
+            adapters["posting_outbound"] = channel
+        service = TradeService(store, settings=settings, **adapters)
+        from .workbench_group_send import AutomaticGroupFollowupMessenger
+        service.messenger = AutomaticGroupFollowupMessenger(service.messenger, service)
+    if full:
+        if (not isinstance(service, TradeService) or service.settings.runtime_mode != "full"
+                or isinstance(service.backend, ScopedInventoryBackend) or service.group_rules.test_inventory is not None):
+            raise ValueError("full mode requires the standard business service and non-sample dependencies")
     if autoloop is None and settings.autoloop_url:
         autoloop = AutoloopClient(settings.autoloop_url, settings.autoloop_source_key_file,
                                   settings.autoloop_owner_key_file, timeout_seconds=settings.request_timeout_seconds)
@@ -90,12 +146,30 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
     failures = {}
     login_lock = threading.Lock()
     run_lock = threading.RLock()
+    runtime = RuntimeReadiness(settings, mode=runtime_profile or ("sandbox" if sandbox is not None else None),
+                               source="synthetic" if sandbox is not None else None)
+    application.extensions["runtime_readiness"] = runtime
+    if full:
+        service.runtime_readiness = runtime
+        service.runtime_send_after = service.clock()
+        for outbound in (service.posting.outbound, service.group_replies.outbound):
+            outbound.submission_guard = service._runtime_native_allowed
+            outbound.source_current = service.wecom_source_current
 
     def queue_notifications():
         try:
             notifications.flush(limit=0)
         except Exception:
             LOGGER.error("issue notification queuing failed; persisted issues retained")
+
+    def run_business(context, runner):
+        def execute():
+            result = service.run(context)
+            queue_notifications()
+            return result
+
+        with run_lock:
+            return runtime.observe(runner, execute)
 
     def require(role):
         def decorator(function):
@@ -107,9 +181,16 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
                     if request.method not in {"GET", "HEAD"} and not hmac.compare_digest(
                             request.headers.get("X-CSRF-Token", ""), session.get("csrf", "missing")):
                         return jsonify(error="操作会话已失效，请重新登录"), 403
+                elif role == "source":
+                    authorization = request.headers.get("Authorization", "").encode("utf-8")
+                    allowed = next((event_types for credential, event_types in source_credentials if hmac.compare_digest(
+                        authorization, ("Bearer " + credential).encode("utf-8"))), None)
+                    if allowed is None:
+                        return jsonify(error="authenticated service identity required"), 401
+                    if body().get("type") not in allowed:
+                        raise PermissionError("event type is not authorized for this source")
                 else:
-                    expected = api_key if role == "source" else internal_key
-                    if not hmac.compare_digest(request.headers.get("Authorization", ""), "Bearer " + expected):
+                    if not hmac.compare_digest(request.headers.get("Authorization", ""), "Bearer " + internal_key):
                         return jsonify(error="authenticated service identity required"), 401
                 return function(*args, **kwargs)
             return guarded
@@ -248,10 +329,7 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
     @application.post("/internal/run")
     @require("internal")
     def run():
-        with run_lock:
-            result = service.run(body())
-            queue_notifications()
-        return jsonify(result)
+        return jsonify(run_business(body(), "internal_run"))
 
     @application.get("/api/state")
     @require("operator")
@@ -311,39 +389,54 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
             raise IntegrationUnavailable("orchestrator unavailable") from None
 
     from .workbench_bridge import register_workbench_bridge
-    register_workbench_bridge(application, service, settings, require, body, run_lock, queue_notifications)
+    register_workbench_bridge(application, service, settings, require, body, run_lock, queue_notifications,
+                              manual_target_reader=manual_target_reader)
+    application.extensions["workbench_bridge"].runtime_readiness = runtime
 
     if sandbox is not None:
         from .sandbox_runtime import register_sandbox
         register_sandbox(application, sandbox, require, run_lock, body)
         application.extensions["sandbox"] = sandbox
 
-    if settings.background_enabled and dispatcher is not None:
+    def start_worker(name, operation, interval, stop_key):
         stop = threading.Event()
-        def forward():
+
+        def work():
             while not stop.is_set():
                 try:
-                    with sandbox.lock if sandbox is not None else nullcontext():
-                        dispatcher.flush()
-                except Exception:
-                    LOGGER.error("orchestrator forwarding failed; persisted outbox retained")
-                stop.wait(1)
-        thread = threading.Thread(target=forward, name="trade-outbox", daemon=True)
+                    operation()
+                except Exception as error:
+                    LOGGER.error("trade runtime worker %s failed (%s)", name, type(error).__name__)
+                stop.wait(interval)
+
+        thread = threading.Thread(target=work, name="trade-" + name.replace("_", "-"), daemon=True)
+        runtime.track_thread(name, thread, interval)
         thread.start()
-        application.extensions["outbox_stop"] = stop
+        application.extensions[stop_key] = stop
+        application.extensions[name + "_thread"] = thread
+
+    def background(name, operation):
+        with sandbox.lock if sandbox is not None else nullcontext():
+            return runtime.observe(name, lambda: runtime.execute(runtime.modules, name, operation, retain_counts=True))
+
+    def flush_notifications():
+        if full:
+            notifications.flush(limit=0)
+            with service.store.transaction():
+                for action in service.store.actions(("queued",)):
+                    if action["kind"] == "notification" and not service._runtime_notification_allowed(action):
+                        service.store.settle(action["action_key"], "cancelled", {"reason": "runtime_trigger_not_current",
+                            "definitely_not_sent": action["attempts"] == 0})
+        return notifications.flush(limit=1)
+
+    if settings.background_enabled and dispatcher is not None:
+        start_worker("orchestrator_outbox", lambda: background("orchestrator_outbox", dispatcher.flush), 1, "outbox_stop")
     if settings.background_enabled:
-        notification_stop = threading.Event()
-        def notify():
-            while not notification_stop.is_set():
-                try:
-                    with sandbox.lock if sandbox is not None else nullcontext():
-                        notifications.flush(limit=1)
-                except Exception:
-                    LOGGER.error("issue notification forwarding failed; persisted issues retained")
-                notification_stop.wait(1)
-        notification_thread = threading.Thread(target=notify, name="trade-notifications", daemon=True)
-        notification_thread.start()
-        application.extensions["notification_stop"] = notification_stop
+        start_worker("notifications", lambda: background("notifications", flush_notifications),
+                     1, "notification_stop")
+        if full and autoloop is None:
+            start_worker("business_poll", lambda: run_business({"events": []}, "business_poll"),
+                         settings.runtime_poll_seconds, "business_poll_stop")
     return application
 
 

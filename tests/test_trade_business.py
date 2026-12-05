@@ -1,5 +1,6 @@
 """Offline acceptance cases for the trade engine and durable state."""
 import copy
+import hashlib
 import json
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from middle_platform.business import TradeService
 from middle_platform.config import Settings
-from middle_platform.contracts import IntegrationUnavailable
+from middle_platform.contracts import IntegrationUnavailable, validate_filters
 from middle_platform.store import TradeConflict, TradeStore
 
 
@@ -65,7 +66,15 @@ class Backend:
         self.queries.append((viewer_id, dict(filters), seller_id, group_id))
         products = [copy.deepcopy(item) for item in self.products if item["group_id"] in self.permissions.get(viewer_id, set())
                     and (not seller_id or item["seller_id"] == seller_id) and (not group_id or item["group_id"] == group_id)]
-        return {"permission_checked": self.permission_checked, "quantity_reliable": self.quantity_reliable, "products": products}
+        version = hashlib.sha256(json.dumps(self.products, sort_keys=True).encode("utf-8")).hexdigest()
+        return {"permission_checked": self.permission_checked, "quantity_reliable": self.quantity_reliable, "products": products,
+                "complete": True, "synthetic": True, "data_source": "synthetic", "source": "offline-business-inventory",
+                "dataset_id": "business-test-inventory", "query_evidence": {
+                    "query": {"viewer_id": viewer_id, "filters": validate_filters(filters), "seller_id": seller_id, "group_id": group_id},
+                    "source": {"id": "offline-business-inventory", "domain": "synthetic", "dataset_id": "business-test-inventory",
+                               "version": "sha256:" + version, "observed_at": None},
+                    "coverage": {"complete": True, "basis": "full_enumeration"},
+                }}
 
     def product_link(self, product_ids, viewer_id):
         return "https://example.invalid/goods/" + ",".join(product_ids)
@@ -116,6 +125,36 @@ class Messenger:
 
     def inspect(self, action):
         return copy.deepcopy(self.inspection)
+
+
+class VerifiedMembershipBackend(Backend):
+    def __init__(self, scope, clock, route):
+        super().__init__()
+        self.scope, self.clock, self.route = scope, clock, route
+
+    def resolve_member(self, wechat_id, group_id):
+        member = super().resolve_member(wechat_id, group_id)
+        if self.membership and member.get("approved") is True:
+            member["membership_evidence"] = {
+                "target": {"scope": self.scope, "account_id": self.route.get("account_id", ""),
+                    "binding_id": self.route.get("binding_id", ""), "group_id": group_id,
+                    "sender_id": wechat_id, "merchant_id": member["merchant_id"]},
+                "state": self.membership, "current": True, "permission_checked": True, "sync_allowed": True,
+                "source": {"id": "synthetic-member-compatibility", "domain": "synthetic", "dataset_id": self.scope,
+                           "version": "fixture-membership-v1", "observed_at": self.clock()},
+                "source_change": {"id": "fixture-verified-membership", "revision": 1}}
+        return member
+
+    def execute(self, operation, payload, idempotency_key):
+        result = super().execute(operation, payload, idempotency_key)
+        if operation != "sync_membership":
+            return result
+        evidence = payload["membership_evidence"]
+        return {"state": "confirmed", "action_key": idempotency_key, "operation": operation,
+            "target": evidence["target"], "source_change": evidence["source_change"], "source": evidence["source"],
+            "membership_state": payload["membership_state"], "remove_group_display_only": True,
+            "attempt": sum(execution[2] == idempotency_key for execution in self.executions),
+            "receipt_id": "synthetic-member-confirmation", "permission_checked": True, "effect_verified": True}
 
 
 def product(identifier="p1", *, model="iPhone 14", group="g1", stock=None, quantity=3, price=2000, seller="seller"):
@@ -367,7 +406,7 @@ class TradeBusinessTests(unittest.TestCase):
         self.assertIn("collected_update", paused)
         self.assertFalse(self.store.get("demand", other["id"]).get("human_paused"))
         corrected = self.service.decide("demand", demand["id"], {"decision": "correct", "expected_version": paused["_version"],
-            "filters": {"model": "iPhone 14", "color": "黑色"}}, "operator")
+            "filters": {"model": "iPhone 14", "color": "黑色"}, "reason": "核对本人补充原文"}, "operator")
         self.assertEqual(2, corrected["condition_version"])
         with self.assertRaises(TradeConflict):
             self.service.decide("demand", demand["id"], {"decision": "resume", "expected_version": paused["_version"]}, "operator")
@@ -389,6 +428,11 @@ class TradeBusinessTests(unittest.TestCase):
         self.assertFalse(self.backend.executions)
 
     def test_seller_partial_sale_is_sourced_and_cannot_touch_others(self):
+        from tests.test_workbench_connectivity_sold_reconciliation import SoldBackend
+
+        self.backend = SoldBackend(self.clock, scope=self.settings.scope)
+        self.backend.execute_state = "confirmed"
+        self.service = TradeService(self.store, self.backend, self.messenger, self.recognizer, self.settings, clock=self.clock)
         self.backend.products = [product()]
         self.message("上新", {"intent": "sell", "filters": {"model": "iPhone 14"}}, sender="seller")
         self.message("出了一台", {"intent": "sold", "product_ids": ["p1"], "sale_quantity": 1}, sender="seller")
@@ -401,6 +445,8 @@ class TradeBusinessTests(unittest.TestCase):
         self.assertFalse(evidence[0]["data"]["platform_order"])
 
     def test_membership_requires_verified_platform_state_and_never_marks_sold(self):
+        self.backend = VerifiedMembershipBackend(self.settings.scope, self.clock, {})
+        self.service.backend = self.backend
         self.service.ingest(self.event("退群", sender="seller", event_type="membership.changed"))
         self.service.run({})
         self.assertFalse(self.backend.executions)
@@ -529,13 +575,50 @@ class TradeBusinessTests(unittest.TestCase):
         self.assertEqual(0, demand["unanswered"])
         self.assertEqual("", demand["pending_notification"])
 
+    def test_automatic_inspection_releases_followup_allowance_only_after_nonexecution(self):
+        self.buy()
+        for proof_field, sent_state in (("definitely_not_sent", "unknown"), ("definitely_not_executed", "submitted")):
+            with self.subTest(proof_field=proof_field):
+                self.messenger.outcome = {"state": sent_state}
+                self.messenger.inspection = {"state": "unknown"}
+                self.backend.products = [product(proof_field)]
+                self.catalog()
+                self.clock.advance(self.settings.aggregate_seconds)
+                self.service.run({})
+                action = next(item for item in self.store.actions((sent_state,)) if item["payload"].get("followup"))
+                held = self.store.list("demand")[0]
+                self.assertEqual(1, sum(held["quota"].values()))
+                self.assertEqual(1, held["unanswered"])
+                self.assertEqual(action["action_key"], held["pending_notification"])
+                sends = len(self.messenger.sends)
+                for uncertain_state in ("unknown", "submitted"):
+                    self.messenger.inspection = {"state": uncertain_state, proof_field: True}
+                    self.service.run({})
+                    self.assertEqual(sent_state, self.store.action(action["action_key"])["state"])
+                    current = self.store.list("demand")[0]
+                    self.assertEqual(held["quota"], current["quota"])
+                    self.assertEqual(held["unanswered"], current["unanswered"])
+                    self.assertEqual(held["pending_notification"], current["pending_notification"])
+
+                self.messenger.inspection = {"state": "blocked", proof_field: True}
+                self.service.run({})
+                self.assertEqual("blocked", self.store.action(action["action_key"])["state"])
+                released = self.store.list("demand")[0]
+                self.assertEqual(0, sum(released["quota"].values()))
+                self.assertEqual(0, released["unanswered"])
+                self.assertEqual("", released["pending_notification"])
+                self.service.run({})
+                self.assertEqual(released["quota"], self.store.list("demand")[0]["quota"])
+                self.assertEqual(0, self.store.list("demand")[0]["unanswered"])
+                self.assertEqual(sends, len(self.messenger.sends))
+
     def test_old_waiting_evidence_cannot_overwrite_manual_correction(self):
         demand = self.buy()
         self.recognizer.plans["旧补充"] = [{"intent": "revise", "demand_id": demand["id"], "filters": {"color": "白色"}}]
         self.service.ingest(self.event("旧补充"))
         demand = self.store.get("demand", demand["id"])
         self.service.decide("demand", demand["id"], {"decision": "correct", "expected_version": demand["_version"],
-            "filters": {"model": "iPhone 14", "color": "黑色"}}, "operator")
+            "filters": {"model": "iPhone 14", "color": "黑色"}, "reason": "人工确认黑色"}, "operator")
         self.clock.advance(30)
         self.service.run({})
         self.assertEqual("黑色", self.store.get("demand", demand["id"])["filters"]["color"])
@@ -546,7 +629,7 @@ class TradeBusinessTests(unittest.TestCase):
         self.backend.permission_checked = False
         demand = self.store.get("demand", demand["id"])
         result = self.service.decide("demand", demand["id"], {"decision": "correct", "expected_version": demand["_version"],
-            "filters": {"model": "iPhone 15"}}, "operator")
+            "filters": {"model": "iPhone 15"}, "reason": "核对原文机型"}, "operator")
         self.assertEqual("iPhone 15", result["filters"]["model"])
         persisted = self.store.get("demand", demand["id"])
         self.assertEqual("iPhone 15", persisted["filters"]["model"])
@@ -568,7 +651,7 @@ class TradeBusinessTests(unittest.TestCase):
         demand = self.buy()
         detail = self.service.detail("demand", demand["id"])
         check = detail["match_check"]
-        self.assertEqual(("checked", True, "platform", 1, 3),
+        self.assertEqual(("checked", True, "simulation", 1, 3),
                          (check["status"], check["permission_checked"], check["data_source"], check["count"], check["quantity"]))
         self.assertEqual(["p1"], [item["id"] for item in check["products"]])
         self.assertFalse(detail["result_id"])
@@ -633,7 +716,7 @@ class TradeBusinessTests(unittest.TestCase):
         children = [self.store.get("demand", identifier) for identifier in parent["split_children"]]
         merged = self.service.decide("demand", children[0]["id"], {"decision": "merge", "expected_version": children[0]["_version"],
             "demand_ids": [children[1]["id"]], "expected_versions": {children[1]["id"]: children[1]["_version"]},
-            "filters": {"model": "iPhone 14"}, "reason": "业务确认颜色不限，合并跟进"}, "operator")
+            "filters": {"model": "iPhone 14"}, "quantity": 3, "reason": "业务确认颜色不限，合并跟进"}, "operator")
         self.assertEqual("active", merged["state"])
         self.assertEqual(3, merged["quantity"])
         self.assertEqual(1, merged["quota"]["2026-11-13"])

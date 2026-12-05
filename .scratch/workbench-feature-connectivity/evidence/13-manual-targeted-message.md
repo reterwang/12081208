@@ -7,6 +7,8 @@
 - 首次产品与永久测试冻结 `993948a8d7bca465c8a3874ae05fc682dc55acbb`，父提交为上述基线。
 - 同名单返回顺序误拒的产品及永久测试返修 `92b7f5858a8dbe871e611ce4760c7feec281fc31`，仅改 `middle_platform/workbench_group_send.py` 和 `tests/test_workbench_connectivity_manual_targeted.py`。两轮完整稳定业务映射按成员 ID 排序后比较，没有减少来源检查或读取完整名单。
 - 独立浏览器 helper 修订 `d7b2d462d5b56efc5ee56eca9e8139f6678f988a`，仅改 `tests/test_workbench_manual_targeted_ui.py`，读实时 textarea.value 并滚动到真实回执后再点击/截图；产品与 92b 相同。
+- 两份接入说明与本证据首次固定 `5025cd28be078945a34dde7e0de3402edcb550e3`，仅说明，无产品变化。
+- 最终 P3 文案修正 `b353b384f2858421b6c72537111e26ee172bd99f`，仅按 draft.kind 决定提交按钮文字，reader撤销、target=null 时仍准确显示定向动作；保留所有禁用和 unknown 守卫。原Node公开行为补同一场景及零额外POST断言。
 - 七个产品文件为 `middle_platform/workbench_group_send.py`、`workbench_bridge.py`、`config.py`、`server.py`、`web/workbench/admin.js`，以及 `integrations/scrm106/scrm_manual_group_send.py`、`wecom_customer_service_demo.py`。
 - 三份新增永久测试为 `tests/test_workbench_connectivity_manual_targeted.py`、`test_scrm_manual_targeted_send.py`、`test_workbench_manual_targeted_ui.py`。没有改业务核心、contracts、巡检名单或旧测试。
 - 说明只改 `docs/integrations.md`、`integrations/scrm106/README.md` 及本证据。提交均带 `[skip ci]`；未查、触发、执行或等待 CI，不把豁免计作通过。
@@ -43,6 +45,7 @@
 | `13-red-source-order.xml` | 0P / 1F，2.53s | 同成员/同版本仅技术来源返回顺序不同，993公开预览错误 target_changed，零发送。 |
 | `13-green-source-order-guards.xml` | 17P / 0F / 0S，22.24s | 92b修正后同集合顺序不影响版本及一次发送；原撤销/改映射/仅观测前进、全部未知/已知负向重复和逐轮一次解析继续通过。 |
 | `13-helper-corrected.xml` | 6P / 0F / 1 deselected，1.47s | d7 helper的Node和四项异常清理；实际浏览器不在该命令中。 |
+| `13-final-targeted-label.xml` | 6P / 0F / 1 deselected，1.55s | b353准确动作文字、reader撤销零额外POST、403可恢复/503未知锁及四项异常清理。 |
 
 ## 实际 Orca 浏览器
 
@@ -53,7 +56,9 @@
 - `13-browser-92b-d7.xml`：92b产品+d7 helper 7P/0F/0S，69.38s，包括实际浏览器、两项Node页面和四项异常清理。独立 `13-browser-92b-d7/` 保存日志、收据、清理结果及三截图；随机回环12414。截图已实际核对稳定商户/三来源/版本/正文、11069原目标/入群代次/原始合成回执、reader撤销后的新标准工厂重启及submitted/unknown双记录。
 - 收据为 success_calls=1、ambiguous_calls=1、native_calls=2、ordinary_sends=0、native_member=native-two、membership_id=membership-two、source_domain=synthetic、receiver_visible=false、reader_removed_restart=true。刷新、重启没有额外POST；closed=true、server_thread_alive=false、cleanup_errors=[]。993的两次失败仍单独保留。
 
-`node --check middle_platform/web/workbench/admin.js` 与 `git diff --check` 通过；未跑无关全仓或CI。实际截图另发现reader缺失时禁用提交按钮的文字仍根据空target显示“提交群公告”，该P3展示问题已报Sol，未把它包装成发送问题。
+实际截图发现 reader 缺失时禁用提交按钮根据空target显示“提交群公告”的P3问题，经Sol批准只在 b353 修正按钮文字；未把展示问题包装成发送问题。b353 加最终说明固定后再独立跑最终实际浏览器，完成前不把92b+d7结果套作最终产品通过。
+
+`node --check middle_platform/web/workbench/admin.js` 与 `git diff --check` 通过；未跑无关全仓或CI。
 
 ## 正式边界与交付状态
 

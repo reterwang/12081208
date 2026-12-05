@@ -1,13 +1,20 @@
 """Persistent seller originals through the full service and connected reconciliation."""
 import copy
+import json
+import os
+from pathlib import Path
+import subprocess
 from dataclasses import replace
+from threading import Thread
 
 import pytest
+from werkzeug.serving import make_server
 
 from tests.test_group_posting_compliance import PostingBackend
 from tests.test_seller_intake import LINK_15
 from tests.test_wecom_workbench_ingress import BUYER, GROUP, ORIGIN, _LocalResponse, wecom_workbench
 from tests.test_workbench_connectivity_group_product_evidence import EvidenceCase
+from tests.test_workbench_connectivity_seller_intake import PASSWORD
 
 
 class SoldBackend(PostingBackend):
@@ -377,6 +384,7 @@ def test_effect_before_timeout_is_inspected_after_restart_without_executing_agai
     sale.sold()
     original, = sale.sale_actions()
     assert original["state"] == "unknown" and sale.backend.products[0]["quantity"] == 1
+    sale.clock.advance(1)
     sale.start()
     sale.case.worker()
     sale.case.worker()
@@ -386,7 +394,10 @@ def test_effect_before_timeout_is_inspected_after_restart_without_executing_agai
     history = [entry["data"] for entry in sale.detail("action", current["action_key"])["evidence"]
                if entry["name"] == "sold_receipt"]
     assert [entry["phase"] for entry in history] == ["execute", "inspect"]
-    assert history[0]["receipt"] == {} and history[1]["judgment"]["state"] == "confirmed"
+    assert history[0]["receipt"] == {"state": "unknown"}
+    assert history[0]["judgment"]["state"] == "unknown"
+    assert history[0]["judgment"]["association_verified"] is False
+    assert history[1]["judgment"]["state"] == "confirmed"
 
 
 def test_native_standalone_claim_does_not_create_a_sale_action_or_anchor(wecom_workbench, tmp_path):
@@ -402,3 +413,94 @@ def test_native_standalone_claim_does_not_create_a_sale_action_or_anchor(wecom_w
     assert sale.sale_actions() == [] and sale.state()["publications"] == []
     assert sale.backend.executions == [] and sale.backend.products[0]["quantity"] == 2
     assert source.rows("middle_platform_outbound") == []
+
+
+def exercise_sold_browser(sale, directory):
+    sale.patch.setattr("werkzeug.serving.get_sockaddr", lambda host, port, family: (host, port))
+    server = make_server("127.0.0.1", 0, sale.frontend_app, threaded=True)
+    assert server.server_port not in {19483, 19484, 18082, 18079}
+    thread = Thread(target=lambda: server.serve_forever(poll_interval=0.02), daemon=True)
+    thread.start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    environment = {key: value for key, value in os.environ.items() if key not in {"ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE"}}
+    selector = os.environ["ORCA_BROWSER_WORKTREE"]
+    artifacts = Path(os.environ.get("ORCA_SOLD_EVIDENCE_DIR", directory / "browser-evidence"))
+    artifacts.mkdir(parents=True, exist_ok=True)
+    page, journal = None, []
+
+    def browser(*arguments, stdin=None):
+        command = ["orca", *arguments, "--environment", "local", "--json"]
+        if page and arguments[0] != "tab":
+            command.extend(["--page", page])
+        result = subprocess.run(command, input=stdin, encoding="utf-8", capture_output=True, timeout=45,
+            env=environment, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        reply = json.loads(result.stdout)
+        journal.append({"command": arguments[0], "result": reply.get("result"), "error": reply.get("error")})
+        assert result.returncode == 0 and reply["ok"], (arguments[0], result.stdout, result.stderr)
+        return reply["result"]
+
+    def verify(values):
+        expression = "(() => { const body = document.querySelector('#drawer-root').innerText;"
+        expression += "for (const text of " + json.dumps(values, ensure_ascii=False) + ") if (!body.includes(text)) throw new Error('missing: ' + text);"
+        expression += "if (body.includes('never-expose-sold-secret') || body.includes('private')) throw new Error('unsafe receipt'); })()"
+        browser("eval", "--expression", expression)
+
+    try:
+        original, _ = sale.original()
+        sale.sold()
+        action, = sale.sale_actions()
+        assert action["state"] == "unknown"
+        reads = len(sale.backend.queries)
+        page = browser("tab", "create", "--worktree", selector, "--url", origin + "/#records")["browserPageId"]
+        browser("snapshot", "--interactive")
+        browser("wait", "--selector", '#login-form input[name="username"]')
+        browser("fill", "--element", '#login-form input[name="username"]', "--value", "admin")
+        browser("fill", "--element", '#login-form input[name="password"]', "--value-stdin", stdin=PASSWORD)
+        browser("click", "--element", '#login-form button[type="submit"]')
+        row = '[data-action="record-detail"][data-kind="action"][data-id="' + action["action_key"] + '"]'
+        browser("wait", "--selector", row)
+        browser("click", "--element", row)
+        browser("wait", "--text", "报售结果待核实")
+        verify(["卖家报售", "seller_report", "platform_order=false", "原帖关联", original["event_id"],
+                "phone-evidence", "inventory-v1", "1 台", "写权限已核实", "回执历史", "执行提交"])
+        assert len(sale.backend.queries) == reads and sale.backend.inspections == []
+        browser("screenshot")
+        browser("click", "--element", '#drawer-root [data-action="inspect-action"]')
+        browser("wait", "--selector", '#modal[open] textarea[name="reason"]')
+        browser("fill", "--element", '#modal textarea[name="reason"]', "--value", "核对本人原帖的这一报售动作实际效果")
+        browser("click", "--element", '#modal button[type="submit"]')
+        browser("wait", "--text", "同动作效果已核实")
+        verify(["同动作效果已核实", "本动作与目标关联已核实", "执行提交", "同动作只读核对", "synthetic-sold-confirmed"])
+        assert len(sale.backend.executions) == len(sale.backend.operations) == 1
+        browser("screenshot")
+        inspected = len(sale.backend.inspections)
+        sale.start()
+        browser("reload")
+        browser("wait", "--selector", row)
+        browser("click", "--element", row)
+        browser("wait", "--text", "同动作效果已核实")
+        verify(["回执历史", "执行提交", "同动作只读核对", "synthetic-sold-confirmed"])
+        assert len(sale.backend.inspections) == inspected
+        assert len(sale.backend.executions) == len(sale.backend.operations) == 1
+        assert sale.backend.products[0]["quantity"] == 1 and sale.source.rows("middle_platform_outbound") == []
+        browser("screenshot")
+        return {"browser_page_id": page, "origin": origin, "action_key": action["action_key"],
+                "original_event_id": original["event_id"], "execution_count": 1, "effect_count": 1,
+                "product_id": "phone-evidence", "remaining_quantity": 1}
+    finally:
+        try:
+            if page:
+                browser("tab", "close", "--page", page)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            (artifacts / "sold-browser-log.json").write_text(json.dumps(journal, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+@pytest.mark.skipif(os.environ.get("ORCA_CONNECTIVITY_SOLD_BROWSER") != "1", reason="explicit isolated Orca browser acceptance")
+def test_actual_connected_browser_inspects_seller_report_and_reopens_history(wecom_workbench, tmp_path):
+    source, patch = wecom_workbench
+    receipt = exercise_sold_browser(SoldCase(source, patch, tmp_path), tmp_path)
+    artifacts = Path(os.environ.get("ORCA_SOLD_EVIDENCE_DIR", tmp_path / "browser-evidence"))
+    (artifacts / "sold-browser-receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")

@@ -1,13 +1,18 @@
 """Buyer access through persistent SCRM, full service and an external synthetic provider."""
 import copy
 import json
+import os
+from pathlib import Path
 import secrets
+import subprocess
+from threading import Thread
 import urllib.request
 from urllib.parse import quote, urlencode, urlsplit
 
 from flask import Flask, make_response, redirect, request
 import pytest
 from werkzeug.middleware.dispatcher import DispatcherMiddleware
+from werkzeug.serving import make_server
 
 from middle_platform.workbench import create_app as create_workbench
 from tests.test_wecom_workbench_ingress import BUYER, GROUP, ORIGIN, _LocalResponse, wecom_workbench
@@ -368,3 +373,146 @@ def test_explicit_valid_bearer_and_direct_service_api_keep_independent_authentic
     assert buyer.case.client.get(path, headers={"Authorization": "Bearer forged"}).status_code == 403
     direct = buyer.case.client.get(path, headers={"Authorization": "Bearer " + credential})
     assert direct.status_code == 200 and direct.json["query_receipt"]["query"]["viewer_id"] == BUYER
+
+
+def exercise_buyer_browser(buyer, directory):
+    buyer.patch.setattr("werkzeug.serving.get_sockaddr", lambda host, port, family: (host, port))
+    server = make_server("127.0.0.1", 0, buyer.frontend_app, threaded=True)
+    assert server.server_port not in {19483, 19484, 18082, 18079}
+    thread = Thread(target=lambda: server.serve_forever(poll_interval=0.02), daemon=True)
+    thread.start()
+    origin = buyer.backend.origin = f"http://127.0.0.1:{server.server_port}"
+    environment = {key: value for key, value in os.environ.items() if key not in {"ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE"}}
+    selector = os.environ["ORCA_BROWSER_WORKTREE"]
+    artifacts = Path(os.environ.get("ORCA_BUYER_EVIDENCE_DIR", directory / "browser-evidence"))
+    artifacts.mkdir(parents=True, exist_ok=True)
+    page, created, journal = None, [], []
+
+    def sanitized(value):
+        encoded = json.dumps(value, ensure_ascii=False)
+        for secret in [PASSWORD, PROVIDER_PASSWORD, *buyer.provider.contexts, *buyer.provider.credentials]:
+            encoded = encoded.replace(secret, "[redacted]")
+        return json.loads(encoded)
+
+    def browser(*arguments, stdin=None):
+        command = ["orca", *arguments, "--environment", "local", "--json"]
+        if page and arguments[0] != "tab":
+            command.extend(["--page", page])
+        result = subprocess.run(command, input=stdin, encoding="utf-8", capture_output=True, timeout=45,
+            env=environment, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        reply = json.loads(result.stdout)
+        journal.append(sanitized({"command": arguments[0], "result": reply.get("result"), "error": reply.get("error")}))
+        assert result.returncode == 0 and reply["ok"], sanitized([arguments[0], reply, result.stderr])
+        return reply["result"]
+
+    def verify(values, expression=""):
+        script = "(() => { const body = document.body.innerText; for (const value of "
+        script += json.dumps(values, ensure_ascii=False) + ") if (!body.includes(value)) throw new Error('missing buyer evidence: ' + value);"
+        script += expression + " })()"
+        browser("eval", "--expression", script)
+
+    def authenticate(actor, destination):
+        browser("goto", "--url", origin + PROVIDER_PATH + "/login?" + urlencode({"next": destination}))
+        browser("wait", "--selector", 'input[name="username"]')
+        browser("fill", "--element", 'input[name="username"]', "--value", actor)
+        browser("fill", "--element", 'input[name="password"]', "--value-stdin", stdin=PROVIDER_PASSWORD)
+        browser("click", "--element", "form button")
+        browser("wait", "--selector", "#goods-products .product-row")
+
+    try:
+        demand = buyer.purchase()
+        saved = buyer.saved_result(demand)
+        assert saved["link"].startswith(origin + "/results/")
+        page = browser("tab", "create", "--worktree", selector, "--url", origin + "/#business")["browserPageId"]
+        created.append(page)
+        browser("snapshot", "--interactive")
+        browser("wait", "--selector", '#login-form input[name="username"]')
+        browser("fill", "--element", '#login-form input[name="username"]', "--value", "admin")
+        browser("fill", "--element", '#login-form input[name="password"]', "--value-stdin", stdin=PASSWORD)
+        browser("click", "--element", '#login-form button[type="submit"]')
+        matter = '[data-action="matter"][data-kind="demand"][data-id="' + demand["id"] + '"]'
+        browser("wait", "--selector", matter)
+        browser("click", "--element", matter)
+        generated = '#drawer-root a.text-button[href*="/results/"]'
+        browser("wait", "--selector", generated)
+        browser("eval", "--expression", "(() => { if (document.querySelector(" + json.dumps(generated) + ").href !== " +
+                json.dumps(saved["link"]) + ") throw new Error('workbench changed the generated result URL'); })()")
+        browser("click", "--element", generated)
+        tabs = browser("tab", "list", "--worktree", selector)["tabs"]
+        opened = [tab["browserPageId"] for tab in tabs if tab.get("url", "").startswith(saved["link"]) and tab["browserPageId"] not in created]
+        assert len(opened) == 1, sanitized(tabs)
+        page = opened[0]
+        created.append(page)
+        browser("wait", "--text", "需要买家认证")
+        verify(["需要买家认证"], "if (document.querySelector('#goods-products').childElementCount) throw new Error('operator session granted buyer access');")
+        assert buyer.backend.authentications == []
+        authenticate(BUYER, saved["link"])
+        verify([BUYER, "实际查询主体", "全部授权货源", "all_authorized", "优先展示群", GROUP,
+                "合成数据", "offline-platform-query", "源观测时间未提供", "完整枚举"],
+            "if (!document.querySelector('#goods-viewer').hidden || document.querySelectorAll('#goods-products .product-row').length !== 2) throw new Error('unverified buyer controls or scope');")
+        browser("screenshot")
+        browser("click", "--element", '#goods-products a[href*="/goods/local"]')
+        browser("wait", "--selector", "#goods-detail .detail-card")
+        verify([BUYER, "实际查询主体", "商品链接"],
+            "if (!location.search.includes('generated=synthetic-product') || !location.search.includes('result_id=')) throw new Error('product destination lost generated context');")
+        browser("click", "--element", "#goods-back")
+        browser("wait", "--selector", "#goods-products .product-row")
+        browser("reload")
+        browser("wait", "--selector", "#goods-products .product-row")
+        verify([BUYER, "iPhone 14"])
+        browser("click", "--element", "#goods-refresh")
+        browser("wait", "--selector", "#goods-products .product-row")
+        browser("eval", "--expression", "(() => { if (new URL(location.href).searchParams.has('viewer_id')) throw new Error('refresh bound display identity to forwarded URL'); })()")
+        forwarded_address = browser("snapshot", "--interactive")["url"]
+        buyer.backend.products.append({**copy.deepcopy(buyer.backend.products[1]), "id": "new-model", "stock_id": "new-model", "model": "iPhone 15 Pro"})
+        current = buyer.correct(demand["id"], {"brand": "苹果", "model": "iPhone 15 Pro"})
+        latest = buyer.saved_result(current)
+        browser("click", "--element", "#goods-refresh")
+        browser("wait", "--text", "旧链接按原有条件查询当前库存")
+        newest = '#goods-notices a[href*="/results/"]'
+        browser("eval", "--expression", "(() => { if (document.querySelector(" + json.dumps(newest) + ").href !== " +
+                json.dumps(latest["link"]) + ") throw new Error('latest generated result URL changed'); })()")
+        browser("click", "--element", newest)
+        browser("wait", "--selector", "#goods-products .product-row")
+        verify([BUYER, "iPhone 15 Pro"])
+        authenticate(FORWARDED, forwarded_address)
+        verify([FORWARDED, "iPhone 14", "旧链接按原有条件查询当前库存", "all_authorized", OTHER_GROUP],
+            "if (document.querySelectorAll('#goods-products .product-row').length !== 1 || document.querySelector('#goods-products a[href*=\"/goods/local\"]')) throw new Error('forwarded buyer inherited original permissions');")
+        browser("screenshot")
+        buyer.backend.fault = "missing_coverage"
+        browser("click", "--element", "#goods-refresh")
+        browser("wait", "--text", "货源连接暂不可用")
+        verify(["货源连接暂不可用"], "if (document.querySelector('#goods-products').childElementCount) throw new Error('unknown query kept old goods');")
+        buyer.backend.fault = ""
+        browser("click", "--element", "#goods-refresh")
+        browser("wait", "--selector", "#goods-products .product-row")
+        buyer.provider.revoked.update(buyer.provider.credentials)
+        browser("click", "--element", "#goods-refresh")
+        browser("wait", "--text", "买家认证未通过")
+        verify(["买家认证未通过"], "if (document.querySelector('#goods-products').childElementCount || document.querySelector('#goods-detail').childElementCount || !document.querySelector('#goods-viewer').hidden) throw new Error('revoked context kept buyer content');")
+        browser("screenshot")
+        assert buyer.source.rows("middle_platform_outbound") == []
+        return {"browser_page_ids": created, "origin": origin, "result_id": demand["result_id"], "latest_result_id": current["result_id"],
+                "authenticated_buyer": BUYER, "forwarded_buyer": FORWARDED, "outbound_count": 0,
+                "forwarded_refreshed_browser_url": forwarded_address,
+                "authentication": "external synthetic provider HTTP form and verified opaque context"}
+    finally:
+        closed = []
+        try:
+            for identifier in reversed(created):
+                browser("tab", "close", "--page", identifier)
+                closed.append(identifier)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            (artifacts / "buyer-browser-log.json").write_text(json.dumps(sanitized(journal), ensure_ascii=False, indent=2), encoding="utf-8")
+            (artifacts / "buyer-browser-cleanup.json").write_text(json.dumps({"closed_page_ids": closed,
+                "server_thread_alive": thread.is_alive(), "origin": origin}, indent=2), encoding="utf-8")
+
+
+@pytest.mark.skipif(os.environ.get("ORCA_CONNECTIVITY_BUYER_BROWSER") != "1", reason="explicit isolated Orca buyer-browser acceptance")
+def test_actual_buyer_browser_authenticates_and_follows_normal_generated_links(wecom_workbench, tmp_path):
+    receipt = exercise_buyer_browser(BuyerCase(wecom_workbench, tmp_path), tmp_path)
+    artifacts = Path(os.environ.get("ORCA_BUYER_EVIDENCE_DIR", tmp_path / "browser-evidence"))
+    (artifacts / "buyer-browser-receipt.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")

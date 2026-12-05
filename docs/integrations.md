@@ -8,6 +8,8 @@
 
 回环访问的 `connected` 工作台可通过 `--remember-login-key-file` 或 `WORKBENCH_REMEMBER_LOGIN_KEY_FILE` 指定独立私有密钥（至少 32 字节随机数据），也可在工作台数据目录中预先配置 `remember-login.key`；没有密钥时不启用。只在自己的浏览器首次登录时勾选「记住此浏览器」；记忆最多保留 30 天，不保存口令。一键登录须来自同源页面并签发新会话和 CSRF；退出或未勾选记忆的重新登录会清除当前浏览器的记忆，修改密码、角色或轮换密钥会使旧记忆失效。不得把密钥提交到 Git 或复用上游凭据。
 
+买家自助会话、当前成员复核与实际链接入口见[买家本人认证与实际生成链接](buyer-access.md)。
+
 ## 企微 SCRM
 
 首期消息通道只接企微。SCRM 使用独立来源凭据调用 `POST /api/events`，提交作用域、稳定事件 ID、接收账号、绑定、群 ID、稳定 `sender_id`、来源时间及原文。昵称只用于展示。`accepted` 或 `duplicate` 只说明事件已在后端持久交接；识别、事项、查询、发送提交和收件人可见分别核对。工作台不负责现有 SCRM 的回调转发或账号绑定。
@@ -88,7 +90,7 @@ connected 工作台「业务中心 → 本群商品原帖」允许管理员或�
 
 首查每次实际运行消费当前已保存的等待参数；保存本身不更改此前已消费的依据。正常规则页和判定的 `lookup_wait` 读回实际分钟数、`settings_version`、原消息时间与到期时间；默认五分钟只用于尚未保存参数的路由。可信原生引用正文若为受控的「引用：原求购全文＋换行＋回复正文」，须和同一路由、原生消息 ID 及持久原文严格相符，才可取独立正文交给原有可售匹配核验；普通文本中的引用字样不构成引用证据。
 
-仅在获准路由启用对应规则且适用证据、门禁均满足时，才可生成[跨日到货人工建议（06）](wecom-group-arrivals.md)；[同日到货推送（07）](wecom-group-arrivals.md#同日到货推送07离线)和[新卖家首台未成交提醒（08）](wecom-new-seller.md)还须显式注入支持相应原生动作的离线替身，不开通真实通道。仅 07 可因静默等待当日下一工作窗口；跨日转人工建议，不自动补发。首查回复和新卖家提醒分别沿用各自的静默规则。
+仅在获准路由启用对应规则且适用证据、门禁均满足时，才可生成[跨日到货人工建议（06）](wecom-group-arrivals.md)；[同日到货推送（07）](wecom-group-arrivals.md#同日到货推送07离线)仍须支持相应原生动作的离线替身。[新卖家首台未成交提醒](wecom-new-seller.md)已接通独立 `new_seller` 机器用途，默认双端关闭，且须有权威入群、完整原帖、认领及订单 / 发货覆盖。仅 07 可因静默等待当日下一工作窗口；跨日转人工建议，不自动补发。首查回复和新卖家提醒分别沿用各自的静默规则。
 
 判定以已持久接受的原生 `event_id/message_id`、发送人及发布时间为键。引用证据取自同一路由的已接受入站 `wecom_posting` 原生引用，入站时索引，毋须等待识别批次。可选只读 `group_rule_reply(event, purchase)` 须核对该回复明确提供可售且符合条件的货，回显 `event_id/target_event_id`，给出 `source` 与 `product`（明确规格、数量及 `status=available`）；无可信证据时返回空。引用携带的商品短链也只和该回复商户的已收录、重新核实的本群原帖匹配。
 
@@ -100,7 +102,7 @@ connected 工作台「业务中心 → 本群商品原帖」允许管理员或�
 
 ### 首次查货回复
 
-同一业务运行入口在 04 判定后检查首次回复。全局允许提交、工作台未暂停且路由规则同次启用，并且已装配相应用途的通道时才可提交。判定记录同时保存 `first_reply_gate`（启用实例、工作窗口、当时门禁和对应文案）；无此记录或旧启用无实例标识不补发，判定时或逐条准备时静默也不补发。离线 `OfflineWeComChannel`（`group_rule_outbound`，无网络实现）保留匹配取最新三件不同商品、各发一个单人原生 @ 加卖家原帖引用的演练能力，引用保留全部原文及其中短链。具名 `ScrmWeComGroupChannel` 仅接通已核实无匹配的首次回复：原生引用该次求购，采用当前有效无匹配文案及版本，mention 列表为空。匹配结果仍正常查货和回看，正式 @ 加引用推荐须由后续独立任务接通。不生成收到通知或额外链接，不使用人工通道替代。每个动作再核对最新入站引用、需求和可售规格；无匹配也重查覆盖和原帖。
+同一业务运行入口在 04 判定后检查首次回复。全局允许提交、工作台未暂停且路由规则同次启用，并且已装配相应用途的通道时才可提交。判定记录同时保存 `first_reply_gate`（启用实例、工作窗口、当时门禁和对应文案）；无此记录或旧启用无实例标识不补发，判定时或逐条准备时静默也不补发。离线 `OfflineWeComChannel`（`group_rule_outbound`，无网络实现）保留匹配取最新三件不同商品、各发一个单人原生 @ 加卖家原帖引用的演练能力，引用保留全部原文及其中短链。具名 `ScrmWeComGroupChannel` 的 `first_lookup_empty` 用途接通已核实无匹配的首次回复：原生引用该次求购，采用当前有效无匹配文案及版本，mention 列表为空；另行许可的新卖家用途见下文，两者不互授权。匹配结果仍正常查货和回看，正式 @ 加引用推荐须由后续独立任务接通。不生成收到通知或额外链接，不使用人工通道替代。每个动作再核对最新入站引用、需求和可售规格；无匹配也重查覆盖和原帖。
 
 07/08 可复用 `WeComGroupOutbound.native_action` 与 `attempt`：调用方以动作种类、精确路由、业务来源和目标构造稳定 `outbound_key`，从最外层事务之外调用 `attempt`；其 `prepare` 在与入站共享的写事务中校验各自业务授权及原生来源，传入 `native_action`，然后在同一事务中提交替身。能力须精确回显四维路由并显式给出 `native_quote` 或 `native_mention_and_quote`；单人 @ 要求路由名录中唯一当前、已核实、可 @ 的本群原生 ID（与指定发送人 ID 一致），只引用可不传 @ 目标。引用的事件 ID 必须由该路由和原生消息 ID 推导；调用方仍须使用可信入站或原帖补齐并核对发送人、原文。占位在提交前独立持久化；中断或不明回执不重试。替身回执须回显完整动作语义和路由，且提供有限格式的回执 ID；只保留可核对字段。群规则回看可见 `first_reply` 的未发、失败、待核实或已提交状态与独立动作；已提交不是已送达。本契约仅用合成数据验证。
 
@@ -113,7 +115,9 @@ connected 工作台「业务中心 → 本群商品原帖」允许管理员或�
 | 工作台中台 | `TRADE_WECOM_GROUP_NATIVE_ENABLED=true`、`TRADE_WECOM_GROUP_NATIVE_URL`、`TRADE_WECOM_GROUP_NATIVE_KEY_FILE` | 仅 `http://127.0.0.1:<端口>` 源站和绝对私有密钥文件；保留 `full` 对 sandbox、CSV 与样本通道的禁用。全局外发及路由规则仍独立控制。 |
 | 同机 SCRM | `MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_ENABLED=true`、`MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_GROUP`、`MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_KEY_FILE` | 精确同一 continuous 四维路由、有效设备租约、当前绑定/客户端及 `send_mode=live`；本机只读模式拒绝此入口。 |
 
-两端使用同一份独立的 32–256 个 ASCII 可见非空白字符机器密钥，与入站、通用执行、样本、人工公告和操作员密钥分离。`/v1/channel/wecom-group-native` 拒绝浏览器请求；鉴权 `GET` 读取精确路由/用途/操作能力，或用原 `action_key` 读取持久回执，`POST` 只接受 `purpose=first_lookup_empty`、`decision.kind=empty`、`operation=native_quote`、空 mentions、精确求购事件/原生消息/发送人/全文以及实际条件、等待参数和文案版本。请求还必须携带原动作的完整 `contract={source,domain,version}`，不能以 POST 时的新合同替换已授权合同。SCRM 再核对持久原始 `11041`、已接受入站、当前会话起点与尚待交接的晚到引用，不用请求正文替代原文依据。此用途不授权新卖家、到货、巡检或同条 @ 加引用。
+两端使用同一份独立的 32–256 个 ASCII 可见非空白字符机器密钥，与入站、通用执行、样本、人工公告和操作员密钥分离。`/v1/channel/wecom-group-native` 拒绝浏览器请求；鉴权 `GET` 读取精确路由/用途/操作能力，或用原 `action_key` 读取持久回执。首查 `POST` 接受 `purpose=first_lookup_empty`、`decision.kind=empty`、`operation=native_quote`、空 mentions、精确求购事件/原生消息/发送人/全文以及实际条件、等待参数和文案版本。请求还必须携带原动作的完整 `contract={source,domain,version}`，不能以 POST 时的新合同替换已授权合同。SCRM 再核对持久原始 `11041`、已接受入站、当前会话起点与尚待交接的晚到引用，不用请求正文替代原文依据。此用途不授权新卖家、到货、巡检或同条 @ 加引用。
+
+新卖家在同一运输边界上使用独立 `purpose=decision.kind=new_seller`，额外要求中台 `TRADE_WECOM_NEW_SELLER_NATIVE_ENABLED=true` 和 SCRM `MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_NEW_SELLER_ENABLED=true`，两项默认关闭。严格 decision 绑定当前触发帖、稳定卖家、真实入群代次、首帖、实际自然日、已保存窗口、参数 / 文案版本及有限证据修订；SCRM 另核对首帖与触发帖同一原生发送人和真实自然日。标准 `trade_adapters.new_seller_reader` 接入独立入群、原帖、认领及订单来源，缺项不推断为无成交，已核实认领只抑制而不称成交。完整只读合同、同群卖家名额和不补发规则见[新卖家提醒](wecom-new-seller.md)。两用途的 GET 能力和缓存分别核对，原键回执 GET 不因用途或提供方撤销而重建动作。
 
 SCRM 的 `WECOM_NATIVE_QUOTE_SENDER`、`WECOM_NATIVE_QUOTE_VERIFIER` 和 `WECOM_NATIVE_QUOTE_CONTRACT` 默认均缺失；仓内尚未核实真实主动引用命令、源消息命名空间和受理合同，能力及提交因此安全拒绝。具名工厂显式读取三个当前值，在占位前以及第二次来源/会话核对后、调用 sender 之前，要求当前 sender/verifier 可用且合同三字段均等于原预期；撤销或变化时零提供方调用。禁止猜测命令号或把 HTTP 200、通用 `code=0` 当作受理。明确注入的合成 provider 只验证本方链路；回看显示 `synthetic` 来源及版本，正式合同缺项和 `live=not_verified` 继续保留。
 

@@ -1,9 +1,10 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-05 22:32 Asia/Shanghai
+Updated: 2026-12-05 22:47 Asia/Shanghai
 
 ## 当前接管点（覆盖下文历史调度状态）
 
+- 20最终e28已独立181P含actual Chrome、Spec4P/Standards增量接受，三个P2全部闭合；唯一集成70de08c8aa10bd645fdda097b3fbc9cb23dc387c后8P/Node/diff及push精确读回通过，完整20锁释放。当前21票代码集成/7票整票关闭。21从70de本机独立connectivity-local-21整票接力，owner /root/followup_prepare，严格独立用途/技术作者/防重/末核与误报并发合同见dispatch/21；06冻结，24待21后执行可验范围。正式名册/判据/通道及25缺项保留，不用Orca或查询CI，不合main/部署。
 - 20首固定候选bf905c6已核完整19文件及parent f47，主控必要矩阵175P含actual headless Chrome；另正常connected同集合确认1F/1P，以及规格轴末次目录阻塞公开关闭、末次名册读撤可信route仍写违规两P2（2F）均已确认。原owner原锁最小返修，同集合作者15P分列，最终外读修正及新固定SHA待收；不接受、集成或解锁bf。Standards硬违反0、两项非阻断smell不扩重构。当前仍20票代码集成/7票整票关闭；06强阻塞冻结，21→24按可验范围自主接力，不用Orca或查询CI，25边界不变。详见`evidence/20-sol-acceptance.md`。
 - 16最终24f6445已独立验收，3个P2闭合；最终主控30P含actual headless、Spec6P及Standards增量通过，历史ecb168P/37P分列。唯一串行集成f47d613194c1f310b5b351a757f897fa120c75e2后5P、Node/diff和push精确读回通过，完整16锁释放。代码集成20票/整票关闭7票；正式自动用途/11029/08图片及25外缺保留。20从f47本机完整授锁接力，06冻结，21/24继续按独立可验范围推进，不使用Orca或查询CI。
 - 16第二固定候选ecb已逐12路径blob核对、主控168P（含实际headless Chrome）及37P接缝、Node/diff和Standards增量通过，原两P2由Spec独立4P闭合；另发现公开他群pause=200仍把本群合法跟进永久blocked的P2（1P/1F，8.54秒），已交原owner将全局controls/白名单快照缩为本动作相关投影，保留末核与pending保护。尚未接受或集成ecb，票数仍19/7；06继续冻结，20→21→24准备及CI豁免不变。

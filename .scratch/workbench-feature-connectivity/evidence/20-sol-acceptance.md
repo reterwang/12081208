@@ -1,8 +1,8 @@
 # 20 逐群巡检与计数：主控独立验收
 
-Updated: 2026-12-05 22:32 Asia/Shanghai
+Updated: 2026-12-05 22:47 Asia/Shanghai
 
-当前状态：首候选`bf905c6035006445a509b1c16feab66015f207e2`已固定，parent精确f47；19文件blob与作者冻结清单逐项一致，提交后clean。主控专项含actual headless Chrome 175P；公开同集合重新确认反例1F/1P及规格轴末次外读2F已确认，均返原owner最小修正。同集合修正已有作者15P，但尚未固定最终产品SHA，不计最终独立接受。未接受、集成或释放完整票锁。代码集成仍20票，整票关闭仍7票。本文不将作者自测、派单或准备计为主控独立验收。
+当前状态：最终`e28f5b511a55d9cb3bd08aba858b12bffb3eeb96`已独立接受并唯一串行集成`70de08c8aa10bd645fdda097b3fbc9cb23dc387c`，必要集成接缝及push精确读回通过，20完整代码锁释放。代码集成21票，整票关闭仍7票。正式名册/商品链接判据及25真实效果仍外缺，21独立提醒用途另票接力。历史首候选失败与各版结果分列，不将作者自测、派单或准备计为主控独立验收。
 
 ## 固定基线与边界
 
@@ -37,3 +37,11 @@ Updated: 2026-12-05 22:32 Asia/Shanghai
 取得修正版冻结路径/blob并固定新产品SHA后，完成两轴增量、原反例配对及必要专项/实际headless复核。重点核正常connected的三层锁接缝、短写事务外的可信读取和末次本地代次核对、白名单epoch与员工重新确认、两群独立默认关闭、计数/误报、旧队列和重启不复活，以及具名名册与显式CLI装配。
 
 最终结果须按候选SHA分列，历史失败不覆盖；作者大矩阵不代替主控独立结果。正式名册/商品链接判据、21独立整改用途及真实效果仍另列，不把缺项或合成成功写成正式已开启。
+
+## 最终接纳与集成
+
+- 作者最终窄返修**18 passed / 9.39秒**，四文件blob由主控逐路径核对后固定为`e28f5b511a55d9cb3bd08aba858b12bffb3eeb96`，parent精确bf。末次撤route新测试首次17P/1F是run结束后旧epoch已被后续业务正常reconcile的观测时点问题，改在末次目录读取点核旧epoch后通过；不是产品反例或放宽零结果断言。
+- 主控在最终e28、clean票树运行必要完整矩阵及原同集合独立探针：**181 passed / 50.46秒，0失败/错误/跳过**，显式`CONNECTIVITY_PATROL_BROWSER=1`。报告`runtime/connectivity-acceptance/20-sol-e28f5b5.{xml,log}`；actual Chrome页面从员工启用、持久callback/outbox、真实classifier/链接判据、北京时间2+1到正常误报后1+1均执行，原记录/原因/操作者/版本保留。最终截图/HTML/trace在票树`runtime/patrol-sol-e28f5b5/test_persistent_scrm_callback_0/`，主控实际看图。
+- Spec固定增量独立**4 passed / 2.92秒**：原目录阻塞公开关闭、末名册撤route、同集合确认及legacy同值；原三个P2均闭合，无新增确定缺口。Standards增量硬违反0、新增smell0，首两项非阻断判断保留。报告`runtime/20-{spec,standards}-e28f5b5-review.md`。曾有一次组合验证命令被自动策略拒绝，未执行；改用小型显式runner后成功，无权限扩大。
+- 两份Node语法及完整diff检查通过。票分支普通push并精确读回e28；主控唯一串行merge为70de，`middle_platform/integrations/tests/docs`与e28逐树零差异。集成后目录关闭/撤route、三类classifier并发、01独立缺项继续及02账号暂停接缝共**8 passed / 9.66秒**，报告`runtime/connectivity-acceptance/20-integrated-70de08c.{xml,log}`。
+- 集成分支push精确读回70de，main仍ecaabd2。至此20完整锁释放，21在独立树从70de整票接力；06冻结、不计通过。CI豁免、唯一draft PR #10及不合main/不部署/不真实外发边界保持，181P不代表正式依赖就绪或21已实现。

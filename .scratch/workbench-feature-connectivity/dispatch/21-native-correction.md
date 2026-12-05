@@ -4,6 +4,8 @@
 
 主控核对准备，未授锁、建树或指定开工 SHA；沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10。15/20代码须先独立验收、集成、push精确读回。读取根AGENTS、GLOSSARY、tracker、父spec、issues/21、CI决定、15/20最终证据，以及主控忽略 `runtime/15-18-21-local-preparation.md`。不拆半票或消费可变前票树。
 
+2026-12-05 22:47本机正式接力：20最终`e28f5b511a55d9cb3bd08aba858b12bffb3eeb96`已独立181P含actual Chrome、Spec4P/Standards增量接受，并唯一集成`70de08c8aa10bd645fdda097b3fbc9cb23dc387c`，集成8P/Node/diff及push精确读回完成。21固定基线即该70de，独立树`C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-21`、分支`codex/connectivity-local-21`，完整owner为本机`/root/followup_prepare`。一次授下述完整产品/具名测试/说明锁；建树HEAD/clean核实后实施。执行者可内部按不重叠文件分工，仍负责完整票，主控独立验收后才解锁。不得自行commit/push，冻结路径/blob交主控固定候选。旧Run只供追溯，不调用Orca或新增总PR。
+
 ## 已确定的方法
 
 消费20逐群巡检/独立提醒、部署上限、epoch、员工确认和进程起点，默认关闭。固定正文逐字为「老板，这条商品帖不满足我们的要求，请重新发送。」；正常页可预览、不可编辑。读页/保存/启用/重启不发送或回放旧违规；关巡检使提醒关闭，再开不自动恢复。
@@ -27,6 +29,10 @@ Sol本机预检补充：当前outbound.attempt在第二段store写事务内执�
 误报并发最小扩锁预准：正常connected链有API runtime.lock、Remote整次HTTP锁、bridge run_lock及manager继承decide锁；21需保证预检期间正常误报操作能完成。仅稳定managed且非synthetic的`kind=issue/decision=mark_false_positive`在API及Remote沿20隔离认证会话避长锁；bridge须以`require_operator`取得原字符串actor，并沿`require_reason(require_object(payload))`校验，在同一短store事务中重读真实issue.reason等于`group_posting_violation`后嵌套调用原`service.decide`，重读原issue/record及双版本CAS。非巡检分支必须先退出该store事务，再取得原manager/run锁，避免store→run_lock倒序；其它decision及legacy/synthetic沿原锁。原巡检决定本就不自动run或queue通知。不得增加通用无锁decide或扩workbench_runtime/business。公开误报已返回并读回新版本后再放行预检，必须零provider提交。该三文件扩围仅为21并发接缝，仍等20最终集成后授完整票锁。
 
 correction的技术作者目标为精确`member_id/membership_id/target_epoch/target_revision/target_proof`；proof只含`roster_source/mentions_source/roster_digest/mentions_digest`，没有业务merchant或identity_source。新增局部`member_target`只沿已有technical来源双读，作者唯一且严格等于quote原作者；普通matched/arrival仍保留原商户目标严格形状，不能将merchant改成可选。SCRM按独立用途核精确原帖/全文、技术身份、固定正文及仅两个确定违规reason。20授权快照/decision最终字段须在其实际集成SHA重核后由Sol定稿。只读报告为主控忽略的`runtime/21-direct-preparation.md`，不把本准备计为21实施或测试通过。
+
+Sol基于已验收70de的最终合同：复用20 `_source_current`作事务外可信完整route读取，`_source_local`、`_gate_current`和`roster.identity_current`为末次纯本地守卫；身份外读使用`roster.identity`，之后仍须最后目录核验。原check的`patrol_gate={route,route_epoch:{id,started_at},activation_id}`、`roster_version`及`roster_membership_id`保持。stage只有在当时巡检和独立提醒均有效且原消息晚于两者起点时冻结提醒代次；后开提醒、读取/保存或重启不能给旧check追加资格。记录与outer动作保留同一冻结提醒代次，关闭再开必须使旧资格失效。
+
+具名整改decision精确六字段：`kind,source_event_id,violation_reason,record_version,authorization,target`；kind固定`posting_publication_correction`，source_event_id严格等于quote.event_id，violation_reason仅上述两个确定商品违规，record_version为当时原posting_record的正整数版本。authorization精确六字段：`route_epoch,patrol_activation_id,reminder_activation_id,roster_version,membership_id,process_activation`；前三及membership/process为非空合法ID，roster_version为正整数；值分别来自20原patrol_gate的epoch.id/activation、入站冻结提醒代次、原记录名册版本/入群身份及原进程activation，不由浏览器提交。target沿上文技术形状且target_epoch等于authorization.route_epoch、membership_id等于authorization.membership_id、member_id等于quote.sender_id。中台事务内对原记录版本/未处置、进程/代次/名册/来源及outer lease逐项末核；SCRM严格校形并复核已持久原文和当前技术身份，不把中台授权快照宣称为提供方效果证明。该合同只作用整改用途，不给其它purpose增加可选字段。
 
 ## 完整产品锁预准
 

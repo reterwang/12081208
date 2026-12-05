@@ -8,6 +8,7 @@ import time
 
 from .config import read_secret
 from .contracts import JsonEndpoint, MissingTradeBackend
+from .media import ScopedImageResolver
 from .wecom_group_channel import ARRIVAL_PURPOSE, MATCHED_PURPOSE, NEW_SELLER_PURPOSE, PURPOSE, TRANSPORT, ScrmWeComGroupChannel
 from .wecom_group_outbound import OfflineWeComChannel
 
@@ -144,6 +145,22 @@ class RuntimeReadiness:
         controls = manager.management.list("control")
         policy = manager.policy()
         legacy = settings.readiness()
+        controlled = getattr(service.recognizer, "controlled", None)
+        resolver = getattr(controlled, "media_resolver", None)
+        image_batches = [batch for batch in service.store.list("batch")
+                         if any(event.get("content", {}).get("media") for event in batch.get("events", []))]
+        persisted_images = [(batch, batch.get("recognition", {}).get("image_evidence")) for batch in image_batches
+                            if isinstance(batch.get("recognition", {}).get("image_evidence"), dict)]
+        latest_images = max(persisted_images, key=lambda item: item[0].get("updated_at", 0), default=None)
+        result["images"] = {"media_root_configured": bool(settings.media_dir),
+            "resolver_loaded": isinstance(resolver, ScopedImageResolver),
+            "vision_model_configured": bool(getattr(controlled, "vision_model", "")),
+            "vision_adapter_loaded": bool(getattr(controlled, "vision_model", "")) and _loaded(service.recognizer, model=True),
+            "accepted_image_batches": len(image_batches), "live": "not_verified",
+            "current_process_observation": getattr(controlled, "last_image_evidence", None),
+            "latest_persisted": ({"batch_id": latest_images[0]["id"], "status": latest_images[1]["status"],
+                "reasons": latest_images[1].get("reasons", []), "calls": latest_images[1].get("calls", []),
+                "recorded_at": latest_images[0].get("updated_at")} if latest_images else None)}
         notifier = getattr(manager.notifications, "notifier", None)
         channel = service.group_replies.outbound.channel
         native = type(channel) is ScrmWeComGroupChannel

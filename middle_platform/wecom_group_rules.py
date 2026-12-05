@@ -10,6 +10,7 @@ from .contracts import STRUCTURED_CONDITION_KEYS, IntegrationUnavailable, match_
 from .group_product_csv import PREVIEW_NOTICE, SOURCE as TEST_INVENTORY_SOURCE
 from .inbound import extract_source_links, native_reply_text_matches
 from .posting_compliance import valid_id, wecom_event_id
+from .recognition import verified_image_source
 from .store import TradeConflict
 from .wecom_group_whitelist import ROUTE_FIELDS, route_key
 from .wecom_inventory_reply import (DEFAULT_REPLY_TEMPLATES, render_reply_text, resolve_reply_text,
@@ -240,7 +241,7 @@ class WeComGroupRules:
         active = self._activation(route_key(route)).get("purchase_lookup", {})
         quote = event["content"].get("wecom_posting")
         return (active.get("enabled") is True and event["occurred_at"] > active["activated_at"]
-                and not event["content"].get("media") and isinstance(quote, dict) and quote.get("quote_status") == "none")
+                and isinstance(quote, dict) and quote.get("quote_status") == "none")
 
     def _accepted(self, event):
         if not self._native_route(event):
@@ -314,8 +315,10 @@ class WeComGroupRules:
             return None
         content = event["content"]
         quote = content.get("wecom_posting")
+        image_source = bool(content.get("media") and verified_image_source(batch, event))
         if (event["group_id"] != batch["group_id"] or event["sender_id"] != batch["sender_id"]
-                or content.get("media") or not isinstance(content.get("text"), str) or not content["text"].strip()
+                or content.get("media") and not image_source
+                or not isinstance(content.get("text"), str) or not content["text"].strip() and not image_source
                 or not isinstance(quote, dict) or quote.get("quote_status") != "none"
                 or "quoted_message_id" in quote or "reply_text" in quote
                 or not self._member(event, batch["merchant_id"])):

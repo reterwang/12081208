@@ -14,7 +14,8 @@ from .inbound import extract_source_links
 from .phone_catalog import TRADE_BRAND_PROMPT, normalize_name, trade_catalog_lookup
 from .purchase import (PURCHASE_INTENT_SCHEMA, PURCHASE_PROMPT, PURCHASE_RESULT_SCHEMA, REQUIREMENT_SCHEMA, PurchaseValidationError,
                        explicit_brand_in_text, validate_catalog_evidence)
-from .seller import SELLER_INTENT_SCHEMA, SELLER_PROMPT, seller_result
+from .seller import (SELLER_INTENT_SCHEMA, SELLER_PROMPT, _QUANTITY, _chinese_count,
+                     _specification_matches, seller_result)
 
 
 INTENTS = frozenset({"buy", "revise", "cancel", "complete", "sell", "sold", "customer_service", "chat", "clarify"})
@@ -110,6 +111,22 @@ GROUP_PURCHASE_TOOLS = [PURCHASE_TOOLS[0], _tool(
     "finish", "明确的一项新求购须先查目录；否则提交空 intents。不执行任何业务。",
     {"intents": {**PURCHASE_RESULT_SCHEMA["properties"]["intents"], "minItems": 0}}, ["intents"])]
 TOOLS.insert(0, PURCHASE_TOOLS[0])
+IMAGE_EVIDENCE_TOOL = _tool("record_image_evidence", "逐图提出有限提取材料；身份与图片指纹由应用核对，不授予业务权限", {
+    "images": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object", "properties": {
+        "source_message_id": {"type": "string", "maxLength": 200},
+        "image_index": {"type": "integer", "minimum": 0, "maximum": 7},
+        "image_reference": {"type": "string", "maxLength": 71},
+        "status": {"type": "string", "enum": ["readable", "unreadable", "conflict"]},
+        "text": {"type": "string", "maxLength": 4000},
+    }, "required": ["source_message_id", "image_index", "image_reference", "status", "text"], "additionalProperties": False}},
+}, ["images"])
+IMAGE_PROMPT = """
+图片必须先调用record_image_evidence，按输入消息和每消息图序逐图提交，不遗漏、不合并重复图片。
+每图仅提取可辨认原词，status为readable/unreadable/conflict。文字与图片或图片之间同一商品有未解决矛盾时标conflict；不得自行选文字或较严条件。
+source_message_id取message_id，image_index从每消息0起，image_reference逐字取descriptor。不可自报verified、身份、权限或实际模型。
+提取材料不是人工原话，不改写原text。仅在全部相关图可读且不冲突后，使用原目录工具及逐商品校验；每件商品依据须来自一张明确图片或原文字，不能跨件拼条件/报价/数量。
+图中网址不可成为商品原链接；source_links仍只能来自人工原text。无法核实的图像业务不提交确定意图。
+"""
 CATALOG_TRADE_PROMPT = """
 新求购使用lookup_phone_models读取机型目录，先取得工具返回再finish。该工具只确认机型，不代表库存。
 query逐字选自原文机型片段，保留4G/5G等后缀；brand只能来自当前片段明示品牌或下述有界品牌规则。目录候选是给定目录范围，不能凭首项、流行度或库存猜选；未完整返回候选不能确定。
@@ -119,6 +136,51 @@ query逐字选自原文机型片段，保留4G/5G等后缀；brand只能来自�
 多种可接受机型属于同一求购时，用model_options保存2至10份各自的brand_source/model_name/catalog_model_id/filters(brand,model)/version/确认依据；共同条件仍在顶层，只给一份quantity，总量不能按机型倍增。多项独立求购分别提交。
 旧事项补充、修改、取消、完成继续走通用意图，用demand_id或唯一target_filters关联；不能把旧补充另建新求购。新求购不填demand_id。客服、澄清、卖货、聊天等通用分支继续按主规则处理。目录规则只校验新求购，不能替代通用意图判断。
 """ + TRADE_BRAND_PROMPT
+
+
+def image_source_rows(messages):
+    return [{"event_id": message["message_id"], "message_id": message.get("native_message_id", message["message_id"]),
+        "image_index": index, "image_count": len(message.get("media", [])),
+        "reference": descriptor.get("reference"), "mime_type": descriptor.get("mime_type")}
+        for message in messages for index, descriptor in enumerate(message.get("media", [])) if isinstance(descriptor, dict)]
+
+
+def message_evidence_text(message):
+    return "\n".join([str(message.get("text", "")), *message.get("image_texts", [])])
+
+
+def verified_image_source(batch, event):
+    evidence = batch.get("recognition", {}).get("image_evidence", {})
+    if (batch.get("corrected_by") or evidence.get("status") != "recognized" or not evidence.get("calls")
+            or any(call.get("finish_reason") not in ("tool_calls", "stop") or not call.get("model") for call in evidence["calls"])):
+        return False
+    media = event.get("content", {}).get("media", [])
+    records = [row for row in evidence.get("images", []) if row.get("event_id") == event.get("event_id")]
+    expected = image_source_rows([{"message_id": event["event_id"], "native_message_id": event.get("message_id"), "media": media}])
+    return bool(media and len(records) == len(expected) and all(
+        all(record.get(field) == value for field, value in identity.items())
+        and record.get("status") == "readable" and isinstance(record.get("text"), str) and record["text"].strip()
+        and any(call.get("call_index") == record.get("extraction_call_index")
+                and call.get("model") == record.get("model") for call in evidence["calls"])
+        for record, identity in zip(records, expected)))
+
+
+def _image_purchase_material_matches(intent, material):
+    identities = intent.get("model_options", [intent])
+    if any(normalize_name(identity.get("model_name", "")) not in normalize_name(material) for identity in identities):
+        return False
+    filters = intent.get("filters", {})
+    if any(not _specification_matches(name, value, material) for name, value in filters.items()
+           if name in {"capacity", "color", "condition"}):
+        return False
+    if "memory" in intent and not _specification_matches("memory", intent["memory"], material):
+        return False
+    if "quantity" in intent and intent["quantity"] not in [_chinese_count(match["amount"]) for match in _QUANTITY.finditer(material)]:
+        return False
+    if any(str(value) not in material for name, value in filters.items() if name in {"price_min", "price_max"}):
+        return False
+    return all(_specification_matches(name, value, material) for name, values in intent.get("options", {}).items()
+               for value in values)
 
 
 def _purchase_trade_intent(raw_intent):
@@ -157,7 +219,6 @@ def _catalog_trade_result(value, lookups, messages, context):
     sellers = {item["intent_index"]: item["effective_intent"] for item in seller.get("seller_intake", {}).get("items", [])
                if "effective_intent" in item}
     seller_originals = {item["intent_index"]: item["raw_intent"] for item in seller.get("seller_intake", {}).get("items", [])}
-    source_text = "\n".join(str(message.get("text", "")) for message in messages)
     source_models = [identity.get("model_name", "") for intent in value["intents"] if intent.get("intent") == "buy"
                      for identity in intent.get("model_options", [intent])]
     effective, purchases, failures = [], [], []
@@ -173,10 +234,23 @@ def _catalog_trade_result(value, lookups, messages, context):
         purchases.append(purchase)
         try:
             source_ids = intent.get("source_message_ids", [])
-            selected_text = "\n".join(str(message.get("text", "")) for message in messages if message.get("message_id") in source_ids) if source_ids else source_text
+            selected_messages = [message for message in messages if message.get("message_id") in source_ids] if source_ids else messages
+            selected_text = "\n".join(message_evidence_text(message) for message in selected_messages)
             if source_ids and not selected_text:
                 raise ValueError("purchase_source_unverified")
             validate_catalog_evidence({"intents": [purchase]}, lookups, selected_text, other_models=source_models)
+            if any(message.get("image_texts") for message in selected_messages):
+                supported = False
+                for material in (text for message in selected_messages for text in [message.get("text", ""), *message.get("image_texts", [])]):
+                    try:
+                        validate_catalog_evidence({"intents": [purchase]}, lookups, material, other_models=source_models)
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    if _image_purchase_material_matches(purchase, material):
+                        supported = True
+                        break
+                if not supported:
+                    raise ValueError("purchase_image_item_unverified")
             converted = _purchase_trade_intent(purchase)
             effective.append({**converted, **{key: intent[key] for key in ("source_message_ids", "source_links") if key in intent}})
         except (ValueError, KeyError, TypeError):
@@ -248,6 +322,7 @@ class ControlledRecognizer:
         self.allow_no_purchase = allow_no_purchase
         self.last_response_metadata = []
         self.last_catalog_lookups = []
+        self.last_image_evidence = None
 
     def recognize_purchase(self, messages, catalog, context):
         if self.mode != "purchase" or catalog is None:
@@ -258,11 +333,18 @@ class ControlledRecognizer:
         """All tool calls share a fixed read scope and a finite model-call budget."""
         self.last_response_metadata = []
         self.last_catalog_lookups = []
+        self.last_image_evidence = None
         for message in messages:
             if not isinstance(message, dict) or not isinstance(message.get("media", []), list):
                 raise IntegrationUnavailable("message media contract is invalid")
         image_count = sum(len(message.get("media", [])) for message in messages)
         has_images = image_count > 0
+        image_business = has_images and self.mode == "trade" and context.get("catalog_required")
+        if image_business:
+            self.last_image_evidence = {"status": "needs_review", "images": image_source_rows(messages), "calls": [],
+                "reasons": ["image_evidence_incomplete"]}
+            if not self.vision_model:
+                raise IntegrationUnavailable("image vision model is not explicitly configured")
         model = (self.vision_model or self.model) if has_images else self.model
         if not model:
             raise IntegrationUnavailable("trade recognition model is not configured")
@@ -279,6 +361,9 @@ class ControlledRecognizer:
             (PURCHASE_PROMPT, PURCHASE_TOOLS) if self.mode == "purchase" else (SYSTEM_PROMPT, TOOLS))
         if self.mode == "trade" and context.get("catalog_required"):
             prompt += CATALOG_TRADE_PROMPT + SELLER_PROMPT
+        if image_business:
+            prompt += IMAGE_PROMPT
+            tool_spec = [IMAGE_EVIDENCE_TOOL, *tool_spec]
         conversation = [
             {"role": "system", "content": prompt},
             {"role": "user", "content": content},
@@ -304,7 +389,9 @@ class ControlledRecognizer:
                 if tokens:
                     metadata["usage"] = tokens
             self.last_response_metadata.append(metadata)
-            if "finish_reason" in choices[0] and choices[0]["finish_reason"] not in ("stop", "tool_calls"):
+            if image_business:
+                self.last_image_evidence["calls"] = list(self.last_response_metadata)
+            if (image_business or "finish_reason" in choices[0]) and finish_reason not in ("stop", "tool_calls"):
                 raise IntegrationUnavailable("model returned an incomplete or filtered decision")
             message = choices[0].get("message")
             if not isinstance(message, dict):
@@ -329,9 +416,50 @@ class ControlledRecognizer:
                                 return arguments
                             return validate_catalog_evidence(arguments, received_lookups,
                                                              "\n".join(str(message.get("text", "")) for message in messages))
-                        return _catalog_trade_result(validate_intents(arguments, defer_sellers=bool(context.get("catalog_required"))),
-                                                     received_lookups, messages, context)
-                    if self.mode == "purchase":
+                        material = messages
+                        if image_business:
+                            if self.last_image_evidence["status"] != "recognized":
+                                material = [message for message in messages if not message.get("media")]
+                                arguments = {"intents": [intent for intent in arguments.get("intents", [])
+                                    if intent.get("source_message_ids") and all(identifier in {message["message_id"] for message in material}
+                                        for identifier in intent["source_message_ids"])]}
+                            else:
+                                material = [{**message, "image_texts": [row["text"] for row in self.last_image_evidence["images"]
+                                    if row["event_id"] == message["message_id"]]} for message in messages]
+                        value = _catalog_trade_result(validate_intents(arguments, defer_sellers=bool(context.get("catalog_required"))),
+                                                     received_lookups, material, {**context, "recognition_model": model})
+                        return {**value, **({"image_evidence": self.last_image_evidence} if image_business else {})}
+                    if name == "record_image_evidence":
+                        if (not image_business or arguments.keys() != {"images"} or self.last_catalog_lookups
+                                or any("status" in row for row in self.last_image_evidence["images"])):
+                            raise ValueError("image evidence is not available at this stage")
+                        proposals, expected = arguments["images"], image_source_rows(messages)
+                        if not isinstance(proposals, list) or len(proposals) != len(expected):
+                            raise ValueError("every image requires its own source-bound extraction")
+                        records = []
+                        for proposal, identity in zip(proposals, expected):
+                            if (not isinstance(proposal, dict) or proposal.keys() != {"source_message_id", "image_index", "image_reference", "status", "text"}
+                                    or proposal["source_message_id"] != identity["event_id"] or type(proposal["image_index"]) is not int
+                                    or proposal["image_index"] != identity["image_index"] or proposal["image_reference"] != identity["reference"]
+                                    or proposal["status"] not in {"readable", "unreadable", "conflict"}
+                                    or not isinstance(proposal["text"], str) or not 0 < len(proposal["text"].strip()) <= 4000):
+                                raise ValueError("image extraction is incomplete or does not match its source")
+                            records.append({**identity, "text": proposal["text"], "status": proposal["status"],
+                                "extraction_call_index": metadata["call_index"], "model": model})
+                        complete = all(row["status"] == "readable" for row in records)
+                        self.last_image_evidence.update(images=records, status="recognized" if complete else "needs_review",
+                            reasons=[] if complete else ["image_unreadable_or_conflicting"])
+                        value = {"status": self.last_image_evidence["status"]}
+                    elif name == "lookup_phone_models" and image_business:
+                        if name not in permitted:
+                            raise IntegrationUnavailable("phone catalog is not configured")
+                        texts = [str(message.get("text", "")) for message in messages if not message.get("media")]
+                        if self.last_image_evidence["status"] == "recognized":
+                            texts += [message.get("text", "") for message in messages if message.get("media")]
+                            texts += [row["text"] for row in self.last_image_evidence["images"]]
+                        value = trade_catalog_lookup(permitted[name], arguments, texts)
+                        self.last_catalog_lookups.append(value)
+                    elif self.mode == "purchase":
                         if name != "lookup_phone_models" or not {"query"} <= set(arguments) <= {"query", "brand", "limit"}:
                             raise ValueError("only catalog lookups and finish are available in purchase mode")
                         if name not in permitted:
@@ -487,11 +615,23 @@ class TradeRecognizer:
         }
         if self.catalog is not None:
             bound["lookup_phone_models"] = self.catalog.lookup
-        return self.controlled.recognize(messages, {**context, "demands": demands,
+        try:
+            return self.controlled.recognize(messages, {**context, "demands": demands,
             "catalog_required": self.require_catalog or self.catalog is not None,
             "catalog_sha256": self.catalog.sha256 if self.catalog is not None else "",
             "catalog_status": self.catalog_status,
             "recognition_model": self.controlled.model}, bound)
+        except IntegrationUnavailable as error:
+            evidence = self.controlled.last_image_evidence
+            if evidence is None:
+                raise
+            reasons = {"image vision model is not explicitly configured": "image_vision_not_configured",
+                "image media resolver is not configured": "image_resolver_not_loaded",
+                "image count exceeds the batch limit": "image_count_exceeded",
+                "model returned an incomplete or filtered decision": "image_model_incomplete",
+                "trade recognition exhausted its tool-call budget": "image_model_budget_exhausted"}
+            evidence.update(status="needs_review", reasons=[reasons.get(str(error), "image_recognition_unavailable")])
+            return {"intents": [], "image_evidence": evidence}
 
     def answer(self, messages, context):
         return self.customer_service.answer(messages, scope=self.store.scope,

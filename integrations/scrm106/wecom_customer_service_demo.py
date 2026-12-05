@@ -26,6 +26,7 @@ from collections import OrderedDict
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from html import escape as escape_html
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -2406,7 +2407,7 @@ def record_message(event, *, durable_handoff=None, wecom_handoff=None, trade_inb
             if len(TRANSIENT_IMAGE_EVENTS) >= 1000:
                 TRANSIENT_IMAGE_EVENTS.pop(next(iter(TRANSIENT_IMAGE_EVENTS)), None)
             TRANSIENT_IMAGE_EVENTS[message_id(event)] = deepcopy(event)
-        content = "[图片]"
+        content = wecom_handoff["content"]["text"] if wecom_handoff is not None else "[图片]"
     msg_type = "image" if image_message else message_type_label(event)
     display_content = content or f"[{msg_type}]"
     sender = data.get("sender")
@@ -2539,7 +2540,7 @@ def record_message(event, *, durable_handoff=None, wecom_handoff=None, trade_inb
                 sent_at,
                 received_at,
                 json.dumps(image_media_source_event(event), ensure_ascii=False)
-                if image_message
+                if image_message and wecom_handoff is None
                 else json.dumps(event, ensure_ascii=False),
                 current,
             ),
@@ -2570,12 +2571,15 @@ def record_message(event, *, durable_handoff=None, wecom_handoff=None, trade_inb
             if not inserted_message.rowcount:
                 raise sqlite3.IntegrityError("wecom_source_message_not_persisted")
             payload = bridge.with_wecom_posting_evidence(conn, event, wecom_handoff)
-            handoff_result = bridge.persist_source_payload(conn, payload)
+            handoff_result = (bridge.persist_wecom_media_payload(conn, event, payload) if image_message
+                              else bridge.persist_source_payload(conn, payload))
         else:
             handoff_result = durable_handoff(conn) if durable_handoff is not None else None
         conn.commit()
     if durable_handoff is not None or wecom_handoff is not None:
         if inserted_message.rowcount:
+            if image_message and wecom_handoff is not None and handoff_result["status"] == "media_pending":
+                schedule_message_image_persist(msg_id)
             notify_conversation_list_changed()
         return handoff_result
     if not legacy_automation:
@@ -7025,6 +7029,32 @@ def trade_inbox_index(inbox):
             "reply_limits": trade_inbox_reply_limits()}
 
 
+def workbench_media_handoff_html():
+    latest = middle_platform_bridge().status().get("media_handoff", {}).get("latest")
+    if not latest:
+        return ""
+    reasons = {
+        "wecom_media_root_missing": "未配置原图物化根，请由维护人员核对授权部署目录。",
+        "wecom_media_root_unavailable": "原图物化目录不可用，请由维护人员核对授权目录及权限。",
+        "wecom_media_root_unsafe": "原图物化目录未通过安全核对。",
+        "wecom_media_resolver_unavailable": "图片读取组件尚未装配。",
+        "wecom_media_count_exceeded": "图片数量超过现有限额，未提交半份消息。",
+        "wecom_media_original_missing": "原生消息缺少完整原图描述。",
+        "wecom_media_original_unavailable": "未能取得本消息全部原图。",
+        "wecom_media_bytes_exceeded": "原图字节数超过现有限额。",
+        "wecom_media_validation_failed": "原图格式、像素或指纹未通过安全核对。",
+        "wecom_media_source_changed": "图片来源或当前客户端已变化，需要核对原消息。",
+    }
+    state = latest.get("status")
+    title = {"unsupported": "图片交接待核对", "manual_required": "图片交接待核对", "media_pending": "原图下载及交接中",
+             "pending": "原图已就绪，等待工作台接收", "sending": "原图已就绪，等待工作台接收", "accepted": "图片原文已交接"}.get(state, "图片交接待核对")
+    reason = reasons.get(latest.get("error"), "原图交接未完成，请核对原消息及部署配置。") if state in {"unsupported", "manual_required"} else (
+        "业务识别结果请在运营工作台的原批次核对。" if state == "accepted" else "取得全部原图后才提交同一原消息。刷新本页可读取最新状态。")
+    return ('<section class="stream-note" data-workbench-media-handoff role="status"><strong>' + title
+            + '</strong><p>原生消息 ' + escape_html(str(latest.get("message_id", ""))) + ' · '
+            + escape_html(str(latest.get("event_id", ""))) + '</p><p>' + reason + '</p></section>')
+
+
 def trade_inbox_reply_limits():
     return {"images": max(0, int(CONFIG.get("manual_reply_max_images") or 5)),
             "image_bytes": max(1, int(CONFIG.get("manual_reply_max_image_bytes") or 8 * 1024 * 1024)),
@@ -11194,7 +11224,7 @@ def fetch_personal_message_media(message_id):
         return {"ok": False, "status": 503, "error": "personal_media_download_failed"}
 
 
-def fetch_message_media(message_id, variant="full", require_original=False, *, route=None):
+def fetch_message_media(message_id, variant="full", require_original=False, *, route=None, image_index=0, source_client=None):
     """Fetch message media, optionally accepting only the platform original."""
     if route is not None or trade_inbox_enabled(CONFIG):
         current_route = managed_trade_inbox_route()
@@ -11205,8 +11235,10 @@ def fetch_message_media(message_id, variant="full", require_original=False, *, r
         return fetch_personal_message_media(message_id)
     require_original = bool(require_original)
     variant = "origin" if require_original else str(variant or "full").lower()
+    if type(image_index) is not int or image_index < 0:
+        return {"ok": False, "status": 400, "error": "invalid_image_index"}
     preview_key = (str(message_id), variant)
-    if not require_original and route is None:
+    if not require_original and route is None and image_index == 0:
         with IMAGE_PREVIEWS_LOCK:
             preview = IMAGE_PREVIEWS.get(preview_key)
             if preview and preview[0] > now_ts():
@@ -11237,7 +11269,7 @@ def fetch_message_media(message_id, variant="full", require_original=False, *, r
     if not row:
         return {"ok": False, "status": 404, "error": "message not found"}
     try:
-        transient = TRANSIENT_IMAGE_EVENTS.get(str(message_id)) if route is None else None
+        transient = TRANSIENT_IMAGE_EVENTS.get(str(message_id)) if route is None and source_client is None else None
         event = transient or json.loads(row["raw_json"] or "{}")
         data = event.get("data") or {}
     except (TypeError, json.JSONDecodeError):
@@ -11249,7 +11281,7 @@ def fetch_message_media(message_id, variant="full", require_original=False, *, r
     # worker asks 微灵 to download it again and receives an empty/expired
     # response.  Keep the remote command as a fallback for installations that
     # do not expose the local WeCom data root.
-    if route is None and not require_original and variant != "full" and message_media_kind(row["content_type"] or data.get("content_type"), event.get("type")) == "image":
+    if route is None and not require_original and image_index == 0 and variant != "full" and message_media_kind(row["content_type"] or data.get("content_type"), event.get("type")) == "image":
         mapped = read_wxwork_mapped_image(row["raw_json"] or "")
         if mapped.get("ok"):
             return {"message_id": message_id, **mapped}
@@ -11261,16 +11293,31 @@ def fetch_message_media(message_id, variant="full", require_original=False, *, r
         client_id = trade_inbox_connected_client(route)
         if not client_id:
             return {"ok": False, "status": 503, "error": "wecom_offline"}
+    elif source_client is not None:
+        bridge = middle_platform_bridge()
+        settings = bridge.settings()
+        if (type(source_client) is not int or source_client < 1 or row["client_id"] != source_client
+                or row["account_id"] != settings.get("wecom_source_account")
+                or bridge._wecom_client(settings["binding_id"], settings["wecom_source_account"]) != source_client):
+            return {"ok": False, "status": 403, "error": "wecom_media_source_changed"}
+        client_id = source_client
     else:
         client_id = runtime_client_id() or row["client_id"] or client_id_for_conversation(row["conversation_id"])
-    transport_options = {"bound_only": True} if route else {}
+    if source_client is not None and client_id != source_client:
+        return {"ok": False, "status": 403, "error": "wecom_media_source_changed"}
+    transport_options = {"bound_only": True} if route or source_client is not None else {}
     cdn_type = data.get("cdn_type")
     cdn = data.get("cdn") if isinstance(data.get("cdn"), dict) else {}
-    image_index = 0
-    if not cdn and isinstance(data.get("image_list"), list) and data["image_list"]:
+    if isinstance(data.get("image_list"), list):
+        if image_index >= len(data["image_list"]):
+            return {"ok": False, "status": 404, "error": "image_index_not_found"}
         image = data["image_list"][image_index] or {}
+        if not isinstance(image, dict):
+            return {"ok": False, "status": 400, "error": "original_cdn_payload_missing"}
         cdn_type = image.get("cdn_type")
         cdn = image.get("cdn") if isinstance(image.get("cdn"), dict) else {}
+    elif image_index:
+        return {"ok": False, "status": 404, "error": "image_index_not_found"}
 
     if not cdn:
         if media_kind == "image" and not require_original and route is None:
@@ -12003,6 +12050,24 @@ def schedule_message_image_persist(message_id):
     message_id = str(message_id or "").strip()
     if not message_id:
         return False
+    source = middle_platform_bridge().wecom_media_source(message_id)
+    if source is not None:
+        if source["status"] != "media_pending":
+            return False
+        with MEDIA_PERSIST_LOCK:
+            if message_id in MEDIA_PERSIST_IN_FLIGHT:
+                return False
+            MEDIA_PERSIST_IN_FLIGHT.add(message_id)
+
+        def source_worker():
+            try:
+                persist_workbench_source_images(message_id)
+            finally:
+                with MEDIA_PERSIST_LOCK:
+                    MEDIA_PERSIST_IN_FLIGHT.discard(message_id)
+
+        threading.Thread(target=source_worker, name=f"workbench-image-{message_id[:24]}", daemon=True).start()
+        return True
     trade_inbox_active = trade_inbox_enabled(CONFIG)
     with MEDIA_PERSIST_LOCK:
         if message_id in MEDIA_PERSIST_IN_FLIGHT:
@@ -12068,6 +12133,57 @@ def schedule_message_image_persist(message_id):
 
     threading.Thread(target=worker, name=f"image-persist-{message_id[:24]}", daemon=True).start()
     return True
+
+
+def persist_workbench_source_images(message_id):
+    """Complete only an explicitly reserved callback using every platform original."""
+    bridge = middle_platform_bridge()
+    source = bridge.wecom_media_source(message_id)
+    if source is None or source["status"] != "media_pending":
+        return {"ok": False, "error": "wecom_media_source_not_pending"}
+    descriptors = []
+    image_index = 0
+    try:
+        payload = source["payload"]
+        expected_client = bridge._wecom_client(payload["binding_id"], payload["account_id"])
+        with closing(db_connect()) as connection:
+            message = connection.execute(
+                "SELECT raw_json FROM messages WHERE message_id=? AND conversation_id=? AND account_id=? "
+                "AND client_id=? AND sender_id=? AND direction='in' AND send_time=?",
+                (message_id, payload["group_id"], payload["account_id"], expected_client, payload["sender_id"],
+                 payload["occurred_at"]),
+            ).fetchone()
+        if (message is None or hashlib.sha256(json.dumps(json.loads(message["raw_json"]), ensure_ascii=True,
+                                                       sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                != source["media"]["source_fingerprint"]):
+            raise ValueError("wecom_media_source_changed")
+        originals = []
+        for image_index in range(source["media"]["count"]):
+            downloaded = fetch_message_media(message_id, variant="origin", require_original=True,
+                                             image_index=image_index, source_client=expected_client)
+            if not downloaded.get("ok"):
+                raise ValueError("wecom_media_original_unavailable")
+            if (not isinstance(downloaded.get("content"), bytes) or len(downloaded["content"]) > 3 * 1024 * 1024):
+                raise ValueError("wecom_media_bytes_exceeded")
+            if image_index == 0:
+                persisted = persist_message_image(message_id, downloaded=downloaded)
+                if not persisted.get("ok"):
+                    raise ValueError("wecom_media_local_persistence_failed")
+            originals.append(downloaded)
+        for image_index, downloaded in enumerate(originals):
+            descriptor = bridge.materialize_wecom_image(source, downloaded)
+            descriptors.append(descriptor)
+        current = bridge.wecom_media_source(message_id)
+        with closing(db_connect()) as connection:
+            current_message = connection.execute("SELECT raw_json FROM messages WHERE message_id=?", (message_id,)).fetchone()
+        if (current is None or current["payload"] != payload
+                or current_message is None or current_message["raw_json"] != message["raw_json"]
+                or bridge._wecom_client(payload["binding_id"], payload["account_id"]) != expected_client):
+            raise ValueError("wecom_media_source_changed")
+        return bridge.complete_wecom_media(source, descriptors)
+    except Exception as exception:
+        reason = str(exception) if isinstance(exception, ValueError) and re.fullmatch(r"wecom_media_[a-z_]+", str(exception)) else "wecom_media_handoff_failed"
+        return bridge.complete_wecom_media(source, descriptors, error=reason, failed_index=image_index)
 
 
 def persist_trade_inbox_image(message_id):
@@ -23330,6 +23446,11 @@ class CallbackHandler(BaseHTTPRequestHandler):
                 page = content.decode("utf-8")
                 if local:
                     page = page.replace("<body>", '<body data-local-read-only="true">', 1)
+                panel = workbench_media_handoff_html()
+                if filename == "index.html":
+                    page = page.replace('<div class="room-header">', panel + '<div class="room-header">', 1)
+                elif filename == "settings.html":
+                    page = page.replace('<button type="button" id="logout">', panel + '<button type="button" id="logout">', 1)
                 self.write_html(page, headers={
                     "Content-Security-Policy": "default-src 'self'; img-src 'self' blob: data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
                 })

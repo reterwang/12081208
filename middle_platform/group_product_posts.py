@@ -5,6 +5,7 @@ import hashlib
 from .group_product_evidence import GroupProductEvidence
 from .inbound import extract_source_links, select_source_references, source_message_evidence
 from .posting_compliance import valid_id, wecom_event_id
+from .recognition import verified_image_source
 from .store import encode
 from .wecom_group_arrivals import WeComGroupArrivals
 
@@ -76,7 +77,8 @@ class GroupProductPosts:
             return None
         content = event["content"]
         posting = content.get("wecom_posting", {"quote_status": "none"})
-        if (content.get("media") or not isinstance(posting, dict) or posting.get("quote_status") != "none"
+        if (content.get("media") and not verified_image_source(self.store.get("batch", batch_id) or {}, event)
+                or not isinstance(posting, dict) or posting.get("quote_status") != "none"
                 or "quoted_message_id" in posting or "reply_text" in posting):
             return None
         return posting
@@ -142,6 +144,7 @@ class GroupProductPosts:
         verified = []
         admitted = []
         failures = []
+        patrol_reviews = set()
         for event_id, event in events.items():
             mappings = mapped.get(event_id, [])
             seller_items = [item for item in items if item.get("source_message_ids") == [event_id]]
@@ -171,6 +174,9 @@ class GroupProductPosts:
             decision = self.trade.posting.check_for_intake(event)
             if decision is None or (decision.get("state"), decision.get("category")) == ("allowed", "publication"):
                 verified.append((event, posting, text, links[0], seller_items))
+            elif seller_items and event["content"].get("media") and (decision.get("state"), decision.get("reason")) == ("review", "unsupported_content"):
+                verified.append((event, posting, text, links[0], seller_items))
+                patrol_reviews.add(event_id)
             elif seller_items:
                 failures.append({"reason": "seller_original_unverified", "source_message_ids": [event_id]})
 
@@ -183,6 +189,8 @@ class GroupProductPosts:
                 original.update(merchant_id=merchant, text=text, short_link=link, state="candidate")
                 if seller_items:
                     reasons = list(dict.fromkeys(reason for item in seller_items for reason in item.get("reasons", [])))
+                    if event_id in patrol_reviews:
+                        reasons.append("posting_compliance_needs_review")
                     if len(seller_items) > 1:
                         reasons.append("multiple_products_need_review")
                     original.update(batch_id=batch["id"], seller_items=seller_items,

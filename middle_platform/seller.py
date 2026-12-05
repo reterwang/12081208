@@ -196,9 +196,10 @@ def _item_reasons(intent, lookups, messages, *, shared_source, catalog_status, o
     sources = [message for message in messages if isinstance(identifiers, list) and len(identifiers) == 1
                and message.get("message_id") == identifiers[0]]
     text = sources[0]["text"] if len(sources) == 1 and isinstance(sources[0].get("text"), str) else ""
+    materials = [text, *sources[0].get("image_texts", [])] if len(sources) == 1 else []
     if not _SELLER_VALIDATOR.is_valid(intent):
         return ["seller_schema_invalid"], text
-    if not text:
+    if not any(materials):
         return ["source_unverified"], ""
     reasons = ["recognition_ambiguous"] if intent.get("needs_review") else []
     links = intent["source_links"]
@@ -207,10 +208,11 @@ def _item_reasons(intent, lookups, messages, *, shared_source, catalog_status, o
     elif links != extract_source_links(text) or len(links) != 1:
         reasons.append("source_ambiguous")
     item_text = intent.get("item_text", "" if shared_source else text)
-    if not item_text or item_text not in text or normalize_name(intent["model_name"]) not in normalize_name(item_text):
+    if (not item_text or not any(item_text in material for material in materials if material)
+            or normalize_name(intent["model_name"]) not in normalize_name(item_text)):
         return list(dict.fromkeys([*reasons, "item_evidence_unverified"])), text
     model_name, normalized_item = normalize_name(intent["model_name"]), normalize_name(item_text)
-    if (duplicated_item or shared_source and (text.count(item_text) != 1 or normalized_item.count(model_name) != 1)
+    if (duplicated_item or shared_source and (sum(material.count(item_text) for material in materials) != 1 or normalized_item.count(model_name) != 1)
             or any(other not in model_name and other in normalized_item for other in other_models if other)
             or any(not _specification_matches(name, value, item_text) for name, value in intent.get("filters", {}).items()
                    if name in {"capacity", "color", "condition"})
@@ -278,6 +280,10 @@ def seller_result(intents, *, model, catalog_sha256, catalog_status, lookups, me
                       for key in ("source_message_ids", "source_links")}
         item = {"intent_index": index, **references, "source_text": text,
                 "status": "needs_review" if reasons else "recognized", "reasons": reasons, "raw_intent": _serializable_evidence(intent)}
+        source = next((message for message in messages if references["source_message_ids"] == [message.get("message_id")]), {})
+        if source.get("image_texts"):
+            indexes = [index for index, material in enumerate(source["image_texts"]) if intent.get("item_text") and intent["item_text"] in material]
+            item.update(source_kind="image" if indexes else "text", source_image_indexes=indexes)
         if not reasons:
             converted = deepcopy(intent)
             converted["filters"] = normalize_filters({**intent.get("filters", {}),

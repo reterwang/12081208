@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import sys
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -207,6 +208,156 @@ def wecom_workbench(tmp_path, monkeypatch):
 def test_wecom_callback_reaches_same_workbench_as_one_purchase(wecom_workbench, tmp_path):
     case, patch = wecom_workbench
     exercise_ingress(case, patch, tmp_path)
+
+
+def test_wecom_original_image_is_handed_off_once_with_its_original_source(wecom_workbench, tmp_path):
+    from PIL import Image
+
+    case, patch = wecom_workbench
+    for key, value in {"MIDDLE_PLATFORM_WECOM_INGRESS_MODE": "continuous",
+                       "MIDDLE_PLATFORM_WECOM_SENDER": "", "MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT": ""}.items():
+        patch.setitem(case.scrm.CONFIG, key, value)
+    image_root = tmp_path / "scoped-images"
+    image_root.mkdir()
+    patch.setenv("MIDDLE_PLATFORM_WECOM_MEDIA_DIR", str(image_root))
+    image_buffer = io.BytesIO()
+    Image.new("RGB", (3, 2), "blue").save(image_buffer, format="PNG")
+    original = image_buffer.getvalue()
+    digest = hashlib.sha256(original).hexdigest()
+    original_text = "  图片附言\n保留原文  "
+    sample = {"type": 11042, "client": CLIENT, "data": {
+        "conversation_id": GROUP, "sender": BUYER, "receiver": ACCOUNT,
+        "server_id": "940001", "send_time": int(case.trade.clock()), "content_type": 14,
+        "content": original_text, "cdn_type": 1,
+        "cdn": {"url": "https://images.example.invalid/original", "size": len(original)},
+    }}
+    observed_pending = []
+
+    def download(command_type, payload, **options):
+        assert command_type == 11171 and payload["download_type"] == 1
+        assert options["client_id"] == CLIENT
+        assert options.get("bound_only") is True
+        observed_pending.extend(case.rows("middle_platform_source_outbox"))
+        assert case.deliver_once() is False
+        return original, "image/png"
+
+    patch.setattr(case.scrm, "weiling_exec_command_bytes", download)
+    assert case.submit(sample) == (200, b"ok")
+    deadline = time.monotonic() + 10
+    while "940001" in case.scrm.MEDIA_PERSIST_IN_FLIGHT and time.monotonic() < deadline:
+        time.sleep(0.01)
+    rows = case.rows("middle_platform_source_outbox")
+    assert len(rows) == 1
+    assert len(observed_pending) == 1 and observed_pending[0]["status"] == "media_pending"
+    assert rows[0]["status"] == "pending", rows[0]
+    envelope = json.loads(rows[0]["payload_json"])
+    assert envelope["message_id"] == "940001" and envelope["occurred_at"] == sample["data"]["send_time"]
+    assert envelope["content"] == {"text": original_text, "media": [
+        {"type": "image", "reference": "sha256:" + digest, "mime_type": "image/png"}]}
+    assert (image_root / case.trade.settings.scope / (digest + ".png")).read_bytes() == original
+    messages = case.rows("messages")
+    assert len(messages) == 1 and messages[0]["content"] == original_text
+    assert json.loads(messages[0]["raw_json"]) == sample
+    assert case.deliver_once() is True
+    assert case.receipts[-1]["event_id"] == rows[0]["event_id"]
+    assert case.submit(sample) == (200, b"ok")
+    assert case.deliver_once() is False
+    assert len(case.rows("messages")) == len(case.receipts) == 1
+    case.legacy.assert_not_called()
+    case.legacy_needs.assert_not_called()
+
+
+def test_wecom_missing_media_root_keeps_local_original_without_submitting_text(wecom_workbench):
+    from PIL import Image
+
+    case, patch = wecom_workbench
+    patch.setitem(case.scrm.CONFIG, "MIDDLE_PLATFORM_WECOM_INGRESS_MODE", "continuous")
+    patch.setitem(case.scrm.CONFIG, "MIDDLE_PLATFORM_WECOM_SENDER", "")
+    patch.setitem(case.scrm.CONFIG, "MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT", "")
+    image_buffer = io.BytesIO()
+    Image.new("RGB", (2, 2), "green").save(image_buffer, format="PNG")
+    original = image_buffer.getvalue()
+    sample = {"type": 11042, "client": CLIENT, "data": {
+        "conversation_id": GROUP, "sender": BUYER, "receiver": ACCOUNT,
+        "server_id": "940002", "send_time": int(case.trade.clock()), "content_type": 14,
+        "content": "求购15 Pro 256G", "cdn_type": 1,
+        "cdn": {"url": "https://images.example.invalid/original", "size": len(original)},
+    }}
+    patch.setattr(case.scrm, "weiling_exec_command_bytes", lambda *arguments, **options: (original, "image/png"))
+    assert case.submit(sample) == (200, b"ok")
+    deadline = time.monotonic() + 10
+    while "940002" in case.scrm.MEDIA_PERSIST_IN_FLIGHT and time.monotonic() < deadline:
+        time.sleep(0.01)
+    latest = case.scrm.middle_platform_bridge().status()["media_handoff"]["latest"]
+    assert (latest["status"], latest["error"]) == ("unsupported", "wecom_media_root_missing")
+    assert case.deliver_once() is False and not case.receipts
+    assert case.scrm.read_message_media_file("940002")["content"] == original
+    assert case.submit(sample) == (200, b"ok")
+    assert len(case.rows("middle_platform_source_outbox")) == 1
+    assert case.deliver_once() is False
+
+
+@pytest.mark.parametrize("missing_index", [None, 1])
+def test_wecom_images_keep_order_and_duplicate_references_without_partial_handoff(wecom_workbench, tmp_path, missing_index):
+    from PIL import Image
+
+    case, patch = wecom_workbench
+    for key, value in {"MIDDLE_PLATFORM_WECOM_INGRESS_MODE": "continuous",
+                       "MIDDLE_PLATFORM_WECOM_SENDER": "", "MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT": ""}.items():
+        patch.setitem(case.scrm.CONFIG, key, value)
+    image_root = tmp_path / "scoped-images"
+    image_root.mkdir()
+    patch.setenv("MIDDLE_PLATFORM_WECOM_MEDIA_DIR", str(image_root))
+    originals = []
+    descriptors = []
+    for image_format, color in (("PNG", "red"), ("JPEG", "blue"), ("PNG", "red")):
+        image_buffer = io.BytesIO()
+        Image.new("RGB", (3, 2), color).save(image_buffer, format=image_format)
+        original = image_buffer.getvalue()
+        originals.append((original, "image/png" if image_format == "PNG" else "image/jpeg"))
+        descriptors.append({"type": "image", "reference": "sha256:" + hashlib.sha256(original).hexdigest(),
+                            "mime_type": originals[-1][1]})
+    sample = {"type": 11042, "client": CLIENT, "data": {
+        "conversation_id": GROUP, "sender": BUYER, "receiver": ACCOUNT,
+        "server_id": "940003", "send_time": int(case.trade.clock()), "content_type": 14, "content": "",
+        "image_list": [{"cdn_type": 1, "cdn": {"url": f"https://images.example.invalid/{index}", "size": len(original)}}
+                       for index, (original, mime_type) in enumerate(originals)],
+    }}
+    downloaded_indexes = []
+
+    def download(command_type, payload, **options):
+        image_index = int(payload["url"].rsplit("/", 1)[1])
+        assert command_type == 11171 and payload["download_type"] == 1
+        assert not list(image_root.glob("*/*"))
+        assert case.deliver_once() is False
+        downloaded_indexes.append(image_index)
+        if image_index == missing_index:
+            raise OSError("fixture original unavailable")
+        return originals[image_index]
+
+    patch.setattr(case.scrm, "weiling_exec_command_bytes", download)
+    assert case.submit(sample) == (200, b"ok")
+    deadline = time.monotonic() + 10
+    while "940003" in case.scrm.MEDIA_PERSIST_IN_FLIGHT and time.monotonic() < deadline:
+        time.sleep(0.01)
+    latest = case.scrm.middle_platform_bridge().status()["media_handoff"]["latest"]
+    envelope = json.loads(case.rows("middle_platform_source_outbox")[0]["payload_json"])
+    if missing_index is None:
+        assert downloaded_indexes == [0, 1, 2]
+        assert latest["status"] == "pending", latest
+        assert envelope["content"]["media"] == descriptors
+        assert [image["index"] for image in latest["evidence"]["images"]] == [0, 1, 2]
+        assert [image["reference"] for image in latest["evidence"]["images"]] == [image["reference"] for image in descriptors]
+        assert case.deliver_once() is True
+    else:
+        assert downloaded_indexes == [0, 1]
+        assert latest["status"] == "unsupported", latest
+        assert latest["evidence"]["state"] == "failed"
+        assert envelope["content"]["media"] == []
+        assert case.deliver_once() is False
+    assert case.submit(sample) == (200, b"ok")
+    assert case.deliver_once() is False
+    assert len(case.rows("middle_platform_source_outbox")) == 1
 
 
 def test_wecom_continuous_group_text_reaches_the_same_workbench(wecom_workbench, tmp_path):
@@ -546,7 +697,9 @@ def exercise_ingress(case, patch, directory):
     assert detail["quantity"] == 1
     recognition = case.trade.store.get("batch", batch["id"])["recognition"]
     assert detail["source_batches"] == [{"batch_id": batch["id"], "events": [envelope],
-                                        "original_recognition": recognition, "effective_recognition": recognition}]
+                                        "original_recognition": recognition, "effective_recognition": recognition,
+                                        "identity_mapping": {"basis": "adapter_approved_mapping", "group_id": GROUP,
+                                            "merchant_id": BUYER, "scope": case.trade.settings.scope, "sender_id": BUYER}}]
     return detail
 
 

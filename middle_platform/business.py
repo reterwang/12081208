@@ -305,7 +305,7 @@ class TradeService:
                 self.store.finish_event(event["event_id"], event, result)
                 return result
             subject = "trade:" + stable_id(self.store.scope, event.get("conversation_id", ""), event.get("sender_id", ""))
-            isolated = self.group_rules.isolate_purchase_source(event)
+            isolated = bool(event.get("content", {}).get("media")) or self.group_rules.isolate_purchase_source(event)
             occurred = event.get("occurred_at")
             fresh = (self.runtime_send_after is not None and not recovered and type(occurred) in (int, float)
                      and self.runtime_send_after < occurred <= self.clock() + 5)
@@ -595,7 +595,8 @@ class TradeService:
                        "demands": [item for item in self.store.list("demand") if item["merchant_id"] == merchant],
                        "publications": [item for item in self.store.list("publication") if item["merchant_id"] == merchant],
                        "clarifications": [item for item in self.store.list("clarification") if item["merchant_id"] == merchant and item["state"] == "waiting"]}
-            messages = [{"message_id": item["event_id"], **item["content"]} for item in batch["events"] if item["event_id"] not in claims]
+            messages = [{"message_id": item["event_id"], "native_message_id": item.get("message_id"), **item["content"]}
+                        for item in batch["events"] if item["event_id"] not in claims]
             recognition = self.recognizer.recognize(messages, context)
             if not isinstance(recognition, dict) or not isinstance(recognition.get("intents"), list):
                 raise ValueError("recognition must contain intents")
@@ -605,6 +606,9 @@ class TradeService:
                     return
                 batch = self.store.put("batch", batch["id"], {**batch, "recognition": recognition})
         intake = batch["recognition"].get("purchase_intake") or {}
+        images = batch["recognition"].get("image_evidence") or {}
+        if images.get("status") == "needs_review":
+            self._issue("batch", batch["id"], "image_evidence_needs_review", "图片或图文依据尚未完整核实，请核对逐图来源与识别记录", batch)
         seller = batch["recognition"].get("seller_intake") or {}
         if intake.get("status") == "needs_review":
             with self.store.transaction():
@@ -647,7 +651,7 @@ class TradeService:
                 else:
                     self.store.finish_event(key, intent, {"processed": True})
         self.store.put("batch", batch["id"], {**self.store.get("batch", batch["id"]),
-            "state": "blocked" if any(item.get("status") == "needs_review" for item in (intake, seller)) else "processed"})
+            "state": "blocked" if any(item.get("status") == "needs_review" for item in (intake, seller, images)) else "processed"})
 
     @staticmethod
     def _same_membership_change(first, second):

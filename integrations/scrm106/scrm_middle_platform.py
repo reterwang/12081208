@@ -10,6 +10,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import time
 import urllib.error
 import urllib.request
@@ -41,6 +42,7 @@ USER_CONFIG = {
     "MIDDLE_PLATFORM_WECOM_START_AT": 0,
     "MIDDLE_PLATFORM_WECOM_SENDER": "",
     "MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT": "",
+    "MIDDLE_PLATFORM_WECOM_MEDIA_DIR": "",
     "timeout_seconds": 5.0,
     "max_attempts": 5,
     "retry_base_seconds": 2.0,
@@ -63,6 +65,8 @@ WECOM_POSTING_REMINDERS = "MIDDLE_PLATFORM_WECOM_POSTING_REMINDERS_ENABLED"
 WECOM_POSTING_CLASS = "group_posting_reminder"
 WECOM_POSTING_TEXT = "【群规提醒】本群仅限发布求购、商品信息，或买家引用本群商品原帖单独回复「1」。请勿发送其他内容。"
 WECOM_MAX_TEXT_CHARS = 65536
+WECOM_IMAGE_CONTENT_TYPES = {14, 101}
+WECOM_MAX_IMAGES = 4
 WECOM_MAX_POSTING_REPLY_CHARS = 4096
 WECOM_EVENT_PREFIX = "scrm:wecom:"
 WECOM_EVENT_ID = re.compile(r"scrm:wecom:[0-9a-f]{64}")
@@ -204,6 +208,9 @@ def ensure_middle_platform_schema(connection: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS middle_platform_source_ready
         ON middle_platform_source_outbox(scope, binding_id, account_id, status, available_at)
     """)
+    columns = {column[1] for column in connection.execute("PRAGMA table_info(middle_platform_source_outbox)")}
+    if "media_json" not in columns:
+        connection.execute("ALTER TABLE middle_platform_source_outbox ADD COLUMN media_json TEXT NOT NULL DEFAULT '{}'")
     connection.execute(f"""
         CREATE INDEX IF NOT EXISTS middle_platform_wecom_source_owner
         ON middle_platform_source_outbox(conversation_id, message_id, binding_id, account_id)
@@ -403,7 +410,7 @@ class MiddlePlatformBridge:
         """Decide exclusive ownership before legacy processing; on replay return no new payload."""
         config = self.config()
         if (config.get("messaging_channel") != "wecom" or not isinstance(event, dict)
-                or event.get("channel") == "personal" or type(event.get("type")) is not int or event["type"] != 11041):
+                or event.get("channel") == "personal" or type(event.get("type")) is not int or event["type"] not in {11041, 11042}):
             return False, None
         data = event.get("data")
         if not isinstance(data, dict):
@@ -423,15 +430,17 @@ class MiddlePlatformBridge:
         if (not recordable or not config.get(WECOM_INGRESS_FLAG)
                 or conversation != config.get("MIDDLE_PLATFORM_WECOM_GROUP")):
             return False, None
-        text = data.get("content")
-        if type(data.get("content_type")) is not int or data["content_type"] not in {0, 2} or not isinstance(text, str):
+        image = type(data.get("content_type")) is int and data["content_type"] in WECOM_IMAGE_CONTENT_TYPES
+        text = data.get("content", "") if image else data.get("content")
+        if (type(data.get("content_type")) is not int or not isinstance(text, str)
+                or (not image and (event["type"] != 11041 or data["content_type"] not in {0, 2}))):
             return False, None
         mode = config.get(WECOM_INGRESS_MODE, WECOM_SINGLE_SAMPLE)
         if mode == WECOM_SINGLE_SAMPLE:
-            if text != config.get("MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT"):
+            if image or text != config.get("MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT"):
                 return False, None
         elif mode == WECOM_CONTINUOUS:
-            if not 0 < len(text) <= WECOM_MAX_TEXT_CHARS or not text.strip():
+            if len(text) > WECOM_MAX_TEXT_CHARS or (not image and not text.strip()):
                 return False, None
         else:
             raise ValueError("invalid_middle_platform_wecom_mode")
@@ -465,6 +474,140 @@ class MiddlePlatformBridge:
             "occurred_at": timestamp, "direction": "in", "content": {"text": text, "media": []},
         }
 
+    def persist_wecom_media_payload(self, connection: sqlite3.Connection, event: dict, payload: dict) -> dict:
+        """Reserve an image source without making a partial event deliverable."""
+        data = event["data"]
+        images = data.get("image_list") if "image_list" in data else [data]
+        error = ""
+        if not isinstance(images, list) or not images:
+            images, error = [], "wecom_media_original_missing"
+        elif len(images) > WECOM_MAX_IMAGES:
+            error = "wecom_media_count_exceeded"
+        elif any(not isinstance(image, dict) or not isinstance(image.get("cdn"), dict)
+                 or not image["cdn"] for image in images):
+            error = "wecom_media_original_missing"
+        count = len(images)
+        evidence = {"state": "failed" if error else "pending", "count": count,
+                    "source_fingerprint": hashlib.sha256(json.dumps(event, ensure_ascii=True, sort_keys=True,
+                                                                     separators=(",", ":")).encode()).hexdigest(),
+                    "images": [{"index": index, "status": "pending"} for index in range(min(count, WECOM_MAX_IMAGES))]}
+        if error:
+            evidence["error"] = error
+        result = self.persist_source_payload(connection, payload)
+        state = "unsupported" if error else "media_pending"
+        connection.execute(
+            "UPDATE middle_platform_source_outbox SET status=?,last_error=?,media_json=? WHERE event_id=?",
+            (state, error, json.dumps(evidence, separators=(",", ":")), payload["event_id"]),
+        )
+        return {**result, "status": state}
+
+    def wecom_media_source(self, message_id: str) -> dict | None:
+        """Read a current reserved image source without scanning historical messages."""
+        settings = self.settings()
+        if settings.get("messaging_channel") != "wecom" or not settings[WECOM_INGRESS_FLAG]:
+            return None
+        with closing(self.connect()) as connection:
+            if not self._table_exists(connection, "middle_platform_source_outbox"):
+                return None
+            row = connection.execute(
+                "SELECT event_id,payload_json,media_json,status FROM middle_platform_source_outbox "
+                "WHERE message_id=? AND scope=? AND binding_id=? AND account_id=? AND conversation_id=? "
+                f"AND {WECOM_SOURCE_ROW}",
+                (message_id, settings["MIDDLE_PLATFORM_SCOPE"], settings["binding_id"], settings["wecom_source_account"],
+                 settings["MIDDLE_PLATFORM_WECOM_GROUP"]),
+            ).fetchone()
+        if row is None:
+            return None
+        payload, media = json.loads(row[1]), json.loads(row[2])
+        if (not media or type(payload.get("occurred_at")) is not int
+                or payload["occurred_at"] <= settings["MIDDLE_PLATFORM_WECOM_START_AT"]):
+            return None
+        return {"event_id": row[0], "payload": payload, "media": media, "status": row[3]}
+
+    def materialize_wecom_image(self, source: dict, downloaded: dict) -> dict:
+        """Place one original in an explicitly authorized scope and revalidate its bytes."""
+        configured = self.environ.get("MIDDLE_PLATFORM_WECOM_MEDIA_DIR", self.config().get("MIDDLE_PLATFORM_WECOM_MEDIA_DIR", ""))
+        if not isinstance(configured, str) or not configured or not Path(configured).is_absolute():
+            raise ValueError("wecom_media_root_missing")
+        try:
+            from middle_platform.media import ScopedImageResolver
+        except ImportError:
+            raise ValueError("wecom_media_resolver_unavailable") from None
+        root = Path(configured)
+        try:
+            for component in (*reversed(root.parents), root):
+                information = component.lstat()
+                if (not stat.S_ISDIR(information.st_mode) or stat.S_ISLNK(information.st_mode)
+                        or getattr(information, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                    raise ValueError("wecom_media_root_unsafe")
+        except OSError:
+            raise ValueError("wecom_media_root_unavailable") from None
+        try:
+            resolver = ScopedImageResolver(root, source["payload"]["scope"])
+        except ValueError:
+            raise ValueError("wecom_media_scope_invalid") from None
+        if (not isinstance(downloaded, dict) or downloaded.get("ok") is not True
+                or downloaded.get("original_verified") is not True or downloaded.get("source_variant") != "original"):
+            raise ValueError("wecom_media_original_unavailable")
+        raw = downloaded.get("content")
+        mime_type = downloaded.get("content_type")
+        if not isinstance(raw, bytes) or not 0 < len(raw) <= resolver.max_bytes:
+            raise ValueError("wecom_media_bytes_exceeded")
+        if mime_type not in {"image/png", "image/jpeg"}:
+            raise ValueError("wecom_media_format_unsupported")
+        try:
+            resolver._decode(raw, mime_type)
+        except Exception:
+            raise ValueError("wecom_media_validation_failed") from None
+        digest = hashlib.sha256(raw).hexdigest()
+        descriptor = {"type": "image", "reference": "sha256:" + digest, "mime_type": mime_type}
+        resolver.scope_root.mkdir(exist_ok=True)
+        scope_stat = resolver.scope_root.lstat()
+        if (not stat.S_ISDIR(scope_stat.st_mode) or stat.S_ISLNK(scope_stat.st_mode)
+                or getattr(scope_stat, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+            raise ValueError("wecom_media_root_unsafe")
+        destination = resolver.scope_root / (digest + (".png" if mime_type == "image/png" else ".jpg"))
+        try:
+            descriptor_number = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+                                        | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(descriptor_number, "wb") as stream:
+                stream.write(raw)
+        try:
+            resolver.resolve([{"message_id": source["payload"]["message_id"], "media": [descriptor]}])
+        except Exception:
+            raise ValueError("wecom_media_validation_failed") from None
+        return descriptor
+
+    def complete_wecom_media(self, source: dict, descriptors: list[dict], *, error: str = "", failed_index: int | None = None) -> dict:
+        """Finalize only the original reserved event; failures never become text-only events."""
+        media = deepcopy(source["media"])
+        if not error and len(descriptors) != media.get("count"):
+            error = "wecom_media_incomplete"
+        for index, descriptor in enumerate(descriptors):
+            media["images"][index] = {"index": index, "status": "verified", **descriptor}
+        media["state"] = "failed" if error else "ready"
+        if error:
+            media["error"] = error
+            failure = len(descriptors) if failed_index is None else failed_index
+            if 0 <= failure < len(media.get("images", [])):
+                media["images"][failure].update(status="failed", error=error)
+        payload = deepcopy(source["payload"])
+        if not error:
+            payload["content"]["media"] = descriptors
+        state = "unsupported" if error else "pending"
+        with closing(self.connect()) as connection, connection:
+            connection.execute(
+                "UPDATE middle_platform_source_outbox SET payload_json=?,status=?,media_json=?,last_error=?,updated_at=? "
+                "WHERE event_id=? AND status='media_pending' AND payload_json=?",
+                (json.dumps(payload, ensure_ascii=True, separators=(",", ":")), state,
+                 json.dumps(media, separators=(",", ":")), error, self.clock(), source["event_id"],
+                 json.dumps(source["payload"], ensure_ascii=True, separators=(",", ":"))),
+            )
+        return {"ok": not error, "status": state, "error": error}
+
     def with_wecom_posting_evidence(self, connection: sqlite3.Connection, event: dict, payload: dict) -> dict:
         """Attach only evidence from a known quote format and an accepted same-scope original."""
         settings = self.config()
@@ -474,7 +617,7 @@ class MiddlePlatformBridge:
         quote = data.get("quote")
         has_quote_indicator = ("quote" in data or ("reply_conversation_id" in data
                                                    and data["reply_conversation_id"] != payload["group_id"]))
-        evidence = {"quote_status": "unavailable" if has_quote_indicator or data["content"].strip() in {"1", "１", "一"} else "none"}
+        evidence = {"quote_status": "unavailable" if has_quote_indicator or data.get("content", "").strip() in {"1", "１", "一"} else "none"}
         if isinstance(quote, dict):
             reply_text = quote.get("display_text")
             if isinstance(reply_text, str) and 0 < len(reply_text) <= WECOM_MAX_POSTING_REPLY_CHARS and reply_text.strip():
@@ -826,6 +969,9 @@ class MiddlePlatformBridge:
         if wecom:
             executor_enabled = executor_enabled and _wecom_reminders_configured(config)
         counts = {}
+        media_handoff = {"configured": bool(self.environ.get("MIDDLE_PLATFORM_WECOM_MEDIA_DIR",
+                                                           config.get("MIDDLE_PLATFORM_WECOM_MEDIA_DIR"))),
+                         "latest": None}
         with closing(self.connect()) as connection:
             if self._table_exists(connection, "middle_platform_source_outbox"):
                 counts = dict(connection.execute(
@@ -833,6 +979,17 @@ class MiddlePlatformBridge:
                     f"AND ({WECOM_SOURCE_ROW})=? GROUP BY status",
                     (str(config.get("binding_id") or ""), str(account or ""), int(wecom)),
                 ).fetchall())
+                if wecom:
+                    latest = connection.execute(
+                        "SELECT event_id,message_id,status,last_error,media_json FROM middle_platform_source_outbox "
+                        "WHERE binding_id=? AND account_id=? AND scope=? AND conversation_id=? AND media_json!='{}' "
+                        "ORDER BY created_at DESC,event_id DESC LIMIT 1",
+                        (str(config.get("binding_id") or ""), str(account or ""), str(config.get("MIDDLE_PLATFORM_SCOPE") or ""),
+                         str(config.get("MIDDLE_PLATFORM_WECOM_GROUP") or "")),
+                    ).fetchone()
+                    if latest:
+                        media_handoff["latest"] = {"event_id": latest[0], "message_id": latest[1], "status": latest[2],
+                                                   "error": latest[3], "evidence": json.loads(latest[4])}
         try:
             origin = middle_platform_url(config.get("MIDDLE_PLATFORM_URL"))
         except ValueError:
@@ -840,7 +997,8 @@ class MiddlePlatformBridge:
         return {"enabled": config.get(enabled_flag) is True, "counts": counts,
                 "ui_url": origin + "/ui" if origin else "", "api_key_configured": bool(self.environ.get("MIDDLE_PLATFORM_API_KEY")),
                 "executor_enabled": executor_enabled,
-                "executor_key_configured": bool(self.environ.get("MIDDLE_PLATFORM_EXECUTOR_KEY"))}
+                "executor_key_configured": bool(self.environ.get("MIDDLE_PLATFORM_EXECUTOR_KEY")),
+                "media_handoff": media_handoff}
 
     def trade_inbox_status(self) -> dict:
         """Report recent authenticated handoff evidence and exact-route backlog without a network call."""
@@ -859,7 +1017,7 @@ class MiddlePlatformBridge:
                         f"AND account_id=? AND conversation_id=? AND {WECOM_SOURCE_ROW} "
                         + TRADE_INBOUND_FILTER + "GROUP BY status", coordinates,
                     ).fetchall())
-                    result.update(queued=counts.get("pending", 0) + counts.get("sending", 0),
+                    result.update(queued=counts.get("pending", 0) + counts.get("sending", 0) + counts.get("media_pending", 0),
                                   attention=counts.get("manual_required", 0) + counts.get("unsupported", 0))
             identity = self._trade_identity(settings)
             if identity is not None and (observation := self._trade_observation(identity)):

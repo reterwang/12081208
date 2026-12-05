@@ -260,6 +260,7 @@ function empty(title, message, action = '') {
 function issueTitle(issue) {
   if (isPostingComplianceIssue(issue)) return '核对群规违规发言';
   if (issue.reason === 'seller_conditions_need_review') return '核对卖货提取与原帖';
+  if (issue.reason === 'image_evidence_needs_review') return '核对图片识别依据';
   return ({ recognition_invalid: '求购条件存在歧义', purchase_conditions_need_review: '核对求购条件', matching_unavailable: '库存查询未完成', result_link_unavailable: '买家结果入口未生成', reference_missing: '货源缺少商品链接', reference_ambiguous: '确认商品关联', ambiguous_demand: '求购条件存在歧义', model_decision_error: '业务条件需要确认', action_unknown: '发送结果待核实', unknown_outcome: '核实动作执行结果' })[issue.reason] || (issue.kind === 'action' ? '核实动作执行结果' : issue.kind === 'publication' ? '确认商品关联' : '确认业务条件');
 }
 
@@ -702,9 +703,17 @@ function sourceEvents(entity) {
   return (entity.source_batches || []).flatMap(batch => batch.events || []);
 }
 
+function imageReference(reference) {
+  return /^sha256:[a-f0-9]{64}$/.test(reference) ? reference : '指纹待核';
+}
+
+function imageMimeType(mimeType) {
+  return ['image/png', 'image/jpeg'].includes(mimeType) ? mimeType : '格式待核';
+}
+
 function sourceContent(entity, eventId = '') {
   const events = sourceEvents(entity).filter(event => !eventId || (event.event_id || event.id) === eventId);
-  const entries = events.map(event => `<div><p class="source-quote">${escape(event.content?.text || event.text || '消息包含附件，请查看原始记录')}</p><p class="caption muted source-quote">${formatTime(event.occurred_at ?? event.at, true)} · ${escape(groupName(event.group_id || entity.group_id))}${event.sender_id ? ` · 发送人 ID：${escape(event.sender_id)}` : ''} · ${escape(event.event_id || event.id || '')}</p></div>`);
+  const entries = events.map(event => `<div><p class="source-quote">${escape(event.content?.text || event.text || '原消息没有人工文字')}</p>${(event.content?.media || []).map((image, index) => `<p class="caption muted source-quote">原图 ${index + 1} / ${event.content.media.length} · ${escape(imageMimeType(image.mime_type))} · ${escape(imageReference(image.reference))}</p>`).join('')}<p class="caption muted source-quote">${formatTime(event.occurred_at ?? event.at, true)} · ${escape(groupName(event.group_id || entity.group_id))}${event.sender_id ? ` · 发送人 ID：${escape(event.sender_id)}` : ''} · ${escape(event.event_id || event.id || '')}${event.message_id ? ` · 原生消息 ${escape(event.message_id)}` : ''}</p></div>`);
   return entries.join('') || '<p class="muted">当前事项没有附带可显示的原消息，请展开完整链路核对。</p>';
 }
 
@@ -918,13 +927,30 @@ function renderPurchaseIntakeFields(intent) {
   return `<section class="detail-block"><h2>系统识别结果</h2>${intent.model_options?.length ? `<p>可接受机型共享总需求数量，不分别累加。</p>${intent.model_options.map(option => `<div class="notice"><p class="source-quote">${escape(option.filters?.brand || '品牌待核')} · ${escape(option.filters?.model || option.model_name)} · 版本 ${escape(option.version || '未指定')} · 目录编号 ${escape(option.catalog_model_id || '未确定')}</p><p class="caption source-quote">原词：${escape(option.model_name)}${option.model_confirmation ? `；核对依据：${escape(option.model_confirmation.reason)}` : ''}</p></div>`).join('')}` : ''}<dl class="key-values">${fields.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd class="source-quote">${escape(value)}</dd></div>`).join('')}</dl><p class="caption muted">这是原消息的识别记录，不等同于当前生效条件。未提及或无法确认的条件不作默认补全。</p>${intent.reason ? `<p class="source-quote">${escape(intent.reason)}</p>` : ''}</section>`;
 }
 
+function renderImageEvidence(evidence) {
+  if (!evidence) return '';
+  const reasons = {image_evidence_incomplete: '逐图提取尚不完整', image_unreadable_or_conflicting: '图片不可辨认或图文存在冲突',
+    image_vision_not_configured: '未显式配置视觉模型', image_resolver_not_loaded: '图片读取组件未载入',
+    image_count_exceeded: '图片数量超过现有限额', image_model_incomplete: '视觉结果被过滤或截断',
+    image_model_budget_exhausted: '视觉调用预算已耗尽', image_recognition_unavailable: '原图读取或视觉结果不可用'};
+  const images = (evidence.images || []).map(image => {
+    const number = Number.isSafeInteger(image.image_index) && image.image_index >= 0 ? image.image_index + 1 : '未记录';
+    const count = Number.isSafeInteger(image.image_count) && image.image_count > 0 ? image.image_count : '未记录';
+    const status = {readable: '可辨认', unreadable: '不可辨认', conflict: '存在冲突'}[image.status] || '尚未提取';
+    return `<article data-image-source><h3>图片 ${escape(number)} / ${escape(count)} · ${escape(status)}</h3><p class="caption source-quote">来源 ${escape(image.event_id)} · 原生消息 ${escape(image.message_id)} · ${escape(imageMimeType(image.mime_type))} · ${escape(imageReference(image.reference))}</p>${image.text ? `<p class="source-quote">图片提取：${escape(image.text)}</p>` : ''}${image.model ? `<p class="caption muted">实际模型 ${escape(image.model)} · 第 ${escape(image.extraction_call_index)} 次调用提取</p>` : ''}</article>`;
+  }).join('');
+  const calls = (evidence.calls || []).map(call => `<p class="caption muted" data-image-call>实际模型 ${escape(call.model)} · 调用 ${escape(call.call_index)} · 结束 ${escape(call.finish_reason || '未提供')}${call.usage ? ` · 令牌 ${escape(call.usage.prompt_tokens ?? '—')} / ${escape(call.usage.completion_tokens ?? '—')} / ${escape(call.usage.total_tokens ?? '—')}` : ''}</p>`).join('');
+  return `<section class="detail-block" data-image-evidence><div class="card-header"><h2>逐图识别依据</h2>${badge(evidence.status === 'recognized' ? '提取依据已核对' : '图片待核对', evidence.status === 'recognized' ? 'neutral' : 'warning')}</div><p class="caption muted">图片提取与人工原文分别保留。提取不代表平台库存、商品链接或外发资格已核实。</p>${(evidence.reasons || []).map(reason => `<p>${escape(reasons[reason] || '图片依据待核对')}</p>`).join('')}${images}${calls}</section>`;
+}
+
 function renderSourceRecognition(subject) {
   const sources = subject.source_batches || [];
   const original = sources.map(batch => {
     const intake = batch.purchase_intake;
     const seller = batch.seller_intake;
+    const images = batch.original_recognition?.image_evidence;
     const intents = intake?.intents || (intake?.intent ? [intake.intent] : []);
-    return `<section class="detail-block"><h2>原始识别 · ${escape(shortId(batch.batch_id))}</h2>${intake ? `${intents.map(renderPurchaseIntakeFields).join('')}${renderPurchaseIntakeEvidence(intake)}` : ''}${seller ? renderSellerIntake(seller) : ''}${!intake && !seller ? `<pre class="source-quote">${escape(JSON.stringify(batch.original_recognition || {}, null, 2))}</pre>` : ''}${seller ? `<h3>当前有效处理</h3><pre class="source-quote">${escape(JSON.stringify(batch.effective_recognition?.intents || [], null, 2))}</pre><p class="caption muted">待核提取保留原记录，不作为已核实库存；同批其他有效业务继续独立处理。</p>` : ''}</section>`;
+    return `<section class="detail-block"><h2>原始识别 · ${escape(shortId(batch.batch_id))}</h2>${renderImageEvidence(images)}${intake ? `${intents.map(renderPurchaseIntakeFields).join('')}${renderPurchaseIntakeEvidence(intake)}` : ''}${seller ? renderSellerIntake(seller) : ''}${!intake && !seller && !images ? `<pre class="source-quote">${escape(JSON.stringify(batch.original_recognition || {}, null, 2))}</pre>` : ''}${seller || images ? `<h3>当前有效处理</h3><pre class="source-quote">${escape(JSON.stringify(batch.effective_recognition?.intents || [], null, 2))}</pre><p class="caption muted">待核提取保留原记录，不作为已核实库存；同批其他有效业务继续独立处理。</p>` : ''}</section>`;
   }).join('');
   const latest = [...(subject.evidence || [])].reverse().find(item => item.name === 'human_decision');
   return `${original}${latest ? `<section class="detail-block"><h2>最新人工决定</h2><p>${escape(latest.data?.operator || '')} · ${formatTime(latest.created_at)}</p><p class="source-quote">${escape(latest.data?.decision?.reason || '')}</p><p class="caption muted">当前生效条件与原始识别分别保留。</p></section>` : ''}`;
@@ -937,6 +963,7 @@ const sellerEvidenceReasons = {
   quantity_evidence_unverified: '数量与原话不一致或依据不足', attribute_evidence_unverified: '属性与原话不一致或依据不足',
   condition_evidence_unverified: '机况原话未核实', recognition_ambiguous: '业务识别不明确',
   seller_original_unverified: '原帖来源或发布身份未核实', multiple_products_need_review: '一帖包含多件商品，须逐件核对平台关联',
+  posting_compliance_needs_review: '图片帖巡检合规尚未判定，推荐资格待核对',
 };
 
 function renderSellerIntake(intake) {
@@ -1375,6 +1402,8 @@ function renderActionDrawer() {
 function renderTrace() {
   const entity = selected.subject;
   const events = sourceEvents(entity);
+  const technicalSources = (entity.source_batches || []).map(batch => batch.original_recognition?.image_evidence
+    ? {batch_id: batch.batch_id, event_ids: (batch.events || []).map(event => event.event_id || event.id), image_evidence: '见上方逐图识别依据'} : batch);
   const linkedEvidence = state.evidence.filter(item => item.subject === identifier(entity) || item.subject === entity.subject || item.subject === entity.subject_id);
   const relevantActions = selected.subjectKind === 'action' ? [entity] : linkedActions(entity);
   const actionToInspect = relevantActions.find(action => ['message', 'backend'].includes(action.kind) && ['unknown', 'submitted', 'blocked'].includes(action.state));
@@ -1389,7 +1418,7 @@ function renderTrace() {
     ['05  动作提交', relevantActions.length ? relevantActions.map(action => `${action.action_key} · ${statusOf(action, 'action')[0]}`).join('\n') : '当前没有关联的已提交动作。'],
     ['06  结果核对', relevantActions.some(action => action.state === 'unknown') ? '仍有结果待核实。未证明未执行前，不自动重试。' : `${environment().synthetic ? '合成账本' : '执行账本'}状态与业务结束分别记录，接收方可见与交易完成须另行核实。`],
   ];
-  drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">运行链路</p><h1>为什么得到这个结果</h1><p class="caption muted">${escape(shortId(identifier(entity)))}</p></div><button class="text-button" data-action="close-drawer">关闭</button></header>${stages.map(([title, body]) => `<section class="trace-step"><h3>${title}</h3><p class="source-quote">${escape(body)}</p></section>`).join('')}${renderQueryReceipt(check?.query_receipt || entity.query_receipt, check?.preferred_group_id)}${renderReferenceReceipts(entity)}${renderSourceRecognition(entity)}${queryHistoryHtml}<details class="technical-details"><summary>展开技术详情 · ${linkedEvidence.length} 条业务依据</summary><pre>${escape(JSON.stringify({ source_batches: entity.source_batches, query_receipt: check?.query_receipt || entity.query_receipt, reference_receipts: entity.reference_receipts, model_queries: check?.model_queries, evidence: linkedEvidence, actions: relevantActions }, null, 2))}</pre></details>${actionToInspect ? `<footer class="drawer-footer desktop-only"><span></span><button class="button primary" data-action="matter" data-kind="action" data-id="${escape(actionToInspect.action_key)}">去核实结果</button></footer>` : ''}`, '完整运行链路');
+  drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">运行链路</p><h1>为什么得到这个结果</h1><p class="caption muted">${escape(shortId(identifier(entity)))}</p></div><button class="text-button" data-action="close-drawer">关闭</button></header>${stages.map(([title, body]) => `<section class="trace-step"><h3>${title}</h3><p class="source-quote">${escape(body)}</p></section>`).join('')}${renderQueryReceipt(check?.query_receipt || entity.query_receipt, check?.preferred_group_id)}${renderReferenceReceipts(entity)}${renderSourceRecognition(entity)}${queryHistoryHtml}<details class="technical-details"><summary>展开技术详情 · ${linkedEvidence.length} 条业务依据</summary><pre>${escape(JSON.stringify({ source_batches: technicalSources, query_receipt: check?.query_receipt || entity.query_receipt, reference_receipts: entity.reference_receipts, model_queries: check?.model_queries, evidence: linkedEvidence, actions: relevantActions }, null, 2))}</pre></details>${actionToInspect ? `<footer class="drawer-footer desktop-only"><span></span><button class="button primary" data-action="matter" data-kind="action" data-id="${escape(actionToInspect.action_key)}">去核实结果</button></footer>` : ''}`, '完整运行链路');
 }
 
 function startOperation(type) {

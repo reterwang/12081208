@@ -5,9 +5,10 @@ import hashlib
 import re
 
 from .inbound import is_wecom_recovery
-from .posting_compliance import valid_id, wecom_event_id
+from .posting_compliance import PUBLICATION_REMINDER_TEXT, PUBLICATION_VIOLATIONS, valid_id, wecom_event_id
 from .store import encode
-from .wecom_group_channel import ARRIVAL_PURPOSE, MATCHED_PURPOSE, NEW_SELLER_PURPOSE, PURPOSE, TRANSPORT, ScrmWeComGroupChannel
+from .wecom_group_channel import (ARRIVAL_PURPOSE, CORRECTION_PURPOSE, MATCHED_PURPOSE, NEW_SELLER_PURPOSE,
+                                  PURPOSE, TRANSPORT, ScrmWeComGroupChannel)
 from .wecom_group_rules import ROUTE_FIELDS
 from .wecom_new_seller_evidence import valid_new_seller_decision
 
@@ -18,6 +19,20 @@ NATIVE_MENTION_AND_QUOTE = "native_mention_and_quote"
 
 def outbound_key(*parts):
     return hashlib.sha256(encode(parts).encode()).hexdigest()
+
+
+def valid_correction_decision(decision, quote):
+    if (not isinstance(decision, dict)
+            or decision.keys() != {"kind", "source_event_id", "violation_reason", "record_version", "authorization"}
+            or decision["kind"] != CORRECTION_PURPOSE or decision["source_event_id"] != quote.get("event_id")
+            or not isinstance(decision["violation_reason"], str) or decision["violation_reason"] not in PUBLICATION_VIOLATIONS
+            or type(decision["record_version"]) is not int or decision["record_version"] < 1):
+        return False
+    authorization = decision["authorization"]
+    return (isinstance(authorization, dict) and authorization.keys() == {
+                "route_epoch", "patrol_activation_id", "reminder_activation_id", "roster_version", "membership_id", "process_activation"}
+            and type(authorization["roster_version"]) is int and authorization["roster_version"] >= 1
+            and all(valid_id(authorization[field]) for field in authorization if field != "roster_version"))
 
 
 class OfflineWeComChannel:
@@ -72,7 +87,11 @@ class WeComGroupOutbound:
                        and (decision["reply_text_version"]["global"] is None or type(decision["reply_text_version"]["global"]) is int
                             and decision["reply_text_version"]["global"] >= 0)
                        and mention is True and member_only is False and valid_id(merchant) and valid_id(sender))
-            if not matched and not arrival and (not authorized or mention is not False or member_only is not False or merchant is not None):
+            correction = (purpose == CORRECTION_PURPOSE and isinstance(quote, dict)
+                          and valid_correction_decision(decision, quote) and text == PUBLICATION_REMINDER_TEXT
+                          and mention is True and member_only is True and merchant is None and sender == quote.get("sender_id"))
+            if not matched and not arrival and not correction and (
+                    not authorized or mention is not False or member_only is not False or merchant is not None):
                 return None, "native_quote_purpose_not_supported"
         if (type(member_only) is not bool or member_only and (
                 not isinstance(route, dict) or not isinstance(quote, dict) or not valid_id(key)
@@ -94,10 +113,16 @@ class WeComGroupOutbound:
             return None, "native_quote_purpose_not_supported"
         if native and mention:
             try:
-                target = channel.target(dict(route), merchant, sender, target_epoch)
+                target = (channel.member_target(dict(route), sender, target_epoch) if purpose == CORRECTION_PURPOSE
+                          else channel.target(dict(route), merchant, sender, target_epoch))
             except Exception as error:
                 reason = str(error)
-                return None, reason if re.fullmatch(r"native_matched_[a-z_]{1,80}", reason) else "native_matched_target_unverified"
+                prefix = "native_correction_" if purpose == CORRECTION_PURPOSE else "native_matched_"
+                return None, reason if re.fullmatch(prefix + r"[a-z_]{1,80}", reason) else prefix + "target_unverified"
+            if purpose == CORRECTION_PURPOSE and (
+                    target["target_epoch"] != decision["authorization"]["route_epoch"]
+                    or target["membership_id"] != decision["authorization"]["membership_id"]):
+                return None, "native_correction_target_unverified"
             decision = {**decision, "target": target}
         elif merchant is not None or mention:
             if not valid_id(sender) or (not member_only and not valid_id(merchant)):
@@ -118,7 +143,7 @@ class WeComGroupOutbound:
                 "quote": {field: quote[field] for field in ("event_id", "message_id", "sender_id", "text")},
                 "text": text, **({"purpose": purpose, "decision": decision, "contract": capability["contract"]} if native else {})}, None
 
-    def _approved_source(self, route, event_id):
+    def _approved_source(self, route, event_id, *, local=False):
         if not valid_id(event_id):
             return None
         receipt = self.store.event_record(event_id)
@@ -131,22 +156,28 @@ class WeComGroupOutbound:
                 or event.get("event_id") != event_id or not valid_id(event.get("message_id"))
                 or not valid_id(event.get("sender_id")) or event_id != wecom_event_id(
                     route["binding_id"], route["account_id"], route["group_id"], event["message_id"])
-                or self.source_current(event, sending=True) is not True):
+                or local and is_wecom_recovery(event)
+                or not local and self.source_current(event, sending=True) is not True):
             return None
         return event
 
-    def _sources_current(self, action, identity):
+    def _sources_current(self, action, identity, *, sources_local=None):
         route, quote = action["route"], action["quote"]
         event_id = quote["event_id"]
+        correction = action.get("purpose") == CORRECTION_PURPOSE
+        if correction and not callable(sources_local):
+            return False
         if any(field in identity and identity[field] != event_id for field in ("source_event_id", "target_event_id")):
             return False
-        source = self._approved_source(route, event_id)
+        source = self._approved_source(route, event_id, local=correction)
         if (not source or any(quote[field] != source[field] for field in ("sender_id", "message_id"))
                 or quote["text"] != source["content"].get("text")):
             return False
         trigger = identity.get("trigger")
         if trigger and any(trigger[field] != source[field] for field in ("event_id", "message_id", "occurred_at")):
             return False
+        if correction:
+            return identity.get("source_event_id") == event_id and sources_local(source) is True
         purchase = identity.get("purchase_event_id", event_id)
         if action.get("purpose") == ARRIVAL_PURPOSE:
             decision = action["decision"]
@@ -156,8 +187,8 @@ class WeComGroupOutbound:
                 return False
         return purchase == event_id or self._approved_source(route, purchase) is not None
 
-    def attempt(self, key, identity, prepare):
-        """Reserve durably; prepare and submit under the same ingest transaction lock."""
+    def attempt(self, key, identity, prepare, *, sources_local=None):
+        """Reserve durably; correction preparation and guards use only local evidence."""
         with self.store.transaction():
             prior = self.store.get(self.kind, key)
             if prior is not None:
@@ -181,9 +212,9 @@ class WeComGroupOutbound:
                 source = self.store.event_record(source_id)
                 if source and is_wecom_recovery(source["payload"]):
                     return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": "wecom_recovery_no_send"})
-            if self.source_current is not None:
+            if self.source_current is not None or action.get("purpose") == CORRECTION_PURPOSE:
                 try:
-                    sources_current = self._sources_current(action, identity)
+                    sources_current = self._sources_current(action, identity, sources_local=sources_local)
                 except Exception:
                     sources_current = False
                 if not sources_current:

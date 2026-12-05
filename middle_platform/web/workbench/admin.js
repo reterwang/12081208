@@ -67,6 +67,15 @@ const PATROL_CONTROL_REASONS = {
   patrol_route_inactive: "当前群未在生效的白名单内",
   patrol_not_enabled: "请先开启并核实巡检生效",
   patrol_native_correction_21_missing: "原生整改提醒能力尚未就绪（21）",
+  native_quote_purpose_not_supported: "整改用途尚未独立授权",
+  native_quote_disabled: "原生通道部署开关已关闭",
+  native_quote_configuration_incomplete: "原生通道配置未齐备",
+  native_quote_capability_unverified: "整改组合能力尚未核实",
+  native_quote_transport_unavailable: "整改机器通道暂不可用",
+  native_quote_provider_contract_unverified: "整改提供方组合及受理合同尚未核实",
+  native_correction_target_reader_missing: "缺少当前原作者与可 @ 技术来源",
+  native_correction_target_unverified: "当前原作者或可 @ 权限尚未核实",
+  native_correction_target_changed: "原作者技术身份已变化，请重新核对",
 };
 export const patrolControlReason = (reason) => PATROL_CONTROL_REASONS[reason] || reason;
 const GROUP_WHITELIST_PATH = "/api/workbench/wecom-group-whitelist";
@@ -882,7 +891,7 @@ function renderPatrolControls(ctx) {
     ${snapshot?.routes.length ? select(ctx, "巡检设置的授权群", "patrol_control_route", options, store.routeKey, `data-action="admin-input" data-draft="patrol-controls-group"${busy ? " disabled" : ""}`) : snapshot?.managed ? '<p class="admin-help">当前没有可配置的授权群。</p>' : ""}
     ${entry ? `${patrolScope(ctx, entry.route)}<p class="admin-help">${store.stale ? "上次核实" : "当前"}版本 ${entry.version} · 群授权代次 ${escape(ctx, entry.route_epoch?.id || "未生效")}</p>
       ${Object.keys(PATROL_CONTROL_LABELS).map((target) => renderPatrolControlSetting(ctx, store, entry, target)).join("")}` : ""}
-    <div class="stack"><h3>整改提醒固定正文预览</h3><p class="source-quote">${escape(ctx, PATROL_REMINDER_TEXT)}</p><p class="admin-help">整改提醒须在原群引用商品帖并原生 @ 作者；开启巡检本身不会发送提醒。</p></div>
+    <div class="stack"><h3>整改提醒固定正文预览</h3><p class="source-quote">${escape(ctx, PATROL_REMINDER_TEXT)}</p><p class="admin-help">整改提醒在原群同一条消息中引用商品帖并原生 @ 作者；保存或启用不会发送，也不补发旧帖，仅处理启用后的新消息。</p></div>
     ${store.role !== "admin" || mobile() ? '<p class="admin-help">仅电脑端管理员可以修改巡检和整改提醒开关。</p>' : ""}
   </section></div>`;
 }
@@ -1401,7 +1410,7 @@ const RUNTIME_SOURCES = {synthetic: "合成", sample_inventory: "样本库存", 
 const RUNTIME_RUNNERS = {internal_run: "经认证的内部执行入口", business_poll: "本地业务轮询", sample_purchase_poll: "专项求购轮询", notifications: "通知投递线程", orchestrator_outbox: "编排转发线程"};
 const RUNTIME_STATUS = {stopped: "已停止", executing: "执行中", starting: "已启动，尚无心跳", not_observed: "尚无执行记录", stale: "心跳超期", error: "最近执行出错", heartbeat: "线程有近期心跳", observed_invocation: "观察到调用（不是线程心跳）"};
 const RUNTIME_MODULES = {batches: "批次识别", maintenance: "商品事项维护", refresh: "货源刷新", followups: "普通跟进", dispatch: "消息 / 平台动作派发", coalesce: "卖家链接合并", reconciliation: "回执核对", patrol: "巡检", first_lookup: "首查", first_reply: "首次结果回复", arrivals: "到货", new_seller: "新卖家", notifications: "站内待办 / 飞书投递", orchestrator_outbox: "编排交接"};
-const RUNTIME_DEPS = {platform: "平台与身份", recognizer: "业务识别器", phone_catalog: "机型目录", message_channel: "普通消息通道", automatic_followup_channel: "独立普通跟进通道", route_catalog: "授权群目录", posting_classifier: "巡检分类器", roster: "群成员名单来源", group_catalog: "群货盘覆盖", product_evidence: "原帖商品证据", native_quote_channel: "原生引用适配器", native_mention_quote_channel: "同条 @ 与引用适配器", first_lookup_empty_contract: "首查无匹配引用的提供方合同", first_lookup_matched_contract: "首查有匹配组合的独立提供方合同", matched_target_reader: "当前完整成员及买家映射来源", same_day_arrival_contract: "同日到货组合的独立提供方合同", arrival_target_reader: "同日到货当前完整成员及买家映射来源", seller_history: "卖家入群、原帖与发货证据", seller_history_contract: "正式入群与三类历史来源", new_seller_contract: "新卖家独立用途的提供方合同", notification_destination: "飞书目的地及凭据", orchestrator: "编排交接适配器", no_enabled_group: "无生效群"};
+const RUNTIME_DEPS = {platform: "平台与身份", recognizer: "业务识别器", phone_catalog: "机型目录", message_channel: "普通消息通道", automatic_followup_channel: "独立普通跟进通道", route_catalog: "授权群目录", posting_classifier: "巡检分类器", roster: "群成员名单来源", group_catalog: "群货盘覆盖", product_evidence: "原帖商品证据", native_quote_channel: "原生引用适配器", native_mention_quote_channel: "同条 @ 与引用适配器", first_lookup_empty_contract: "首查无匹配引用的提供方合同", first_lookup_matched_contract: "首查有匹配组合的独立提供方合同", matched_target_reader: "当前完整成员及买家映射来源", same_day_arrival_contract: "同日到货组合的独立提供方合同", arrival_target_reader: "同日到货当前完整成员及买家映射来源", posting_correction_target_reader: "整改当前原作者与可 @ 技术来源", posting_publication_correction_contract: "整改独立组合及受理合同", seller_history: "卖家入群、原帖与发货证据", seller_history_contract: "正式入群与三类历史来源", new_seller_contract: "新卖家独立用途的提供方合同", notification_destination: "飞书目的地及凭据", orchestrator: "编排交接适配器", no_enabled_group: "无生效群"};
 
 function renderRuntime(ctx, runtime) {
   if (!runtime) return '<section class="card admin-directory-card"><h2>实际执行状态</h2><p class="muted">上游未提供运行观测；连接成功不代表已运行。</p></section>';
@@ -1410,9 +1419,10 @@ function renderRuntime(ctx, runtime) {
   const failure = (row) => row.last_error ? `${display(row.last_error)} · ${date(row.last_error_at)}` : "—";
   const runners = Object.entries(runtime.runners || {}).map(([name, row]) => [display(RUNTIME_RUNNERS[name] || name),
     display(RUNTIME_STATUS[row.status] || row.status), date(row.last_finished_at), failure(row)]);
-  const functionLabels = {manual_suggestions: "跨日人工建议", same_day_push: "同日自动到货", empty_quote: "无匹配原生引用", matched_recommendations: "有匹配原生 @ 加引用"};
+  const functionLabels = {manual_suggestions: "跨日人工建议", same_day_push: "同日自动到货", empty_quote: "无匹配原生引用", matched_recommendations: "有匹配原生 @ 加引用", posting_correction: "商品帖原生整改提醒"};
   const entries = Object.entries(runtime.modules || {}).flatMap(([name, row]) => [[name, row],
-    ...Object.entries(row.functions || {}).map(([key, value]) => [key, {...value, shared_observation: name}])]);
+    ...Object.entries(row.functions || {}).map(([key, value]) => [key, {...value, shared_observation: name}]),
+    ...(name === "patrol" && row.reminders ? [["posting_correction", {...row.reminders, shared_observation: name}]] : [])]);
   const moduleRows = entries.map(([name, row]) => {
     const dependencies = Object.entries(row.dependencies || {}).map(([key, info]) => `${RUNTIME_DEPS[key] || key}：${info.deployment_configured ? "已声明" : "无部署声明"} / ${info.adapter_loaded ? "已载入，待核验" : "缺项"}`);
     const groups = (row.groups || []).map((group) => `${group}${runtime.blocked_groups?.[group]?.length ? "（暂停）" : ""}`);
@@ -1428,7 +1438,7 @@ function renderRuntime(ctx, runtime) {
   const arrivalHelp = runtime.modules?.arrivals?.functions
     ? '<p class="admin-help">跨日人工建议不依赖发送开关、原生通道或自动工作窗口；同日自动到货仍需独立外发能力。两者沿用到货模块观测，不代表各自已有独立心跳或完成验收。</p>' : '';
   const native = runtime.native_channel;
-  const nativePurposeLabels = {first_lookup_empty: "首查无匹配", first_lookup_matched: "首查有匹配（同条原生 @ 与引用）", new_seller: "新卖家", same_day_arrival: "同日到货（同条原生 @ 与引用）"};
+  const nativePurposeLabels = {first_lookup_empty: "首查无匹配", first_lookup_matched: "首查有匹配（同条原生 @ 与引用）", new_seller: "新卖家", same_day_arrival: "同日到货（同条原生 @ 与引用）", posting_publication_correction: "商品帖整改（同条原生 @ 与引用）"};
   const configuredNativePurposes = list(native?.purposes).filter((purpose) => Object.hasOwn(nativePurposeLabels, purpose));
   const nativePurposes = configuredNativePurposes.length === 1 && configuredNativePurposes[0] === "first_lookup_empty"
     ? "当前仅授权首查已核实无匹配的原生引用，不包含原生 @ 或其它业务用途。"

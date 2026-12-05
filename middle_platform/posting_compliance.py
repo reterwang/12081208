@@ -128,6 +128,25 @@ class GroupPostingCompliance:
             blockers.append("patrol_roster_unconfirmed")
         return blockers
 
+    def _reminder_blockers(self, route, patrol, *, probe=True):
+        from .wecom_group_channel import CORRECTION_PURPOSE, ScrmWeComGroupChannel
+
+        blockers = []
+        if not self.settings.posting_reminders_enabled:
+            blockers.append("posting_reminders_disabled")
+        if not patrol["effective"]:
+            blockers.append("patrol_not_enabled")
+        channel = self.outbound.channel
+        if (not self.settings.wecom_correction_native_enabled or type(channel) is not ScrmWeComGroupChannel
+                or channel.target_reader is None):
+            blockers.append("patrol_native_correction_21_missing")
+        elif probe and patrol["effective"]:
+            capability = channel.capabilities(route, purpose=CORRECTION_PURPOSE)
+            if (capability.get("route") != route or capability.get("purposes") != [CORRECTION_PURPOSE]
+                    or capability.get("operations") != ["native_mention_and_quote"]):
+                blockers.append(capability.get("reason", "native_quote_capability_unverified"))
+        return blockers
+
     def _control_view(self, route, *, name="", roster=None, dependencies=True):
         epoch, saved = self.roster.local_epoch(route), self._control(route)
         patrol = self._switch(saved, "patrol", epoch)
@@ -138,7 +157,9 @@ class GroupPostingCompliance:
         else:
             blockers = []
         patrol.update(effective=patrol["enabled"] and not blockers, blocked_by=blockers)
-        reminders.update(effective=False, blocked_by=["patrol_native_correction_21_missing"])
+        reminder_blockers = self._reminder_blockers(route, patrol,
+            probe=reminders["enabled"] or not reminders["activation_id"]) if dependencies else []
+        reminders.update(effective=reminders["enabled"] and not reminder_blockers, blocked_by=reminder_blockers)
         return {"route": dict(route), "name": name or (saved or {}).get("name", ""), "route_epoch": epoch,
                 "version": saved["_version"] if saved else 0,
                 "patrol": patrol, "reminders": reminders}
@@ -172,11 +193,12 @@ class GroupPostingCompliance:
             if authorized is None:
                 raise PermissionError("patrol control route is not authorized")
             name = authorized["name"]
-            if target == "reminders":
-                raise IntegrationUnavailable("patrol_native_correction_21_missing: native patrol correction is not delivered")
             view = self._control_view(route)
-            if view["patrol"]["blocked_by"]:
-                raise IntegrationUnavailable("patrol activation blocked: " + ",".join(view["patrol"]["blocked_by"]))
+            blockers = self._reminder_blockers(route, view["patrol"]) if target == "reminders" else view[target]["blocked_by"]
+            if blockers:
+                if "patrol_native_correction_21_missing" in blockers:
+                    raise IntegrationUnavailable("patrol_native_correction_21_missing: native patrol correction is not configured")
+                raise IntegrationUnavailable("patrol activation blocked: " + ",".join(blockers))
         with self.store.transaction():
             saved = self._control(route)
             if expected != (saved["_version"] if saved else 0) or self.roster.local_epoch(route) != epoch:
@@ -254,10 +276,14 @@ class GroupPostingCompliance:
             gate = {"patrol_gate": {"route": route, "route_epoch": epoch, "activation_id": switch["activation_id"]},
                     "roster_version": saved_roster["_version"] if saved_roster else 0,
                     "roster_membership_id": (saved_roster or {}).get("memberships", {}).get(event["sender_id"])}
+            reminder = self._switch(control, "reminders", epoch)
+            if (self._send_enabled() and self.settings.wecom_correction_native_enabled and reminder["enabled"]
+                    and event["occurred_at"] > reminder["started_at"]):
+                gate["reminder_gate"] = {"activation_id": reminder["activation_id"], "started_at": reminder["started_at"]}
         event_id = event["event_id"]
         self.store.queue("posting-check:" + event_id, "posting_check", event_id, {
             "batch_id": batch_id, "activation": self.activation,
-            "reminders_at_intake": False if managed else self._send_enabled() and self.trade.wecom_source_current(event, sending=True),
+            "reminders_at_intake": bool(gate.get("reminder_gate")) if managed else self._send_enabled() and self.trade.wecom_source_current(event, sending=True),
             **(gate if managed else {"roster_version": self.roster.version(event["group_id"])} if self.roster.configured else {}),
         }, group_id=event["group_id"])
 
@@ -413,7 +439,8 @@ class GroupPostingCompliance:
             if roster_version is not None:
                 record["roster_version"] = roster_version
             if managed:
-                record.update(patrol_gate=payload["patrol_gate"], roster_membership_id=payload["roster_membership_id"])
+                record.update(patrol_gate=payload["patrol_gate"], roster_membership_id=payload["roster_membership_id"],
+                              reminder_gate=payload.get("reminder_gate"), reminders_at_intake=payload["reminders_at_intake"])
             state, reason, category, evidence = result or ("review", "patrol_identity_unverified", "uncertain", {})
             record.update(batch_id=payload["batch_id"], merchant_id=merchant, state=state, reason=reason,
                           category=category, activation=self.activation, **evidence)
@@ -427,11 +454,21 @@ class GroupPostingCompliance:
                     "group_id": event["group_id"], "merchant_id": merchant, "state": "open", "pause_scope": "none",
                     "evidence_ids": [identifier]})
                 record["issue_id"] = issue_id
-                if not managed and self._send_enabled() and payload["reminders_at_intake"]:
+                if self._send_enabled() and payload["reminders_at_intake"] and (not managed or targeted):
                     key = "posting-reminder:" + identifier
-                    self.store.queue(key, REMINDER_KIND, identifier, self._payload(event, targeted), group_id=event["group_id"], merchant_id=merchant)
                     record["action_key"] = key
-            self.store.put("posting_record", identifier, record)
+            saved = self.store.put("posting_record", identifier, record)
+            if "action_key" in record:
+                reminder_payload = self._payload(event, targeted)
+                if managed:
+                    reminder_payload.update(record_version=saved["_version"], authorization={
+                        "route_epoch": payload["patrol_gate"]["route_epoch"]["id"],
+                        "patrol_activation_id": payload["patrol_gate"]["activation_id"],
+                        "reminder_activation_id": payload["reminder_gate"]["activation_id"],
+                        "roster_version": payload["roster_version"], "membership_id": payload["roster_membership_id"],
+                        "process_activation": self.activation})
+                self.store.queue(record["action_key"], REMINDER_KIND, identifier, reminder_payload,
+                                 group_id=event["group_id"], merchant_id=merchant)
             self.store.audit("posting-check:" + identifier, "group_posting_" + state, event["group_id"], identifier,
                              "group_posting_rule", {"reason": reason, "category": category, "batch_id": payload["batch_id"]})
 
@@ -526,7 +563,119 @@ class GroupPostingCompliance:
                 "receiver_visible": False, "recipient_read": False,
                 "proof_level": "submission" if state == "submitted" else "none"}
 
+    def _correction_source_local(self, action):
+        if (not self.settings.posting_compliance_enabled or not self._send_enabled()
+                or not self.settings.wecom_correction_native_enabled or self.trade.group_whitelist.mode != "production"):
+            return None
+        record = self.store.get("posting_record", action["subject"])
+        source = self.store.event_record(action["subject"])
+        if not record or not source or source["result"].get("accepted") is not True:
+            return None
+        event = source["payload"]
+        authorization = action["payload"].get("authorization", {})
+        gate, reminder = record.get("patrol_gate", {}), record.get("reminder_gate") or {}
+        epoch = gate.get("route_epoch") or {}
+        expected = {"route_epoch": epoch.get("id"), "patrol_activation_id": gate.get("activation_id"),
+            "reminder_activation_id": reminder.get("activation_id"), "roster_version": record.get("roster_version"),
+            "membership_id": record.get("roster_membership_id"), "process_activation": record.get("activation")}
+        if (record["state"] != "violation" or record["reason"] not in PUBLICATION_VIOLATIONS or record.get("resolution")
+                or record["activation"] != self.activation or record.get("action_key") != action["action_key"]
+                or not record.get("reminders_at_intake") or authorization != expected
+                or any(not valid_id(value) for field, value in expected.items() if field != "roster_version")
+                or type(expected["roster_version"]) is not int or expected["roster_version"] <= 0
+                or action["payload"].get("record_version") != record["_version"]
+                or action["payload"] != {**self._payload(event, True), "record_version": record["_version"], "authorization": expected}
+                or record["sender_id"] != event["sender_id"] or action["group_id"] != event["group_id"]
+                or not self._in_scope(event, local=True) or not self._gate_current(record, event)
+                or not self.started_at < event["occurred_at"] or not self._event_allowed(event)):
+            return None
+        route = gate["route"]
+        switch = self._switch(self._control(route), "reminders", self.roster.local_epoch(route))
+        saved = self.roster._saved(route)
+        if (not switch["enabled"] or switch["activation_id"] != expected["reminder_activation_id"]
+                or event["occurred_at"] <= switch["started_at"] or not saved
+                or saved["_version"] != expected["roster_version"] or saved.get("route_epoch") != epoch
+                or saved["memberships"].get(event["sender_id"]) != expected["membership_id"]
+                or event["sender_id"] in saved["employee_ids"]):
+            return None
+        return event, record
+
+    def _correction_outcome(self, attempt, business_key):
+        state = {"not_sent": "blocked", "submitted": "submitted", "failed": "failed"}.get(attempt["status"], "unknown")
+        receipt = {field: attempt[field] for field in ("operation", "mention_member_ids", "quoted_message_id", "receipt_id",
+            "route", "transport", "contract", "purpose", "quote", "text", "decision", "action") if field in attempt}
+        return {**receipt, "state": state, "reason": attempt["reason"], "business_action_key": business_key,
+                "native_action_key": attempt["id"],
+                "synthetic": attempt.get("contract", {}).get("domain") == "synthetic" or attempt.get("transport") == "offline_fixture",
+                "definitely_not_sent": attempt["status"] == "not_sent", "receiver_visible": False, "recipient_read": False,
+                "proof_level": "submission" if state == "submitted" else "none"}
+
+    def _native_correction(self, action, event, record):
+        from .wecom_group_channel import CORRECTION_PURPOSE
+        from .wecom_group_outbound import outbound_key
+
+        business_key = action["action_key"]
+        route = {field: event[field] for field in ROUTE_FIELDS}
+        key = outbound_key(self.outbound.kind, CORRECTION_PURPOSE, route_key(route), business_key)
+        for candidate in (business_key, key):
+            prior = self.store.get(self.outbound.kind, candidate)
+            if prior is not None:
+                return self._correction_outcome(self.outbound.reconcile(candidate) or prior, business_key)
+        quote = {field: event[field] for field in ("event_id", "message_id", "sender_id")}
+        quote["text"] = event["content"]["text"]
+        authorization = action["payload"]["authorization"]
+        decision = {"kind": CORRECTION_PURPOSE, "source_event_id": event["event_id"],
+            "violation_reason": record["reason"], "record_version": record["_version"], "authorization": authorization}
+        fixed, reason = self.outbound.native_action(key=key, route=route, quote=quote, text=PUBLICATION_REMINDER_TEXT,
+            sender=event["sender_id"], mention=True, member_only=True, purpose=CORRECTION_PURPOSE,
+            decision=decision, target_epoch=record["patrol_gate"]["route_epoch"])
+        identity = self.roster.identity(event, record["roster_version"])
+        eligible = (identity["role"] == "merchant" and identity["roster_version"] == authorization["roster_version"]
+            and identity["membership_id"] == authorization["membership_id"]
+            and identity["route_epoch"] == record["patrol_gate"]["route_epoch"] and self._source_current(event))
+        if not eligible:
+            fixed, reason = None, "reminder_no_longer_eligible"
+
+        def current(source):
+            live = self.store.action(business_key)
+            return (live is not None and live["state"] == "executing" and live["lease_token"] == action["lease_token"]
+                    and self._correction_source_local(live) == (source, record) and self.roster.identity_current(identity))
+
+        def prepare():
+            return (fixed, reason) if current(event) else (None, "reminder_no_longer_eligible")
+
+        attempt = self.outbound.attempt(key, {"route": route, "source_event_id": event["event_id"],
+            "source": CORRECTION_PURPOSE, "purpose": CORRECTION_PURPOSE, "business_action_key": business_key,
+            "native_action_key": key, "action": fixed, "quote": quote, "text": PUBLICATION_REMINDER_TEXT,
+            "decision": fixed["decision"] if fixed else decision}, prepare, sources_local=current)
+        return self._correction_outcome(attempt, business_key)
+
+    def _dispatch_correction(self, action):
+        key = action["action_key"]
+        with self.store.transaction():
+            live = self.store.action(key)
+            if live is None or live["state"] != "queued":
+                return
+            eligible = self._correction_source_local(live)
+            if eligible is None:
+                self.store.settle(key, "cancelled", {"reason": "reminder_no_longer_eligible"})
+                return
+            event, record = eligible
+            claimed = self.store.claim(key)
+        if claimed is None:
+            return
+        try:
+            outcome = self._native_correction(claimed, event, record)
+        except Exception:
+            outcome = self._receipt(action, event, None)
+        with self.store.transaction():
+            if self.store.settle(key, outcome["state"], outcome, token=claimed["lease_token"]):
+                self.store.audit("posting-dispatch:" + key, "group_posting_reminder_" + outcome["state"], action["group_id"],
+                                 action["subject"], "channel_executor", {"action_key": key, "receiver_visible": False})
+
     def _dispatch(self, action):
+        if self.trade.group_whitelist.managed:
+            return self._dispatch_correction(action)
         key = action["action_key"]
         with self.store.transaction():
             action = self.store.action(key)
@@ -608,7 +757,7 @@ class GroupPostingCompliance:
         controls = self.controls()
         managed = self.trade.group_whitelist.managed
         return {"enabled": any(row["patrol"]["effective"] for row in controls["routes"]) if managed else settings.posting_compliance_enabled,
-                "reminders_enabled": False if managed else settings.posting_reminders_enabled,
+                "reminders_enabled": any(row["reminders"]["effective"] for row in controls["routes"]) if managed else settings.posting_reminders_enabled,
                 "managed": managed, "routes": controls["routes"], "reminder_text": PUBLICATION_REMINDER_TEXT,
                 "group_id": "" if self.trade.group_whitelist.managed else settings.posting_group_id, "records": records,
                 "violation_counts": [{"group_id": group, "sender_id": sender, "date": date, "count": count}

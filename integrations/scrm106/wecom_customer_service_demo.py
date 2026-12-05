@@ -939,6 +939,10 @@ WECOM_NATIVE_ARRIVAL_SENDER = None
 WECOM_NATIVE_ARRIVAL_VERIFIER = None
 WECOM_NATIVE_ARRIVAL_CONTRACT = None
 WECOM_NATIVE_ARRIVAL_TARGET_READER = None
+WECOM_NATIVE_CORRECTION_SENDER = None
+WECOM_NATIVE_CORRECTION_VERIFIER = None
+WECOM_NATIVE_CORRECTION_CONTRACT = None
+WECOM_NATIVE_CORRECTION_TARGET_READER = None
 REVIEW_SEND_LOCK = threading.RLock()
 WELING_START_LOCK = threading.Lock()
 _WELING_SEND_START_ATTEMPTED = False
@@ -7293,7 +7297,11 @@ def native_group_quote_executor():
         arrival_provider=lambda: {"sender": WECOM_NATIVE_ARRIVAL_SENDER, "verifier": WECOM_NATIVE_ARRIVAL_VERIFIER,
             "contract": WECOM_NATIVE_ARRIVAL_CONTRACT},
         arrival_target_reader=lambda route: WECOM_NATIVE_ARRIVAL_TARGET_READER(route)
-            if callable(WECOM_NATIVE_ARRIVAL_TARGET_READER) else None, clock=now_ts)
+            if callable(WECOM_NATIVE_ARRIVAL_TARGET_READER) else None,
+        correction_provider=lambda: {"sender": WECOM_NATIVE_CORRECTION_SENDER, "verifier": WECOM_NATIVE_CORRECTION_VERIFIER,
+            "contract": WECOM_NATIVE_CORRECTION_CONTRACT},
+        correction_target_reader=lambda route: WECOM_NATIVE_CORRECTION_TARGET_READER(route)
+            if callable(WECOM_NATIVE_CORRECTION_TARGET_READER) else None, clock=now_ts)
 
 
 def personal_directory_scope() -> tuple[str, str]:

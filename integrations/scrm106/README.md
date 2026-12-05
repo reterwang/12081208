@@ -102,3 +102,13 @@ GET仅带四维路由及kind时读取当前能力，再带原action_key时只读
 SCRM 保存一次完整动作和 unknown 占位；相同动作键变更路由、原文、正文、版本、用途或合同任一字段返回冲突，断连、异常、失败及重启都不重发。占位后发现合同变化记录 `not_sent/native_quote_contract_changed`。GET 原回执按原保存合同读回，无需重建动作、恢复旧绑定或重新装配当前提供方。回执只保留有限字段并拒绝机器密钥进入回执编号；`submitted` 仅表示由明确 verifier 核实提供方受理，不证明原群收件人可见。工作台配置、版本回看与端到端合成验收见[已核实无匹配的具名机器引用](../../docs/integrations.md#已核实无匹配的具名机器引用)。
 
 隔离专项为 `python -m pytest -q tests/test_scrm_wecom_group_native.py tests/test_workbench_connectivity_first_lookup.py tests/test_workbench_first_lookup_ui.py`。实际 Orca 浏览器验收需显式设置 `ORCA_CONNECTIVITY_FIRST_LOOKUP_BROWSER=1` 和获准的 `ORCA_BROWSER_WORKTREE`；临时数据库、合成 provider、随机回环服务和新浏览器页在用例结束时关闭，不使用受管实例或真实群。默认浏览器用例跳过，普通断言不代替实际浏览器或真实链路验收。
+
+### 商品帖整改独立用途
+
+同一原生机器入口另行授权 `purpose=posting_publication_correction`，只接受一条 `native_mention_and_quote`：引用同群已持久接受的完整商品原帖，仅 @ 该帖唯一当前且可 @ 的原作者，正文逐字为「老板，这条商品帖不满足我们的要求，请重新发送。」。原作者无需业务商户映射或交易权限，违规原帖无需符合商品推荐条件；本用途不读取求购回复交接等待，也不拆条、转私聊或改普通文字发送。首查、有匹配与到货的原用途合同及商户目标要求保持独立。
+
+默认关闭。除原生入口的独立凭据、精确群路由和设备租约外，部署须另获授权并配置 `MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_CORRECTION_ENABLED=true`。`WECOM_NATIVE_CORRECTION_SENDER`、`WECOM_NATIVE_CORRECTION_VERIFIER`、`WECOM_NATIVE_CORRECTION_CONTRACT`、`WECOM_NATIVE_CORRECTION_TARGET_READER` 四个槽默认均为 `None`，由现有工厂显式注入，不复用其它用途的提供方。缺少同条原生组合协议、原消息命名空间、有限受理 verifier、当前技术名单及可 @ 许可或整改用途权限时，本用途保持未就绪。
+
+整改 decision 精确包含 `kind/source_event_id/violation_reason/record_version/authorization/target`。kind 为上述用途，source_event_id 等于 quote.event_id，violation_reason 只取 `publication_link_missing` 或 `publication_unrelated_promotion`，record_version 为正整数。authorization 精确包含 `route_epoch/patrol_activation_id/reminder_activation_id/roster_version/membership_id/process_activation`；版本须为正整数，其余为非空合法标识，来自中台原记录和冻结授权。target 只含 `member_id/membership_id/target_epoch/target_revision/target_proof`，前三项分别等于原作者、授权入群身份和授权群代次；proof 只含 `roster_source/mentions_source/roster_digest/mentions_digest`，不接收业务 merchant 或 identity_source。原生能力、技术名单、提供方及在线探测读取后，提交前再次核对当前用途、机器身份和持久原文；SCRM 的校验不把中台授权快照当成提供方效果证明。
+
+沿现有 `wecom_native_quotes` 表和动作键持久保存完整动作及 unknown 占位；相同键的字段变化返回冲突，中断、失败或不明后只读原回执，不更换目标或补发。有限回执保留实际 contract，`submitted` 仅表示具名 verifier 核实受理，`receiver_visible=false`；合成测试不证明正式部署或独立收件人可见。可运行 `python -m pytest -q tests/test_scrm_wecom_group_native.py` 验证独立用途、精确原帖/作者、技术代次与权限、最后撤权及回执防重。

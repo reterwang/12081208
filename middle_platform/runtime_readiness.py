@@ -8,7 +8,7 @@ import time
 
 from .config import read_secret
 from .contracts import JsonEndpoint, MissingTradeBackend
-from .wecom_group_channel import ARRIVAL_PURPOSE, MATCHED_PURPOSE, NEW_SELLER_PURPOSE, PURPOSE, TRANSPORT, ScrmWeComGroupChannel
+from .wecom_group_channel import ARRIVAL_PURPOSE, CORRECTION_PURPOSE, MATCHED_PURPOSE, NEW_SELLER_PURPOSE, PURPOSE, TRANSPORT, ScrmWeComGroupChannel
 from .wecom_group_outbound import OfflineWeComChannel
 
 
@@ -187,10 +187,11 @@ class RuntimeReadiness:
             for route_key, route in rules.routes.items() if route in seller_routes)
         result["native_channel"] = {"deployment_configured": settings.wecom_group_native_enabled,
             "adapter_loaded": native or offline, "transport": TRANSPORT if native else "offline_fixture" if offline else None,
-            "operations": (["native_quote"] + (["native_mention_and_quote"] if settings.wecom_matched_native_enabled or settings.wecom_arrival_native_enabled else [])) if native else [],
+            "operations": (["native_quote"] + (["native_mention_and_quote"] if settings.wecom_matched_native_enabled or settings.wecom_arrival_native_enabled or settings.wecom_correction_native_enabled else [])) if native else [],
             "purposes": ([PURPOSE] + ([NEW_SELLER_PURPOSE] if settings.wecom_new_seller_native_enabled else [])
                          + ([MATCHED_PURPOSE] if settings.wecom_matched_native_enabled else [])
-                         + ([ARRIVAL_PURPOSE] if settings.wecom_arrival_native_enabled else [])) if native else [],
+                         + ([ARRIVAL_PURPOSE] if settings.wecom_arrival_native_enabled else [])
+                         + ([CORRECTION_PURPOSE] if settings.wecom_correction_native_enabled else [])) if native else [],
             "observed_capabilities": capabilities, "live": "not_verified"}
         dependencies = {
             "platform": (legacy["platform_configured"], _loaded(service.backend)),
@@ -227,6 +228,13 @@ class RuntimeReadiness:
                     "orchestrator_outbox": manager.dispatcher is not None}
         scoped = {name: active.get(rule, []) for name, rule in rule_modules.items()}
         patrol_controls = service.posting.controls()
+        capabilities = list(channel.observed_capabilities.values()) if native else []
+        result["native_channel"]["observed_capabilities"] = capabilities
+        reminder_routes = [row["route"] for row in patrol_controls["routes"] if row["reminders"]["effective"]]
+        correction_contract = settings.wecom_correction_native_enabled and bool(reminder_routes) and all(any(
+            proof.get("route") == route and proof.get("contract", {}).get("domain") == "provider_verified"
+            and proof.get("purposes") == [CORRECTION_PURPOSE] and proof.get("operations") == ["native_mention_and_quote"]
+            for proof in capabilities) for route in reminder_routes)
         if service.group_whitelist.managed:
             scoped["patrol"] = [row["route"]["group_id"] for row in patrol_controls["routes"] if row["patrol"]["effective"]]
             switches["patrol"] = bool(scoped["patrol"])
@@ -263,8 +271,16 @@ class RuntimeReadiness:
                                                "contract_verified": False} for dependency in required}}
             if name == "patrol":
                 modules[name]["routes"] = patrol_controls["routes"]
-                modules[name]["reminders"] = {"switch_on": False if service.group_whitelist.managed else settings.posting_reminders_enabled,
-                    "missing": ["patrol_native_correction_21_missing"] if service.group_whitelist.managed else []}
+                reminder_dependencies = {
+                    "posting_correction_target_reader": {"deployment_configured": False,
+                        "adapter_loaded": native and channel.target_reader is not None, "contract_verified": False},
+                    "posting_publication_correction_contract": {"deployment_configured": settings.wecom_correction_native_enabled,
+                        "adapter_loaded": native and settings.wecom_correction_native_enabled,
+                        "contract_verified": correction_contract}}
+                modules[name]["reminders"] = {"switch_on": bool(reminder_routes) if service.group_whitelist.managed else settings.posting_reminders_enabled,
+                    "groups": [route["group_id"] for route in reminder_routes], "dependencies": reminder_dependencies,
+                    "missing": [key for key, dependency in reminder_dependencies.items() if not dependency["adapter_loaded"]
+                        or key == "posting_publication_correction_contract" and not dependency["contract_verified"]]}
         first_reply = modules["first_reply"]
         first_reply["functions"] = {}
         for name, required in {"empty_quote": ("native_quote_channel", "first_lookup_empty_contract"),

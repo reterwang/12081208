@@ -96,7 +96,7 @@ class ScrmWeComGroupChannel:
     @staticmethod
     def _wire(action):
         return {"purpose": action["purpose"], "action": {field: action[field] for field in ACTION_FIELDS},
-                "decision": action["decision"]}
+                "decision": action["decision"], "contract": action["contract"]}
 
     def _receipt(self, action, result):
         receipt_id = result.get("receipt_id")
@@ -111,7 +111,8 @@ class ScrmWeComGroupChannel:
                 "transport": TRANSPORT, "contract": result["contract"], "receiver_visible": False,
                 "reason": result.get("reason") if result.get("reason") in {
                     "native_quote_delivery_unverified", "native_quote_provider_rejected", "native_quote_submission_uncertain",
-                    "native_quote_provider_receipt_unverified", "native_quote_provider_outcome_unknown"} else "native_quote_not_submitted"}
+                    "native_quote_provider_receipt_unverified", "native_quote_provider_outcome_unknown",
+                    "native_quote_contract_changed", "native_quote_provider_contract_unverified"} else "native_quote_not_submitted"}
 
     def submit(self, action):
         if action.get("purpose") != PURPOSE or action.get("operation") != "native_quote" or action.get("mention_member_ids") != []:

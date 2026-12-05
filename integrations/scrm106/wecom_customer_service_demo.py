@@ -7244,8 +7244,8 @@ def native_group_quote_executor():
             return False
 
     return NativeGroupQuote(db_connect, lambda: db_connect(mode="ro"), identity, probe, CONFIG_LOCK,
-        sender=WECOM_NATIVE_QUOTE_SENDER, verifier=WECOM_NATIVE_QUOTE_VERIFIER,
-        contract=WECOM_NATIVE_QUOTE_CONTRACT, clock=now_ts)
+        provider=lambda: {"sender": WECOM_NATIVE_QUOTE_SENDER, "verifier": WECOM_NATIVE_QUOTE_VERIFIER,
+            "contract": WECOM_NATIVE_QUOTE_CONTRACT}, clock=now_ts)
 
 
 def personal_directory_scope() -> tuple[str, str]:

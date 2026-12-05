@@ -2,6 +2,7 @@
 
 import copy
 import http.client
+import json
 from dataclasses import replace
 from datetime import datetime, timezone
 
@@ -280,7 +281,8 @@ def test_final_guard_rejects_public_changes_during_last_lookup_read(wecom_workbe
         assert source.rows("middle_platform_outbound") == [] and case.case.messenger.sends == []
 
 
-def test_lost_native_http_ack_reconciles_original_action_by_get_after_rebinding(wecom_workbench, tmp_path):
+@pytest.mark.parametrize("field", ["source", "domain", "version"])
+def test_lost_native_http_ack_reconciles_original_action_by_get_after_rebinding(wecom_workbench, tmp_path, field):
     source, patch = wecom_workbench
     native = NativeHarness(source, patch, tmp_path)
     with native_http(native) as origin:
@@ -304,8 +306,19 @@ def test_lost_native_http_ack_reconciles_original_action_by_get_after_rebinding(
         unknown = case.record(purchase)["first_reply"]
         assert unknown["status"] == "unknown" and len(native.calls) == 1
         original = copy.deepcopy(native.calls[0])
+        assert original["contract"] == unknown["actions"][0]["contract"] == CONTRACT
+        changed = {"source": "synthetic-native-provider-next", "domain": "provider_verified", "version": "fixture-v2"}
+        patch.setattr(native.scrm, "WECOM_NATIVE_QUOTE_CONTRACT", {**CONTRACT, field: changed[field]})
         native.set_state(binding_id="rebound")
-        case.case.worker()
+        with patch.context() as replay:
+            request = http.client.HTTPConnection.request
+
+            def get_only(connection, method, *arguments, **options):
+                assert method == "GET"
+                return request(connection, method, *arguments, **options)
+
+            replay.setattr(http.client.HTTPConnection, "request", get_only)
+            case.case.worker()
         reconciled = case.record(purchase)["first_reply"]
         assert reconciled["status"] == "submitted" and len(native.calls) == 1
         assert reconciled["actions"][0]["id"] == unknown["actions"][0]["id"]
@@ -348,6 +361,9 @@ def test_native_action_survives_main_transaction_interruption_and_restart_get_on
         assert stored["action"]["quote"] == original["action"]["quote"]
         assert stored["action"]["text"] == original["action"]["text"]
         assert stored["action"]["decision"] == original["decision"]
+        assert stored["action"]["contract"] == original["contract"] == CONTRACT
+        for attribute in ("WECOM_NATIVE_QUOTE_SENDER", "WECOM_NATIVE_QUOTE_VERIFIER", "WECOM_NATIVE_QUOTE_CONTRACT"):
+            patch.setattr(native.scrm, attribute, None)
         native.set_state(binding_id="rebound")
         case.configure(empty_text="重启后新的文案。")
         case.start()
@@ -385,6 +401,46 @@ def test_changed_external_contract_cannot_replace_the_durably_reserved_action(we
         action, = case.record(purchase)["first_reply"]["actions"]
         assert action["status"] == "not_sent" and action["reason"] == "native_quote_reserved_action_changed"
         assert action["contract"] == CONTRACT and native.calls == []
+
+
+@pytest.mark.parametrize("field", ["unchanged", "source", "domain", "version"])
+def test_contract_is_bound_before_native_http_post_can_execute(wecom_workbench, tmp_path, field):
+    source, patch = wecom_workbench
+    native = NativeHarness(source, patch, tmp_path)
+    with native_http(native) as origin:
+        case = NativeFirstLookupCase(source, patch, tmp_path, native, origin)
+        case.configure(purchase_wait_minutes=1, work_start="00:00", work_end="24:00")
+        case.activate(rule="purchase_lookup")
+        purchase, _ = case.purchase()
+        original_request = http.client.HTTPConnection.request
+        posted, http_calls = [], []
+
+        def switch_before_post(connection, method, url, body=None, headers=None, **options):
+            http_calls.append(method)
+            if method == "POST":
+                posted.append(json.loads(body))
+                if field != "unchanged":
+                    changed = {"source": "synthetic-native-provider-next", "domain": "provider_verified", "version": "fixture-v2"}
+                    patch.setattr(native.scrm, "WECOM_NATIVE_QUOTE_CONTRACT", {**CONTRACT, field: changed[field]})
+            return original_request(connection, method, url, body, headers or {}, **options)
+
+        patch.setattr(http.client.HTTPConnection, "request", switch_before_post)
+        case.clock.now = purchase["lookup_wait"]["due_at"]
+        case.case.worker()
+        reply = case.record(purchase)["first_reply"]
+        action, = reply["actions"]
+        assert len(native.calls) == int(field == "unchanged"), {"reply": reply, "effects": native.calls}
+        assert http_calls == ["GET", "GET", "POST"] and len(posted) == 1
+        assert posted[0]["contract"] == action["contract"] == CONTRACT
+        assert reply["status"] == ("submitted" if field == "unchanged" else "unknown")
+        assert source.rows("middle_platform_outbound") == [] and case.case.messenger.sends == []
+        if field != "unchanged":
+            assert native.inspect(posted[0]) == (404, {"error": "native_quote_not_found"})
+            case.start()
+            case.case.worker()
+            assert http_calls == ["GET", "GET", "POST", "GET"] and native.calls == []
+            current = case.record(purchase)["first_reply"]
+            assert current["status"] == "unknown" and current["actions"][0]["contract"] == CONTRACT
 
 
 @pytest.mark.parametrize("hour,submitted", [(1, True), (13, False)])

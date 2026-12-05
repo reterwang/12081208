@@ -86,14 +86,14 @@ class NativeHarness:
         self.calls.append(copy.deepcopy(request))
         if isinstance(self.outcome, BaseException):
             raise self.outcome
-        return {"request": copy.deepcopy(request), "client_id": session[0], "contract": CONTRACT,
+        return {"request": copy.deepcopy(request), "client_id": session[0],
+                "contract": copy.deepcopy(self.scrm.WECOM_NATIVE_QUOTE_CONTRACT),
                 "status": self.outcome, "receipt_id": "synthetic-native-receipt:" + request["action"]["action_key"]}
 
-    @staticmethod
-    def verify_provider(raw, session, request):
+    def verify_provider(self, raw, session, request):
         if (isinstance(raw, dict) and raw.get("request") == request and raw.get("client_id") == session[0]
-                and raw.get("contract") == CONTRACT):
-            return {"request": request, "client_id": session[0], "contract": CONTRACT,
+                and raw.get("contract") == self.scrm.WECOM_NATIVE_QUOTE_CONTRACT):
+            return {"request": request, "client_id": session[0], "contract": copy.deepcopy(raw["contract"]),
                     "status": raw.get("status"), "receipt_id": raw.get("receipt_id")}
 
     def request(self, method, body, *, token=TOKEN, headers=(), peer="127.0.0.1"):
@@ -116,7 +116,8 @@ class NativeHarness:
         assert self.source.deliver_once() is True
         source = raw["data"]
         event_id = wecom_event_id(BINDING, ACCOUNT, GROUP, source["server_id"])
-        return {"purpose": "first_lookup_empty", "action": {"action_key": "a" * 64, "route": self.route,
+        return {"purpose": "first_lookup_empty", "contract": copy.deepcopy(CONTRACT),
+            "action": {"action_key": "a" * 64, "route": self.route,
             "operation": "native_quote", "mention_member_ids": [], "quote": {"event_id": event_id,
                 "message_id": source["server_id"], "sender_id": source["sender"], "text": source["content"]},
             "text": "已核实，暂未查到符合条件的本群商品。"}, "decision": {"kind": "empty",
@@ -147,6 +148,7 @@ def test_machine_native_quote_has_one_durable_receipt_and_no_delivery_claim(nati
     assert receipt["action_key"] == receipt["id"] == request["action"]["action_key"]
     assert receipt["request"] == request and receipt["contract"] == CONTRACT
     assert native.calls == [request]
+    native.patch.setattr(native.scrm, "WECOM_NATIVE_QUOTE_CONTRACT", {**CONTRACT, "version": "fixture-v2"})
     native.set_state(binding_id="rebound")
     assert native.inspect(request) == native.request("POST", request) == (200, receipt)
     changes = [({"purpose": "new_seller"}, None), ({"condition_version": 2}, "decision"),
@@ -154,15 +156,31 @@ def test_machine_native_quote_has_one_durable_receipt_and_no_delivery_claim(nati
         ({"text": "另一正文"}, "action"), ({"operation": "native_mention_and_quote"}, "action"),
         ({"mention_member_ids": ["different"]}, "action"), ({"sender_id": "different"}, "quote"),
         ({"text": "另一求购原文"}, "quote"), ({"message_id": "971002"}, "quote")]
+    changes += [({field: value}, "contract") for field, value in {
+        "source": "synthetic-native-provider-next", "domain": "provider_verified", "version": "fixture-v2"}.items()]
     changes += [({field: "R:other" if field == "group_id" else "other"}, "route") for field in native.route]
     for fields, nested in changes:
         changed = copy.deepcopy(request)
-        target = changed if nested is None else changed[nested] if nested == "decision" else changed["action"]
+        target = changed if nested is None else changed[nested] if nested in ("decision", "contract") else changed["action"]
         if nested in ("quote", "route"):
             target = target[nested]
         target.update(fields)
         assert native.request("POST", changed) == (409, {"error": "native_quote_action_conflict"})
     assert len(native.calls) == 1
+
+
+@pytest.mark.parametrize("contract", ["missing", None, {}, {**CONTRACT, "extra": "unapproved"},
+    {"source": CONTRACT["source"], "domain": "synthetic"}, {**CONTRACT, "source": ""},
+    {**CONTRACT, "source": "provider secret"}, {**CONTRACT, "domain": "provider"},
+    {**CONTRACT, "version": 1}, {**CONTRACT, "version": "version\n"}])
+def test_expected_provider_contract_has_an_exact_bounded_structure(native, contract):
+    request = native.purchase()
+    if contract == "missing":
+        request.pop("contract")
+    else:
+        request["contract"] = contract
+    assert native.request("POST", request) == (400, {"error": "native_quote_invalid_fields"})
+    assert native.inspect(request) == (404, {"error": "native_quote_not_found"}) and native.calls == []
 
 
 @pytest.mark.parametrize("missing", ["sender", "verifier", "contract"])
@@ -311,3 +329,65 @@ def test_rechecks_current_binding_and_source_after_durable_reservation(native, p
     assert status == 200 and receipt["status"] == "not_sent"
     assert native.request("POST", request) == (200, receipt)
     assert native.calls == []
+
+
+@pytest.mark.parametrize("field", ["unchanged", "source", "domain", "version"])
+@pytest.mark.parametrize("phase", ["after_reservation", "after_source_recheck"])
+def test_expected_contract_is_rechecked_before_provider_effect(native, field, phase):
+    import scrm_wecom_group_native
+
+    request = native.purchase()
+    probes, source_reads = [], []
+    original_source = scrm_wecom_group_native._accepted_wecom_source
+
+    def change_contract():
+        assert native.inspect(request)[1]["status"] == "unknown"
+        if field != "unchanged":
+            changed = {"source": "synthetic-native-provider-next", "domain": "provider_verified", "version": "fixture-v2"}
+            native.patch.setattr(native.scrm, "WECOM_NATIVE_QUOTE_CONTRACT", {**CONTRACT, field: changed[field]})
+
+    def probe(*arguments, **options):
+        probes.append(True)
+        if len(probes) == 2 and phase == "after_reservation":
+            change_contract()
+        return native.probe(*arguments, **options)
+
+    def read_source(*arguments, **options):
+        result = original_source(*arguments, **options)
+        source_reads.append(True)
+        if len(source_reads) == 2 and phase == "after_source_recheck":
+            change_contract()
+        return result
+
+    native.patch.setattr(native.scrm, "probe_client", probe)
+    native.patch.setattr(scrm_wecom_group_native, "_accepted_wecom_source", read_source)
+    status, receipt = native.request("POST", request)
+    assert len(native.calls) == int(field == "unchanged"), receipt
+    assert status == 200 and receipt["status"] == ("submitted" if field == "unchanged" else "not_sent")
+    assert receipt["contract"] == CONTRACT and receipt["request"] == request and receipt["receiver_visible"] is False
+    if field != "unchanged":
+        assert receipt["reason"] == "native_quote_contract_changed"
+    assert native.inspect(request) == native.request("POST", request) == (200, receipt)
+    assert len(native.calls) == int(field == "unchanged")
+
+
+@pytest.mark.parametrize("missing", ["sender", "verifier", "contract"])
+def test_provider_revocation_after_reservation_is_not_sent(native, missing):
+    request = native.purchase()
+    probes = []
+
+    def probe(*arguments, **options):
+        probes.append(True)
+        if len(probes) == 2:
+            assert native.inspect(request)[1]["status"] == "unknown"
+            attribute = {"sender": "WECOM_NATIVE_QUOTE_SENDER", "verifier": "WECOM_NATIVE_QUOTE_VERIFIER",
+                "contract": "WECOM_NATIVE_QUOTE_CONTRACT"}[missing]
+            native.patch.setattr(native.scrm, attribute, None)
+        return native.probe(*arguments, **options)
+
+    native.patch.setattr(native.scrm, "probe_client", probe)
+    status, receipt = native.request("POST", request)
+    assert native.calls == [], receipt
+    assert status == 200 and receipt["status"] == "not_sent"
+    assert receipt["reason"] == "native_quote_provider_contract_unverified" and receipt["contract"] == CONTRACT
+    assert native.inspect(request) == native.request("POST", request) == (200, receipt)

@@ -23,10 +23,9 @@ RECEIPT = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 
 class NativeGroupQuote:
-    def __init__(self, connect, read_only, identity, probe, lock, *, sender=None, verifier=None,
-                 contract=None, clock=time.time, environ=None):
+    def __init__(self, connect, read_only, identity, probe, lock, *, provider=None, clock=time.time, environ=None):
         self.connect, self.read_only, self.identity, self.probe = connect, read_only, identity, probe
-        self.lock, self.sender, self.verifier, self.contract, self.clock = lock, sender, verifier, contract, clock
+        self.lock, self.provider, self.clock = lock, provider, clock
         self.environ = os.environ if environ is None else environ
 
     def authorize(self, authorization):
@@ -69,10 +68,28 @@ class NativeGroupQuote:
         if not route["group_id"].startswith("R:") or len(route["group_id"]) <= 2:
             raise ValueError
 
+    @staticmethod
+    def _valid_contract(contract):
+        return (isinstance(contract, dict) and contract.keys() == {"source", "domain", "version"}
+            and contract["domain"] in ("synthetic", "provider_verified")
+            and all(isinstance(contract[field], str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", contract[field])
+                    for field in ("source", "version")))
+
+    def _provider(self, expected=None):
+        provider = self.provider() if callable(self.provider) else None
+        if (not isinstance(provider, dict) or provider.keys() != {"sender", "verifier", "contract"}
+                or not callable(provider["sender"]) or not callable(provider["verifier"])
+                or not self._valid_contract(provider["contract"])):
+            raise ChannelExecutionError("native_quote_provider_contract_unverified", 503)
+        if expected is not None and provider["contract"] != expected:
+            raise ChannelExecutionError("native_quote_contract_changed", 409)
+        return {**provider, "contract": dict(provider["contract"])}
+
     @classmethod
     def _validate(cls, body):
         try:
-            if not isinstance(body, dict) or body.keys() != {"purpose", "action", "decision"} or body["purpose"] != PURPOSE:
+            if (not isinstance(body, dict) or body.keys() != {"purpose", "action", "decision", "contract"}
+                    or body["purpose"] != PURPOSE or not cls._valid_contract(body["contract"])):
                 raise ValueError
             action, decision = body["action"], body["decision"]
             if (not isinstance(action, dict) or action.keys() != {"action_key", "route", "operation", "mention_member_ids", "quote", "text"}
@@ -113,12 +130,7 @@ class NativeGroupQuote:
         expected, session = self.identity()
         if tuple(route[field] for field in ADDRESS) != expected:
             raise ChannelExecutionError("native_quote_route_mismatch", 403)
-        contract = self.contract
-        if (not callable(self.sender) or not callable(self.verifier) or not isinstance(contract, dict)
-                or contract.keys() != {"source", "domain", "version"} or contract["domain"] not in ("synthetic", "provider_verified")
-                or any(not isinstance(contract[field], str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", contract[field])
-                       for field in ("source", "version"))):
-            raise ChannelExecutionError("native_quote_provider_contract_unverified", 503)
+        self._provider()
         return session
 
     def _check(self, route, authorization):
@@ -201,8 +213,9 @@ class NativeGroupQuote:
             return receipt
         with self.lock:
             self._check(route, authorization)
+            contract = self._provider()["contract"]
         return {"route": route, "operations": [OPERATION], "purposes": [PURPOSE], "transport": TRANSPORT,
-                "contract": dict(self.contract), "receiver_visible": False}
+                "contract": contract, "receiver_visible": False}
 
     def send(self, body, authorization):
         secret = self.authorize(authorization)
@@ -224,9 +237,10 @@ class NativeGroupQuote:
                 action = body["action"]
                 session = self._check(action["route"], authorization)
                 self._source(connection, body, session)
+                self._provider(body["contract"])
                 receipt = {"id": key, "action_key": key, "request": body, "status": "unknown", "receiver_visible": False,
                     "reason": "native_quote_submission_uncertain", "receipt_id": None, "transport": TRANSPORT,
-                    "contract": dict(self.contract), "reserved_at": self.clock(), "result_at": None}
+                    "contract": dict(body["contract"]), "reserved_at": self.clock(), "result_at": None}
                 connection.execute("CREATE TABLE IF NOT EXISTS wecom_native_quotes "
                     "(action_key TEXT PRIMARY KEY,request_json TEXT NOT NULL,receipt_json TEXT NOT NULL)")
                 connection.execute("INSERT INTO wecom_native_quotes VALUES (?,?,?)", (key, json.dumps(body), json.dumps(receipt)))
@@ -235,12 +249,13 @@ class NativeGroupQuote:
                     raise ChannelExecutionError("native_quote_identity_changed", 403)
                 with closing(self.read_only()) as connection:
                     self._source(connection, body, session)
+                provider = self._provider(body["contract"])
             except ChannelExecutionError as error:
                 receipt.update(status="not_sent", reason=error.code)
             else:
                 try:
-                    raw = self.sender(session, body)
-                    verdict = self.verifier(raw, session, body)
+                    raw = provider["sender"](session, body)
+                    verdict = provider["verifier"](raw, session, body)
                     if (isinstance(verdict, dict) and verdict.get("request") == body and verdict.get("client_id") == session[0]
                             and verdict.get("contract") == receipt["contract"] and verdict.get("status") in ("submitted", "failed")
                             and isinstance(verdict.get("receipt_id"), str) and RECEIPT.fullmatch(verdict["receipt_id"])

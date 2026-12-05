@@ -5,7 +5,10 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+import sys
 from threading import Thread
+from types import SimpleNamespace
+from unittest.mock import Mock
 import urllib.request
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -376,17 +379,12 @@ def test_explicit_valid_bearer_and_direct_service_api_keep_independent_authentic
 
 
 def exercise_buyer_browser(buyer, directory):
-    buyer.patch.setattr("werkzeug.serving.get_sockaddr", lambda host, port, family: (host, port))
-    server = make_server("127.0.0.1", 0, buyer.frontend_app, threaded=True)
-    assert server.server_port not in {19483, 19484, 18082, 18079}
-    thread = Thread(target=lambda: server.serve_forever(poll_interval=0.02), daemon=True)
-    thread.start()
-    origin = buyer.backend.origin = f"http://127.0.0.1:{server.server_port}"
     environment = {key: value for key, value in os.environ.items() if key not in {"ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE"}}
     selector = os.environ["ORCA_BROWSER_WORKTREE"]
     artifacts = Path(os.environ.get("ORCA_BUYER_EVIDENCE_DIR", directory / "browser-evidence"))
     artifacts.mkdir(parents=True, exist_ok=True)
     page, created, journal = None, [], []
+    server, thread, origin = None, None, None
 
     def sanitized(value):
         encoded = json.dumps(value, ensure_ascii=False)
@@ -420,6 +418,12 @@ def exercise_buyer_browser(buyer, directory):
         browser("wait", "--selector", "#goods-products .product-row")
 
     try:
+        buyer.patch.setattr("werkzeug.serving.get_sockaddr", lambda host, port, family: (host, port))
+        server = make_server("127.0.0.1", 0, buyer.frontend_app, threaded=True)
+        assert server.server_port not in {19483, 19484, 18082, 18079}
+        thread = Thread(target=lambda: server.serve_forever(poll_interval=0.02), daemon=True)
+        thread.start()
+        origin = buyer.backend.origin = f"http://127.0.0.1:{server.server_port}"
         demand = buyer.purchase()
         saved = buyer.saved_result(demand)
         assert saved["link"].startswith(origin + "/results/")
@@ -497,18 +501,44 @@ def exercise_buyer_browser(buyer, directory):
                 "forwarded_refreshed_browser_url": forwarded_address,
                 "authentication": "external synthetic provider HTTP form and verified opaque context"}
     finally:
-        closed = []
-        try:
-            for identifier in reversed(created):
+        primary_error = sys.exc_info()[1]
+        closed, failed_pages, cleanup_errors = [], [], []
+        for identifier in reversed(created):
+            try:
                 browser("tab", "close", "--page", identifier)
                 closed.append(identifier)
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=5)
+            except BaseException as error:
+                failed_pages.append(identifier)
+                cleanup_errors.append(error)
+        try:
+            if server is not None and thread is not None and thread.is_alive():
+                server.shutdown()
+        except BaseException as error:
+            cleanup_errors.append(error)
+        try:
+            if server is not None:
+                server.server_close()
+        except BaseException as error:
+            cleanup_errors.append(error)
+        try:
+            if thread is not None and thread.ident is not None:
+                thread.join(timeout=5)
+                if thread.is_alive():
+                    raise RuntimeError("buyer browser server did not stop")
+        except BaseException as error:
+            cleanup_errors.append(error)
+        try:
             (artifacts / "buyer-browser-log.json").write_text(json.dumps(sanitized(journal), ensure_ascii=False, indent=2), encoding="utf-8")
+        except BaseException as error:
+            cleanup_errors.append(error)
+        try:
             (artifacts / "buyer-browser-cleanup.json").write_text(json.dumps({"closed_page_ids": closed,
-                "server_thread_alive": thread.is_alive(), "origin": origin}, indent=2), encoding="utf-8")
+                "failed_page_ids": failed_pages, "cleanup_errors": [type(error).__name__ for error in cleanup_errors],
+                "server_thread_alive": thread.is_alive() if thread is not None else False, "origin": origin}, indent=2), encoding="utf-8")
+        except BaseException as error:
+            cleanup_errors.append(error)
+        if cleanup_errors:
+            raise BaseExceptionGroup("buyer browser cleanup failed", ([primary_error] if primary_error is not None else []) + cleanup_errors) from None
 
 
 @pytest.mark.skipif(os.environ.get("ORCA_CONNECTIVITY_BUYER_BROWSER") != "1", reason="explicit isolated Orca buyer-browser acceptance")
@@ -516,3 +546,88 @@ def test_actual_buyer_browser_authenticates_and_follows_normal_generated_links(w
     receipt = exercise_buyer_browser(BuyerCase(wecom_workbench, tmp_path), tmp_path)
     artifacts = Path(os.environ.get("ORCA_BUYER_EVIDENCE_DIR", tmp_path / "browser-evidence"))
     (artifacts / "buyer-browser-receipt.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+@pytest.mark.parametrize("failure", ["missing_worktree", "unwritable_artifacts"])
+def test_buyer_browser_preflight_failure_starts_no_resources(monkeypatch, tmp_path, failure):
+    server_factory = Mock(side_effect=AssertionError("preflight must finish before server startup"))
+    thread_factory = Mock(side_effect=AssertionError("preflight must finish before thread startup"))
+    monkeypatch.setattr(sys.modules[__name__], "make_server", server_factory)
+    monkeypatch.setattr(sys.modules[__name__], "Thread", thread_factory)
+    buyer = SimpleNamespace(patch=monkeypatch, frontend_app=object())
+    if failure == "missing_worktree":
+        monkeypatch.delenv("ORCA_BROWSER_WORKTREE", raising=False)
+        expected = KeyError
+    else:
+        monkeypatch.setenv("ORCA_BROWSER_WORKTREE", "path:synthetic-cleanup-test")
+        blocked = tmp_path / "artifact-blocker"
+        blocked.write_text("not a directory", encoding="utf-8")
+        monkeypatch.setenv("ORCA_BUYER_EVIDENCE_DIR", str(blocked))
+        expected = FileExistsError
+    with pytest.raises(expected):
+        exercise_buyer_browser(buyer, tmp_path)
+    server_factory.assert_not_called()
+    thread_factory.assert_not_called()
+
+
+def test_buyer_browser_thread_start_failure_still_closes_the_created_server(monkeypatch, tmp_path):
+    monkeypatch.setenv("ORCA_BROWSER_WORKTREE", "path:synthetic-cleanup-test")
+    monkeypatch.setenv("ORCA_BUYER_EVIDENCE_DIR", str(tmp_path / "artifacts"))
+    server = Mock(server_port=19866)
+    thread = Mock(ident=None)
+    thread.is_alive.return_value = False
+    thread.start.side_effect = RuntimeError("synthetic thread start failure")
+    monkeypatch.setattr(sys.modules[__name__], "make_server", Mock(return_value=server))
+    monkeypatch.setattr(sys.modules[__name__], "Thread", Mock(return_value=thread))
+    buyer = SimpleNamespace(patch=monkeypatch, frontend_app=object(), backend=SimpleNamespace(),
+                            provider=SimpleNamespace(contexts={}, credentials={}))
+    with pytest.raises(RuntimeError, match="synthetic thread start failure"):
+        exercise_buyer_browser(buyer, tmp_path)
+    server.server_close.assert_called_once_with()
+    server.shutdown.assert_not_called()
+    thread.join.assert_not_called()
+
+
+def test_buyer_browser_first_close_failure_still_closes_other_page_and_service(monkeypatch, tmp_path):
+    monkeypatch.setenv("ORCA_BROWSER_WORKTREE", "path:synthetic-cleanup-test")
+    artifacts = tmp_path / "artifacts"
+    monkeypatch.setenv("ORCA_BUYER_EVIDENCE_DIR", str(artifacts))
+    server = Mock(server_port=19866)
+    thread = Mock(ident=1)
+    thread.is_alive.return_value = True
+    server.shutdown.side_effect = lambda: setattr(thread.is_alive, "return_value", False)
+    monkeypatch.setattr(sys.modules[__name__], "make_server", Mock(return_value=server))
+    monkeypatch.setattr(sys.modules[__name__], "Thread", Mock(return_value=thread))
+    closed = []
+    buyer = SimpleNamespace(patch=monkeypatch, frontend_app=object(), backend=SimpleNamespace(authentications=[]),
+        provider=SimpleNamespace(contexts={}, credentials={}), purchase=lambda: {"id": "demand-cleanup"})
+    buyer.saved_result = lambda demand: {"link": buyer.backend.origin + "/results/result-cleanup"}
+
+    def cli(command, **options):
+        result = {}
+        if command[1:3] == ["tab", "create"]:
+            result = {"browserPageId": "operator-page"}
+        elif command[1:3] == ["tab", "list"]:
+            result = {"tabs": [{"browserPageId": "buyer-page", "url": buyer.backend.origin + "/results/result-cleanup"}]}
+        elif command[1] == "goto":
+            raise RuntimeError("synthetic browser body failure")
+        elif command[1:3] == ["tab", "close"]:
+            identifier = command[command.index("--page") + 1]
+            closed.append(identifier)
+            if identifier == "buyer-page":
+                return subprocess.CompletedProcess(command, 1, json.dumps({"ok": False, "error": "synthetic close failure"}), "")
+        return subprocess.CompletedProcess(command, 0, json.dumps({"ok": True, "result": result}), "")
+
+    monkeypatch.setattr(subprocess, "run", cli)
+    with pytest.raises(BaseException) as caught:
+        exercise_buyer_browser(buyer, tmp_path)
+    assert closed == ["buyer-page", "operator-page"]
+    server.shutdown.assert_called_once_with()
+    server.server_close.assert_called_once_with()
+    thread.join.assert_called_once_with(timeout=5)
+    assert isinstance(caught.value, BaseExceptionGroup)
+    assert any(isinstance(error, RuntimeError) and str(error) == "synthetic browser body failure" for error in caught.value.exceptions)
+    assert any(isinstance(error, AssertionError) and "synthetic close failure" in str(error) for error in caught.value.exceptions)
+    cleanup = json.loads((artifacts / "buyer-browser-cleanup.json").read_text(encoding="utf-8"))
+    assert cleanup["closed_page_ids"] == ["operator-page"]
+    assert cleanup["server_thread_alive"] is False

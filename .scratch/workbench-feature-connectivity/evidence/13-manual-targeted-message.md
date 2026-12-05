@@ -55,8 +55,9 @@
 - `13-browser-final.xml`：993产品 6P/1F，30.26s。正常选择/正文/版本已实看截图并完成1次11069，提交状态为submitted；helper 展开回执前未滚到viewport，因而失败。closed=true、server_thread_alive=false，错误保留，不计实际浏览器通过。
 - `13-browser-92b-d7.xml`：92b产品+d7 helper 7P/0F/0S，69.38s，包括实际浏览器、两项Node页面和四项异常清理。独立 `13-browser-92b-d7/` 保存日志、收据、清理结果及三截图；随机回环12414。截图已实际核对稳定商户/三来源/版本/正文、11069原目标/入群代次/原始合成回执、reader撤销后的新标准工厂重启及submitted/unknown双记录。
 - 收据为 success_calls=1、ambiguous_calls=1、native_calls=2、ordinary_sends=0、native_member=native-two、membership_id=membership-two、source_domain=synthetic、receiver_visible=false、reader_removed_restart=true。刷新、重启没有额外POST；closed=true、server_thread_alive=false、cleanup_errors=[]。993的两次失败仍单独保留。
+- `13-browser-b353-final.xml`：最终 b353 产品与 ec76 说明固定后，7P/0F/0S，72.45s。独立 `13-browser-b353-final/` 保存日志、收据、清理和三截图，随机回环8157。三图已实际检查：目标预览及来源/版本/正文、原生单成员11069持久回执、reader=None重启后原submitted/unknown记录；最后禁用按钮准确显示“提交单商户原生 @”。该最终收据同样为1次受理+1次不明、普通消息0、原成员/代次不变、receiver_visible=false，closed=true、server_thread_alive=false、cleanup_errors=[]。
 
-实际截图发现 reader 缺失时禁用提交按钮根据空target显示“提交群公告”的P3问题，经Sol批准只在 b353 修正按钮文字；未把展示问题包装成发送问题。b353 加最终说明固定后再独立跑最终实际浏览器，完成前不把92b+d7结果套作最终产品通过。
+实际截图发现 reader 缺失时禁用提交按钮根据空target显示“提交群公告”的P3问题，经Sol批准只在 b353 修正按钮文字；未把展示问题包装成发送问题。最终 b353 已独立跑完实际浏览器，不把92b+d7结果套作最终产品通过。
 
 `node --check middle_platform/web/workbench/admin.js` 与 `git diff --check` 通过；未跑无关全仓或CI。
 

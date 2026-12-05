@@ -399,7 +399,37 @@ def test_original_action_decision_path_cannot_change_shared_inflight_or_confirme
     assert not trade.backend.executions
 
 
-def test_sale_reservation_uses_final_action_key_and_validated_snapshot_before_queue(trade):
+def test_sale_reservation_uses_final_action_key_and_validated_snapshot_before_queue(trade, monkeypatch):
+    original_query = trade.backend.query_goods
+    original_execute = trade.backend.execute
+
+    def query_with_sale_permission(viewer_id, filters, *, seller_id="", group_id=""):
+        snapshot = original_query(viewer_id, filters, seller_id=seller_id, group_id=group_id)
+        versions = {item["id"]: item["version"] for item in snapshot["products"]}
+        snapshot["sale_permission"] = {
+            "scope": trade.store.scope, "viewer_id": viewer_id, "merchant_id": seller_id,
+            "seller_id": seller_id, "group_id": group_id, "operation": "mark_sold",
+            "allowed": True, "current": True, "product_ids": list(versions),
+            "expected_versions": versions, "source": copy.deepcopy(snapshot["query_evidence"]["source"]),
+        }
+        return snapshot
+
+    def execute_with_sale_receipt(operation, payload, action_key):
+        assert operation == payload["operation"] == "mark_sold"
+        original_execute(operation, payload, action_key)
+        source = payload["sale_evidence"]["inventory"]["query_receipt"]["source"]
+        return {
+            "state": "confirmed", "operation": operation, "action_key": action_key,
+            "scope": payload["scope"], "merchant_id": payload["merchant_id"], "group_id": payload["group_id"],
+            "product_ids": copy.deepcopy(payload["product_ids"]), "sale_quantity": payload["sale_quantity"],
+            "all_sold": payload["all_sold"], "expected_versions": copy.deepcopy(payload["expected_versions"]),
+            "source": {**source, "observed_at": trade.clock()}, "permission_checked": True,
+            "effect_verified": True, "receipt_id": "synthetic-shared-sale-effect",
+            "attempt": sum(item[2] == action_key for item in trade.backend.executions),
+        }
+
+    monkeypatch.setattr(trade.backend, "query_goods", query_with_sale_permission)
+    monkeypatch.setattr(trade.backend, "execute", execute_with_sale_receipt)
     trade.manager.bind(trade.service)
     trade.backend.products = [product()]
     trade.ingest("发布", {"intent": "sell", "filters": {"model": "iPhone 14"}}, sender="seller")
@@ -413,14 +443,20 @@ def test_sale_reservation_uses_final_action_key_and_validated_snapshot_before_qu
     action = trade.store.action(key)
     assert key.startswith("sale:")
     assert action["kind"] == "backend"
+    assert action["state"] == "confirmed"
+    assert action["attempts"] == 1
+    assert action["outcome"]["association_verified"] is True
     assert action["payload"] == payload
     assert payload["sale_quantity"] == 1
     assert payload["operation"] == "mark_sold"
+    assert payload["expected_versions"] == {"p1": 1}
+    assert snapshot["sale_permission"]["expected_versions"] == {"p1": 1}
     assert "inventory_snapshot" not in payload
     assert [item["id"] for item in products] == ["p1"]
     assert snapshot["quantity_reliable"] is True
     assert products[0]["quantity"] == 3
     assert trade.backend.products[0]["quantity"] == 2
+    assert len(trade.backend.executions) == 1
 
 
 def test_invalid_sale_does_not_reserve_or_queue_an_unproven_inventory_write(trade):

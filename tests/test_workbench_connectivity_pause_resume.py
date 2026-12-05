@@ -222,6 +222,36 @@ def test_connected_group_resume_does_not_replay_backend_writes(connected, monkey
     trade, frontend = connected
     client = frontend.test_client()
     csrf = login(client)
+    original_query = trade.backend.query_goods
+    original_execute = trade.backend.execute
+
+    def query_with_sale_permission(viewer_id, filters, *, seller_id="", group_id=""):
+        snapshot = original_query(viewer_id, filters, seller_id=seller_id, group_id=group_id)
+        versions = {item["id"]: item["version"] for item in snapshot["products"]}
+        snapshot["sale_permission"] = {
+            "scope": trade.store.scope, "viewer_id": viewer_id, "merchant_id": seller_id,
+            "seller_id": seller_id, "group_id": group_id, "operation": "mark_sold",
+            "allowed": True, "current": True, "product_ids": list(versions),
+            "expected_versions": versions, "source": dict(snapshot["query_evidence"]["source"]),
+        }
+        return snapshot
+
+    def execute_with_sale_receipt(operation, payload, action_key):
+        assert operation == payload["operation"] == "mark_sold"
+        original_execute(operation, payload, action_key)
+        source = payload["sale_evidence"]["inventory"]["query_receipt"]["source"]
+        return {
+            "state": "confirmed", "operation": operation, "action_key": action_key,
+            "scope": payload["scope"], "merchant_id": payload["merchant_id"], "group_id": payload["group_id"],
+            "product_ids": list(payload["product_ids"]), "sale_quantity": payload["sale_quantity"],
+            "all_sold": payload["all_sold"], "expected_versions": dict(payload["expected_versions"]),
+            "source": {**source, "observed_at": trade.clock()}, "permission_checked": True,
+            "effect_verified": True, "receipt_id": "synthetic-pause-sale-effect",
+            "attempt": sum(item[2] == action_key for item in trade.backend.executions),
+        }
+
+    monkeypatch.setattr(trade.backend, "query_goods", query_with_sale_permission)
+    monkeypatch.setattr(trade.backend, "execute", execute_with_sale_receipt)
     trade.recognizer.plans["listed"] = [{"intent": "sell", "filters": {"model": "iPhone 14"}, "product_ids": ["p1"]}]
     trade.recognizer.plans["reported sale"] = [{"intent": "sold", "product_ids": ["p1"], "sale_quantity": 1}]
     trade.ingest(sender="seller", text="listed")
@@ -252,6 +282,11 @@ def test_connected_group_resume_does_not_replay_backend_writes(connected, monkey
     operation, payload, key = trade.backend.executions[0]
     assert len(trade.backend.executions) == 1
     assert operation == "mark_sold" and payload["sale_quantity"] == 1 and key != initial["action_key"]
+    completed = trade.store.action(key)
+    assert completed["state"] == "confirmed" and completed["attempts"] == 1
+    assert completed["outcome"]["association_verified"] is True
+    assert trade.backend.products[0]["quantity"] == 2
+    assert trade.backend.products[0]["version"] == 2
 
 
 def test_connected_item_resume_holds_queued_message_but_not_a_new_purchase(connected, monkeypatch):

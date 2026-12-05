@@ -53,6 +53,7 @@ class MatchedCase(NativeFirstLookupCase):
         self.middle_hook = self.mapping_hook = self.scrm_hook = None
         self.target_version, self.mapping_version = "v1", "v1"
         self.mapping_changes = {}
+        self.permissions = {}
         self.products = {}
         super().__init__(*args, **kwargs)
         self.patch.setattr(self.native.scrm, "WECOM_NATIVE_MATCHED_TARGET_READER", self.read_scrm, raising=False)
@@ -125,7 +126,7 @@ class MatchedCase(NativeFirstLookupCase):
             "current": True, "complete": True, "members": members}, "mentions": {
             "source": self.source_proof("mention-permissions", self.target_version), "current": True,
             "permission_checked": True, "members": [{"member_id": member["member_id"],
-                "membership_id": member["membership_id"], "mentionable": True} for member in members]}}
+                "membership_id": member["membership_id"], "mentionable": self.permissions.get(member["member_id"], True)} for member in members]}}
 
     def read_middle(self, route):
         self.middle_reads.append(copy.deepcopy(route))
@@ -509,9 +510,10 @@ def test_scrm_rechecks_target_source_and_contract_after_durable_unknown(wecom_wo
                     return
             changed.append(True)
             if change in ("member", "permission"):
-                case.target_version = "v2"
                 if change == "member":
                     case.members.remove("fixture-buyer")
+                else:
+                    case.permissions["fixture-buyer"] = False
             elif change == "contract":
                 patch.setattr(native.scrm, "WECOM_NATIVE_MATCHED_CONTRACT", {**MATCHED_CONTRACT, "version": "matched-v2"})
             else:
@@ -556,3 +558,146 @@ def test_machine_rejects_forged_or_changed_matched_wire(wecom_workbench, tmp_pat
         body["action"]["action_key"] = hashlib.sha256(change.encode()).hexdigest()
         assert native.request("POST", body)[0] in {400, 403, 409}
         assert len(native.calls) == 1
+
+
+@pytest.mark.parametrize("mode", ["inherit", "override"])
+def test_matched_preview_plan_and_actual_message_use_same_effective_copy_version(wecom_workbench, tmp_path, mode):
+    source, patch = wecom_workbench
+    native = MatchedHarness(source, patch, tmp_path)
+    with native_http(native) as origin:
+        case = MatchedCase(source, patch, tmp_path, native, origin)
+        path = "/api/settings/wecom-reply-templates"
+        current = case.frontend.get(path).json
+        saved = case.frontend.put(path, headers=case.csrf, json={**{branch: current[branch] for branch in ("matched", "empty", "new_seller")},
+            "matched": "合成全局：{group_result}{other_result}。", "expected_version": current["_version"]})
+        assert saved.status_code == 200, saved.text
+        case.configure(purchase_wait_minutes=1, work_start="00:00", work_end="24:00")
+        current = case.rules()
+        edited = case.frontend.put("/api/workbench/wecom-group-rules/settings", headers=case.csrf, json={
+            "route": case.route, "settings": {**current["settings"], "matched_text": "合成分群：请核对这条原帖。"},
+            "expected_version": current["settings_version"], "expected_global_version": current["global_reply_version"],
+            "reply_modes": {**{branch: value["mode"] for branch, value in current["reply_text"].items()}, "matched": mode}})
+        assert edited.status_code == 200, edited.text
+        effective = case.rules()["reply_text"]["matched"]
+        case.offer("one")
+        case.activate(rule="purchase_lookup")
+        purchase, _ = case.purchase()
+        reply = case.complete_lookup(purchase)
+        assert reply["status"] == "submitted", reply
+        action, = reply["actions"]
+        request, = native.calls
+        row = case.record(purchase)
+        assert row["first_reply_gate"]["reply_text"] == action["reply_text"] == effective
+        assert effective["source"] == ("global_default" if mode == "inherit" else "group_override")
+        assert request["action"]["text"] == action["text"] == row["first_reply_gate"]["text"]
+        assert request["decision"]["reply_text_version"] == {"group": effective["group_version"], "global": effective["global_version"]}
+
+
+def test_provider_cannot_echo_boolean_version_as_the_original_integer_version(wecom_workbench, tmp_path):
+    source, patch = wecom_workbench
+    native = MatchedHarness(source, patch, tmp_path)
+
+    def forged_echo(raw, session, request):
+        result = copy.deepcopy(raw)
+        result["request"]["decision"]["condition_version"] = True
+        return result
+
+    patch.setattr(native.scrm, "WECOM_NATIVE_MATCHED_VERIFIER", forged_echo)
+    with native_http(native) as origin:
+        case = MatchedCase(source, patch, tmp_path, native, origin)
+        case.configure(purchase_wait_minutes=1, work_start="00:00", work_end="24:00")
+        case.offer("one")
+        case.activate(rule="purchase_lookup")
+        purchase, _ = case.purchase()
+        reply = case.complete_lookup(purchase)
+        assert reply["status"] == "unknown" and len(native.calls) == 1
+        assert reply["actions"][0]["reason"] == "native_quote_provider_receipt_unverified"
+
+
+@pytest.mark.parametrize("change", ["unchanged", "observed_forward", "duplicate_known_negative", "unknown_mapping", "identity_revision"])
+def test_final_product_read_rechecks_complete_frozen_target_mapping(wecom_workbench, tmp_path, change):
+    source, patch = wecom_workbench
+    native = MatchedHarness(source, patch, tmp_path)
+    with native_http(native) as origin:
+        case = MatchedCase(source, patch, tmp_path, native, origin)
+        case.configure(purchase_wait_minutes=1, work_start="00:00", work_end="24:00")
+        case.offer("one")
+        case.activate(rule="purchase_lookup")
+        purchase, _ = case.purchase()
+        case.decide_lookup(purchase)
+        observations, reserved_catalog_reads = [], []
+
+        def during_final_product_read():
+            entries = case.case.store.list(case.case.service.group_replies.outbound.kind)
+            if len(entries) != 1 or entries[0]["status"] != "unknown":
+                return
+            reserved_catalog_reads.append(len(case.middle_reads))
+            if observations or len(reserved_catalog_reads) != 2:
+                return
+            assert reserved_catalog_reads[1] > reserved_catalog_reads[0]
+            assert entries[0]["action"]["decision"]["target"]["target_proof"]["identity_source"]["version"] == "v1"
+            assert native.calls == []
+            observations.append(entries[0]["id"])
+            if change == "duplicate_known_negative":
+                case.mapping_changes["fixture-seller"] = {"approved": False, "merchant_id": "fixture-buyer"}
+            elif change == "unknown_mapping":
+                case.mapping_changes["fixture-seller"] = {"identity_source": None}
+            elif change == "identity_revision":
+                case.mapping_version = "v2"
+            elif change == "observed_forward":
+                case.clock.advance(1)
+
+        case.catalog_hook = during_final_product_read
+        case.case.service.group_replies.run()
+        reply = case.record(purchase)["first_reply"]
+        assert len(observations) == 1
+        positive = change in {"unchanged", "observed_forward"}
+        assert len(native.calls) == int(positive)
+        assert reply["status"] == ("submitted" if positive else "not_sent"), reply
+        if not positive:
+            assert reply["actions"][0]["reason"] == {"duplicate_known_negative": "native_matched_mapping_ambiguous",
+                "unknown_mapping": "native_matched_mapping_unverified", "identity_revision": "native_matched_target_changed"}[change]
+        assert source.rows("middle_platform_outbound") == [] and case.case.messenger.sends == []
+
+
+@pytest.mark.parametrize("phase", ["unchanged", "observed_forward", "first_technical", "last_technical"])
+def test_scrm_final_technical_read_rechecks_persisted_purchase_reply(wecom_workbench, tmp_path, phase):
+    source, patch = wecom_workbench
+    native = MatchedHarness(source, patch, tmp_path)
+    with native_http(native) as origin:
+        case = MatchedCase(source, patch, tmp_path, native, origin)
+        case.configure(purchase_wait_minutes=1, work_start="00:00", work_end="24:00")
+        case.offer("one")
+        case.activate(rule="purchase_lookup")
+        purchase, raw = case.purchase()
+        case.decide_lookup(purchase)
+        observations, reserved_technical_reads = [], []
+
+        def during_technical_read():
+            with closing(native.scrm.db_connect(mode="ro")) as connection:
+                if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='wecom_native_quotes'").fetchone():
+                    return
+                if not connection.execute("SELECT 1 FROM wecom_native_quotes").fetchone():
+                    return
+            reserved_technical_reads.append(len(case.scrm_reads))
+            if observations or len(reserved_technical_reads) != (1 if phase == "first_technical" else 2):
+                return
+            assert native.calls == []
+            observations.append(phase)
+            if phase == "observed_forward":
+                case.clock.advance(1)
+            elif phase != "unchanged":
+                body = "我有符合条件的两台手机"
+                case.submit_native(body, sender="fixture-seller", reply_conversation_id=GROUP,
+                    quote={"fields": [{"number": 2, "utf8": str(raw["data"]["clientMsgId"])}], "display_text": body})
+
+        case.scrm_hook = during_technical_read
+        case.case.service.group_replies.run()
+        reply = case.record(purchase)["first_reply"]
+        assert observations == [phase]
+        positive = phase in {"unchanged", "observed_forward"}
+        assert len(native.calls) == int(positive)
+        assert reply["status"] == ("submitted" if positive else "not_sent"), reply
+        if not positive:
+            assert reply["actions"][0]["reason"] == "native_quote_reply_handoff_pending"
+        assert source.rows("middle_platform_outbound") == [] and case.case.messenger.sends == []

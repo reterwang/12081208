@@ -222,6 +222,19 @@ class WeComGroupReplies:
                 return None, "product_original_no_longer_recommendable"
             if reason := self._gate(row):
                 return None, reason
-            if native and action["decision"]["target"]["target_epoch"] != (self.trade.group_whitelist.epoch(route) or {}).get("id"):
-                return None, "native_matched_target_changed"
+            if native:
+                try:
+                    target_proof = self.outbound.channel.target(route, row["merchant_id"], row["sender_id"],
+                        self.trade.group_whitelist.epoch(route))
+                except Exception as error:
+                    reason = str(error)
+                    return None, reason if reason in {"native_matched_target_reader_missing", "native_matched_target_unverified",
+                        "native_matched_mapping_unverified", "native_matched_mapping_ambiguous",
+                        "native_matched_target_changed"} else "native_matched_target_unverified"
+                if target_proof != action["decision"]["target"]:
+                    return None, "native_matched_target_changed"
+                if reason := self._gate(row):
+                    return None, reason
+                if target_proof["target_epoch"] != (self.trade.group_whitelist.epoch(route) or {}).get("id"):
+                    return None, "native_matched_target_changed"
         return action, None

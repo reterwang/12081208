@@ -152,7 +152,8 @@ class ScrmWeComGroupChannel:
 
     def _receipt(self, action, result):
         receipt_id = result.get("receipt_id")
-        if (result.get("request") != self._wire(action) or result.get("id") != action["action_key"]
+        if (json.dumps(result.get("request"), sort_keys=True, separators=(",", ":")) != json.dumps(self._wire(action), sort_keys=True, separators=(",", ":"))
+                or result.get("id") != action["action_key"]
                 or result.get("action_key") != action["action_key"] or result.get("receiver_visible") is not False
                 or result.get("transport") != TRANSPORT or result.get("contract") != action["contract"]
                 or result.get("status") not in ("submitted", "failed", "unknown", "not_sent")
@@ -164,7 +165,11 @@ class ScrmWeComGroupChannel:
                 "reason": result.get("reason") if result.get("reason") in {
                     "native_quote_delivery_unverified", "native_quote_provider_rejected", "native_quote_submission_uncertain",
                     "native_quote_provider_receipt_unverified", "native_quote_provider_outcome_unknown",
-                    "native_quote_contract_changed", "native_quote_provider_contract_unverified"} else "native_quote_not_submitted"}
+                    "native_quote_contract_changed", "native_quote_provider_contract_unverified",
+                    "native_quote_reply_handoff_pending", "native_quote_source_unverified", "native_quote_identity_changed",
+                    "native_quote_purpose_not_supported", "native_matched_target_reader_missing",
+                    "native_matched_target_unverified", "native_matched_target_changed",
+                    "native_matched_purchase_source_unverified"} else "native_quote_not_submitted"}
 
     def submit(self, action):
         purpose = action.get("purpose")

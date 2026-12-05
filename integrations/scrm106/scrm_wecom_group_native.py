@@ -347,7 +347,7 @@ class NativeGroupQuote:
                 connection.execute("BEGIN IMMEDIATE")
                 previous, receipt = self._read(connection, key)
                 if previous is not None:
-                    if previous != body:
+                    if json.dumps(previous, sort_keys=True, separators=(",", ":")) != json.dumps(body, sort_keys=True, separators=(",", ":")):
                         raise ChannelExecutionError("native_quote_action_conflict", 409)
                     return receipt
                 self._validate(body)
@@ -374,13 +374,18 @@ class NativeGroupQuote:
                 if body["purpose"] == MATCHED_PURPOSE and self._check(action["route"], authorization, body["purpose"]) != session:
                     raise ChannelExecutionError("native_quote_identity_changed", 403)
                 provider = self._provider(body["contract"], purpose=body["purpose"])
+                if body["purpose"] == MATCHED_PURPOSE:
+                    with closing(self.read_only()) as connection:
+                        self._source(connection, body, session)
             except ChannelExecutionError as error:
                 receipt.update(status="not_sent", reason=error.code)
             else:
                 try:
                     raw = provider["sender"](session, body)
                     verdict = provider["verifier"](raw, session, body)
-                    if (isinstance(verdict, dict) and verdict.get("request") == body and verdict.get("client_id") == session[0]
+                    if (isinstance(verdict, dict)
+                            and json.dumps(verdict.get("request"), sort_keys=True, separators=(",", ":")) == json.dumps(body, sort_keys=True, separators=(",", ":"))
+                            and type(verdict.get("client_id")) is type(session[0]) and verdict.get("client_id") == session[0]
                             and verdict.get("contract") == receipt["contract"] and verdict.get("status") in ("submitted", "failed")
                             and isinstance(verdict.get("receipt_id"), str) and RECEIPT.fullmatch(verdict["receipt_id"])
                             and secret not in verdict["receipt_id"]):

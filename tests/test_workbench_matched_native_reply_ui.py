@@ -89,6 +89,54 @@ assert.ok(calls.every(call => call.options === undefined));
     assert result.returncode == 0, result.stderr
 
 
+def test_normal_settings_page_labels_only_configured_native_purposes_and_each_observation():
+    script = r"""
+import assert from 'node:assert/strict';
+import {renderAdminPage} from './middle_platform/web/workbench/admin.js';
+const cases = [
+ {name: 'none', purposes: [], expected: ['用途与提供方合同待核对。'], absent: ['已配置首查', '当前仅授权']},
+ {name: 'empty-and-matched', purposes: ['first_lookup_empty', 'first_lookup_matched'],
+  expected: ['首查无匹配', '首查有匹配', '同条原生 @ 与引用'], absent: ['不包含原生 @', '新卖家']},
+ {name: 'matched-only', purposes: ['first_lookup_matched'],
+  expected: ['首查有匹配', '同条原生 @ 与引用'], absent: ['不包含原生 @', '首查无匹配', '新卖家']},
+ {name: 'seller-and-matched', purposes: ['new_seller', 'first_lookup_matched'],
+  expected: ['新卖家', '首查有匹配', '双端许可', '完整历史证据'], absent: ['首查无匹配', '不包含原生 @']},
+ {name: 'legacy-empty-and-seller', purposes: ['first_lookup_empty', 'new_seller'],
+  expected: ['首查无匹配与新卖家两个独立用途', '双端许可', '完整历史证据'], absent: ['首查有匹配']},
+ {name: 'all-three', purposes: ['first_lookup_empty', 'new_seller', 'first_lookup_matched'],
+  expected: ['首查无匹配', '首查有匹配', '同条原生 @ 与引用', '新卖家', '双端许可', '完整历史证据'],
+  absent: ['首查无匹配与新卖家两个独立用途', '不包含原生 @']}
+];
+const observations = {
+ first_lookup_empty: {group: 'R:observed-empty', label: '首查无匹配', source: 'synthetic-empty-contract'},
+ first_lookup_matched: {group: 'R:observed-matched', label: '首查有匹配', source: 'synthetic-matched-contract'},
+ new_seller: {group: 'R:observed-seller', label: '新卖家', source: 'synthetic-seller-contract'}
+};
+for (const scenario of cases) {
+ const observed = scenario.purposes.map(purpose => ({route: {group_id: observations[purpose].group}, purposes: [purpose],
+  contract: {domain: 'synthetic', source: observations[purpose].source, version: 'observed-v3'}}));
+ const ctx = {ui: {}, session: {role: 'admin'}, state: {mode: 'connected', readiness: {runtime: {mode: 'full',
+  source: 'synthetic', native_channel: {deployment_configured: true, adapter_loaded: true,
+  purposes: scenario.purposes, observed_capabilities: observed}}}},
+  icon: () => '', badge: String, formatTime: String, escape: value => String(value).replaceAll('<', '&lt;'),
+  api: () => {throw new Error('settings rendering must stay read-only');}};
+ const page = renderAdminPage('settings', ctx);
+ for (const expected of [...scenario.expected, '正式通道与收件端效果尚未独立验收。']) {
+  assert.ok(page.includes(expected), `${scenario.name} missing: ${expected}`);
+ }
+ for (const absent of scenario.absent) assert.ok(!page.includes(absent), `${scenario.name} unexpected: ${absent}`);
+ for (const purpose of scenario.purposes) {
+  const expected = observations[purpose];
+  assert.ok(page.includes(`${expected.group} · ${expected.label}`), `${scenario.name} mislabeled observed ${purpose}`);
+  assert.ok(page.includes(expected.source), `${scenario.name} missing observed source ${purpose}`);
+ }
+}
+"""
+    result = subprocess.run(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
+        cwd=Path(__file__).resolve().parents[1], timeout=15)
+    assert result.returncode == 0, result.stderr
+
+
 def matched_browser_worktree():
     selector = os.environ["ORCA_BROWSER_WORKTREE"]
     coordinator = Path(__file__).resolve().parents[2] / "workbench-connectivity-sol"

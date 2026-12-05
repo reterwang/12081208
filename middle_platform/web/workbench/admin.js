@@ -1267,8 +1267,12 @@ function renderRuntime(ctx, runtime) {
   const arrivalHelp = runtime.modules?.arrivals?.functions
     ? '<p class="admin-help">跨日人工建议不依赖发送开关、原生通道或自动工作窗口；同日自动到货仍需独立外发能力。两者沿用到货模块观测，不代表各自已有独立心跳或完成验收。</p>' : '';
   const native = runtime.native_channel;
-  const nativePurposes = native?.purposes?.includes("new_seller") ? "已配置首查无匹配与新卖家两个独立用途；新卖家还需双端许可和完整历史证据。" : native?.purposes?.includes("first_lookup_empty") ? "当前仅授权首查已核实无匹配的原生引用，不包含原生 @ 或其它业务用途。" : "用途与提供方合同待核对。";
-  const nativeHelp = native ? `<p class="admin-help">原生引用：${native.deployment_configured ? "已配置" : "未配置"} / ${native.adapter_loaded ? "已装配" : "未装配"}。${nativePurposes}${list(native.observed_capabilities).map((proof) => ` ${escape(ctx, proof.route?.group_id)} · ${proof.purposes?.includes("new_seller") ? "新卖家" : "首查无匹配"} · ${proof.contract?.domain === "synthetic" ? "合成合同" : "提供方合同"} · ${escape(ctx, proof.contract?.source)} ${escape(ctx, proof.contract?.version)}`).join("")}正式通道与收件端效果尚未独立验收。</p>` : "";
+  const nativePurposeLabels = {first_lookup_empty: "首查无匹配", first_lookup_matched: "首查有匹配（同条原生 @ 与引用）", new_seller: "新卖家"};
+  const configuredNativePurposes = list(native?.purposes).filter((purpose) => Object.hasOwn(nativePurposeLabels, purpose));
+  const nativePurposes = configuredNativePurposes.length === 1 && configuredNativePurposes[0] === "first_lookup_empty"
+    ? "当前仅授权首查已核实无匹配的原生引用，不包含原生 @ 或其它业务用途。"
+    : configuredNativePurposes.length ? `已配置${configuredNativePurposes.map((purpose) => nativePurposeLabels[purpose]).join(configuredNativePurposes.length === 2 ? "与" : "、")}${configuredNativePurposes.length === 2 ? "两个" : configuredNativePurposes.length === 3 ? "三个" : ""}独立用途。${configuredNativePurposes.includes("new_seller") ? "新卖家还需双端许可和完整历史证据。" : ""}${configuredNativePurposes.includes("first_lookup_matched") ? "首查有匹配还需独立组合合同和当前买家成员证据。" : ""}` : "用途与提供方合同待核对。";
+  const nativeHelp = native ? `<p class="admin-help">原生引用：${native.deployment_configured ? "已配置" : "未配置"} / ${native.adapter_loaded ? "已装配" : "未装配"}。${nativePurposes}${list(native.observed_capabilities).map((proof) => ` ${escape(ctx, proof.route?.group_id)} · ${escape(ctx, list(proof.purposes).map((purpose) => nativePurposeLabels[purpose] || "用途待核对").join("、") || "用途待核对")} · ${proof.contract?.domain === "synthetic" ? "合成合同" : "提供方合同"} · ${escape(ctx, proof.contract?.source)} ${escape(ctx, proof.contract?.version)}`).join("")}正式通道与收件端效果尚未独立验收。</p>` : "";
   const evidence = latest ? `最近账本结果：${display(latest.kind)} / ${display(latest.state)} · ${date(latest.recorded_at)}。` : "没有可展示的账本动作结果。";
   const assets = runtime.assets_match === true ? "前端资产与后端发布快照匹配" : runtime.assets_match === false ? "前端资产与后端发布快照不匹配" : "前端资产版本未核对";
   const paused = runtime.policy?.values?.automation_enabled === false || runtime.controls?.some((row) => row.scope_type === "global" && row.paused);

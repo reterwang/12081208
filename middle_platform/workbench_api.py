@@ -194,6 +194,10 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
         return payload
 
     def call_runtime(name, *arguments):
+        if (getattr(runtime, "concurrent_patrol_controls", False) and name in {
+                "posting_roster", "confirm_posting_roster", "posting_controls", "save_posting_control",
+                "wecom_group_whitelist", "save_wecom_group_whitelist"}):
+            return jsonify(getattr(runtime, name)(*arguments))
         with runtime.lock:
             return jsonify(getattr(runtime, name)(*arguments))
 
@@ -305,6 +309,8 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
 
     @application.errorhandler(IntegrationUnavailable)
     def unavailable(_error):
+        if str(_error) == "patrol_native_correction_21_missing":
+            return jsonify(error="原生整改提醒21尚未交付，已保存开关保持不变", reason="patrol_native_correction_21_missing"), 503
         message = "中台连接暂不可用，请检查连接状态" if runtime_mode == "connected" else "本地演练结果暂不可用，请查看事项记录"
         return jsonify(error=message), 503
 
@@ -555,6 +561,21 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
         if "_operator" in payload:
             raise ValueError("operator identity must come from the local session")
         return call_runtime("confirm_posting_roster", payload, current_operator())
+
+    @application.get("/api/workbench/wecom-patrol-controls")
+    @require()
+    def posting_controls():
+        operator = current_operator()
+        authorize_operator(operator)
+        return call_runtime("posting_controls", operator)
+
+    @application.put("/api/workbench/wecom-patrol-controls")
+    @require("admin")
+    def save_posting_control():
+        payload = body()
+        if "_operator" in payload:
+            raise ValueError("operator identity must come from the local session")
+        return call_runtime("save_posting_control", payload, current_operator())
 
     @application.get("/api/workbench/group-sends")
     @require()

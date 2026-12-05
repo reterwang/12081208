@@ -21,7 +21,7 @@ MODULES = {
     "dispatch": ("platform", "message_channel"),
     "coalesce": (),
     "reconciliation": ("platform", "message_channel"),
-    "patrol": ("route_catalog", "posting_classifier", "roster"),
+    "patrol": ("route_catalog", "posting_classifier", "roster", "posting_product_evidence"),
     "first_lookup": ("route_catalog", "group_catalog", "product_evidence"),
     "first_reply": ("native_quote_channel",),
     "arrivals": ("group_catalog", "product_evidence", "native_mention_quote_channel", "arrival_target_reader", "same_day_arrival_contract"),
@@ -201,6 +201,7 @@ class RuntimeReadiness:
             "route_catalog": (service.group_whitelist.reader is not None, whitelist["available"]),
             "posting_classifier": (legacy["recognizer_configured"], _loaded(service.posting.classifier, model=True)),
             "roster": (False, service.posting.roster.reader is not None),
+            "posting_product_evidence": (False, service.posting.publication.reader is not None),
             "group_catalog": (False, rules.catalog is not None),
             "product_evidence": (False, service.group_product_posts.evidence.reader is not None),
             "native_quote_channel": (settings.wecom_group_native_enabled, native or offline),
@@ -225,6 +226,10 @@ class RuntimeReadiness:
                     "dispatch": settings.send_enabled, "notifications": settings.feishu_enabled,
                     "orchestrator_outbox": manager.dispatcher is not None}
         scoped = {name: active.get(rule, []) for name, rule in rule_modules.items()}
+        patrol_controls = service.posting.controls()
+        if service.group_whitelist.managed:
+            scoped["patrol"] = [row["route"]["group_id"] for row in patrol_controls["routes"] if row["patrol"]["effective"]]
+            switches["patrol"] = bool(scoped["patrol"])
         group_ids = [route["group_id"] for route in routes]
         paused = {group_id: manager._blocked(group_id) for group_id in group_ids}
         modules = {}
@@ -256,6 +261,10 @@ class RuntimeReadiness:
                 "dependencies": {dependency: {"deployment_configured": current_dependencies[dependency][0],
                                                "adapter_loaded": current_dependencies[dependency][1],
                                                "contract_verified": False} for dependency in required}}
+            if name == "patrol":
+                modules[name]["routes"] = patrol_controls["routes"]
+                modules[name]["reminders"] = {"switch_on": False if service.group_whitelist.managed else settings.posting_reminders_enabled,
+                    "missing": ["patrol_native_correction_21_missing"] if service.group_whitelist.managed else []}
         first_reply = modules["first_reply"]
         first_reply["functions"] = {}
         for name, required in {"empty_quote": ("native_quote_channel", "first_lookup_empty_contract"),

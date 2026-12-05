@@ -386,6 +386,13 @@ class WorkbenchRuntime:
     def confirm_posting_roster(self, payload, operator):
         return self.service.posting.roster.confirm(payload, require_operator(operator, admin=True))
 
+    def posting_controls(self, operator):
+        require_operator(operator)
+        return self.service.posting.controls()
+
+    def save_posting_control(self, payload, operator):
+        return self.service.posting.save_control(payload, require_operator(operator, admin=True))
+
     def wecom_reply_templates(self):
         return read_reply_templates(self.management)
 

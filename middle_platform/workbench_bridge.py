@@ -532,6 +532,9 @@ def register_workbench_bridge(application, service, settings, require, body, run
         manual_target_reader=manual_target_reader)
     application.extensions["workbench_bridge"] = manager
 
+    def patrol_lock():
+        return nullcontext() if not manager.synthetic and manager.service.group_whitelist.managed else run_lock
+
     def actor(payload=None):
         forwarded = (payload or {}).pop("_operator", None)
         if forwarded is None:
@@ -660,7 +663,7 @@ def register_workbench_bridge(application, service, settings, require, body, run
             if set(request.args) != set(fields) or any(len(request.args.getlist(field)) != 1 for field in fields):
                 raise ValueError("one workbench operator identity is required")
             forwarded = {"_operator": {"id": request.args["operator_id"], "role": request.args["operator_role"]}}
-        with run_lock:
+        with patrol_lock():
             return jsonify(manager.wecom_group_whitelist(actor(forwarded)))
 
     @application.put(PREFIX + "/wecom-group-whitelist")
@@ -668,13 +671,13 @@ def register_workbench_bridge(application, service, settings, require, body, run
     def bridge_save_wecom_group_whitelist():
         payload = body()
         operator = actor(payload)
-        with run_lock:
+        with patrol_lock():
             return jsonify(manager.save_wecom_group_whitelist(payload, operator))
 
     @application.get(PREFIX + "/wecom-patrol-members")
     @require("operator")
     def bridge_posting_roster():
-        with run_lock:
+        with patrol_lock():
             if request.args:
                 group_ids = request.args.getlist("group_id")
                 if set(request.args) != {"group_id"} or len(group_ids) != 1 or not group_ids[0]:
@@ -687,8 +690,27 @@ def register_workbench_bridge(application, service, settings, require, body, run
     def bridge_confirm_posting_roster():
         payload = body()
         operator = actor(payload)
-        with run_lock:
+        with patrol_lock():
             return jsonify(manager.confirm_posting_roster(payload, operator))
+
+    @application.get(PREFIX + "/wecom-patrol-controls")
+    @require("operator")
+    def bridge_posting_controls():
+        with patrol_lock():
+            return jsonify(manager.posting_controls(actor()))
+
+    @application.put(PREFIX + "/wecom-patrol-controls")
+    @require("operator")
+    def bridge_save_posting_control():
+        payload = body()
+        operator = actor(payload)
+        with patrol_lock():
+            try:
+                return jsonify(manager.save_posting_control(payload, operator))
+            except IntegrationUnavailable as error:
+                if str(error).startswith("patrol_native_correction_21_missing:"):
+                    return jsonify(error="原生整改提醒21尚未交付，已保存开关保持不变", reason="patrol_native_correction_21_missing"), 503
+                raise
 
     @application.get(PREFIX + "/group-sends")
     @require("operator")

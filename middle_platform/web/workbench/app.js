@@ -1,4 +1,4 @@
-import { renderAdminPage, handleAdminAction, loadWecomReplyTemplates, saveWecomReplyTemplates } from './admin.js';
+import { renderAdminPage, handleAdminAction, loadWecomReplyTemplates, saveWecomReplyTemplates, patrolControlReason } from './admin.js';
 import { environmentFor } from './environment.js';
 import { renderGroupArrivals, loadGroupArrivals, followGroupArrival } from './group-arrivals.js';
 
@@ -525,25 +525,43 @@ function postingReminder(record) {
   return record?.action_key && state.actions.find(action => action.action_key === record.action_key);
 }
 
-function renderPostingCounts(counts, limit, provided) {
+function renderPostingCounts(counts, limit, provided, formatGroup = groupName) {
   if (!provided) return '<p class="caption muted">当前中台未提供违规次数。</p>';
   const total = counts.reduce((sum, row) => sum + row.count, 0);
-  const rows = counts.slice(0, limit).map(row => `<tr><td>${escape(groupName(row.group_id))}</td><td class="source-quote">${escape(row.sender_id)}</td><td class="number">${escape(row.date)}</td><td class="number">${escape(row.count)}</td></tr>`);
+  const rows = counts.slice(0, limit).map(row => `<tr><td>${escape(formatGroup(row.group_id))}</td><td class="source-quote">${escape(row.sender_id)}</td><td class="number">${escape(row.date)}</td><td class="number">${escape(row.count)}</td></tr>`);
   return `<section class="card table-card" aria-label="确认违规次数"><div class="card-header"><h2>确认违规次数</h2>${badge(`${total} 次`, total ? 'warning' : 'neutral')}</div>
     ${rows.length ? `<div class="table-scroll"><table class="data-table"><thead><tr>${['来源群', '发言人 ID', '日期（北京时间）', '违规次数'].map(label => `<th scope="col">${label}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>` : '<p class="caption muted">当前筛选无已确认的违规次数。</p>'}</section>`;
+}
+
+function postingControlStatus(setting) {
+  if (!setting || typeof setting.saved_enabled !== 'boolean' || typeof setting.effective !== 'boolean') return '<p class="caption muted">未提供可核实的状态</p>';
+  const reasons = Array.isArray(setting.blocked_by) ? setting.blocked_by.map(patrolControlReason) : [];
+  return `${badge(setting.saved_enabled ? '已保存开启' : '已保存关闭', setting.saved_enabled ? 'brand' : 'neutral')} ${badge(setting.effective ? '当前生效' : '当前不生效', setting.effective ? 'success' : 'neutral')}
+    <p class="caption muted">启用起点 ${setting.started_at == null ? '—' : formatTime(setting.started_at, true)} · 操作人 ${escape(setting.operator || '—')}</p>${reasons.length ? `<p class="caption muted">${escape(reasons.join('；'))}</p>` : ''}`;
+}
+
+function renderPostingRoutes(routes, selectedGroup) {
+  const entries = routes.filter(entry => !selectedGroup || entry.route.group_id === selectedGroup);
+  const rows = entries.map(entry => `<tr><td><div class="primary-cell"><strong>${escape(entry.name || groupName(entry.route.group_id))}</strong><small>${escape(entry.route.group_id)}</small><small>${escape(entry.route.account_id)} · ${escape(entry.route.binding_id)} · ${escape(entry.route.scope)}</small></div></td>
+    <td>${postingControlStatus(entry.patrol)}</td><td>${postingControlStatus(entry.reminders)}</td><td class="caption muted">版本 ${escape(entry.version)}<p>群授权 ${escape(entry.route_epoch?.id || '未生效')}</p></td></tr>`);
+  return `<section class="card table-card" aria-label="逐群巡检状态"><div class="card-header"><h2>逐群巡检状态</h2></div>${rows.length ? `<div class="table-scroll"><table class="data-table"><thead><tr>${['授权群 / 账号 / 绑定 / 作用域', '巡检', '整改提醒', '配置版本'].map(label => `<th scope="col">${label}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>` : '<p class="caption muted">当前筛选没有可核实的授权群状态。</p>'}</section>`;
 }
 
 function renderPostingCompliance() {
   const compliance = state.posting_compliance;
   const mode = !compliance.enabled ? '未启用' : compliance.reminders_enabled ? '已配置提醒' : '仅观察';
   const group = compliance.group_id;
+  const managed = compliance.managed === true;
+  const routes = Array.isArray(compliance.routes) ? compliance.routes.filter(entry => entry?.route?.group_id) : [];
+  const routeNames = new Map(routes.filter(entry => entry.name).map(entry => [entry.route.group_id, entry.name]));
+  const postingGroupName = groupId => routeNames.get(groupId) || groupName(groupId);
   const records = (compliance.records || []).map(record => ({ ...record, date: Number.isFinite(record.occurred_at) ? POSTING_DAY.format(record.occurred_at * 1000) : '' }));
   const hasCounts = Array.isArray(compliance.violation_counts);
   const counts = hasCounts ? compliance.violation_counts : [];
   const options = (field, label, format = value => value) => [['', label], ...Array.from(
-    new Set([...records, ...counts].map(row => row[field]).filter(Boolean))).sort().map(value => [value, format(value)])];
+    new Set([...records, ...counts, ...(field === 'group_id' ? routes.map(entry => entry.route) : [])].map(row => row[field]).filter(Boolean))).sort().map(value => [value, format(value)])];
   const fields = [
-    ['posting-group', '来源群', 'group_id', options('group_id', '全部来源群', groupName)],
+    ['posting-group', '来源群', 'group_id', options('group_id', '全部来源群', postingGroupName)],
     ['posting-sender', '发言人 ID', 'sender_id', options('sender_id', '全部发言人')],
     ['posting-date', '日期（北京时间）', 'date', options('date', '全部日期')],
   ];
@@ -565,11 +583,14 @@ function renderPostingCompliance() {
       `<button class="text-button" data-action="record-detail" data-kind="message" data-id="${escape(record.quoted_event_id)}">查看被引消息</button>` : '';
     const issue = record.issue_id ? `<button class="text-button" data-action="matter" data-kind="issue" data-id="${escape(record.issue_id)}">查看待办</button>` : '';
     const excerpt = record.excerpt ? `<small class="source-quote">${escape(record.excerpt)}</small>` : '';
-    return `<tr><td class="caption muted number">${formatTime(record.occurred_at, true)}</td><td><div class="primary-cell"><strong>${escape(groupName(record.group_id))}</strong><small>${escape(record.sender_id || '未记录发言人')}</small></div></td><td>${badge(resolution ? `原判定：${label}` : label, tone)}${resolution ? `<p class="caption muted">${escape(resolution)}</p>` : ''}</td><td><div class="primary-cell">${escape(postingComplianceReason(record))}${excerpt}</div></td><td>${badge(reminder, reminderTone)}${reminderReason ? `<p class="caption muted">${escape(reminderReason)}</p>` : ''}</td><td>${source}${original}${issue}</td></tr>`;
+    return `<tr><td class="caption muted number">${formatTime(record.occurred_at, true)}</td><td><div class="primary-cell"><strong>${escape(postingGroupName(record.group_id))}</strong><small>${escape(record.sender_id || '未记录发言人')}</small></div></td><td>${badge(resolution ? `原判定：${label}` : label, tone)}${resolution ? `<p class="caption muted">${escape(resolution)}</p>` : ''}</td><td><div class="primary-cell">${escape(postingComplianceReason(record))}${excerpt}</div></td><td>${badge(reminder, reminderTone)}${reminderReason ? `<p class="caption muted">${escape(reminderReason)}</p>` : ''}</td><td>${source}${original}${issue}</td></tr>`;
   });
-  return `<section class="notice"><div>${badge(mode, compliance.enabled ? 'brand' : 'neutral')} <strong>${escape(group ? groupName(group) : '未配置群')}</strong>${group && groupName(group) !== group ? ` <span class="caption muted">${escape(group)}</span>` : ''}</div><p>仅显示授权群的巡检记录。提醒配置不代表已发送；接收方可见须核实。处罚仅记录人工决定。</p></section>
+  const summary = managed ? `${badge('逐群巡检', 'neutral')} <strong>${routes.length} 个授权群</strong>`
+    : `${badge(mode, compliance.enabled ? 'brand' : 'neutral')} <strong>${escape(group ? groupName(group) : '未配置群')}</strong>${group && groupName(group) !== group ? ` <span class="caption muted">${escape(group)}</span>` : ''}`;
+  const selectedGroup = selectedFilters.some(([name]) => name === 'posting-group') ? filters['posting-group'] : '';
+  return `<section class="notice"><div>${summary}</div><p>${managed ? '白名单授权与巡检启用分别保存；每群实际状态见下方。' : '仅显示授权群的巡检记录。'}提醒配置不代表已发送；接收方可见须核实。处罚仅记录人工决定。</p></section>
     <div class="filters">${fields.map(([name, label, , choices]) => selectFilter(name, label, choices)).join('')}</div>
-    ${renderPostingCounts(dailyCounts, limit, hasCounts)}<p class="page-footnote">每条原消息最多计一次；待核、误报不计，提醒结果不影响次数。</p>
+    ${managed ? renderPostingRoutes(routes, selectedGroup) : ''}${renderPostingCounts(dailyCounts, limit, hasCounts, postingGroupName)}<p class="page-footnote">每条原消息最多计一次；待核、误报不计，提醒结果不影响次数。</p>
     <section class="card table-card" aria-label="最近群规判定">${rows.length ? `<div class="table-scroll"><table class="data-table"><thead><tr>${['时间', '来源群 / 发言人', '判定与处置', '判定依据', '提醒状态', '关联记录'].map(label => `<th scope="col">${label}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>` : empty('暂无对应的群规巡检记录', '调整筛选；暂无可读回的判定不代表没有违规发言。')}</section>${entries.length > limit || dailyCounts.length > limit ? '<div class="pagination"><button data-action="more-records">加载更多记录</button></div>' : ''}`;
 }
 

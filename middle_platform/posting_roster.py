@@ -5,6 +5,7 @@ import hashlib
 
 from .contracts import IntegrationUnavailable
 from .store import TradeConflict, encode
+from .wecom_group_whitelist import WHITELIST_KIND, route_key
 
 
 ROSTER_KIND = "posting_roster"
@@ -41,8 +42,7 @@ class PostingRoster:
     def _route(self, group_id=None):
         whitelist = self.trade.group_whitelist
         if whitelist.managed:
-            routes = [row["route"] for row in whitelist.snapshot()["routes"]
-                      if row["active"] and row["route"]["group_id"] == group_id]
+            routes = [row["route"] for row in self.routes() if row["route"]["group_id"] == group_id]
             return routes[0] if len(routes) == 1 else None
         settings = self.trade.settings
         route = {"scope": settings.scope, "account_id": settings.posting_account_id,
@@ -52,6 +52,18 @@ class PostingRoster:
                 or not group.startswith("R:") or len(group) <= 2 or group_id not in (None, group)):
             return None
         return route
+
+    def local_epoch(self, route):
+        if route is None or not self.trade.group_whitelist.managed:
+            return None
+        saved = self.store.get(WHITELIST_KIND, "current")
+        return saved["epochs"].get(route_key(route)) if saved else None
+
+    def routes(self):
+        whitelist = self.trade.group_whitelist
+        entries = whitelist._catalog()
+        saved = self.store.get(WHITELIST_KIND, "current")
+        return [entry for key, entry in (entries or {}).items() if saved and key in saved["epochs"]]
 
     def _saved(self, route):
         return self.store.get(ROSTER_KIND, _digest(route)) if route is not None else None
@@ -91,15 +103,19 @@ class PostingRoster:
         whitelist = self.trade.group_whitelist
         if not whitelist.managed:
             return _digest([route, memberships])
-        epoch = whitelist.epoch(route)
+        epoch = self.local_epoch(route)
         return _digest([route, memberships, epoch["id"]]) if epoch else None
 
     def _view(self, route, current, confirmed):
         view = unavailable_roster(route, confirmed)
         if current is None:
             return view
-        reviewed = confirmed["memberships"] if confirmed else {}
-        employees = set(confirmed["employee_ids"]) if confirmed else set()
+        valid_confirmation = confirmed and (not self.trade.group_whitelist.managed
+            or confirmed.get("route_epoch") == self.local_epoch(route))
+        if confirmed and not valid_confirmation:
+            view["confirmed_at"] = None
+        reviewed = confirmed["memberships"] if valid_confirmation else {}
+        employees = set(confirmed["employee_ids"]) if valid_confirmation else set()
         for member_id, member in sorted(current.items()):
             same_membership = reviewed.get(member_id) == member["membership_id"]
             view["members"].append({"member_id": member_id, "nickname": member["nickname"],
@@ -112,7 +128,7 @@ class PostingRoster:
         if not whitelist.managed:
             route = self._route(group_id)
             return self._view(route, self._read(route), self._saved(route))
-        routes = [{"route": row["route"], "name": row["name"]} for row in whitelist.snapshot()["routes"] if row["active"]]
+        routes = self.routes()
         route = next((row["route"] for row in routes if row["route"]["group_id"] == group_id), None)
         return {**self._view(route, self._read(route), self._saved(route)), "routes": routes}
 
@@ -141,17 +157,23 @@ class PostingRoster:
             raise ValueError("an employee is outside the reviewed patrol roster")
         employee_ids = sorted(employee_ids)
         identifier = _digest(route)
+        epoch = self.local_epoch(route)
+        if self._route(route["group_id"]) != route:
+            raise PermissionError("patrol roster route is no longer authorized")
+        revision = self._revision(route, memberships)
         with self.store.transaction():
-            if self._route(route["group_id"]) != route:
+            if self.trade.group_whitelist.managed and (epoch is None or self.local_epoch(route) != epoch):
                 raise PermissionError("patrol roster route is no longer authorized")
-            if payload["roster_revision"] != self._revision(route, memberships):
+            if payload["roster_revision"] != revision:
                 raise TradeConflict("patrol roster changed after review")
             saved = self._saved(route)
             if expected_version != (saved["_version"] if saved else 0):
                 raise TradeConflict("patrol roster changed after confirmation")
-            if not saved or saved["memberships"] != memberships or saved["employee_ids"] != employee_ids:
+            if (self.trade.group_whitelist.managed or not saved or saved["memberships"] != memberships
+                    or saved["employee_ids"] != employee_ids):
                 saved = self.store.put(ROSTER_KIND, identifier, {"route": route, "memberships": memberships,
-                    "employee_ids": employee_ids, "confirmed_at": int(self.trade.clock())}, expected_version=expected_version)
+                    "employee_ids": employee_ids, "confirmed_at": int(self.trade.clock()),
+                    **({"route_epoch": epoch} if self.trade.group_whitelist.managed else {})}, expected_version=expected_version)
                 version = saved["_version"]
                 self.store.audit(f"posting-roster:{identifier}:{version}", "posting_roster_confirmed", route["group_id"],
                                  identifier, "authenticated_operator", {"operator": actor_id, "version": version,
@@ -166,6 +188,7 @@ class PostingRoster:
             return "review"
         saved = self._saved(route)
         if (not saved or version != saved["_version"] or occurred_at <= saved["confirmed_at"]
+                or self.trade.group_whitelist.managed and saved.get("route_epoch") != self.local_epoch(route)
                 or sender_id not in saved["memberships"]):
             return "review"
         proof = self._read(route)
@@ -174,3 +197,23 @@ class PostingRoster:
                 or self._route(group_id) != route or version != self.version(group_id)):
             return "review"
         return "employee" if sender_id in saved["employee_ids"] else "merchant"
+
+    def identity(self, event, version):
+        route = {field: event[field] for field in ("scope", "account_id", "binding_id", "group_id")}
+        saved = self._saved(route)
+        current = self._read(route) if self._route(route["group_id"]) == route else None
+        member = current.get(event["sender_id"]) if current is not None else None
+        identity = {"route": route, "roster_version": saved["_version"] if saved else 0,
+                    "route_epoch": self.local_epoch(route), "membership_id": member["membership_id"] if member else None,
+                    "role": "review"}
+        if (saved and version == saved["_version"] and event["occurred_at"] > saved["confirmed_at"]
+                and member and saved["memberships"].get(event["sender_id"]) == member["membership_id"]
+                and (not self.trade.group_whitelist.managed or saved.get("route_epoch") == identity["route_epoch"])):
+            identity["role"] = "employee" if event["sender_id"] in saved["employee_ids"] else "merchant"
+        return identity
+
+    def identity_current(self, identity):
+        saved = self._saved(identity["route"])
+        return ((saved["_version"] if saved else 0) == identity["roster_version"]
+                and (not self.trade.group_whitelist.managed
+                     or self.local_epoch(identity["route"]) == identity["route_epoch"]))

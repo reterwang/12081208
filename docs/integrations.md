@@ -103,7 +103,13 @@ POST 精确包含 `scope/account_id/binding_id/group_id/kind/action_key/merchant
 - `posting_product_reader(route, event_id, links)` 是部署侧注入的只读链接判据，回显同一路由、原消息 `event_id`、候选 `links`，以 `status=verified_product_link` 或 `status=no_product_link` 给出经核验结论。不明链接、无法可靠解析的引用或读源失败按待核，不根据域名猜测真实性。明确缺合规商品链接或夹带无关引流的商品帖留证、不收录为本群在架；机况字段不完整或抽取失败不单独作违规。通过巡检仍须满足原有入盘来源、卖家权限与商品核验，不自动入盘。
 - `posting_outbound` 仅支持显式注入 `OfflineWeComChannel`。商品帖整改只用路由完全匹配的 `native_mention_and_quote`：渠道名单中须唯一核对当前、已验证、可 `@` 的原发帖人；引用保留同群原生消息 ID、原发帖人和原文，固定正文为「老板，这条商品帖不满足我们的要求，请重新发送。」能力或证据缺失时只登记，不改发普通消息；其他明确违规仍用通用群规提醒。
 
-`TRADE_POSTING_COMPLIANCE_ENABLED`（巡检）与 `TRADE_POSTING_REMINDERS_ENABLED`（提醒）独立且都默认关闭。仅开启巡检不外发；提醒独立于 `TRADE_SEND_ENABLED`，须单独授权且通道侧明确允许，同一条原消息最多尝试一次，不跨群、不私发、不补发。同一路由的合批中若存在明确违规，不额外自动发送来源不明的客服答复或澄清，正常求购仍单独处理。
+`TRADE_POSTING_COMPLIANCE_ENABLED`（巡检）与 `TRADE_POSTING_REMINDERS_ENABLED`（提醒）独立且都默认关闭。受管模式下二者是部署上限；白名单、读取或确认员工均不启用巡检。管理员在「账号与群 → 逐群巡检与整改提醒」通过 `GET/PUT /api/workbench/wecom-patrol-controls` 明确操作完整四维路由。写入仅接受 `route`、`expected_version`、`route_epoch`（当前授权代次 ID）、`target=patrol|reminders` 和布尔 `enabled`，启用代次、时间和操作者由服务端保存。同值保存不换代；关闭巡检同时关闭提醒，再次开启不恢复提醒。关停不读取名册或发送能力，来源临时故障也可关停。
+
+受管巡检消息必须晚于当前进程及本群启用点；队列冻结路由、白名单代次、巡检代次、名册版本和本次入群身份。分类后重读外部证据，最终短事务核对本地代次及版本；分类期间关停、重确认或撤群后不再迟到记录违规、待办或提醒。撤群再启用后旧员工确认失效，相同员工集合重新确认也增加版本；新增或重新入群只令相应成员待核。
+
+当前正式原生整改能力属于独立的21票，尚未交付。提醒入口保留固定正文预览「老板，这条商品帖不满足我们的要求，请重新发送。」，启用返回 `503` 和 `reason=patrol_native_correction_21_missing`，已保存状态不变；受管巡检独立运行且不排提醒。人工公告、普通发送开关及离线通道均不能满足该能力。原有非受管单群巡检语义保留。同一路由的合批中若存在明确违规，不额外自动发送来源不明的客服答复或澄清，正常求购仍单独处理。
+
+标准本机启动支持 `middle_platform.run_business.USER_CONFIG.wecom_members_config_file` 和覆盖它的 `--wecom-members-config-file`。未填写时不读取名册来源，也不猜账号、端口或文件。配置文件须为绝对路径，内容为显式有限 JSON 数组，每项有完整 `route`、`endpoint`（数字回环 HTTP 的 `/ExecCommand`）、正数 `client_id`、绝对 `registry_db` 和 `runtime_state_file`；路由须匹配当前 scope，重复路由拒绝。可选 `cache_seconds` 为0至10秒、`timeout` 大于0且不超过30秒，其余分页限制见产品模块顶部 `USER_CONFIG`。启动只校验配置，实际读取时以只读 SQLite 和运行身份验证绑定，核对11035前后账号及11040完整分页、唯一成员和原生入群时间；失败清除旧缓存。通过标准 `create_app(settings, trade_adapters={"posting_roster_reader": reader})` 装配，不导入 scratch。具名读取器的存在不等于真实访问获准；商品链接正式判据仍须独立注入并核实。
 
 在「运行记录 → 群规巡检」可按群、稳定发言人 ID、北京时间日期筛选判定和次数。`GET /api/workbench/state` 的 `posting_compliance.violation_counts` 按 `group_id`、`sender_id`、原消息北京时间日期 `date` 汇总 `count`；重复事件、待核或误报不增次数，提醒状态不影响次数，原记录保留。人工记录处置不等于执行处罚。
 

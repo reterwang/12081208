@@ -8,7 +8,9 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 13/14隔离代码前置已独立验收，13完整共享锁已释放；从已push精确基线f31a44dd882a74162be053caccc1c5036c569522整票接力。独立树/分支connectivity-local-15，复用原owner /root/implement_17，开工HEAD/clean已现场核实；完整10产品/具名测试/说明一次授锁，方法见../dispatch/15-matched-native-reply.md。正式组合契约/用途权限、成员与08覆盖外缺继续传递，无新远程Task/Dispatch。
+Execution: 隔离代码已独立验收集成/push精确读回，完整15锁释放。开工基线f31a44dd882a74162be053caccc1c5036c569522，最终产品a67e715743d4a3d223ab1973c7d844269329da76、说明15a1e4b93cfec20f663a23684ab3d975ff197945、交付dccf93315a14660567380da5dfae4630784a54b3、集成e1727eb270e24d64064ae2595229702b8f97260b。独立树/分支connectivity-local-15，owner /root/implement_17；正式组合契约/用途权限、成员与08覆盖外缺继续传递，不计整票关闭，无新远程Task/Dispatch。见../evidence/15-sol-acceptance.md。
+
+Review: 三组来源/完整mapping/末技术读准确认领P2均经独立公开反例闭环，两轴最终产品及说明通过。主控最终68P及旧empty接缝6P、Spec16P+4P、作者必要相邻130P分别保留；主控矩阵4个按需browser跳过不计通过。最终同产品浏览器6P=2Node+4实际Orca场景、每场39步0error、8图/收据/清理已核；串行集成6P及远端精确读回通过。18/21仍须独立用途授权，不能据本票组合成功视为已开启。
 
 **规格覆盖：** US19–23、US38、US47–49；T03、T08–09、T15。
 

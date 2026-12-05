@@ -1,10 +1,10 @@
 # 15 主控独立验收：有匹配同条原生引用与 @
 
-Updated: 2026-12-05 12:22 Asia/Shanghai
+Updated: 2026-12-05 12:34 Asia/Shanghai
 
 ## 当前结论
 
-最终固定产品a67的三组P2均已独立闭环，Spec及Standards产品轴通过，主控专项和必要相邻通过；同产品实际browser、固定说明及交付/集成尚待完成，不解锁、不增加当前17票代码/7票整票关闭数量。原owner `/root/implement_17` 在 `connectivity-local-15` 持原完整范围。CI本轮经用户明确豁免，不查询/触发/重跑/等待，未执行不计通过。正式组合契约/机器权限、当前成员和08覆盖外缺继续保留；不合main、不部署、不启真实规则、不读真库或真实外发。
+最终固定产品a67的三组P2均已独立闭环，Spec及Standards产品和说明轴通过；主控专项、必要相邻、同产品四场实际browser、交付及串行集成后6项接缝均通过。集成e172已push精确读回，完整15代码锁释放，当前18票代码验收/7票整票关闭，自动接18。原owner `/root/implement_17` 的15交付保留在 `connectivity-local-15`。CI本轮经用户明确豁免，不查询/触发/重跑/等待，未执行不计通过。正式组合契约/机器权限、当前成员和08覆盖外缺继续保留；不合main、不部署、不启真实规则、不读真库或真实外发。
 
 ## 固定范围与阶段历史
 
@@ -64,3 +64,12 @@ Sol确认原owner仅在replies原锁加本地稳定商品投影：最后_lookup�
 - 主控固定a67全matched专项及两Node正常页面：`15-sol-a67e7157-special.xml`，**68P/0F/0E、4个按需browser跳过，256.43秒**。本轮筛选词未排中实际函数名，因此四场表现为skip而非deselected；不计通过、不重跑已通过68项，四场由作者在同产品显式执行后分别验收。主控已实际解析XML。
 - 作者新matched后端、原14 first_lookup及旧wecom_group_replies三文件最终矩阵 `15-final-a67-seams.xml`：**130P/0F/0E/0S，352.60秒**；主控已实际解析XML并核三个classname。未机械重复7520未再改的SCRM/new_seller/reply_text全矩阵；7520结果及其早期失败分列保留。
 - Spec最终原/精确探针16P之外，明确canonical none获准入口、真实其它商品quote、unavailable reference保守拒发且不标认领及旧empty原因独立补充**4P/0F/0E/0S、20.446秒**，`15-spec-a67e7157-boundaries-and-empty.xml`已解析。三组P2全部闭环，无新P1/P2/缺失/越围；不冒认Browser或正式外缺。Standards产品轴硬违反0/新增判断0，无阻断。两轴固定说明审查仍待新SHA。
+
+## 最终浏览器、固定说明及交付集成
+
+- 固定说明提交 `15a1e4b93cfec20f663a23684ab3d975ff197945` 的parent精确a67，仅两份接入说明和作者evidence；独立Spec无新P1/P2/遗漏/越围，Standards硬违反0/判断0。正式提供方、用途权限、当前成员/08覆盖及独立收件效果仍未就绪，未把隔离受理写成正式开启。
+- 作者同a67产品显式浏览器 `15-browser-a67-01.xml`：**6P/0F/0E/0S，256.490秒**，分为两Node和四场实际Orca浏览器。主控已解析四份journal/receipt/cleanup、逐张检查8图；每场39步/0error。1/2/3件分别submitted×1/2/3，partial为submitted/failed/unknown，native_calls分别1/2/3/3；普通发送0、receiver_visible=false、read_only_refresh=true、restart_get_only=true。
+- 四场随机回环端口5810/11886/8925/4682，均closed=true、server_thread_alive=false、cleanup_errors=[]，主控现场核listeners=0。最终工件位于作者树 `runtime/connectivity-acceptance/15-browser-a67-01/`，与7520历史浏览器分开，不跨产品累计。
+- 最终普通no-ff交付 `dccf93315a14660567380da5dfae4630784a54b3`：first parent=15a1，second parent=`d399ef981f743c323c4f9a9015709aa8e290456f`。14作者文件逐项blob等于15a1，11协调文件逐项等于d399，相对协调14文件1578增/84删；范围、diff、干净状态与作者远端精确读回通过。
+- 主控唯一串行集成 `e1727eb270e24d64064ae2595229702b8f97260b`，完整tree等于上述交付；独立集成后 `15-sol-integrated-e1727eb.xml` **6P/0F/0E/0S，20.579秒**，覆盖正常matched、逐件partial、末target准确claim、原键中断GET恢复、14原动作contract绑定与empty标准full成功。Node admin语法及diff通过。
+- 2026-12-05 12:34已推唯一集成分支，并由主控 `ls-remote` 精确读回e172；完整15锁释放。当前代码已验收18/24，整票关闭仍7/24，15正式依赖和25收件效果不计通过。继续整票18，不等待CI或用户批次命令。

@@ -1,9 +1,10 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-06 00:22 Asia/Shanghai
+Updated: 2026-12-06 01:53 Asia/Shanghai
 
 ## 当前接管点（覆盖下文历史调度状态）
 
+- 24本方可验包已接受并开发交付：票分支bd52a71ff08be3a336475a2ba137ddd5a0e551aa已push读回，唯一串行集成cc60c573dd2cf49639189cf4389b6b7902def46f也已push精确读回，main仍ecaabd2。12个交付文件在合入时逐blob一致，新增release固定82e252cb，三产品目录保持a849729不变；集成后12节点collect/1.40秒、diff及身份检查通过，收集不计12P。标准首四4P/10.48秒、后四4P/23.99秒，三类Chrome及规则/非空原帖增量、七fixture均接受；最终三库独立1P/25.73秒，四PID/同三路径/12备份/304比较与10精确例外经第二只读审查通过，回退/再升级零旧发送。原snapshot archive前置1F/2.41秒及代表219P/1F保留。06与正式外缺未闭合，24标needs-info、不整票关闭；仍22票功能代码集成、7票整票关闭，25/main合并/部署/真实操作未执行。详见[evidence/24-development-delivery.md](evidence/24-development-delivery.md)；下列执行中段落为历史事实。
 - 24产品仍a849729未改，主控99代表函数实际220项为219P/1旧pause/backend fixture失败；70de固定archive同错及精确缺sale_permission已定位。六fixture固定947独立21P/62.60秒且独立双轴无阻断；第七限单函数补许可/真实扣量/关联回执后070d8cd单点1P，独立增量在执行。三类actual Chrome冻结92c对象主控已3P/43.29秒并实际看截图，历史trace旋转Cookie/CSRF脱敏缺口已交原owner最小修复，helper7b01与清理工件正在独立核验。标准full缺项隔离/非空三库四阶段仍实施中；58/58主要源码身份一致，prepare90文件不含SCRM且Compose非完整部署。代码集成22票/整票关闭7票不变，24未接受；06冻结，正式外缺/25/main/部署边界保持。
 - 21最终274003b已独立接受并唯一集成为a849729，集成6P/Node/diff及push精确读回通过，完整锁释放；代码集成22票、整票关闭仍7票。主控同274新专项37项含actual Chrome全部通过，整轮42P/1旧fixture失败及70de基线1F准确保留，该精确兼容交24。24现从a849729建立干净本机独立树并由/root整票接手，内部文件范围不重叠，产品无预授锁；06继续冻结，正式外缺及25边界保持。
 - 21首固定396d995主控74P含actual Chrome及旧用途扩展136P均已退出通过，Standards无硬违反；Spec独立9P外另1F确认readiness使用旧proof把最新synthetic误标正式合同，已交原owner原范围最小返修，尚不接受/集成21。当前代码集成21票、整票关闭7票。06继续冻结；24只读收敛最终节点/21新增持久对象，仍待21接受后实跑，正式缺项与25边界不变。
@@ -112,7 +113,7 @@ Updated: 2026-12-06 00:22 Asia/Shanghai
 | 21 | native-correction | 15,20 | local | 隔离代码已独立验收集成/push精确读回，完整锁释放；正式缺项保留 | 最终274003b、集成a849729；见21-sol-acceptance |
 | 22 | issue-notifications | 无 | local | 已独立验收集成并解锁；正式飞书权限/目的地及真人可见未验，不宣称开启 | 交付8526a1ea…，产品15954858…，集成1c4f20ca…；证据见22-sol-acceptance |
 | 23 | scrm-inbox-recovery | 无 | asus16 | 已验收集成，开发整票通过；锁释放，25真实验证不计入 | `task_6967578bb7ad` / `ctx_48dfd84a3a07` / 交付`ad58e82a…` / 集成`92095162…` |
-| 24 | full-regression-release | 01–23 | local /root唯一整票owner | 已从接受的a849729建干净独立树，执行可验范围；06与正式依赖另列 | dispatch/24、六个旧fixture兼容、代表矩阵、三库四阶段及三类headless |
+| 24 | full-regression-release | 01–23 | local /root唯一整票owner | 本方可验包已接受、集成并push精确读回，执行锁释放；06及正式缺项保留，needs-info未整票关闭 | 产品a849729；测试82e252cb；交付bd52a71、集成cc60c57；见24-development-delivery |
 | 25 | managed-live-acceptance | 24 及独立授权 | local Sol | needs-info，未授权不执行 | — |
 
 ## 整票锁与调度合同

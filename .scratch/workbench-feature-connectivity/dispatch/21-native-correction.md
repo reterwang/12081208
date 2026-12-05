@@ -22,6 +22,10 @@
 
 Sol本机预检补充：当前outbound.attempt在第二段store写事务内执行prepare；21应在进入attempt之前完成capability/member_target等外部预检并固定action，传入attempt的prepare只核原outer lease、20当前本地授权/记录及已固定action。不得将native_action或roster.role等会重新外读的调用藏入该prepare。保持其它用途既有原子提交语义，既有POST与撤权仍串行判定；验证暂停capability/technical预检期间，正常connected关停已返回并读回后释放预检，provider提交为零。此为方法细化，20实际guard仍待验收集成后定稿，不提前授21锁。
 
+21固定外读方法补充：`attempt`在prepare之后仍经`_sources_current→_approved_source→TradeService.wecom_source_current`间接在写事务中读取目录，不能仅移动prepare便宣称消除阻塞；该callback自身包写事务，移至attempt之前调用仍不解决问题。仅整改purpose沿20的外部route核验与纯本地source方法，在进入attempt前完成可信目录/来源及原生能力/技术目标外读；事务内保留原accepted event/原文精确核对，并调用20已验收的纯本地source/gate/identity及当前记录/租约守卫。其它用途保留原分支；unknown独立占位、最终本地核对及同事务POST保持，不通过略过来源鉴权或把source_current改成恒true实现。
+
+误报并发最小扩锁预准：正常connected链有API runtime.lock、Remote整次HTTP锁、bridge run_lock及manager继承decide锁；21需保证预检期间正常误报操作能完成。仅稳定managed且非synthetic的`kind=issue/decision=mark_false_positive`在API及Remote沿20隔离认证会话避长锁；bridge须以`require_operator`取得原字符串actor，并沿`require_reason(require_object(payload))`校验，在同一短store事务中重读真实issue.reason等于`group_posting_violation`后嵌套调用原`service.decide`，重读原issue/record及双版本CAS。非巡检分支必须先退出该store事务，再取得原manager/run锁，避免store→run_lock倒序；其它decision及legacy/synthetic沿原锁。原巡检决定本就不自动run或queue通知。不得增加通用无锁decide或扩workbench_runtime/business。公开误报已返回并读回新版本后再放行预检，必须零provider提交。该三文件扩围仅为21并发接缝，仍等20最终集成后授完整票锁。
+
 correction的技术作者目标为精确`member_id/membership_id/target_epoch/target_revision/target_proof`；proof只含`roster_source/mentions_source/roster_digest/mentions_digest`，没有业务merchant或identity_source。新增局部`member_target`只沿已有technical来源双读，作者唯一且严格等于quote原作者；普通matched/arrival仍保留原商户目标严格形状，不能将merchant改成可选。SCRM按独立用途核精确原帖/全文、技术身份、固定正文及仅两个确定违规reason。20授权快照/decision最终字段须在其实际集成SHA重核后由Sol定稿。只读报告为主控忽略的`runtime/21-direct-preparation.md`，不把本准备计为21实施或测试通过。
 
 ## 完整产品锁预准
@@ -33,13 +37,16 @@ middle_platform/wecom_group_channel.py
 middle_platform/config.py
 middle_platform/server.py
 middle_platform/runtime_readiness.py
+middle_platform/workbench_api.py
+middle_platform/workbench_remote.py
+middle_platform/workbench_bridge.py
 middle_platform/web/workbench/admin.js
 middle_platform/web/workbench/app.js
 integrations/scrm106/scrm_wecom_group_native.py
 integrations/scrm106/wecom_customer_service_demo.py
 ```
 
-按15/20最终代码删去无须写的项。posting_roster、business、API/remote/bridge/runtime及08/13其它产品默认只读；20专项先只读跑必要接缝，确需兼容fixture或其它文件先交具体最小断点。与18/19等共享native/admin/server锁时整票串行，不新造通道/权限/runner。
+按15/20最终代码删去无须写的项。posting_roster、business、workbench_runtime及08/13其它产品默认只读；API/remote/bridge只授上文误报并发接缝，不能扩大其它事项调度。20专项先只读跑必要接缝，确需兼容fixture或其它文件先交具体最小断点。与18/19等共享native/admin/server锁时整票串行，不新造通道/权限/runner。
 
 新增 `tests/test_workbench_connectivity_native_correction.py`、`tests/test_workbench_native_correction_ui.py`；精确相邻可改 `tests/test_trade_group_patrol.py`、`tests/test_wecom_patrol_native_contract.py`、`tests/test_workbench_posting_counts_ui.py`、`tests/test_scrm_wecom_group_native.py`。说明限 `docs/integrations.md`、`integrations/scrm106/README.md`、本票 `evidence/21-native-correction.md`。
 

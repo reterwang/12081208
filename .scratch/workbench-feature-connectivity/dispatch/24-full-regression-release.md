@@ -6,6 +6,8 @@
 
 主控准备，尚未授锁、创建票树或指定开工SHA。沿用Run `run_9a35a14b3d78`、唯一集成分支及总PR #10。01–23本方所需代码必须全部独立验收、串行集成、必要接缝通过及push精确读回，才指定唯一拟交付源码。前票正式提供方/权限/覆盖缺项继续保留，不以一份缺项清单代替本票应该完成的隔离成功路径。
 
+21最终274验收另定位第六项继承fixture：`tests/test_workbench_connectivity_runtime.py::test_connected_full_runtime_runs_scrm_batch_maintenance_and_notification_once` 的patrol missing仍只期待roster，20后真实缺项还含posting_product_evidence。主控同274整轮42P/1F，以及70de固定archive该节点1F/6.40秒独立确认同错；两版测试文件零差异，原日志分别保留。批准24仅该节点精确改为两个实际缺项，保留后台运行、一次通知、断连/恢复及全部后续断言；不得删除用例、恢复缺项默认true或扩产品锁。它与前述五项具名兼容合计六项，实际修改后必须完整执行此节点，后续若有具体失败再定位，不能机械继续放宽。
+
 读取根AGENTS/GLOSSARY、父spec全部T01–T20、issues/24与25、CI决定、各票最终主控验收、program-status和external-dependencies。主控忽略准备为 `runtime/24-local-preparation.md`、`runtime/frontier-after-08.md`、`runtime/24-upgrade-preflight.md`；它们是各自固定旧版的准备，实际测试nodeid、产品与资源hash必须在开工SHA重核。
 
 ## 实施与整票范围

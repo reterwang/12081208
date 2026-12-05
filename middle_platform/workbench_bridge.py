@@ -235,16 +235,18 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             valid = False
             if reservation and publication and reservation["payload_fingerprint"] == stable_id(payload):
                 try:
-                    snapshot = validate_snapshot(service.backend.query_goods(payload["merchant_id"], publication["filters"],
-                        seller_id=payload["merchant_id"], group_id=payload["group_id"]), publication["filters"])
-                    products = [item for item in snapshot["products"] if item["id"] in payload["product_ids"]]
+                    snapshot = service._sold_preflight(action)
+                    products = snapshot["products"]
                     valid = encode(self._sale_snapshot(products, snapshot, payload)) == encode(reservation["snapshot"])
-                except (IntegrationUnavailable, PermissionError, ValueError, TimeoutError, ConnectionError):
+                except (IntegrationUnavailable, PermissionError, ValueError, TypeError, KeyError, OSError):
                     valid = False
             if not valid:
                 outcome = {"state": "blocked", "reason": "货盘或权限已变化，原售出范围须重新核对", "definitely_not_executed": True,
+                           "same_key_retry_allowed": False, "proof_basis": "local_preflight",
                            "synthetic": self.synthetic, "receiver_visible": False}
                 self.store.settle(action["action_key"], "blocked", outcome)
+                self.store.audit("sold-preflight:" + stable_id(action["action_key"], action["attempts"], action["_version"]),
+                    "sold_preflight", action["group_id"], action["action_key"], "inventory_authority", outcome)
                 service._issue("action", action["action_key"], "inventory_changed", outcome["reason"], action)
 
     def run(self):

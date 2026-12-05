@@ -202,14 +202,30 @@ assert.doesNotMatch(drawer.innerHTML, /data-action="retry-action"/);
     ("backend", {"definitely_not_executed": True}),
 ])
 def test_other_action_types_retain_their_existing_proof_and_inspection_controls(kind, proof):
-    action = {**membership_action("blocked", outcome=proof), "kind": kind, "payload": {"operation": "mark_sold"}}
-    ui_script(snapshot(actions=[action]), r"""
+    payload = {"operation": "mark_sold"}
+    cases = [(proof, True)]
+    if kind == "backend":
+        source = {"id": "sold-authority", "domain": "synthetic", "dataset_id": "sold-fixture",
+                  "version": "stock-source-A", "observed_at": 1796428791}
+        payload = {"operation": "mark_sold", "scope": "scope-sold", "merchant_id": "merchant-stable", "group_id": "group-stable",
+                   "product_ids": ["phone-original"], "sale_quantity": 1, "all_sold": False,
+                   "expected_versions": {"phone-original": "stock-version-A"},
+                   "sale_evidence": {"inventory": {"query_receipt": {"source": source}}}}
+        receipt = {**{field: payload[field] for field in ("operation", "scope", "merchant_id", "group_id", "product_ids",
+                   "sale_quantity", "all_sold", "expected_versions")}, "state": "blocked", "action_key": "membership:batch-member",
+                   "attempt": 1, "receipt_id": "same-sold-action-proof", "source": source, "permission_checked": True,
+                   "definitely_not_executed": True, "same_key_retry_allowed": True}
+        cases = [({"state": "blocked", "phase": "inspect", "definitely_not_executed": True, "same_key_retry_allowed": True,
+                   "association_verified": True, "proof_basis": "same_action_inspection", "receipt": receipt}, True), (proof, False)]
+    for outcome, allowed in cases:
+        action = {**membership_action("blocked", outcome=outcome), "kind": kind, "payload": payload}
+        ui_script(snapshot(actions=[action]), r"""
 await click('matter', {kind: 'action', id: 'membership:batch-member'});
-assert.match(drawer.innerHTML, /data-action="retry-action"/);
+assert.equal(drawer.innerHTML.includes('data-action="retry-action"'), __ALLOWED__);
 assert.match(drawer.innerHTML, /data-action="inspect-action"/);
 assert.doesNotMatch(drawer.innerHTML, /<h1>会员状态同步<\/h1>/);
 assert.ok(journal.every(([, method]) => method === 'GET'));
-""", setup=ACTION_READER)
+""".replace("__ALLOWED__", str(allowed).lower()), setup=ACTION_READER)
 
 
 def test_changed_authority_and_blocked_preflight_keep_the_original_evidence_labelled_as_a_snapshot():

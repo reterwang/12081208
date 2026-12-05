@@ -1,14 +1,14 @@
 # 06 可信图片进入正常业务：本机完整接力合同
 
-本文件为主控准备，尚未授产品锁、创建票树或指定开工SHA。沿用Run `run_9a35a14b3d78`与唯一总PR #10。04、05的产品接缝独立验收集成后，主控核对新的精确基线和完整文件锁再开工；不从未接受的05候选版提前开发。
+主控于2026-12-05 13:29整票授锁，开工基线精确 `f7067a8144b3998886e3fe21389000eebdf12472`。18固定cdb/说明7598已独立验收，唯一串行集成f706后5项接缝、Node/diff及push精确读回均通过，18完整锁已释放；04/05前置均已验收。独立树/分支 `connectivity-local-06` 已由root创建并核对HEAD精确f706且clean，唯一owner `/root/prepare06_resume` 开工前再次现场核对。沿用Run `run_9a35a14b3d78`与唯一总PR #10，无新远程Task/Dispatch；不追后续协调文档tip，不取可变前票树。
 
 ## 必读与方法
 
-读取AGENTS、GLOSSARY、tracker、docs/integrations.md、父spec、issues/06-image-recognition.md、CI豁免决定与主控忽略目录`runtime/06-local-preparation.md`。05最终来源校验及seller_intake须按实际开工SHA重核；准备笔记中的旧行号不作当前产品契约。
+读取AGENTS、GLOSSARY、tracker、docs/integrations.md、父spec、issues/06-image-recognition.md、CI豁免决定与主控忽略目录`runtime/06-local-preparation.md`、`runtime/06-resume-owner-preflight.md`及本合同已列其它06准备。以协调树本合同为最新授权，票树f706中的准备稿不是最新授锁记录。05最终来源校验及seller_intake按实际开工SHA重核；准备笔记中的旧行号不作当前产品契约。
 
 继续使用SCRM现有原图下载与落盘、原消息及source outbox、中台已有SHA媒体描述符与ScopedImageResolver、标准create_app/full和通用TradeRecognizer。只补获准图片跨组件物化、持久交接和业务证据接缝，不新建媒体HTTP、识图后台或另一套业务识别器。
 
-## 完整产品锁预准
+## 完整产品锁
 
 ```text
 integrations/scrm106/scrm_middle_platform.py
@@ -32,7 +32,7 @@ Sol已核两个具体业务断点，以上仅增加 `group_product_posts.py` 与
 
 既有巡检（20票）对图片 `unsupported_content` 的review保持待核，不改 `posting_compliance.py`、不伪造allowed或清除violation。未配置巡检时沿原None分支进入正常05候选；已配置但图片尚不可判合规时保留提取证据及明确待核，不能提升为recommendable。06接通业务识别/来源/回看，不扩大15/19或SCRM原生图片引用合同；机器当前拒media的保护保持，不能把OCR当quote.text、清media或降级普通消息伪造外发成功。
 
-e172固定增量已核：13/15未带来新媒体装配断点，原11文件范围保持。15现在也按持久求购买家原帖核来源，因此图片求购即使匹配文字商品帖也不获组合发送许可；06应保留此反例的零provider及零普通消息兜底，不把它当图片识别未接通。target proof不能代替逐图指纹，完整依据见主控ignored `runtime/06-after-15-preflight.md`。本笔记不授锁、不计测试通过，18集成后仍核实际新基线。
+e172至f706固定增量已核：13/15/18未新增媒体装配方法，原11文件范围保持。15现在也按持久求购买家原帖核来源，因此图片求购即使匹配文字商品帖也不获组合发送许可；06应保留此反例的零provider及零普通消息兜底，不把它当图片识别未接通。target proof不能代替逐图指纹，完整依据见主控ignored `runtime/06-after-15-preflight.md`。上述11产品、具名测试和说明完整锁仅授本owner；16/20共享完整文件继续等待，不拆半票并行。首次红绿从正常图片回调的同event持久交接起点验证，原图尚未取得不能先提交media=[]。
 
 ## 必须行为
 

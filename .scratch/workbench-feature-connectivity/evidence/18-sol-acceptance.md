@@ -1,10 +1,10 @@
 # 18 主控独立验收：同日到货一次推送
 
-Updated: 2026-12-05 13:21 Asia/Shanghai
+Updated: 2026-12-05 13:29 Asia/Shanghai
 
 ## 当前结论
 
-固定产品cdb及说明7598已独立验收，待作者合入主控指定精确协调tip、推送交付和主控唯一串行集成；尚未释放18全锁，当前18票代码集成/7票整票关闭数不变，不计正式开启。沿用Run `run_9a35a14b3d78`、唯一集成分支和总PR #10，本机子代理不伪造新Orca Task/Dispatch。CI经用户明确豁免，不查询/触发/重跑/等待，豁免不计通过。
+固定产品cdb及说明7598已独立验收，交付7244经主控串行集成f706、集成后5项接缝/Node/diff及push精确读回通过，18完整锁释放。当前19票代码集成/7票整票关闭；正式外缺保留，不计正式开启。沿用Run `run_9a35a14b3d78`、唯一集成分支和总PR #10，本机子代理不伪造新Orca Task/Dispatch。CI经用户明确豁免，不查询/触发/重跑/等待，豁免不计通过。
 
 ## 基线与完整锁
 
@@ -54,3 +54,9 @@ Updated: 2026-12-05 13:21 Asia/Shanghai
 工件在18票树ignored `runtime/connectivity-acceptance/18-browser-cdbaf8e-01/`，子目录 `waiting-1-submitted-inherit` 4图/50条命令、`open-3-partial-override` 3图/45条命令，非ok及error均0。两份cleanup均closed=true/server_thread_alive=false/cleanup_errors=[]，主控现场核随机8030/2592无监听；只关闭自建页/服务，未碰受管实例。
 
 正式主动组合请求/消息命名空间、受理verifier、当前权威成员/业务映射、08覆盖及独立arrival用途许可仍缺；25收件效果未执行。本票隔离代码通过不等于真实功能全开。下一步合指定协调tip后原分支交付，主控核完整parents/范围及产品一致、串行集成必要接缝、push精确读回后才解锁并接06。
+
+## 交付、唯一串行集成与解锁
+
+作者最终交付 `7244d212e33fa887e1c8f9aee852e27000c6e44a` 的两个parents精确为说明7598与协调tip `c6ad845b5f471ca557e000c962e68473ff3ca2d0`。主控从正式远端原分支 `codex/connectivity-local-18` 精确读回该SHA；15个作者文件与7598、9个协调文件与c6ad逐项diff为空，完整范围/diff通过。作者合后必要3项接缝 **3P/0F/0E/0S，12.840秒**，已解析其XML，不替代主控复验。
+
+主控唯一串行集成 `f7067a8144b3998886e3fe21389000eebdf12472`，无冲突且完整tree与7244一致。集成后正常arrival、开窗仅Q拒、provider中断后原键GET及02两个恢复接缝 **5P/0F/0E/0S，13.161秒**，Node/diff通过；工件 `runtime/connectivity-acceptance/18-sol-integrated-f7067a8.xml/.log`。开发分支已push并ls-remote精确读回f706，协调树clean，至此释放18完整产品/测试/说明锁。06从该精确已验收产品独立整票接力；不重跑CI、合main、部署或启真实规则，正式缺项继续保留。

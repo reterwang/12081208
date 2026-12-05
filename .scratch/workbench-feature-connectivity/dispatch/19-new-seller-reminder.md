@@ -39,7 +39,7 @@ integrations/scrm106/wecom_customer_service_demo.py
 
 具名 evidence 文件仅在现有07/08事实不足以归一既有reader时新增；不建通用provider加载器。其它共享文件仅补本用途及标准装配。rules已有参数/API、business已有capture/run、08产品默认只读；具体公开断点先申请精确扩锁，不拿SCRM缓存凑complete。
 
-新增 `tests/test_workbench_connectivity_new_seller_reminder.py`、`tests/test_workbench_new_seller_reminder_ui.py`；精确相邻可改 `tests/test_workbench_wecom_new_seller.py`、`tests/test_workbench_connectivity_reply_text.py`、`tests/test_scrm_wecom_group_native.py`。其它旧测试先只读运行必要接缝。说明限 `docs/wecom-new-seller.md`、必要 `docs/integrations.md` 和本票 `evidence/19-new-seller-reminder.md`。
+新增 `tests/test_workbench_connectivity_new_seller_reminder.py`、`tests/test_workbench_new_seller_reminder_ui.py`；精确相邻可改 `tests/test_workbench_wecom_new_seller.py`、`tests/test_workbench_connectivity_reply_text.py`、`tests/test_scrm_wecom_group_native.py`。其它旧测试先只读运行必要接缝。说明限 `docs/wecom-new-seller.md`、必要 `docs/integrations.md` 和本票 `evidence/19-new-seller-reminder.md`。公共说明当前由19持完整锁；正常更新时一并补Sol指定的 `[买家本人认证与实际生成链接](buyer-access.md)` 索引，不改11产品/测试，不与主控并行写该文件。
 
 ## 公开验收与交付
 

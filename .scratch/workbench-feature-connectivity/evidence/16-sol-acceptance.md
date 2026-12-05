@@ -17,3 +17,15 @@
 2. 自动用途`ENABLED=false`且`KEY_FILE`是缺失路径时，正常回调已落SCRM outbox，但`deliver_once`被新增`_reject_automatic_followup_key`的`FileNotFoundError`中断。新用途关闭或自身凭据不可用不能拖停独立入站；可用密钥的内容/路径双向碰撞仍须拒绝，新用途自身继续fail closed。
 
 返修不扩24旧测试、不恢复Orca、不放宽06图片边界。下一步固定新产品，独立复验原四个配对、新永久回归、标准full关键接缝和同产品headless页面，再核测试/说明增量，串行集成并push精确读回后才释放完整票锁。
+
+## 第二固定候选与独立复验
+
+主控逐12路径blob核对作者冻结清单并提交`ecb4863528bc0907c0be1744df4ab1dd84d1ea12`，直属父为6ec。23文件完整差异及干净状态已核，Node两份语法和diff检查通过。
+
+- 主控最终候选专项：新SCRM、标准full/connected、普通业务/时钟及页面共168 passed，228.50秒，0 failed/errors/skipped；`runtime/connectivity-acceptance/16-sol-final-ecb.xml/.log`。其中实际headless Chrome用例13.57秒，正常策略→合成callback/outbox→真实11029→no_response→页面直接恢复、新起点、原动作与有限回执、防重均实际执行。
+- 主控受影响鉴权和01/02/04/12白名单接缝37 passed，57.13秒，0 failed/errors/skipped；`runtime/connectivity-acceptance/16-sol-seams-ecb.xml/.log`。不与上项累计为跨版本结果，也不将CI豁免算通过。
+- Spec独立原四配对4 passed、10.07秒，另白名单撤开与新合法来源2 passed、11.31秒；原两P2已闭合。Standards最终增量0硬违反，无新增实质判断项，首可选P3保留。报告`runtime/16-{spec,standards}-final-review.md`。
+
+Spec继续公开核实出新增P2：末次route读取期间，另一个授权群通过正常bridge controls成功暂停（200）后，当前群合法跟进被`automatic_followup_control_changed`永久blocked；未暂停对照submitted。`runtime/16-spec-final-epoch-probe.py`及`16-spec-final-other-group-control-confirmed.xml/.log`为1 passed/1 failed、8.54秒。首轮探针目标群未进目录、没有实际成功pause，属于无效夹具，独立保留、不充当问题证据。
+
+根因为本地基线比较包含全部management controls与全白名单实体；首次基线贯穿后，无关群变更被错误当作本动作变化。已交原owner在原锁内最小改为相关global/account/group controls及当前route的selection/epoch纯本地投影，保留相关pending/末核及相关群撤权拒发。新增公开成对回归后再固定提交、复验；ecb仍未接受、集成或释放16锁，19票代码与7票整票关闭不变。

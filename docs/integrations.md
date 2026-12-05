@@ -180,6 +180,14 @@ SCRM 的 `WECOM_NATIVE_QUOTE_SENDER`、`WECOM_NATIVE_QUOTE_VERIFIER` 和 `WECOM_
 
 中台在事务外独立保存完整预期动作的 unknown 占位，随后与入站共用写事务准备和复核；准备的原文、正文、版本或用途改变即不提交。SCRM 同样先持久占位，未知结果不再 POST；占位后的合同变化持久记录 `not_sent/native_quote_contract_changed`，原键改变合同同样冲突。中台遇到硬中断、丢回执、重启或绑定/文案/合同变化，只用原键与原动作 GET 核对既有结果，不重建或补发；原回执保留保存时的合同，即使当前提供方已撤销也可按原动作核回。页面可展开原引用、实际正文与版本、有限脱敏回执及通道合同；`submitted` 显示「已提交 · 未核实送达」，独立收件人可见性始终不由本方回执代证。
 
+## 同版隔离交付与真实验收
+
+工作台、中台、SCRM与实际适配器分别记录固定源码和资源身份；`deploy/prepare.py` 的中台构建清单不包含SCRM组件，Compose模板也不代表完整connected/SCRM同版部署。各能力的正常入口、实际配置消费、独立用途、合成回执与正式缺项见[24能力矩阵](../.scratch/workbench-feature-connectivity/evidence/24-capability-matrix.md)。图片业务06保留阻塞，不能以SCRM人工图片显示替代。
+
+数据保留演练使用同一非空业务、管理和SCRM三个数据库副本，沿旧版→最终版→旧版→最终版运行；停写者后分别做SQLite一致快照，回退继续用升级后的原路径，不恢复旧快照、删除新记录或改用空库。原事件/动作/request、attempt、unknown、来源/合同和配置分别核对，不能只以启动成功代替数据保留。
+
+[25真实验收模板](../.scratch/workbench-feature-connectivity/evidence/25-live-acceptance-template.md) 按普通文字、单@、引用、同条组合及平台写分别记录新来源→判定→动作→通道有限回执→独立收件人或权威效果读回。模板及合成submitted均不授权部署、启用真实规则、读取正式凭据/数据或真实外发；当前运行实例与本次源码交付分别判断。
+
 ## 货盘、模型与调度
 
 ### 平台查询与原链接核验回执

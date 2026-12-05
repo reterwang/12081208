@@ -27,6 +27,7 @@ const target = {scope: 'synthetic', account_id: 'account', binding_id: 'binding'
  operations: ['targeted_group_message'], members: [{merchant_id: 'stable-merchant', nickname: '<同名>', target_revision: 'a'.repeat(64),
  evidence: {membership_id: 'membership-v1', roster_source: source, mentions_source: source, identity_source: source}}]};
 let records = [];
+let targets = [target];
 const calls = [];
 const ctx = {ui: {}, state: {mode: 'connected'}, session: {operator: 'admin', role: 'admin'}, render() {}, toast() {},
  escape: value => String(value).replaceAll('<', '&lt;'), formatTime: String, icon: () => '', badge: String,
@@ -34,9 +35,9 @@ const ctx = {ui: {}, state: {mode: 'connected'}, session: {operator: 'admin', ro
   if (options) { const record = {...options.body, status: 'submitted', operator: 'admin', member_id: 'native-original',
    membership_id: 'membership-v1', receipt: {channel: 'wecom_manual_targeted', reason: 'manual_targeted_delivery_unverified',
    raw_result: {message_id: 'synthetic-target-receipt'}}}; records = [record]; return record; }
-  return {channel: 'wecom_manual_notice', available: true, targets: [target], records, operations: {
+  return {channel: 'wecom_manual_notice', available: Boolean(targets.length), targets, records, operations: {
    group_notice: {available: false, configured: false, reason: 'manual_notice_disabled'},
-   targeted_group_message: {available: true, configured: true, reason: null}}};
+   targeted_group_message: {available: Boolean(targets.length), configured: true, reason: targets.length ? null : 'manual_targeted_reader_missing'}}};
  }};
 const action = (name, extra = {}) => handleAdminAction(name, {dataset: {}, ...extra}, ctx);
 const input = (name, value) => action('admin-input', {name, value, dataset: {draft: 'group-send'}});
@@ -57,6 +58,13 @@ assert.equal(calls.filter(Boolean).length, 1);
 assert.ok(render().includes('synthetic-target-receipt'));
 assert.ok(render().includes('native-original'));
 assert.ok(render().includes('已提交 · 未核实送达'));
+targets = [];
+await action('admin-group-send-read');
+assert.ok(render().includes('未装配独立的当前成员与原生 @ 权限来源'));
+assert.ok(render().includes('>提交单商户原生 @</button>'));
+assert.ok(!render().includes('>提交群公告</button>'));
+await action('admin-group-send-submit', {closest: () => ({reportValidity: () => true})});
+assert.equal(calls.filter(Boolean).length, 1);
 """
     result = subprocess.run(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
                             cwd=Path(__file__).resolve().parents[1], timeout=15)

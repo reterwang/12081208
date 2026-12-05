@@ -1047,7 +1047,7 @@ function renderGroupSends(ctx) {
       <label class="field admin-field"><span>消息文案</span><textarea name="text" rows="3" maxlength="2000" ${attributes}>\n${escape(ctx, draft.text)}</textarea></label>
       <p role="status">${status}${active ? ` · 动作 ${escape(ctx, active.request_id)}` : ""}</p>
       ${submitError ? notice(ctx, submitError, "warning") : ""}
-      <div class="actions">${button(ctx, connected ? targeted ? "提交单商户原生 @" : "提交群公告" : "提交到离线替身", "admin-group-send-submit", {className: "primary", disabled: locked || !target || !kinds.includes(draft.kind), disabledReason: "请核对回执或选择获准的群及动作"})}
+      <div class="actions">${button(ctx, connected ? draft.kind === "targeted_group_message" ? "提交单商户原生 @" : "提交群公告" : "提交到离线替身", "admin-group-send-submit", {className: "primary", disabled: locked || !target || !kinds.includes(draft.kind), disabledReason: "请核对回执或选择获准的群及动作"})}
       ${active?.recorded ? button(ctx, "另建动作", "admin-group-send-new", {disabled: reading || sending, disabledReason: "正在处理请求"}) : ""}</div>
     </form>` : ""}
     ${snapshot ? table(ctx, ["目标群 / 接收账号 / 绑定 / 作用域", "动作 / 商户", "操作人", "文案", "状态", "通道回执"], rows, "暂无本账号的提交记录") : ""}

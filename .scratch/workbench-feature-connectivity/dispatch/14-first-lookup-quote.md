@@ -8,6 +8,8 @@
 
 另读17-sol-acceptance；保留已验收人工follow事务外reader/最终纯本地CAS、期限收紧与原自动before_send事务及白名单双守卫，不回退已闭环P2。不得在本票把自动运输或等待的改动扩入17人工建议。
 
+2026-12-05中断收口：主控已核原outbound.attempt先独立占位、后在submit事务末保存action；外部已执行后进程中断会使后事务回滚，留下缺原动作的unknown。允许仅本票具名native分支在独立占位时，持久保存由原已接收求购、判定gate及contract导出的完整预期action，准备本身不外发。已有key先读原占位，后续同入站事务内prepare逐字段等于保存预期，仍保留原双guard、source/current及submit同锁；冲突零POST。不扩通用store/队列，不开放其它用途。重启只GET保存的原action核实，不能从新lookup/新名录重造目标或POST补发。须以具名合成SCRM外部已提交后不被Exception吞掉的中断使中台事务回滚，公开验证重启原unknown/action保留、仅GET核回及POST/效果一次，保留修前红例。
+
 正常规则参数/启停API、remote/bridge及标准full已有接线，复用而不重做。通过已有`group_rule_outbound`和明确的标准工厂装配接入一个具名SCRM原生引用边界；不新增runner、通用插件系统、独立发送队列或权限后台。源、占位、防重、控制起点和recovery继续复用已有契约。
 
 保留现有等待语义：在正常首查运行时消费当前已保存的等待参数，不借补版本把它改为登记时冻结。waiting和最终判定读回实际使用的等待、有效配置版本及到期依据。默认5分钟只用于未保存默认值，不覆盖当前设置。保存、读页、启停或重启不直接提交；启用前消息不回放。

@@ -30,6 +30,8 @@ Sol已核两个具体业务断点，以上仅增加 `group_product_posts.py` 与
 
 入站 `isolate_purchase_source` 在batch识别持久化之前调用，不能要求此时已有视觉证据。该处只按可信原生身份和有界媒体描述符做待核分批，不登记求购、不读取图片、不授业务执行。识别后由同批持久recognition/intake的逐图投影进入现有04/05目录与逐件校验；应用绑定event/native ID、图序、descriptor数量、SHA/MIME及实际调用元数据，模型只提出有限提取材料，不能用自报verified获得来源权力。保留重复digest的图序/计数，不能跨event、批次、图片或商品拼接依据；原文与图像提取分开，图中URL不升级为原帖执行链接。
 
+Sol开工方法确认：可在同一ControlledRecognizer有界只读工具循环内添加具名record_image_evidence步骤，收集模型有限提取提案；不写业务、不另调模型/HTTP/runner。当前event/native ID、图序/总数、SHA/MIME及实际model/call/finish由应用绑定，不接受模型自报verified或替换来源。材料完整并通过本批校验后才参与现目录及逐商品验证；未完整、矛盾、过滤/截断或预算耗尽保持可见待核，保留同批独立可核实文字分支。沿现max_images及调用预算，不为成功样本扩大限额；正常connected原批次/事项source与recognition视图逐图展示安全依据和实际元数据，不存base64、私人路径或原始模型回包。此确认未扩11产品/具名测试锁，子执行固定候选前结束并释放独立双轴审查槽。
+
 既有巡检（20票）对图片 `unsupported_content` 的review保持待核，不改 `posting_compliance.py`、不伪造allowed或清除violation。未配置巡检时沿原None分支进入正常05候选；已配置但图片尚不可判合规时保留提取证据及明确待核，不能提升为recommendable。06接通业务识别/来源/回看，不扩大15/19或SCRM原生图片引用合同；机器当前拒media的保护保持，不能把OCR当quote.text、清media或降级普通消息伪造外发成功。
 
 e172至f706固定增量已核：13/15/18未新增媒体装配方法，原11文件范围保持。15现在也按持久求购买家原帖核来源，因此图片求购即使匹配文字商品帖也不获组合发送许可；06应保留此反例的零provider及零普通消息兜底，不把它当图片识别未接通。target proof不能代替逐图指纹，完整依据见主控ignored `runtime/06-after-15-preflight.md`。上述11产品、具名测试和说明完整锁仅授本owner；16/20共享完整文件继续等待，不拆半票并行。首次红绿从正常图片回调的同event持久交接起点验证，原图尚未取得不能先提交media=[]。

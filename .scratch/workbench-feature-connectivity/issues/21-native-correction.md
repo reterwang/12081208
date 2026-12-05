@@ -10,7 +10,7 @@ CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；
 
 Execution: 2026-12-05 22:47从20已独立验收集成并push精确读回的70de08c8aa10bd645fdda097b3fbc9cb23dc387c本机整票接力；独立connectivity-local-21及同名codex分支，完整Owner /root/followup_prepare，建树HEAD/clean已核。最终严格decision/authorization、外读与本地末核、误报窄并发及完整锁见dispatch/21；不用Orca，不追可变前票。06冻结，正式用途/协议及25效果缺项分别保留。
 
-Acceptance: 最终274003b4b0569c10f79c644ea4682cc61b41ff93隔离代码已独立接受；readiness P2闭合，主控同产品37项21专项含actual Chrome、其它必要接缝及两轴增量通过。完整01另有一项旧fixture在70de同错，具名交24兼容，不算21产品回归。待唯一集成/接缝/push读回后释放锁；正式缺项保留，不标整票关闭。完整分轮证据见evidence/21-sol-acceptance.md。
+Acceptance: 最终274003b4b0569c10f79c644ea4682cc61b41ff93隔离代码已独立接受，并唯一串行集成a849729c9a292891beacbdb21ba5edfafc8fc9a5；集成6P、Node/diff和push精确读回通过，完整锁已释放。readiness P2闭合，主控同产品37项21专项含actual Chrome、其它必要接缝及两轴增量通过。完整01另有一项旧fixture在70de同错，具名交24兼容，不算21产品回归。正式缺项保留，不标整票关闭。完整分轮证据见../evidence/21-sol-acceptance.md。
 
 Integration: 唯一集成a849729c9a292891beacbdb21ba5edfafc8fc9a5，产品树与274零差异；集成6P/Node/diff及push精确读回通过，main仍ecaabd2，完整21锁已释放。24从该固定SHA接力，原正式缺项与25边界不变。
 

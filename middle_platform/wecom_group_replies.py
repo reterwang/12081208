@@ -1,5 +1,6 @@
 """First-result orchestration for current WeCom purchase sources only."""
 
+from .posting_compliance import CLAIM_TEXT, valid_id
 from .wecom_group_channel import MATCHED_PURPOSE, PURPOSE, TRANSPORT, ScrmWeComGroupChannel
 from .wecom_group_outbound import WeComGroupOutbound, outbound_key
 from .wecom_group_rules import _coordinates, route_key
@@ -184,6 +185,56 @@ class WeComGroupReplies:
             return "first_reply_text_changed"
         return None
 
+    @staticmethod
+    def _stable_product_evidence(value):
+        if isinstance(value, dict):
+            return {key: WeComGroupReplies._stable_product_evidence(item) for key, item in value.items()
+                if key not in {"id", "_version", "created_at", "updated_at", "read_at", "observed_at"}}
+        if isinstance(value, list):
+            return [WeComGroupReplies._stable_product_evidence(item) for item in value]
+        return value
+
+    def _local_product_projection(self, route, target):
+        posts = self.trade.group_product_posts
+        original = self.store.get(posts.kind, target)
+        if not original:
+            return None
+        claims = {}
+        for batch in self.store.list("batch"):
+            if batch.get("group_id") != route["group_id"]:
+                continue
+            for event in batch.get("events", []):
+                if (any(event.get(field) != value for field, value in route.items())
+                        or event.get("type") != "wechat.message" or event.get("direction") != "in"
+                        or event["sender_id"] == original["sender_id"] or event["occurred_at"] < original["occurred_at"]):
+                    continue
+                content = event.get("content", {})
+                quote = content.get("wecom_posting")
+                if not isinstance(quote, dict) or content.get("media"):
+                    continue
+                reply = quote.get("reply_text")
+                if (content.get("text", "").strip() not in CLAIM_TEXT
+                        and (not isinstance(reply, str) or reply.strip() not in CLAIM_TEXT)):
+                    continue
+                if quote.get("quote_status") == "none" and "quoted_message_id" not in quote and "reply_text" not in quote:
+                    continue
+                if quote.get("quote_status") == "linked":
+                    message_id = quote.get("quoted_message_id")
+                    if valid_id(message_id) and message_id != original["message_id"]:
+                        continue
+                    if (quote.get("quoted_event_id", target) != target
+                            or quote.get("quoted_sender_id", original["sender_id"]) != original["sender_id"]
+                            or any(quote.get("quoted_" + field, value) != value for field, value in route.items())):
+                        continue
+                accepted = self.store.event_record(event["event_id"])
+                if (accepted and accepted["result"].get("accepted") is True
+                        and accepted["result"].get("batch_id") == batch["id"] and accepted["payload"] == event):
+                    claims[event["event_id"]] = accepted
+        evidence = posts.evidence
+        return {"original": original, "source": self.store.event_record(target), "claims": claims,
+            "evidence": {kind: self._stable_product_evidence(self.store.get(kind, target)) for kind in (
+                evidence.read_kind, evidence.claim_kind, evidence.recommendation_kind, evidence.sale_kind)}}
+
     def _prepare(self, row, key, product_id, target):
         if reason := self._gate(row):
             return None, reason
@@ -211,7 +262,7 @@ class WeComGroupReplies:
             target_epoch=self.trade.group_whitelist.epoch(route) if native and product_id is not None else None)
         if action is None:
             return None, reason
-        if native and action["contract"] != row["first_reply_gate"].get("contract"):
+        if native and product_id is not None and action["contract"] != row["first_reply_gate"].get("contract"):
             return None, "native_quote_contract_changed"
         if reason := self._gate(row):
             return None, reason
@@ -220,6 +271,7 @@ class WeComGroupReplies:
             if verdict != "matched" or not any(post["product_id"] == product_id and post["event_id"] == target
                     and post["message_id"] == source["message_id"] and post["text"] == text for post in current_matches):
                 return None, "product_original_no_longer_recommendable"
+            product_projection = self._local_product_projection(route, target) if native else None
             if reason := self._gate(row):
                 return None, reason
             if native:
@@ -237,4 +289,6 @@ class WeComGroupReplies:
                     return None, reason
                 if target_proof["target_epoch"] != (self.trade.group_whitelist.epoch(route) or {}).get("id"):
                     return None, "native_matched_target_changed"
+                if product_projection is None or self._local_product_projection(route, target) != product_projection:
+                    return None, "product_original_no_longer_recommendable"
         return action, None

@@ -9,6 +9,7 @@ from dataclasses import replace
 import pytest
 
 from middle_platform.recognition import TradeRecognizer
+from middle_platform.posting_compliance import wecom_event_id
 from middle_platform.server import create_app
 from middle_platform.wecom_group_channel import ScrmWeComGroupChannel
 from tests.test_seller_intake import ITEM_15, seller_intent
@@ -700,4 +701,92 @@ def test_scrm_final_technical_read_rechecks_persisted_purchase_reply(wecom_workb
         assert reply["status"] == ("submitted" if positive else "not_sent"), reply
         if not positive:
             assert reply["actions"][0]["reason"] == "native_quote_reply_handoff_pending"
+        assert source.rows("middle_platform_outbound") == [] and case.case.messenger.sends == []
+
+
+@pytest.mark.parametrize("change", ["unchanged", "observed_forward", "evidence_observed_forward", "canonical_none",
+    "other_original_quote", "quoted_non_claim", "unavailable_claim", "unavailable_reference", "pending_claim", "processed_claim", "off_shelf"])
+def test_final_target_reads_preserve_current_local_product_and_claim_evidence(wecom_workbench, tmp_path, change):
+    source, patch = wecom_workbench
+    native = MatchedHarness(source, patch, tmp_path)
+    with native_http(native) as origin:
+        case = MatchedCase(source, patch, tmp_path, native, origin)
+        case.configure(purchase_wait_minutes=1, work_start="00:00", work_end="24:00")
+        if change == "other_original_quote":
+            other_original, other_raw = case.offer("other-product")
+        original, raw = case.offer("one")
+        case.activate(rule="purchase_lookup")
+        purchase, _ = case.purchase()
+        case.decide_lookup(purchase)
+        observations, reserved_catalog_reads = [], []
+
+        def note_final_product_read():
+            entries = case.case.store.list(case.case.service.group_replies.outbound.kind)
+            if len(entries) == 1 and entries[0]["status"] == "unknown":
+                reserved_catalog_reads.append(len(case.middle_reads))
+
+        def during_final_target_read():
+            if observations or len(reserved_catalog_reads) < 2:
+                return
+            entry, = case.case.store.list(case.case.service.group_replies.outbound.kind)
+            assert entry["status"] == "unknown" and native.calls == []
+            assert entry["action"]["decision"]["target"]["target_proof"]["identity_source"]["version"] == "v1"
+            observations.append(entry["id"])
+            if change == "observed_forward":
+                case.clock.advance(1)
+            elif change == "canonical_none":
+                case.clock.advance(1)
+                event = copy.deepcopy(case.case.store.event_record(purchase["event_id"])["payload"])
+                event.update(message_id="synthetic-canonical-none", occurred_at=int(case.clock()),
+                    content={"text": "1", "media": [], "wecom_posting": {"quote_status": "none"}})
+                event["event_id"] = wecom_event_id(event["binding_id"], event["account_id"], event["group_id"], event["message_id"])
+                response = case.case.client.post("/api/events", headers=case.case.token("api"), json=event)
+                assert response.status_code == 202 and response.json["accepted"] is True, response.text
+            elif change in {"evidence_observed_forward", "off_shelf"}:
+                case.clock.advance(1)
+                if change == "off_shelf":
+                    case.proof["availability"] = "off_shelf"
+                response = case.recheck(case.post(original["event_id"]))
+                assert response.status_code == 200, response.text
+                assert response.json["recommendation"]["state"] == ("excluded" if change == "off_shelf" else "recommendable")
+            elif change != "unchanged":
+                body = "收到" if change == "quoted_non_claim" else "1"
+                quoted = other_raw if change == "other_original_quote" else raw
+                metadata = {} if change == "unavailable_claim" else {"quote": {"fields": [{"number": 2,
+                    "utf8": str(quoted["data"]["clientMsgId"] + (1000 if change == "unavailable_reference" else 0))}], "display_text": body}}
+                event_id, _ = case.submit_native(body, reply_conversation_id=GROUP, **metadata)
+                case.deliver()
+                accepted = case.case.store.event_record(event_id)
+                assert accepted["result"]["accepted"] is True
+                quote = accepted["payload"]["content"]["wecom_posting"]
+                if change in {"unavailable_claim", "unavailable_reference"}:
+                    assert quote["quote_status"] == "unavailable"
+                else:
+                    assert quote["quote_status"] == "linked"
+                    assert quote["quoted_message_id"] == (other_original if change == "other_original_quote" else original)["message_id"]
+                if change == "processed_claim":
+                    response = case.recheck(case.post(original["event_id"]))
+                    assert response.status_code == 200, response.text
+                    assert response.json["first_sale"]["state"] == "claimed"
+                    assert response.json["recommendation"]["state"] == "excluded"
+
+        case.catalog_hook = note_final_product_read
+        case.middle_hook = during_final_target_read
+        case.case.service.group_replies.run()
+        reply = case.record(purchase)["first_reply"]
+        assert len(observations) == 1
+        positive = change not in {"unavailable_claim", "unavailable_reference", "pending_claim", "processed_claim", "off_shelf"}
+        assert len(native.calls) == int(positive), {"reply": reply, "observations": observations}
+        assert reply["status"] == ("mixed" if change == "other_original_quote" else "submitted" if positive else "not_sent"), reply
+        assert reply["actions"][0]["id"] == observations[0]
+        if change == "other_original_quote":
+            assert native.calls[0]["action"]["quote"]["event_id"] == original["event_id"]
+            assert reply["actions"][0]["status"] == "submitted"
+            assert reply["actions"][1]["target_event_id"] == other_original["event_id"]
+            assert reply["actions"][1]["status"] == "not_sent"
+            assert case.post(other_original["event_id"])["first_sale"]["state"] == "claimed"
+        if not positive:
+            assert reply["actions"][0]["reason"] == "product_original_no_longer_recommendable"
+        if change in {"unavailable_claim", "unavailable_reference"}:
+            assert case.post(original["event_id"])["first_sale"]["state"] not in {"claimed", "confirmed"}
         assert source.rows("middle_platform_outbound") == [] and case.case.messenger.sends == []

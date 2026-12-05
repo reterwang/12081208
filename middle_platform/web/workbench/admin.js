@@ -328,19 +328,23 @@ const FIRST_REPLY_REASONS = {
 function renderFirstReply(ctx, reply) {
   if (!reply) return "—";
   const label = ["silent_at_decision", "silent_at_attempt"].includes(reply.reason) ? "静默未发" : FIRST_REPLY_STATES[reply.status];
-  return `${escape(ctx, label)}<span class="admin-cell-meta">${escape(ctx, FIRST_REPLY_REASONS[reply.reason] || reply.reason)} · ${time(ctx, reply.at)}</span>${list(reply.actions).map((action) => {
+  return `${escape(ctx, label)}<span class="admin-cell-meta">${escape(ctx, FIRST_REPLY_REASONS[reply.reason] || reply.reason)} · ${time(ctx, reply.at)}</span>${renderNativeReplyActions(ctx, reply.actions)}`;
+}
+
+function renderNativeReplyActions(ctx, actions) {
+  return list(actions).map((action) => {
     const target = action.decision?.target;
     const operation = action.operation === "native_mention_and_quote" ? "同条原生 @ 与引用" : "原生引用";
     const transport = action.transport === "scrm_wecom_native" ? action.contract?.domain === "synthetic"
       ? `合成${operation}边界` : `SCRM ${operation}边界 · 提供方合同` : action.transport === "offline_fixture" ? "离线合成回执" : "运输来源未核实";
     return `<div>${escape(ctx, FIRST_REPLY_STATES[action.status])} · ${escape(ctx, action.product_id ?? action.quoted_message_id ?? action.target_event_id)}
       <span class="admin-cell-meta">${escape(ctx, transport)} · ${escape(ctx, action.contract?.source ?? "")} ${escape(ctx, action.contract?.version ?? "")}</span>
-      <span class="admin-cell-meta">动作 ${escape(ctx, action.id)} · ${escape(ctx, action.receipt_id ?? FIRST_REPLY_REASONS[action.reason] ?? action.reason)}</span>
+      <span class="admin-cell-meta">动作 ${escape(ctx, action.id ?? action.action_key)} · ${escape(ctx, action.receipt_id ?? FIRST_REPLY_REASONS[action.reason] ?? action.reason)}</span>
       ${action.purchase_event_id ? `<span class="admin-cell-meta">求购 ${escape(ctx, action.purchase_event_id)} · 买家 ${escape(ctx, action.buyer_id ?? "")}</span>` : ""}
       ${target ? `<span class="admin-cell-meta">商户 ${escape(ctx, target.merchant_id)} · 原生成员 ${escape(ctx, target.member_id)} · 入群代次 ${escape(ctx, target.membership_id)}</span><span class="admin-cell-meta">目标代次 ${escape(ctx, target.target_epoch)} · 修订 ${escape(ctx, target.target_revision)} · ${escape(ctx, target.target_proof?.identity_source?.id)} ${escape(ctx, target.target_proof?.identity_source?.version)} · 名册 ${escape(ctx, target.target_proof?.roster_source?.version)} · 权限 ${escape(ctx, target.target_proof?.mentions_source?.version)}</span>` : ""}
       ${action.purpose ? `<span class="admin-cell-meta">用途 ${escape(ctx, action.purpose)} · ${escape(ctx, operation)}</span>` : ""}
-      ${action.quote ? `<details><summary>引用原生消息 ${escape(ctx, action.quote.message_id)}</summary><span class="admin-cell-meta">${escape(ctx, action.quote.event_id)} · 作者 ${escape(ctx, action.quote.sender_id)}</span><pre class="source-quote">${escape(ctx, action.quote.text)}</pre><span class="admin-cell-meta">本次实际正文 · ${escape(ctx, replyTextSource(action.reply_text))}</span><p class="source-quote">${escape(ctx, action.text)}</p></details>` : ""}</div>`;
-  }).join("")}`;
+      ${action.quote ? `<details><summary>引用原生消息 ${escape(ctx, action.quote.message_id)}</summary><span class="admin-cell-meta">${escape(ctx, action.quote.event_id)} · 作者 ${escape(ctx, action.quote.sender_id)}</span><pre class="source-quote">${escape(ctx, action.quote.text)}</pre><span class="admin-cell-meta">本次实际正文 · ${escape(ctx, replyTextSource(action.reply_text))}</span><p class="source-quote">${escape(ctx, action.text)}</p></details>` : action.original_text || action.text ? `<span class="admin-cell-meta">引用 ${escape(ctx, action.quoted_message_id)} · ${escape(ctx, action.original_text)}</span><p class="source-quote">${escape(ctx, action.text)}</p>` : ""}</div>`;
+  }).join("");
 }
 
 function renderCsvReply(ctx, preview, reply) {
@@ -353,11 +357,11 @@ function renderArrivalPush(ctx, push) {
   if (!push) return "—";
   const label = ({ready: "待复核", waiting: "静默待开工", suggested: "已转跨日人工建议"})[push.status] ?? FIRST_REPLY_STATES[push.status];
   return `${escape(ctx, label)}<span class="admin-cell-meta">${escape(ctx, push.reason)} · ${time(ctx, push.due_at ?? push.at)}</span>
-    <div>原无匹配：${time(ctx, push.empty?.decided_at)} · 触发原帖 ${escape(ctx, push.trigger?.message_id)}
+    ${push.purchase ? `<details><summary>原求购 ${escape(ctx, push.purchase.message_id)}</summary><span class="admin-cell-meta">求购 ${escape(ctx, push.purchase.event_id)} · 买家 ${escape(ctx, push.purchase.sender_id)}</span><pre class="source-quote">${escape(ctx, push.purchase.text)}</pre></details>` : ""}
+    <div>原无匹配：${time(ctx, push.empty?.decided_at)}${push.empty?.version !== undefined ? `<span class="admin-cell-meta">原事实 v${escape(ctx, push.empty.version)} · 条件 v${escape(ctx, push.empty.condition_version)} · 剩余 ${escape(ctx, push.empty.quantity)}</span><span class="admin-cell-meta">${escape(ctx, push.empty.reason)} · 求购事项 ${escape(ctx, push.empty.demand_id)}</span>` : ""}
     <span class="admin-cell-meta">${escape(ctx, push.transition_reason)} · ${time(ctx, push.at)} · ${escape(ctx, push.merchant_id)}</span></div>
-    ${list(push.actions).map((action) => `<div>${escape(ctx, FIRST_REPLY_STATES[action.status])} · ${escape(ctx, action.product_id)} · 引用 ${escape(ctx, action.quoted_message_id)}
-      <span class="admin-cell-meta">${escape(ctx, action.text)} · ${escape(ctx, action.original_text)}</span>
-      <span class="admin-cell-meta">${escape(ctx, action.receipt_id ?? action.reason)}</span></div>`).join("")}`;
+    <details><summary>触发原帖 ${escape(ctx, push.trigger?.message_id)}</summary><span class="admin-cell-meta">${escape(ctx, push.trigger?.event_id)} · 商品 ${escape(ctx, push.trigger?.product_id)} · 商户 ${escape(ctx, push.trigger?.merchant_id)}</span><pre class="source-quote">${escape(ctx, push.trigger?.text)}</pre><span class="admin-cell-meta">${escape(ctx, push.trigger?.short_link)}</span></details>
+    ${renderNativeReplyActions(ctx, push.actions)}`;
 }
 
 function newSellerTime(ctx, value) {
@@ -1243,7 +1247,7 @@ const RUNTIME_SOURCES = {synthetic: "合成", sample_inventory: "样本库存", 
 const RUNTIME_RUNNERS = {internal_run: "经认证的内部执行入口", business_poll: "本地业务轮询", sample_purchase_poll: "专项求购轮询", notifications: "通知投递线程", orchestrator_outbox: "编排转发线程"};
 const RUNTIME_STATUS = {stopped: "已停止", executing: "执行中", starting: "已启动，尚无心跳", not_observed: "尚无执行记录", stale: "心跳超期", error: "最近执行出错", heartbeat: "线程有近期心跳", observed_invocation: "观察到调用（不是线程心跳）"};
 const RUNTIME_MODULES = {batches: "批次识别", maintenance: "商品事项维护", refresh: "货源刷新", followups: "普通跟进", dispatch: "消息 / 平台动作派发", coalesce: "卖家链接合并", reconciliation: "回执核对", patrol: "巡检", first_lookup: "首查", first_reply: "首次结果回复", arrivals: "到货", new_seller: "新卖家", notifications: "站内待办 / 飞书投递", orchestrator_outbox: "编排交接"};
-const RUNTIME_DEPS = {platform: "平台与身份", recognizer: "业务识别器", phone_catalog: "机型目录", message_channel: "普通消息通道", route_catalog: "授权群目录", posting_classifier: "巡检分类器", roster: "群成员名单来源", group_catalog: "群货盘覆盖", product_evidence: "原帖商品证据", native_quote_channel: "原生引用适配器", native_mention_quote_channel: "同条 @ 与引用适配器", first_lookup_empty_contract: "首查无匹配引用的提供方合同", first_lookup_matched_contract: "首查有匹配组合的独立提供方合同", matched_target_reader: "当前完整成员及买家映射来源", seller_history: "卖家入群、原帖与发货证据", seller_history_contract: "正式入群与三类历史来源", new_seller_contract: "新卖家独立用途的提供方合同", notification_destination: "飞书目的地及凭据", orchestrator: "编排交接适配器", no_enabled_group: "无生效群"};
+const RUNTIME_DEPS = {platform: "平台与身份", recognizer: "业务识别器", phone_catalog: "机型目录", message_channel: "普通消息通道", route_catalog: "授权群目录", posting_classifier: "巡检分类器", roster: "群成员名单来源", group_catalog: "群货盘覆盖", product_evidence: "原帖商品证据", native_quote_channel: "原生引用适配器", native_mention_quote_channel: "同条 @ 与引用适配器", first_lookup_empty_contract: "首查无匹配引用的提供方合同", first_lookup_matched_contract: "首查有匹配组合的独立提供方合同", matched_target_reader: "当前完整成员及买家映射来源", same_day_arrival_contract: "同日到货组合的独立提供方合同", arrival_target_reader: "同日到货当前完整成员及买家映射来源", seller_history: "卖家入群、原帖与发货证据", seller_history_contract: "正式入群与三类历史来源", new_seller_contract: "新卖家独立用途的提供方合同", notification_destination: "飞书目的地及凭据", orchestrator: "编排交接适配器", no_enabled_group: "无生效群"};
 
 function renderRuntime(ctx, runtime) {
   if (!runtime) return '<section class="card admin-directory-card"><h2>实际执行状态</h2><p class="muted">上游未提供运行观测；连接成功不代表已运行。</p></section>';
@@ -1267,11 +1271,11 @@ function renderRuntime(ctx, runtime) {
   const arrivalHelp = runtime.modules?.arrivals?.functions
     ? '<p class="admin-help">跨日人工建议不依赖发送开关、原生通道或自动工作窗口；同日自动到货仍需独立外发能力。两者沿用到货模块观测，不代表各自已有独立心跳或完成验收。</p>' : '';
   const native = runtime.native_channel;
-  const nativePurposeLabels = {first_lookup_empty: "首查无匹配", first_lookup_matched: "首查有匹配（同条原生 @ 与引用）", new_seller: "新卖家"};
+  const nativePurposeLabels = {first_lookup_empty: "首查无匹配", first_lookup_matched: "首查有匹配（同条原生 @ 与引用）", new_seller: "新卖家", same_day_arrival: "同日到货（同条原生 @ 与引用）"};
   const configuredNativePurposes = list(native?.purposes).filter((purpose) => Object.hasOwn(nativePurposeLabels, purpose));
   const nativePurposes = configuredNativePurposes.length === 1 && configuredNativePurposes[0] === "first_lookup_empty"
     ? "当前仅授权首查已核实无匹配的原生引用，不包含原生 @ 或其它业务用途。"
-    : configuredNativePurposes.length ? `已配置${configuredNativePurposes.map((purpose) => nativePurposeLabels[purpose]).join(configuredNativePurposes.length === 2 ? "与" : "、")}${configuredNativePurposes.length === 2 ? "两个" : configuredNativePurposes.length === 3 ? "三个" : ""}独立用途。${configuredNativePurposes.includes("new_seller") ? "新卖家还需双端许可和完整历史证据。" : ""}${configuredNativePurposes.includes("first_lookup_matched") ? "首查有匹配还需独立组合合同和当前买家成员证据。" : ""}` : "用途与提供方合同待核对。";
+    : configuredNativePurposes.length ? `已配置${configuredNativePurposes.map((purpose) => nativePurposeLabels[purpose]).join(configuredNativePurposes.length === 2 ? "与" : "、")}${configuredNativePurposes.length === 2 ? "两个" : configuredNativePurposes.length === 3 ? "三个" : configuredNativePurposes.length === 4 ? "四个" : ""}独立用途。${configuredNativePurposes.includes("new_seller") ? "新卖家还需双端许可和完整历史证据。" : ""}${configuredNativePurposes.includes("first_lookup_matched") ? "首查有匹配还需独立组合合同和当前买家成员证据。" : ""}${configuredNativePurposes.includes("same_day_arrival") ? "同日到货还需独立用途许可、组合合同和当前买家成员证据。" : ""}` : "用途与提供方合同待核对。";
   const nativeHelp = native ? `<p class="admin-help">原生引用：${native.deployment_configured ? "已配置" : "未配置"} / ${native.adapter_loaded ? "已装配" : "未装配"}。${nativePurposes}${list(native.observed_capabilities).map((proof) => ` ${escape(ctx, proof.route?.group_id)} · ${escape(ctx, list(proof.purposes).map((purpose) => nativePurposeLabels[purpose] || "用途待核对").join("、") || "用途待核对")} · ${proof.contract?.domain === "synthetic" ? "合成合同" : "提供方合同"} · ${escape(ctx, proof.contract?.source)} ${escape(ctx, proof.contract?.version)}`).join("")}正式通道与收件端效果尚未独立验收。</p>` : "";
   const evidence = latest ? `最近账本结果：${display(latest.kind)} / ${display(latest.state)} · ${date(latest.recorded_at)}。` : "没有可展示的账本动作结果。";
   const assets = runtime.assets_match === true ? "前端资产与后端发布快照匹配" : runtime.assets_match === false ? "前端资产与后端发布快照不匹配" : "前端资产版本未核对";

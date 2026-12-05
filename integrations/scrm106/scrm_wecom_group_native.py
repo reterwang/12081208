@@ -20,6 +20,7 @@ ADDRESS = ("scope", "account_id", "binding_id", "group_id")
 PURPOSE = "first_lookup_empty"
 NEW_SELLER_PURPOSE = "new_seller"
 MATCHED_PURPOSE = "first_lookup_matched"
+ARRIVAL_PURPOSE = "same_day_arrival"
 OPERATION = "native_quote"
 MATCHED_OPERATION = "native_mention_and_quote"
 TRANSPORT = "scrm_wecom_native"
@@ -29,10 +30,11 @@ RECEIPT = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 class NativeGroupQuote:
     def __init__(self, connect, read_only, identity, probe, lock, *, provider=None, matched_provider=None,
-                 target_reader=None, clock=time.time, environ=None):
+                 target_reader=None, arrival_provider=None, arrival_target_reader=None, clock=time.time, environ=None):
         self.connect, self.read_only, self.identity, self.probe = connect, read_only, identity, probe
         self.lock, self.provider, self.clock = lock, provider, clock
         self.matched_provider, self.target_reader = matched_provider, target_reader
+        self.arrival_provider, self.arrival_target_reader = arrival_provider, arrival_target_reader
         self.environ = os.environ if environ is None else environ
 
     def authorize(self, authorization):
@@ -83,7 +85,7 @@ class NativeGroupQuote:
                     for field in ("source", "version")))
 
     def _provider(self, expected=None, *, purpose=PURPOSE):
-        reader = self.matched_provider if purpose == MATCHED_PURPOSE else self.provider
+        reader = self.arrival_provider if purpose == ARRIVAL_PURPOSE else self.matched_provider if purpose == MATCHED_PURPOSE else self.provider
         provider = reader() if callable(reader) else None
         if (not isinstance(provider, dict) or provider.keys() != {"sender", "verifier", "contract"}
                 or not callable(provider["sender"]) or not callable(provider["verifier"])
@@ -94,9 +96,10 @@ class NativeGroupQuote:
         return {**provider, "contract": dict(provider["contract"])}
 
     def _purpose(self, purpose):
-        if (purpose not in (PURPOSE, NEW_SELLER_PURPOSE, MATCHED_PURPOSE) or purpose == NEW_SELLER_PURPOSE
+        if (purpose not in (PURPOSE, NEW_SELLER_PURPOSE, MATCHED_PURPOSE, ARRIVAL_PURPOSE) or purpose == NEW_SELLER_PURPOSE
                 and self.environ.get(PREFIX + "NEW_SELLER_ENABLED") != "true" or purpose == MATCHED_PURPOSE
-                and self.environ.get(PREFIX + "MATCHED_ENABLED") != "true"):
+                and self.environ.get(PREFIX + "MATCHED_ENABLED") != "true" or purpose == ARRIVAL_PURPOSE
+                and self.environ.get(PREFIX + "ARRIVAL_ENABLED") != "true"):
             raise ChannelExecutionError("native_quote_purpose_not_supported", 403)
 
     @staticmethod
@@ -120,29 +123,33 @@ class NativeGroupQuote:
                     or any(not isinstance(source[name], str) or not RECEIPT.fullmatch(source[name]) for name in fields - {"domain"})):
                 raise ValueError
 
-    def _technical(self, route):
-        if not callable(self.target_reader):
-            raise ChannelExecutionError("native_matched_target_reader_missing", 503)
+    def _technical(self, route, *, purpose=MATCHED_PURPOSE):
+        reader = self.arrival_target_reader if purpose == ARRIVAL_PURPOSE else self.target_reader
+        reason = "native_arrival" if purpose == ARRIVAL_PURPOSE else "native_matched"
+        if not callable(reader):
+            raise ChannelExecutionError(reason + "_target_reader_missing", 503)
         try:
-            value = self.target_reader(dict(route))
+            value = reader(dict(route))
             if value is None:
-                raise ChannelExecutionError("native_matched_target_reader_missing", 503)
+                raise ChannelExecutionError(reason + "_target_reader_missing", 503)
             return _technical_target(value, route, self.clock())
+        except ChannelExecutionError:
+            raise
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            raise ChannelExecutionError("native_matched_target_unverified", 403) from None
+            raise ChannelExecutionError(reason + "_target_unverified", 403) from None
 
     def _sources_and_target(self, connection, body, session):
-        if body["purpose"] != MATCHED_PURPOSE:
+        if body["purpose"] not in (MATCHED_PURPOSE, ARRIVAL_PURPOSE):
             self._source(connection, body, session)
             return
         route, target = body["action"]["route"], body["decision"]["target"]
-        first = self._technical(route)
+        first = self._technical(route, purpose=body["purpose"])
         self._source(connection, body, session)
-        members, permissions, stable = self._technical(route)
+        members, permissions, stable = self._technical(route, purpose=body["purpose"])
         if (first[2] != stable or any(target["target_proof"][field] != value for field, value in stable.items())
                 or members.get(target["member_id"], {}).get("membership_id") != target["membership_id"]
                 or permissions.get(target["member_id"], {}).get("mentionable") is not True):
-            raise ChannelExecutionError("native_matched_target_changed", 409)
+            raise ChannelExecutionError("native_arrival_target_changed" if body["purpose"] == ARRIVAL_PURPOSE else "native_matched_target_changed", 409)
 
     @staticmethod
     def _new_seller_decision(decision, quote):
@@ -170,12 +177,13 @@ class NativeGroupQuote:
     def _validate(cls, body):
         try:
             if (not isinstance(body, dict) or body.keys() != {"purpose", "action", "decision", "contract"}
-                    or body["purpose"] not in (PURPOSE, NEW_SELLER_PURPOSE, MATCHED_PURPOSE) or not cls._valid_contract(body["contract"])):
+                    or body["purpose"] not in (PURPOSE, NEW_SELLER_PURPOSE, MATCHED_PURPOSE, ARRIVAL_PURPOSE) or not cls._valid_contract(body["contract"])):
                 raise ValueError
             action, decision = body["action"], body["decision"]
+            combined = body["purpose"] in (MATCHED_PURPOSE, ARRIVAL_PURPOSE)
             if (not isinstance(action, dict) or action.keys() != {"action_key", "route", "operation", "mention_member_ids", "quote", "text"}
                     or not isinstance(action["action_key"], str) or not KEY.fullmatch(action["action_key"])
-                    or action["operation"] != (MATCHED_OPERATION if body["purpose"] == MATCHED_PURPOSE else OPERATION)):
+                    or action["operation"] != (MATCHED_OPERATION if combined else OPERATION)):
                 raise ValueError
             cls._route(action["route"])
             quote = action["quote"]
@@ -199,12 +207,19 @@ class NativeGroupQuote:
                         or type(decision["condition_version"]) is not int or decision["condition_version"] < 1
                         or type(decision["settings_version"]) is not int or decision["settings_version"] < 0):
                     raise ValueError
+            elif body["purpose"] == ARRIVAL_PURPOSE:
+                if (not isinstance(decision, dict) or decision.keys() != {"kind", "purchase_event_id", "arrival_event_id",
+                        "condition_version", "reply_text_version", "target"} or decision["kind"] != ARRIVAL_PURPOSE
+                        or type(decision["condition_version"]) is not int or decision["condition_version"] < 1
+                        or decision["purchase_event_id"] in (decision["arrival_event_id"], quote["event_id"])):
+                    raise ValueError
+                _identifier(decision["arrival_event_id"], "arrival_event_id")
             else:
                 cls._new_seller_decision(decision, quote)
-            if matched:
+            if combined:
                 _identifier(decision["purchase_event_id"], "purchase_event_id")
                 cls._target_fields(decision["target"])
-            if action["mention_member_ids"] != ([decision["target"]["member_id"]] if matched else []):
+            if action["mention_member_ids"] != ([decision["target"]["member_id"]] if combined else []):
                 raise ValueError
             version = decision["reply_text_version"]
             if (not isinstance(version, dict) or version.keys() != {"group", "global"}
@@ -287,15 +302,29 @@ class NativeGroupQuote:
              quote["sender_id"], source["occurred_at"])).fetchone()
         if pending:
             raise ChannelExecutionError("native_quote_reply_handoff_pending", 409)
-        if request["purpose"] == MATCHED_PURPOSE:
+        if request["purpose"] in (MATCHED_PURPOSE, ARRIVAL_PURPOSE):
             decision = request["decision"]
             purchase = _accepted_wecom_source(connection, decision["purchase_event_id"], scope=route["scope"],
                 binding=route["binding_id"], account=route["account_id"], group=route["group_id"], start_at=start)
             if not purchase or purchase.get("sender_id") != decision["target"]["member_id"]:
-                raise ChannelExecutionError("native_matched_purchase_source_unverified", 403)
+                raise ChannelExecutionError("native_arrival_purchase_source_unverified" if request["purpose"] == ARRIVAL_PURPOSE
+                    else "native_matched_purchase_source_unverified", 403)
             self._source(connection, {**request, "purpose": PURPOSE, "action": {**request["action"], "quote": {
                 **{field: purchase[field] for field in ("event_id", "message_id", "sender_id")},
                 "text": purchase["content"].get("text")}}}, session)
+            if request["purpose"] == ARRIVAL_PURPOSE:
+                arrival = _accepted_wecom_source(connection, decision["arrival_event_id"], scope=route["scope"],
+                    binding=route["binding_id"], account=route["account_id"], group=route["group_id"], start_at=start)
+                now = self.clock()
+                zone = timezone(timedelta(hours=8))
+                if (not arrival or not purchase["occurred_at"] < arrival["occurred_at"] <= now
+                        or datetime.fromtimestamp(purchase["occurred_at"], zone).date() != datetime.fromtimestamp(arrival["occurred_at"], zone).date()
+                        or datetime.fromtimestamp(arrival["occurred_at"], zone).date() != datetime.fromtimestamp(now, zone).date()):
+                    raise ChannelExecutionError("native_arrival_trigger_source_unverified", 403)
+                if arrival["event_id"] != quote["event_id"]:
+                    self._source(connection, {**request, "purpose": PURPOSE, "action": {**request["action"], "quote": {
+                        **{field: arrival[field] for field in ("event_id", "message_id", "sender_id")},
+                        "text": arrival["content"].get("text")}}}, session)
 
     @staticmethod
     def _read(connection, key):
@@ -314,8 +343,8 @@ class NativeGroupQuote:
             if "action_key" in body:
                 if not isinstance(body["action_key"], str) or not KEY.fullmatch(body["action_key"]):
                     raise ValueError
-            elif (body["purpose"] not in (PURPOSE, NEW_SELLER_PURPOSE, MATCHED_PURPOSE)
-                    or body["operation"] != (MATCHED_OPERATION if body["purpose"] == MATCHED_PURPOSE else OPERATION)):
+            elif (body["purpose"] not in (PURPOSE, NEW_SELLER_PURPOSE, MATCHED_PURPOSE, ARRIVAL_PURPOSE)
+                    or body["operation"] != (MATCHED_OPERATION if body["purpose"] in (MATCHED_PURPOSE, ARRIVAL_PURPOSE) else OPERATION)):
                 raise ValueError
         except (ValueError, TypeError, KeyError):
             raise ChannelExecutionError("native_quote_invalid_fields", 400) from None
@@ -328,8 +357,8 @@ class NativeGroupQuote:
         with self.lock:
             self._purpose(body["purpose"])
             self._check(route, authorization, body["purpose"])
-            if body["purpose"] == MATCHED_PURPOSE:
-                self._technical(route)
+            if body["purpose"] in (MATCHED_PURPOSE, ARRIVAL_PURPOSE):
+                self._technical(route, purpose=body["purpose"])
             contract = self._provider(purpose=body["purpose"])["contract"]
         return {"route": route, "operations": [body["operation"]], "purposes": [body["purpose"]], "transport": TRANSPORT,
                 "contract": contract, "receiver_visible": False}
@@ -356,7 +385,7 @@ class NativeGroupQuote:
                 session = self._check(action["route"], authorization, body["purpose"])
                 self._sources_and_target(connection, body, session)
                 self._purpose(body["purpose"])
-                if body["purpose"] == MATCHED_PURPOSE and self._check(action["route"], authorization, body["purpose"]) != session:
+                if body["purpose"] in (MATCHED_PURPOSE, ARRIVAL_PURPOSE) and self._check(action["route"], authorization, body["purpose"]) != session:
                     raise ChannelExecutionError("native_quote_identity_changed", 403)
                 self._provider(body["contract"], purpose=body["purpose"])
                 receipt = {"id": key, "action_key": key, "request": body, "status": "unknown", "receiver_visible": False,
@@ -371,10 +400,10 @@ class NativeGroupQuote:
                 with closing(self.read_only()) as connection:
                     self._sources_and_target(connection, body, session)
                 self._purpose(body["purpose"])
-                if body["purpose"] == MATCHED_PURPOSE and self._check(action["route"], authorization, body["purpose"]) != session:
+                if body["purpose"] in (MATCHED_PURPOSE, ARRIVAL_PURPOSE) and self._check(action["route"], authorization, body["purpose"]) != session:
                     raise ChannelExecutionError("native_quote_identity_changed", 403)
                 provider = self._provider(body["contract"], purpose=body["purpose"])
-                if body["purpose"] == MATCHED_PURPOSE:
+                if body["purpose"] in (MATCHED_PURPOSE, ARRIVAL_PURPOSE):
                     with closing(self.read_only()) as connection:
                         self._source(connection, body, session)
             except ChannelExecutionError as error:

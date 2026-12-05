@@ -6,6 +6,7 @@ import json
 import os
 import socket
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -22,6 +23,7 @@ PATH = "/v1/channel/wecom-group-native"
 PREFIX = "MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_"
 TOKEN = "synthetic-independent-first-lookup-native-quote-machine-token"
 CONTRACT = {"source": "synthetic-native-provider", "domain": "synthetic", "version": "fixture-v1"}
+ARRIVAL_CONTRACT = {"source": "synthetic-arrival-provider", "domain": "synthetic", "version": "arrival-v1"}
 CONNECT = socket.socket.connect
 
 
@@ -128,6 +130,298 @@ class NativeHarness:
 @pytest.fixture
 def native(wecom_workbench, tmp_path):
     return NativeHarness(*wecom_workbench, tmp_path)
+
+
+class ArrivalNativeHarness(NativeHarness):
+    def __init__(self, source, patch, directory):
+        super().__init__(source, patch, directory)
+        patch.setenv(PREFIX + "ARRIVAL_ENABLED", "true")
+        patch.setattr(self.scrm, "WECOM_NATIVE_ARRIVAL_SENDER", self.send_provider, raising=False)
+        patch.setattr(self.scrm, "WECOM_NATIVE_ARRIVAL_VERIFIER", self.verify_provider, raising=False)
+        patch.setattr(self.scrm, "WECOM_NATIVE_ARRIVAL_CONTRACT", ARRIVAL_CONTRACT, raising=False)
+        patch.setattr(self.scrm, "WECOM_NATIVE_ARRIVAL_TARGET_READER", self.technical, raising=False)
+        self.technical_reads = []
+        self.technical_hook = None
+        self.target = {"merchant_id": "registered-buyer", "member_id": "fixture-buyer",
+            "membership_id": "membership:fixture-buyer", "target_epoch": "arrival-epoch", "target_revision": "b" * 64,
+            "target_proof": {"roster_source": self.proof_source("current-roster"),
+                "mentions_source": self.proof_source("mention-permissions"),
+                "identity_source": self.proof_source("business-identity"),
+                "roster_digest": "06be5e006650743e2f74f36a5138150109232d39b3f0b5572df4e3205006b47b",
+                "mentions_digest": "3086a4e4867c92abe1c241dd4b875de9ed8939da65c21b6a6efc9ea512689767"}}
+
+    @staticmethod
+    def proof_source(identity):
+        return {"id": identity, "domain": "synthetic", "version": "arrival-v1", "dataset_id": identity + "-dataset"}
+
+    def technical(self, route):
+        self.technical_reads.append(copy.deepcopy(route))
+        if self.technical_hook:
+            self.technical_hook()
+        members = [{"member_id": member, "membership_id": "membership:" + member, "nickname": "合成商户",
+            "current": True, "verified": True} for member in ("fixture-buyer", "fixture-seller")]
+        return {"route": copy.deepcopy(route), "roster": {"current": True, "complete": True, "members": members,
+            "source": {**self.proof_source("current-roster"), "observed_at": self.source.trade.clock()}},
+            "mentions": {"current": True, "permission_checked": True,
+                "source": {**self.proof_source("mention-permissions"), "observed_at": self.source.trade.clock()},
+                "members": [{"member_id": member["member_id"], "membership_id": member["membership_id"],
+                    "mentionable": True} for member in members]}}
+
+    def send_provider(self, session, request):
+        self.calls.append(copy.deepcopy(request))
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return {"request": copy.deepcopy(request), "client_id": session[0],
+            "contract": copy.deepcopy(self.scrm.WECOM_NATIVE_ARRIVAL_CONTRACT),
+            "status": self.outcome, "receipt_id": "synthetic-arrival-receipt:" + request["action"]["action_key"]}
+
+    def verify_provider(self, raw, session, request):
+        if (isinstance(raw, dict) and raw.get("request") == request and raw.get("client_id") == session[0]
+                and raw.get("contract") == self.scrm.WECOM_NATIVE_ARRIVAL_CONTRACT):
+            return raw
+
+    def post_original(self, message_id, text, *, sender="fixture-seller", advance=1):
+        self.source.trade.clock.advance(advance)
+        raw = callback(message_id, int(self.source.trade.clock()), sender=sender, text=text)
+        raw["data"].update(reply_conversation_id=GROUP, clientMsgId=int(message_id) + 100000)
+        assert self.source.submit(raw) == (200, b"ok")
+        assert self.source.deliver_once() is True
+        return {"event_id": wecom_event_id(BINDING, ACCOUNT, GROUP, message_id),
+            "message_id": message_id, "sender_id": sender, "text": text}
+
+    def arrival(self, *, separate_quote=True, arrival_advance=1):
+        purchase = self.purchase()
+        quote = self.post_original("971002", "选中商品原帖 https://goods.invalid/selected") if separate_quote else None
+        arrival = self.post_original("971003", "首次到货触发原帖 https://goods.invalid/arrival", advance=arrival_advance)
+        return {"purpose": "same_day_arrival", "contract": copy.deepcopy(ARRIVAL_CONTRACT),
+            "action": {"action_key": "c" * 64, "route": self.route, "operation": "native_mention_and_quote",
+                "mention_member_ids": ["fixture-buyer"], "quote": quote or arrival,
+                "text": "已核实本群新到货，请核对这条商品原帖。"},
+            "decision": {"kind": "same_day_arrival", "purchase_event_id": purchase["decision"]["purchase_event_id"],
+                "arrival_event_id": arrival["event_id"], "condition_version": 1,
+                "reply_text_version": {"group": 0, "global": 0}, "target": copy.deepcopy(self.target)}}
+
+    def pending_reply(self, message_id, *, sender):
+        self.source.trade.clock.advance(1)
+        raw = callback("971004", int(self.source.trade.clock()), text="1", sender=sender)
+        raw["data"].update(reply_conversation_id=GROUP, clientMsgId=1071004,
+            quote={"fields": [{"number": 2, "utf8": str(int(message_id) + 100000)}], "display_text": "1"})
+        assert self.source.submit(raw) == (200, b"ok")
+
+
+@pytest.fixture
+def arrival_native(wecom_workbench, tmp_path):
+    return ArrivalNativeHarness(*wecom_workbench, tmp_path)
+
+
+def test_same_day_arrival_native_uses_distinct_persistent_trigger_and_selected_quote(arrival_native):
+    request = arrival_native.arrival()
+    assert request["decision"]["arrival_event_id"] != request["action"]["quote"]["event_id"]
+    assert arrival_native.capabilities(purpose="same_day_arrival", operation="native_mention_and_quote") == (200, {
+        "route": arrival_native.route, "operations": ["native_mention_and_quote"], "purposes": ["same_day_arrival"],
+        "transport": "scrm_wecom_native", "contract": ARRIVAL_CONTRACT, "receiver_visible": False})
+    status, receipt = arrival_native.request("POST", request)
+    assert status == 200 and receipt["status"] == "submitted" and receipt["receiver_visible"] is False
+    assert receipt["request"] == request and arrival_native.calls == [request]
+    arrival_native.patch.setenv(PREFIX + "ARRIVAL_ENABLED", "false")
+    arrival_native.patch.setattr(arrival_native.scrm, "WECOM_NATIVE_ARRIVAL_TARGET_READER", None)
+    arrival_native.patch.setattr(arrival_native.scrm, "WECOM_NATIVE_ARRIVAL_SENDER", None)
+    arrival_native.set_state(binding_id="rebound")
+    assert arrival_native.inspect(request) == arrival_native.request("POST", request) == (200, receipt)
+    assert len(arrival_native.calls) == 1
+
+
+@pytest.mark.parametrize("change", ["kind", "settings_version", "extra_decision", "missing_arrival", "missing_target",
+    "condition_bool", "condition_zero", "purchase_type", "arrival_type", "same_purchase_arrival", "quote_purchase",
+    "reply_group_bool", "reply_global_bool", "reply_extra", "target_extra", "target_proof_extra", "target_revision",
+    "mention_seller", "mention_multiple", "operation"])
+def test_same_day_arrival_wire_is_strict_and_has_no_first_lookup_settings_version(arrival_native, change):
+    request = arrival_native.arrival()
+    decision, action = request["decision"], request["action"]
+    if change == "kind":
+        decision["kind"] = "matched"
+    elif change in ("settings_version", "extra_decision"):
+        decision["settings_version" if change == "settings_version" else "transition_id"] = 1
+    elif change in ("missing_arrival", "missing_target"):
+        decision.pop("arrival_event_id" if change == "missing_arrival" else "target")
+    elif change in ("condition_bool", "condition_zero"):
+        decision["condition_version"] = True if change == "condition_bool" else 0
+    elif change in ("purchase_type", "arrival_type"):
+        decision["purchase_event_id" if change == "purchase_type" else "arrival_event_id"] = True
+    elif change == "same_purchase_arrival":
+        decision["arrival_event_id"] = decision["purchase_event_id"]
+    elif change == "quote_purchase":
+        decision["purchase_event_id"] = action["quote"]["event_id"]
+    elif change in ("reply_group_bool", "reply_global_bool", "reply_extra"):
+        decision["reply_text_version"][{"reply_group_bool": "group", "reply_global_bool": "global", "reply_extra": "other"}[change]] = True
+    elif change == "target_extra":
+        decision["target"]["approved"] = True
+    elif change == "target_proof_extra":
+        decision["target"]["target_proof"]["verified"] = True
+    elif change == "target_revision":
+        decision["target"]["target_revision"] = "unverified"
+    elif change in ("mention_seller", "mention_multiple"):
+        action["mention_member_ids"] = ["fixture-seller"] if change == "mention_seller" else ["fixture-buyer", "fixture-seller"]
+    else:
+        action["operation"] = "native_quote"
+    assert arrival_native.request("POST", request) == (400, {"error": "native_quote_invalid_fields"})
+    assert arrival_native.inspect(request)[0] == 404 and arrival_native.calls == []
+
+
+@pytest.mark.parametrize("missing", ["enabled", "sender", "verifier", "contract", "target_reader"])
+def test_same_day_arrival_permission_and_four_slots_do_not_fall_back_to_other_purposes(arrival_native, missing):
+    request = arrival_native.arrival()
+    for suffix, value in {"SENDER": arrival_native.send_provider, "VERIFIER": arrival_native.verify_provider,
+            "CONTRACT": ARRIVAL_CONTRACT, "TARGET_READER": arrival_native.technical}.items():
+        arrival_native.patch.setattr(arrival_native.scrm, "WECOM_NATIVE_MATCHED_" + suffix, value)
+    arrival_native.patch.setenv(PREFIX + "MATCHED_ENABLED", "true")
+    if missing == "enabled":
+        arrival_native.patch.delenv(PREFIX + "ARRIVAL_ENABLED")
+        expected = (403, {"error": "native_quote_purpose_not_supported"})
+    else:
+        arrival_native.patch.setattr(arrival_native.scrm, "WECOM_NATIVE_ARRIVAL_" + missing.upper(), None)
+        expected = (503, {"error": "native_arrival_target_reader_missing" if missing == "target_reader"
+            else "native_quote_provider_contract_unverified"})
+    assert arrival_native.capabilities(purpose="same_day_arrival", operation="native_mention_and_quote") == expected
+    assert arrival_native.request("POST", request) == expected
+    assert arrival_native.inspect(request)[0] == 404 and arrival_native.calls == []
+
+
+@pytest.mark.parametrize("role", ["purchase", "arrival", "quote"])
+@pytest.mark.parametrize("corruption", ["unaccepted", "raw_text", "raw_history"])
+def test_same_day_arrival_independently_checks_each_persistent_source(arrival_native, role, corruption):
+    request = arrival_native.arrival()
+    event_id = request["action"]["quote"]["event_id"] if role == "quote" else request["decision"][role + "_event_id"]
+    with closing(arrival_native.scrm.db_connect()) as connection, connection:
+        if corruption == "unaccepted":
+            connection.execute("UPDATE middle_platform_source_outbox SET status='pending' WHERE event_id=?", (event_id,))
+        else:
+            row = connection.execute("SELECT message_id FROM middle_platform_source_outbox WHERE event_id=?", (event_id,)).fetchone()
+            original = connection.execute("SELECT raw_json FROM messages WHERE message_id=?", (row[0],)).fetchone()
+            raw = json.loads(original[0])
+            raw["data"]["content" if corruption == "raw_text" else "history"] = "altered" if corruption == "raw_text" else True
+            connection.execute("UPDATE messages SET raw_json=? WHERE message_id=?", (json.dumps(raw), row[0]))
+    status, result = arrival_native.request("POST", request)
+    assert status == 403 and result["error"] in {"native_quote_source_unverified", "native_arrival_purchase_source_unverified",
+        "native_arrival_trigger_source_unverified"}
+    assert arrival_native.inspect(request)[0] == 404 and arrival_native.calls == []
+
+
+def test_same_day_arrival_target_cannot_replace_persistent_purchase_buyer(arrival_native):
+    request = arrival_native.arrival()
+    request["decision"]["target"].update(member_id="fixture-seller", membership_id="membership:fixture-seller")
+    request["action"]["mention_member_ids"] = ["fixture-seller"]
+    assert arrival_native.request("POST", request) == (403, {"error": "native_arrival_purchase_source_unverified"})
+    assert arrival_native.calls == []
+
+
+@pytest.mark.parametrize("timing", ["same_second", "purchase_previous_day", "now_next_day", "same_day_boundary"])
+def test_same_day_arrival_requires_purchase_before_trigger_and_current_beijing_day(arrival_native, timing):
+    if timing != "same_second":
+        arrival_native.source.trade.clock.now = datetime(2026, 11, 13, 15, 59, 57, tzinfo=timezone.utc).timestamp()
+    request = arrival_native.arrival(separate_quote=False, arrival_advance=0 if timing == "same_second" else 1)
+    if timing == "purchase_previous_day":
+        arrival_native.source.trade.clock.advance(1)
+        newer = arrival_native.post_original("971004", "北京时间次日新到货 https://goods.invalid/next-day")
+        request["decision"]["arrival_event_id"] = newer["event_id"]
+        request["action"]["quote"] = newer
+    elif timing == "now_next_day":
+        arrival_native.source.trade.clock.advance(1)
+    status, result = arrival_native.request("POST", request)
+    if timing == "same_day_boundary":
+        assert status == 200 and result["status"] == "submitted" and len(arrival_native.calls) == 1
+    else:
+        assert (status, result) == (403, {"error": "native_arrival_trigger_source_unverified"})
+        assert arrival_native.calls == []
+
+
+def test_same_day_arrival_selected_quote_can_precede_purchase_and_be_from_previous_day(wecom_workbench, tmp_path):
+    source, patch = wecom_workbench
+    source.trade.clock.now = datetime(2026, 11, 12, 15, 59, 55, tzinfo=timezone.utc).timestamp()
+    native = ArrivalNativeHarness(source, patch, tmp_path)
+    patch.setitem(native.scrm.CONFIG, "MIDDLE_PLATFORM_WECOM_START_AT", int(source.trade.clock()) - 10)
+    quote = native.post_original("971002", "前一日选中商品原帖 https://goods.invalid/selected")
+    source.trade.clock.advance(10)
+    request = native.arrival(separate_quote=False)
+    request["action"]["quote"] = quote
+    status, receipt = native.request("POST", request)
+    assert status == 200 and receipt["status"] == "submitted" and native.calls == [request]
+
+
+@pytest.mark.parametrize("role", ["purchase", "arrival", "quote"])
+def test_same_day_arrival_checks_pending_reply_after_last_external_probe(arrival_native, role):
+    request = arrival_native.arrival()
+    message_id = {"purchase": "971001", "arrival": "971003", "quote": "971002"}[role]
+    probes, pending = [], []
+
+    def probe(*arguments, **options):
+        probes.append(True)
+        if len(probes) == 4:
+            assert arrival_native.inspect(request)[1]["status"] == "unknown"
+            arrival_native.pending_reply(message_id, sender="fixture-seller" if role == "purchase" else "fixture-buyer")
+            pending.append(True)
+        return arrival_native.probe(*arguments, **options)
+
+    arrival_native.patch.setattr(arrival_native.scrm, "probe_client", probe)
+    status, receipt = arrival_native.request("POST", request)
+    assert status == 200 and receipt["status"] == "not_sent" and receipt["reason"] == "native_quote_reply_handoff_pending"
+    assert pending == [True] and arrival_native.calls == []
+    assert arrival_native.inspect(request) == arrival_native.request("POST", request) == (200, receipt)
+
+
+@pytest.mark.parametrize("role", ["purchase", "arrival", "quote"])
+def test_same_day_arrival_pure_db_tail_checks_all_sources_after_final_provider_read(arrival_native, role):
+    request = arrival_native.arrival()
+    original = arrival_native.scrm.native_group_quote_executor()
+    after_technical, pending = [], []
+    message_id = {"purchase": "971001", "arrival": "971003", "quote": "971002"}[role]
+
+    def probe(*arguments):
+        assert not pending
+        return original.probe(*arguments)
+
+    def technical(route):
+        assert not pending
+        return arrival_native.technical(route)
+
+    def provider():
+        assert not pending
+        value = original.arrival_provider()
+        if len(arrival_native.technical_reads) == 4:
+            after_technical.append(True)
+            if len(after_technical) == 3:
+                assert arrival_native.inspect(request)[1]["status"] == "unknown"
+                arrival_native.pending_reply(message_id, sender="fixture-seller" if role == "purchase" else "fixture-buyer")
+                pending.append(True)
+        return value
+
+    executor = type(original)(arrival_native.scrm.db_connect, lambda: arrival_native.scrm.db_connect(mode="ro"),
+        original.identity, probe, arrival_native.scrm.CONFIG_LOCK, provider=original.provider,
+        matched_provider=original.matched_provider, target_reader=original.target_reader,
+        arrival_provider=provider, arrival_target_reader=technical, clock=arrival_native.source.trade.clock)
+    arrival_native.patch.setattr(arrival_native.scrm, "native_group_quote_executor", lambda: executor)
+    status, receipt = arrival_native.request("POST", request)
+    assert status == 200 and receipt["status"] == "not_sent" and receipt["reason"] == "native_quote_reply_handoff_pending"
+    assert pending == [True] and arrival_native.calls == []
+    assert arrival_native.inspect(request) == arrival_native.request("POST", request) == (200, receipt)
+
+
+def test_same_day_arrival_interruption_preserves_unknown_and_original_key_without_current_providers(arrival_native):
+    request = arrival_native.arrival()
+    arrival_native.outcome = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        arrival_native.request("POST", request)
+    status, receipt = arrival_native.inspect(request)
+    assert status == 200 and receipt["status"] == "unknown" and receipt["result_at"] is None
+    arrival_native.patch.setenv(PREFIX + "ARRIVAL_ENABLED", "false")
+    arrival_native.patch.setattr(arrival_native.scrm, "WECOM_NATIVE_ARRIVAL_SENDER", None)
+    arrival_native.patch.setattr(arrival_native.scrm, "WECOM_NATIVE_ARRIVAL_TARGET_READER", None)
+    arrival_native.set_state(binding_id="rebound")
+    assert arrival_native.request("POST", request) == (200, receipt)
+    changed = copy.deepcopy(request)
+    changed["decision"]["condition_version"] = True
+    assert arrival_native.request("POST", changed) == (409, {"error": "native_quote_action_conflict"})
+    assert len(arrival_native.calls) == 1
 
 
 def test_native_endpoint_is_default_disabled_without_any_provider(wecom_workbench):

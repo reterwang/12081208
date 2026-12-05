@@ -7,7 +7,7 @@ import re
 from .inbound import is_wecom_recovery
 from .posting_compliance import valid_id, wecom_event_id
 from .store import encode
-from .wecom_group_channel import MATCHED_PURPOSE, NEW_SELLER_PURPOSE, PURPOSE, TRANSPORT, ScrmWeComGroupChannel
+from .wecom_group_channel import ARRIVAL_PURPOSE, MATCHED_PURPOSE, NEW_SELLER_PURPOSE, PURPOSE, TRANSPORT, ScrmWeComGroupChannel
 from .wecom_group_rules import ROUTE_FIELDS
 from .wecom_new_seller_evidence import valid_new_seller_decision
 
@@ -60,7 +60,19 @@ class WeComGroupOutbound:
             matched = (purpose == MATCHED_PURPOSE and isinstance(decision, dict) and decision.get("kind") == "matched"
                        and valid_id(decision.get("purchase_event_id")) and mention is True and member_only is False
                        and valid_id(merchant) and valid_id(sender))
-            if not matched and (not authorized or mention is not False or member_only is not False or merchant is not None):
+            arrival = (purpose == ARRIVAL_PURPOSE and isinstance(decision, dict)
+                       and decision.keys() == {"kind", "purchase_event_id", "arrival_event_id", "condition_version", "reply_text_version"}
+                       and decision["kind"] == ARRIVAL_PURPOSE and valid_id(decision["purchase_event_id"])
+                       and valid_id(decision["arrival_event_id"]) and decision["purchase_event_id"] != decision["arrival_event_id"]
+                       and decision["purchase_event_id"] != quote.get("event_id")
+                       and type(decision["condition_version"]) is int and decision["condition_version"] >= 1
+                       and isinstance(decision["reply_text_version"], dict)
+                       and decision["reply_text_version"].keys() == {"group", "global"}
+                       and type(decision["reply_text_version"]["group"]) is int and decision["reply_text_version"]["group"] >= 0
+                       and (decision["reply_text_version"]["global"] is None or type(decision["reply_text_version"]["global"]) is int
+                            and decision["reply_text_version"]["global"] >= 0)
+                       and mention is True and member_only is False and valid_id(merchant) and valid_id(sender))
+            if not matched and not arrival and (not authorized or mention is not False or member_only is not False or merchant is not None):
                 return None, "native_quote_purpose_not_supported"
         if (type(member_only) is not bool or member_only and (
                 not isinstance(route, dict) or not isinstance(quote, dict) or not valid_id(key)
@@ -136,6 +148,12 @@ class WeComGroupOutbound:
         if trigger and any(trigger[field] != source[field] for field in ("event_id", "message_id", "occurred_at")):
             return False
         purchase = identity.get("purchase_event_id", event_id)
+        if action.get("purpose") == ARRIVAL_PURPOSE:
+            decision = action["decision"]
+            arrival = identity.get("arrival_event_id")
+            if (purchase != decision["purchase_event_id"] or arrival != decision["arrival_event_id"]
+                    or purchase == event_id or self._approved_source(route, arrival) is None):
+                return False
         return purchase == event_id or self._approved_source(route, purchase) is not None
 
     def attempt(self, key, identity, prepare):

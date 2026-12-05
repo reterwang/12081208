@@ -8,18 +8,21 @@
 
 在现有人工运输模块增加具名定向operation和SCRM机器路径，默认关闭。定向两端使用独立enable、operator/完整route授权和机器凭据文件；与公告、入站、操作员、测试引用及其它通道凭据区分。共享实现代码不等于共享授权，不新增通用执行器、权限后台或发送队列。
 
+Sol标准装配决定（仍为准备，不授执行锁）：固定0db源码的trade_adapters整体传给TradeService，后者没有人工目标reader参数，不能往此字典塞额外键或构造后改manager冒充装配。仅在标准 `server.create_app` 新增显式 `manual_target_reader=None`，通过现有register_workbench_bridge及MiddlePlatformWorkbench传入人工目标证据组合器；仍在本票人工运输模块内归一，不给TradeService增加业务职责。SCRM在现有机器执行器中独立显式reader再核。未装配或来源不全默认不可用；正式来源合同不明时只用明确合成边界验证本方完整链。必要最小产品锁仅在原6文件之外增加server.py，不机械扩business/contracts/posting_roster。事实补充见主控ignored `runtime/13-method-followup.md`，最终开工仍须19释放锁、主控指定精确SHA及一次完整授锁。
+
 ## 完整产品锁预准
 
 ```text
 middle_platform/workbench_group_send.py
 middle_platform/workbench_bridge.py
 middle_platform/config.py
+middle_platform/server.py
 middle_platform/web/workbench/admin.js
 integrations/scrm106/scrm_manual_group_send.py
 integrations/scrm106/wecom_customer_service_demo.py
 ```
 
-新增测试 `tests/test_scrm_manual_targeted_send.py`、`tests/test_workbench_connectivity_manual_targeted.py`、`tests/test_workbench_manual_targeted_ui.py`；必要精确相邻允许 `tests/test_workbench_group_send.py`。说明仅 `docs/integrations.md`、`integrations/scrm106/README.md` 和本票 `evidence/13-manual-targeted-message.md`。其它文件只读，具体标准装配断点或旧fixture失败交主控最小扩锁，不能机械扩business/server或修改巡检名单授权。
+新增测试 `tests/test_scrm_manual_targeted_send.py`、`tests/test_workbench_connectivity_manual_targeted.py`、`tests/test_workbench_manual_targeted_ui.py`；必要精确相邻允许 `tests/test_workbench_group_send.py`。说明仅 `docs/integrations.md`、`integrations/scrm106/README.md` 和本票 `evidence/13-manual-targeted-message.md`。其它文件只读，具体标准装配断点或旧fixture失败交主控最小扩锁，不能机械扩business/contracts/posting_roster或修改巡检名单授权。
 
 ## 目标依据和并发决定
 

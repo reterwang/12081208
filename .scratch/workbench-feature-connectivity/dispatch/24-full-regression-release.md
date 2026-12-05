@@ -26,6 +26,10 @@
 
 旧main eca工厂没有trade_adapters/runtime_profile或buyer_credential_reader，须用各版真实签名和Settings/具名合成端点标准启动；不要传新版kwargs、预建service或默认simulation替代跨版装配。既有WeComWorkbenchCase的实际trade文件不在默认data_dir下，且禁执行/发送，不能冒称已有非空native/manual/operation历史。需要的新版记录由新版正常操作形成，跨旧版保留；允许且有据的启动元数据变化单列，原来源、动作、attempt/合同和unknown防重不得被笼统忽略。固定0db事实补充见主控ignored runtime/24-persistence-contract-check.md，开工按最终SHA重核，不计任何测试通过。
 
+13新增持久化的具名覆盖已在f31固定版只读核对，24仍未开工：在同一非空三库旧→新→旧→新序列中，新版经正常connected定向预览/提交分别形成submitted和unknown。第三库须保留 `manual_group_targeted(request_id, action_json, receipt_json)`；management实体kind为 `manual_wecom_group_send`，JSON业务kind为 `targeted_group_message`、receipt.channel为 `wecom_manual_targeted`。逐键保留route、request、merchant/member/membership、target_epoch、target_revision/五字段target_proof、原正文及有限回执；unknown在中台是 `status=pending_review` 且 `receipt.status=unknown`，不误断言顶层unknown。不能直接INSERT已完成结果，纯GET不得创建缺失的发送表。
+
+回退旧eca时沿升级后的原三个路径运行其真实工厂/旧公开页面并逐键核对新表/JSON保留；旧版没有13定向实现、group_sends为空及机器端点不存在属旧版实际行为，不调用不存在的新API，不以不展示新记录认定丢失。再次进入新版撤两端target reader和SCRM verifier后，按原request GET读回两种回执；保留合成专用机器认证开关/key，原native及机器POST计数不增加，不为读历史重查商户或恢复当前reader。`SCRM_TRADE_INBOX_LOCAL_READ_ONLY=1`会连13机器GET一起拒绝，不能用它代替GET-only证明。各版独立导入环境，不让sys.modules缓存造成混版；SCRM沿真实ensure_database/Handler装配，不启动其全量桌面/后台worker。最终实际装配若有新增持久对象，再按最终SHA补核，不据本次准备增加通过数量或扩产品锁。
+
 各组按最终diff选必要代表，不无理由重跑全部旧大矩阵；每种业务的正常公开成功和其关键故障必须有证据。跨运输入口、不同native语义或不同权威来源不能因共享helper就省掉独立目标/来源保护。
 
 09相邻矩阵发现以下4项旧测试在固定开工d9bf611与09候选均同错，尚未修正，不计通过。24须按04已验收合同精确兼容，不能删除用例、恢复跨群共事项或去掉显式合并数量：

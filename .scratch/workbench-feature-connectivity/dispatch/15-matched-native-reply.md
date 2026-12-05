@@ -1,6 +1,6 @@
 # 15 有匹配同条原生引用与 @：完整接力准备合同
 
-主控方法决定，尚未授锁、建树或指定开工 SHA。沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10。13/14所需代码须先独立验收、集成并 push 精确读回；正式成员映射、组合契约及08覆盖外缺继续传递，不能据准备合同开工。
+主控已于2026-12-05 11:11正式整票授锁。开工基线 `f31a44dd882a74162be053caccc1c5036c569522` 已独立验收集成并push精确读回，13完整锁释放；独立树/分支 `connectivity-local-15`、owner `/root/implement_17`，开工HEAD/clean已现场核实。沿用 Run `run_9a35a14b3d78`、唯一集成分支和总 PR #10，无新远程Task/Dispatch。下列完整10产品及具名测试/说明锁生效；只用固定已验收代码，不追协调latest。正式成员映射、组合契约及08覆盖外缺继续传递，隔离开发不计正式能力开启。
 
 读取根 AGENTS、GLOSSARY、tracker、父 spec、issues/15、CI决定、08/13/14最终验收，以及主控忽略笔记 `runtime/15-18-21-local-preparation.md`、`runtime/15-target-wiring-preflight.md`。后者固定aa43258核对19后的具体装配/两份proof接缝，仍非13最终API。只消费开工时指定的已验收代码，不从其它票可变树取实现。
 
@@ -21,6 +21,16 @@ Sol目标装配决定：在既有server工厂增加显式 `native_target_reader=
 同一有效 renderer 用于预览/计划/实际正文，保存并比较03实际来源及适用版本。prepare 在 capability/roster/源读取前后都检查当前业务授权，读期间撤权、换成员、晚到回复或文案变化阻断原动作。保留14独立持久 unknown 占位、原业务键、同入站事务与中断恢复防重，不创建另一队列/runner/权限后台。
 
 正常页面按每件读回源求购、商品/卖家帖、买家/原生成员、实际正文/版本、用途/运输来源和有限原始回执；区分 submitted、failed、unknown、not_sent 与 plan_not_completed。读页只读，submitted仅表示受理，未知或部分失败不重发整批。原动作只读核对消费14已有边界。
+
+## 2026-12-05 Sol 补充决定：组合请求与双来源
+
+沿用顶层精确 `{purpose, action, decision, contract}`；action仍仅含 `action_key, route, operation, mention_member_ids, quote, text`。仅 `first_lookup_matched` 与 `native_mention_and_quote` 的严格decision新增 `target`，精确字段为 `merchant_id, member_id, membership_id, target_epoch, target_revision, target_proof`；target_proof沿13五字段 `roster_source, mentions_source, identity_source, roster_digest, mentions_digest`。不把运输contract放入目标proof，不把仅前进的observed_at变成动作修订，不放宽empty或new_seller的decision形状。
+
+SCRM matched用途使用独立provider、verifier、contract、target reader，默认None。除当前技术完整名单、membership代次和明确可@外，还必须将target.member_id及唯一mention绑定同route持久买家求购源的原生sender；引用卖家可以是另一人，不能以引用卖家替代买家来源，也不能接受请求自报但未持久的买家。双来源均沿既有raw/messages/outbox、交接与当前会话身份核对。SCRM不读取业务mapper；完整业务批准、业务epoch及同backend有限两轮稳定映射末轮仍由中台负责。
+
+同键已持久原动作及重启/中断先读原request和回执，保持GET-only，不要求当前reader或mapper恢复后才读。首次计划保存逐件冻结元数据；尚未建立动作也在原10产品范围内展示 `plan_not_completed`，不得借展示重选、补位或POST。
+
+11:22主控恢复时已重核协调HEAD/远端为a611767602eb2817fdc6260721e73ac1d9934b9d，15开工基线仍为f31，不追本次文档tip。作者已回报标准full与持久SCRM一件主成功首次红例 `15-red-01.xml`：1 failed、3.15秒，断在尚无matched独立Settings开关；这是作者阶段证据，尚非主控验收，不增加完成票数。实现继续遵守原完整锁；固定产品/测试SHA、两轴独立审查和最终同产品浏览器待收。
 
 ## 完整产品锁预准
 

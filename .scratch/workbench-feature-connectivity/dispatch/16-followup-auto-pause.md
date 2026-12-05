@@ -35,7 +35,7 @@ integrations/scrm106/wecom_customer_service_demo.py
 
 运输文件共享实现但不共享授权，保留12人工入口；默认不改contracts、API/remote/bridge、08产品和旧SCRM通用executor。若现有send/inspect组合确需具名薄文件或公共接缝不足，先交主控具体公开反例/最小范围，不创建通用provider加载器或顺带重做所有发送。
 
-新增 `tests/test_workbench_connectivity_followup.py`、`tests/test_workbench_followup_ui.py`；精确相邻可改 `tests/test_trade_followup_clock.py`、`tests/test_trade_business.py`、`tests/test_workbench_group_send.py` 和 `tests/test_scrm_manual_group_notice.py` 的具体受影响运输接缝。其它旧测试先只读跑，兼容失败先申请最小扩锁。说明限 `docs/integrations.md`、`integrations/scrm106/README.md` 和本票 `evidence/16-followup-auto-pause.md`。
+新增 `tests/test_workbench_connectivity_followup.py`、`tests/test_workbench_followup_ui.py`；精确相邻可改 `tests/test_trade_followup_clock.py`、`tests/test_trade_business.py`、`tests/test_workbench_group_send.py` 和 `tests/test_scrm_manual_group_send.py` 的具体受影响运输接缝。最后一项为f31现场核对的12实际11029/持久占位/恢复测试文件，替换准备稿中不存在的manual_group_notice测试路径，不扩大产品锁。其它旧测试先只读跑，兼容失败先申请最小扩锁。说明限 `docs/integrations.md`、`integrations/scrm106/README.md` 和本票 `evidence/16-followup-auto-pause.md`。
 
 ## 公开验收与交付
 

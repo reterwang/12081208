@@ -1,6 +1,6 @@
 # 13 Sol独立验收：人工单商户原生 @
 
-2026-12-05，Asia/Shanghai。当前仍在独立验收，尚未接纳、集成或释放完整13锁。CI本轮按用户明确决定豁免，未查询、触发、重跑或等待，未执行不计通过。正式来源、机器权限及11069受理合同缺项继续保留，不代表功能正式开启。
+2026-12-05，Asia/Shanghai。固定产品双轴、独立公开配对与返修、最终同产品实际浏览器、串行集成接缝及push精确读回均通过，完整13代码锁已释放。CI本轮按用户明确决定豁免，未查询、触发、重跑或等待，未执行不计通过。正式来源、机器权限及11069受理合同缺项继续保留，不计正式整票关闭或功能正式开启。
 
 ## 固定对象与范围
 
@@ -33,6 +33,14 @@
 - 主控固定b353 archive的Node及四项helper异常清理，实际6P/1 deselected、1.58秒，0失败/0跳过；Node语法通过，工件 `runtime/connectivity-acceptance/13-sol-label-b353b38.xml`。未重复无关全量。
 - 两轴最终固定增量均通过，原排序P2和label P3闭环，当前Spec无P1/P2、Standards无开放阻断或可行动smell。正式合同缺项继续准确保留；最终b353同产品实际browser仍待主控核工件，不用92/d7结果替代。
 
-## 后续
+## 最终浏览器、交付与集成
 
-收到最小修正版后核固定差异、公开配对、双轴及必要旧公告/14/19接缝，核实际浏览器工件/截图与清理；全部通过后才指定精确协调tip进行原分支交付。主控串行集成、必要接缝、push及精确远端读回后解锁，立即整票接力15。现仍16票代码已验收、7票整票关闭，不提前增加完成数。
+- 最终作者证据 `a28b090db84ad1a78ded87ac8082bf1a453a046f`，parent精确ec76，仅作者证据两增一删；七产品、三测试及两说明均未改变。两轴最后固定证据增量通过，不将reviewer静态审查冒作浏览器执行。
+- 主控实际解析 `13-browser-b353-final.xml`：7P/0F/0E/0S，72.448秒；47步0error日志，收据为1次受理+1次不明、native_calls=2、ordinary_sends=0、原native-two/membership-two、synthetic、receiver_visible=false。reader撤销并标准工厂重启后只读原submitted/unknown，不新增POST。
+- 主控逐张目视最终三图：正常稳定商户/三来源/版本及正文、11069单成员与原文的有限原始回执、reader=None重启后的缺项与双记录。最后按钮准确显示单商户原生@。cleanup closed=true、server_thread_alive=false、errors=[]，随机回环8157实际无监听。
+- 指定唯一协调tip `be510fbd4edc43b0b86ab658f5dfd08610b549b4`；最终普通no-ff交付 `de9c23c05901f4285ddb16fde7dad63f5bfc8f49`，双parents精确a28与be，无冲突、提交含[skip ci]，原分支push及ls-remote一致。对be准确13文件、1611增/88删；主控逐文件核与审定a28一致，其余与be一致。
+- 作者交付后指定三项接缝3P/0F/0S，6.534秒；主控实际解析工件。主控串行集成 `f31a44dd882a74162be053caccc1c5036c569522`，完整tree与de9一致；正常full定向、after-post中断只GET、并发防重、12公告、14empty、19当前帖六项实际6P/0F/0S，11.17秒，Node/diff及push精确读回通过。工件 `runtime/connectivity-acceptance/13-sol-integrated-f31a44d.xml`。
+
+当前17/24票仓库代码已独立验收集成，整票关闭仍7/24。13正式完整当前名册、唯一业务映射、独立可@许可、11069接受/拒绝/不明合同和独立收件人效果继续未就绪；两端开关默认关闭、reader/verifier默认None，无合main、受管部署、真库/凭据或真实群操作。
+
+15已立即从精确f31整票接力，独立树/分支connectivity-local-15、复用原owner，完整10产品/具名测试/说明授锁，开工HEAD/clean已现场核实。实际13纯helper入口及无循环/人工副作用已由主控和只读交叉核对，完整方法见dispatch/15。其余06/16/20等待完整共享锁，18待15、21待15/20、24最后，25未授权；无需用户逐批命令。

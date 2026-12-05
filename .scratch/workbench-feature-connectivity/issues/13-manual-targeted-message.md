@@ -8,7 +8,9 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 07/12隔离代码前置已独立验收，19共享锁已释放；从已push精确基线aa43258036731ec291d520ad09db3f86ebcae3cf整票接力。独立树/分支connectivity-local-13，复用原19 owner /root/implement_17；完整七产品/具名测试/说明一次授锁，方法见../dispatch/13-manual-targeted-message.md。正式映射/可@/11069回执缺项继续传递，无新远程Task/Dispatch。
+Execution: 隔离代码已独立验收集成/push精确读回，完整13锁释放。最终产品b353b384f2858421b6c72537111e26ee172bd99f、证据a28b090db84ad1a78ded87ac8082bf1a453a046f、交付de9c23c05901f4285ddb16fde7dad63f5bfc8f49、集成f31a44dd882a74162be053caccc1c5036c569522；独立树/分支connectivity-local-13，owner /root/implement_17。正式映射/可@/11069受理合同及独立收件人外缺继续传递，不计整票关闭；见../evidence/13-sol-acceptance.md，无新远程Task/Dispatch。
+
+Review: 两轴固定产品及说明增量通过；993名单换序P2以同公开相位2P/2F→修版19P闭环，最后按钮label P3最小修正。主控993专项72P/相邻51P、修版46P、最后Node/清理6P分别保留，不累计冒充最终全量。最终同产品实际浏览器7P/72.448秒、47步0error/三图/收据/清理已核，主控串行集成6P及push精确读回通过。
 
 **规格覆盖：** US36、US38、US47–49；T03、T14–15。
 

@@ -1,4 +1,4 @@
-"""One explicitly authorized first-lookup quote over a verified external contract."""
+"""Explicitly permitted quote purposes over a verified external contract."""
 
 import hmac
 import json
@@ -6,6 +6,7 @@ import os
 import re
 import time
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from scrm_middle_platform import (ChannelExecutionError, _accepted_wecom_source, _identifier,
@@ -16,6 +17,7 @@ PATH = "/v1/channel/wecom-group-native"
 PREFIX = "MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_"
 ADDRESS = ("scope", "account_id", "binding_id", "group_id")
 PURPOSE = "first_lookup_empty"
+NEW_SELLER_PURPOSE = "new_seller"
 OPERATION = "native_quote"
 TRANSPORT = "scrm_wecom_native"
 KEY = re.compile(r"[0-9a-f]{64}")
@@ -85,11 +87,38 @@ class NativeGroupQuote:
             raise ChannelExecutionError("native_quote_contract_changed", 409)
         return {**provider, "contract": dict(provider["contract"])}
 
+    def _purpose(self, purpose):
+        if (purpose not in (PURPOSE, NEW_SELLER_PURPOSE) or purpose == NEW_SELLER_PURPOSE
+                and self.environ.get(PREFIX + "NEW_SELLER_ENABLED") != "true"):
+            raise ChannelExecutionError("native_quote_purpose_not_supported", 403)
+
+    @staticmethod
+    def _new_seller_decision(decision, quote):
+        if (not isinstance(decision, dict) or decision.keys() != {"kind", "trigger_event_id", "merchant_id",
+                "membership_epoch", "first_event_id", "day", "window", "settings_version", "reply_text_version",
+                "evidence_revision"} or decision["kind"] != NEW_SELLER_PURPOSE
+                or decision["trigger_event_id"] != quote["event_id"]
+                or decision["first_event_id"] == quote["event_id"]
+                or type(decision["day"]) is not int or not 2 <= decision["day"] <= 14
+                or type(decision["settings_version"]) is not int or decision["settings_version"] < 0
+                or not isinstance(decision["evidence_revision"], str) or not KEY.fullmatch(decision["evidence_revision"])):
+            raise ValueError
+        for field in ("merchant_id", "first_event_id"):
+            _identifier(decision[field], field)
+        if (not isinstance(decision["membership_epoch"], str)
+                or not RECEIPT.fullmatch(decision["membership_epoch"])):
+            raise ValueError
+        window = decision["window"]
+        if (not isinstance(window, dict) or window.keys() != {"first_day", "last_day"}
+                or any(type(window[field]) is not int for field in window)
+                or not 2 <= window["first_day"] <= decision["day"] <= window["last_day"] <= 14):
+            raise ValueError
+
     @classmethod
     def _validate(cls, body):
         try:
             if (not isinstance(body, dict) or body.keys() != {"purpose", "action", "decision", "contract"}
-                    or body["purpose"] != PURPOSE or not cls._valid_contract(body["contract"])):
+                    or body["purpose"] not in (PURPOSE, NEW_SELLER_PURPOSE) or not cls._valid_contract(body["contract"])):
                 raise ValueError
             action, decision = body["action"], body["decision"]
             if (not isinstance(action, dict) or action.keys() != {"action_key", "route", "operation", "mention_member_ids", "quote", "text"}
@@ -109,12 +138,15 @@ class NativeGroupQuote:
                 if (not isinstance(text, str) or not 0 < len(text.strip()) <= limit or len(text) > limit
                         or any(not char.isprintable() and char not in "\r\n\t" for char in text)):
                     raise ValueError
-            if (not isinstance(decision, dict) or decision.keys() != {"kind", "purchase_event_id", "condition_version",
-                    "settings_version", "reply_text_version"} or decision["kind"] != "empty"
-                    or decision["purchase_event_id"] != quote["event_id"]
-                    or type(decision["condition_version"]) is not int or decision["condition_version"] < 1
-                    or type(decision["settings_version"]) is not int or decision["settings_version"] < 0):
-                raise ValueError
+            if body["purpose"] == PURPOSE:
+                if (not isinstance(decision, dict) or decision.keys() != {"kind", "purchase_event_id", "condition_version",
+                        "settings_version", "reply_text_version"} or decision["kind"] != "empty"
+                        or decision["purchase_event_id"] != quote["event_id"]
+                        or type(decision["condition_version"]) is not int or decision["condition_version"] < 1
+                        or type(decision["settings_version"]) is not int or decision["settings_version"] < 0):
+                    raise ValueError
+            else:
+                cls._new_seller_decision(decision, quote)
             version = decision["reply_text_version"]
             if (not isinstance(version, dict) or version.keys() != {"group", "global"}
                     or type(version["group"]) is not int or version["group"] < 0
@@ -151,6 +183,19 @@ class NativeGroupQuote:
                 or source["occurred_at"] > self.clock() or source["content"].get("text") != quote["text"]
                 or source["content"].get("media") or source["content"].get("wecom_posting") != {"quote_status": "none"}):
             raise error
+        if request["purpose"] == NEW_SELLER_PURPOSE:
+            decision = request["decision"]
+            first = _accepted_wecom_source(connection, decision["first_event_id"], scope=route["scope"],
+                binding=route["binding_id"], account=route["account_id"], group=route["group_id"], start_at=start)
+            if (not first or first.get("sender_id") != quote["sender_id"] or first["occurred_at"] >= source["occurred_at"]
+                    or first["content"].get("media")
+                    or first["content"].get("wecom_posting") != {"quote_status": "none"}):
+                raise error
+            zone = timezone(timedelta(hours=8))
+            first_day = datetime.fromtimestamp(first["occurred_at"], zone).date()
+            day = (datetime.fromtimestamp(source["occurred_at"], zone).date() - first_day).days + 1
+            if day != decision["day"] or (datetime.fromtimestamp(self.clock(), zone).date() - first_day).days + 1 > decision["window"]["last_day"]:
+                raise error
         rows = connection.execute("SELECT message_id,server_id,sender_id,receiver_id,client_id,conversation_type,"
             "event_type,direction,send_time,received_at,raw_json FROM messages WHERE conversation_id=? AND account_id=? "
             "AND (message_id=? OR server_id=?) LIMIT 2", (route["group_id"], route["account_id"], quote["message_id"], quote["message_id"])).fetchall()
@@ -201,7 +246,7 @@ class NativeGroupQuote:
             if "action_key" in body:
                 if not isinstance(body["action_key"], str) or not KEY.fullmatch(body["action_key"]):
                     raise ValueError
-            elif body["purpose"] != PURPOSE or body["operation"] != OPERATION:
+            elif body["purpose"] not in (PURPOSE, NEW_SELLER_PURPOSE) or body["operation"] != OPERATION:
                 raise ValueError
         except (ValueError, TypeError, KeyError):
             raise ChannelExecutionError("native_quote_invalid_fields", 400) from None
@@ -212,9 +257,10 @@ class NativeGroupQuote:
                 raise ChannelExecutionError("native_quote_not_found", 404)
             return receipt
         with self.lock:
+            self._purpose(body["purpose"])
             self._check(route, authorization)
             contract = self._provider()["contract"]
-        return {"route": route, "operations": [OPERATION], "purposes": [PURPOSE], "transport": TRANSPORT,
+        return {"route": route, "operations": [OPERATION], "purposes": [body["purpose"]], "transport": TRANSPORT,
                 "contract": contract, "receiver_visible": False}
 
     def send(self, body, authorization):
@@ -234,6 +280,7 @@ class NativeGroupQuote:
                         raise ChannelExecutionError("native_quote_action_conflict", 409)
                     return receipt
                 self._validate(body)
+                self._purpose(body["purpose"])
                 action = body["action"]
                 session = self._check(action["route"], authorization)
                 self._source(connection, body, session)
@@ -249,6 +296,7 @@ class NativeGroupQuote:
                     raise ChannelExecutionError("native_quote_identity_changed", 403)
                 with closing(self.read_only()) as connection:
                     self._source(connection, body, session)
+                self._purpose(body["purpose"])
                 provider = self._provider(body["contract"])
             except ChannelExecutionError as error:
                 receipt.update(status="not_sent", reason=error.code)

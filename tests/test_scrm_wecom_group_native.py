@@ -194,7 +194,7 @@ def test_provider_contract_missing_is_unavailable_for_capabilities_and_submissio
     assert native.calls == [] and native.inspect(request)[0] == 404
 
 
-@pytest.mark.parametrize("foreign", ["new_seller", "same_day_arrival", "patrol", "targeted_group_message", "native_mention_and_quote"])
+@pytest.mark.parametrize("foreign", ["same_day_arrival", "patrol", "targeted_group_message", "native_mention_and_quote"])
 def test_native_quote_does_not_authorize_other_purposes_or_combined_operation(native, foreign):
     request = native.purchase()
     if foreign == "native_mention_and_quote":

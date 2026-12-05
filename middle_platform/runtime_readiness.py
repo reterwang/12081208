@@ -8,7 +8,7 @@ import time
 
 from .config import read_secret
 from .contracts import JsonEndpoint, MissingTradeBackend
-from .wecom_group_channel import PURPOSE, TRANSPORT, ScrmWeComGroupChannel
+from .wecom_group_channel import NEW_SELLER_PURPOSE, PURPOSE, TRANSPORT, ScrmWeComGroupChannel
 from .wecom_group_outbound import OfflineWeComChannel
 
 
@@ -154,9 +154,26 @@ class RuntimeReadiness:
         contract_loaded = offline or bool(lookup_routes) and all(any(proof.get("route") == route
             and proof.get("contract", {}).get("domain") == "provider_verified" and proof.get("purposes") == [PURPOSE]
             and proof.get("operations") == ["native_quote"] for proof in capabilities) for route in lookup_routes)
+        seller_routes = [route for key, route in rules.routes.items()
+                         if activation.get(key, {}).get("new_seller", {}).get("enabled") is True]
+        seller_contract = settings.wecom_new_seller_native_enabled and bool(seller_routes) and all(any(
+            proof.get("route") == route and proof.get("contract", {}).get("domain") == "provider_verified"
+            and proof.get("purposes") == [NEW_SELLER_PURPOSE] and proof.get("operations") == ["native_quote"]
+            for proof in capabilities) for route in seller_routes)
+        seller_records = service.store.list(service.new_seller.kind)
+        seller_history_contract = service.new_seller.reader is not None and bool(seller_routes) and all(any(
+            row["route"] == route and row.get("route_epoch") == service.group_whitelist.epoch(route)
+            and row.get("gate", {}).get("activation_id") == activation[route_key]["new_seller"]["activation_id"]
+            and not row.get("gaps") and (row.get("membership") or {}).get("current") is True
+            and (row.get("membership") or {}).get("source", {}).get("domain") == "provider"
+            and all((row.get("coverage") or {}).get(name, {}).get("complete") is True
+                and (row.get("coverage") or {}).get(name, {}).get("domain") == "provider"
+                for name in ("originals", "claims", "orders")) for row in seller_records)
+            for route_key, route in rules.routes.items() if route in seller_routes)
         result["native_channel"] = {"deployment_configured": settings.wecom_group_native_enabled,
             "adapter_loaded": native or offline, "transport": TRANSPORT if native else "offline_fixture" if offline else None,
-            "operations": ["native_quote"] if native else [], "purposes": [PURPOSE] if native else [],
+            "operations": ["native_quote"] if native else [],
+            "purposes": ([PURPOSE, NEW_SELLER_PURPOSE] if settings.wecom_new_seller_native_enabled else [PURPOSE]) if native else [],
             "observed_capabilities": capabilities, "live": "not_verified"}
         dependencies = {
             "platform": (legacy["platform_configured"], _loaded(service.backend)),
@@ -172,6 +189,8 @@ class RuntimeReadiness:
             "native_mention_quote_channel": (False, offline),
             "first_lookup_empty_contract": (False, contract_loaded),
             "seller_history": (False, service.new_seller.reader is not None),
+            "seller_history_contract": (False, seller_history_contract),
+            "new_seller_contract": (settings.wecom_new_seller_native_enabled, seller_contract),
             "notification_destination": (legacy["feishu_configured"], bool(notifier and notifier.configured)),
             "orchestrator": (legacy["orchestrator_configured"], manager.dispatcher is not None),
         }
@@ -192,7 +211,10 @@ class RuntimeReadiness:
             switch_on = switches.get(name, bool(module_groups) if name in scoped else True)
             current_dependencies = {**dependencies}
             if name == "new_seller":
-                current_dependencies["native_quote_channel"] = (False, offline)
+                current_dependencies["native_quote_channel"] = (settings.wecom_new_seller_native_enabled,
+                    offline or native and settings.wecom_new_seller_native_enabled)
+                if settings.wecom_new_seller_native_enabled or service.new_seller.reader is not None:
+                    required = (*required, "seller_history_contract", "new_seller_contract")
             missing = [dependency for dependency in required if not current_dependencies[dependency][1]]
             scoped_to_groups = name in scoped or name == "patrol"
             if scoped_to_groups and not module_groups and not missing:

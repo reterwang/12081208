@@ -1,10 +1,10 @@
 # 15 主控独立验收：有匹配同条原生引用与 @
 
-Updated: 2026-12-05 11:44 Asia/Shanghai
+Updated: 2026-12-05 12:04 Asia/Shanghai
 
 ## 当前结论
 
-首候选尚未通过，不集成、不解锁，不增加当前17票代码/7票整票关闭数量。原owner `/root/implement_17` 在 `connectivity-local-15` 持原完整范围修复。CI本轮经用户明确豁免，不查询/触发/重跑/等待，未执行不计通过。正式组合契约/机器权限、当前成员和08覆盖外缺继续保留；不合main、不部署、不启真实规则、不读真库或真实外发。
+修正候选7520cdac仍有一项提交前商品认领复核P2，不集成、不解锁，不增加当前17票代码/7票整票关闭数量。原owner `/root/implement_17` 在 `connectivity-local-15` 持原完整范围修复。CI本轮经用户明确豁免，不查询/触发/重跑/等待，未执行不计通过。正式组合契约/机器权限、当前成员和08覆盖外缺继续保留；不合main、不部署、不启真实规则、不读真库或真实外发。
 
 ## 固定范围与阶段历史
 
@@ -36,3 +36,17 @@ Updated: 2026-12-05 11:44 Asia/Shanghai
 Spec随后追加独立 `runtime/15-spec-3246e139-scrm-tail.xml`：**2P/1F，10.33秒**。已有SCRM unknown占位，双来源/pending核对之后的末技术reader中，正常合成回调持久化准确引用买家求购的晚到回复而尚未交接，仍provider1/submitted；同回复在首技术读注入正确零provider，不变阳性通过。原owner已获最小修复决定：末技术、身份probe和预期provider读取后，在sender之前最终复核双持久来源/pending，尽量使末核为不调用外部reader的DB读取；保留14/19原恢复合同，不把业务mapper引入SCRM。两组具名公开probe均在主控ignored `runtime/15-spec-3246e139-probes.py`，产品未由审查者改动。
 
 本节两轴结论分别保留，矩阵有重叠不累计；新固定SHA、公开反例修复配对、必要相邻、最终同产品实际浏览器及交付集成均待完成。
+
+## 修正候选7520cdac：旧问题闭环，新增P2返修
+
+- 固定产品 `7520cdac2d9834d72a8d5ed583012a3e1a82b4f3`，parent精确3246；6文件230增/10删及diff通过。固定archive `runtime/connectivity-acceptance/15-sol-7520cdac`，未消费作者dirty代码。修复有限reason读回、canonical JSON精确request/echo、最后catalog后的完整target复核、SCRM末provider/identity读取后的纯DB来源复核，以及用途标签P3。
+- 主控独立新matched专项、两项Node页面及既有SCRM native全文件：`15-sol-7520-special.xml`，**129P、0F/0E/0S、4个实际browser另行，301.71秒**；Node admin语法通过。该矩阵没有覆盖下述新反例，不能据此通过15。
+- Standards固定增量硬违反0/新增判断0；原有限原因P2静态闭环，未消费dirty说明。Spec原公开probe原文**8P/34.87秒**，但历史脚本candidate字符串仍3246，实际使用7520archive；新增target读改变旧数字相位后，另以durable unknown之后第2次catalog精确定位末轮，**5P/22.78秒**，三种映射负向均拒绝、不变/仅时间前进阳性通过。SCRM首/尾技术读晚到求购回复配对通过，原两P2闭环。
+- 作者7520实际浏览器回报**6P/273.30秒**（2个Node及1/2/3件全submitted、3件partial四场实际浏览器），工件在作者树 `runtime/connectivity-acceptance/15-browser-7520cda-01`。主控尚未解析全部步骤、逐图或核清理；产品还需修正，仅保留该版本历史，不冒作最终产品browser通过。
+- 作者旧seams另定位回归：通用新增contract guard把14 empty原`native_quote_reserved_action_changed`改成`native_quote_contract_changed`。主控同意仅将新增guard限matched，保持旧测试原意，不修改期待规避；完整矩阵结果待回传。
+
+### 新P2：最后target读取期间持久化准确商品认领仍提交
+
+Spec独立公开配对 `runtime/15-spec-7520cdac-final-target-product.xml`：**2P/1F、14.97秒**。在已有冻结action、持久unknown、第二次catalog完成且provider为0的新增第7次中台target读期间，经正常合成原生回调准确引用卖家商品帖发送独立`1`并交接；同中台已accepted，仍provider1/submitted。随后正常HTTP复核同帖确认为`recommendation=excluded, first_sale=claimed`。不变与仅时间前进阳性通过。强化已接受来源证据的同一失败单例另**1F/6.20秒**，不抹去首轮矩阵。具名probe为`runtime/15-spec-7520cdac-final-product-probes.py`，完整独立记录为`runtime/15-spec-review.md`。
+
+Sol确认原owner仅在replies原锁加本地稳定商品投影：最后_lookup后保存原帖store及不可变accepted来源、08持久证据稳定语义、同route已accepted且潜在准确引用该帖的claim事件；最终target及gate后仅读本地再比较，相关变化拒绝原动作。去除仅持久metadata/read_at/observed_at造成的时间噪声；无quote的`1`和明确其它帖引用保持阳性，无法排除目标的quote保守拒发但不标成交。不调用可能外部_resolve的claim_gaps，不继续交替外部lookup/target，不改08/13、不补位、不换键、不扩锁。原两组P2及新增claim/unchanged/time-forward/no-quote/other-quote配对作为固定新产品验收要求。

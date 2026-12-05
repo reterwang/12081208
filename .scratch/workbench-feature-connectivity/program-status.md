@@ -1,9 +1,10 @@
 # 工作台功能全量接通 01–24：程序状态
 
-Updated: 2026-12-05 11:44 Asia/Shanghai
+Updated: 2026-12-05 12:04 Asia/Shanghai
 
 ## 当前接管点（覆盖下文历史调度状态）
 
+- 15修正候选7520cdac已固定，主控独立129P/0F、4场实际browser另行、301.71秒及Node语法通过；Standards增量0硬违反/0新增判断，Spec原probe8P及精确末catalog5P证实原两P2闭环。但新增最终target读取期间，已accepted准确引用商品帖的`1`认领仍provider1/submitted：独立配对2P/1F、强化单例1F，须原范围返修，不能计通过。已决定仅replies本地商品/证据/潜在claim稳定投影在末外部读后复核，不交替外部读、不改08/13；旧empty guard原因回归也由原owner限matched修复。7520作者6P浏览器只保留历史，最终版须重取；15不集成/解锁，17票代码/7票整票关闭数不变。完整证据见evidence/15-sol-acceptance.md；通过后自动接18。
 - 15首固定候选3246e139（parent精确f31，9产品/2新测试、diff通过）已收；主控固定archive专项40P/4F/4个实际browser另行，140.11秒。三项有限拒发原因折叠及一项同键True/1精确类型问题由原owner修复中；Spec另以2P/3F、17.26秒公开证实最后catalog读中完整映射变化仍提交的P2，Sol已决定最终来源读后重核原target稳定投影，保持时间前进阳性及原键。Standards硬违反0/判断P2一项，全部原范围返工，不集成/解锁或增加17票代码/7票整票关闭数；详见evidence/15-sol-acceptance.md。16相邻运输测试路径已按实际12文件最小更正；24三库13持久化补充已只读完成并写合同，均未授实施锁。
 - 本对话恢复后已现场核对协调HEAD/远端均为a611767602eb2817fdc6260721e73ac1d9934b9d、clean，正式main仍ecaabd2；15原owner持续实施，不重复Run/派单。matched最小wire target、SCRM买家持久sender绑定、双来源及未建动作只读展示决定已写回dispatch/15；首次红例作者回报1F/3.15秒，尚未收到固定产品，不增加17票代码/7票整票关闭数量。24新增13持久化覆盖只读准备已交独立代理，不授产品锁、不运行24。
 - 13最终产品b353、说明证据a28已双轴通过，顺序P2和按钮label P3闭环，最终同产品浏览器7P/72.448秒、47步0error、三图/收据/清理均已主控核实。交付de9双parents与13文件逐项一致，串行集成 `f31a44dd882a74162be053caccc1c5036c569522` 后6项接缝、Node/diff及push精确读回通过，完整13代码锁释放。当前17票代码/7票整票关闭，正式13映射/可@/11069外缺保留。15从f31整票接力，独立树/分支connectivity-local-15及HEAD/clean已核，复用原owner /root/implement_17，完整10产品/具名测试/说明授锁；实际纯helper和同backend/clock方法已收口，见dispatch/15。06/16/20按完整共享锁等待，18待15、21待15/20、24最后。

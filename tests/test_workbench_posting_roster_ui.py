@@ -245,3 +245,236 @@ assert.doesNotMatch(panel(), /<select |冲突群/);
     result = run_command(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
                          cwd=Path(__file__).resolve().parents[1], timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+def test_managed_patrol_controls_use_full_routes_and_allow_shutdown_without_roster():
+    script = r"""
+import assert from 'node:assert/strict';
+import {renderAdminPage, handleAdminAction} from './middle_platform/web/workbench/admin.js';
+
+const path = '/api/workbench/wecom-patrol-controls';
+const first = {scope: 'scope', account_id: 'account', binding_id: 'binding', group_id: 'R:shared'};
+const second = {...first, binding_id: 'another-binding'};
+const key = route => JSON.stringify(['scope', 'account_id', 'binding_id', 'group_id'].map(field => route[field]));
+const reminderText = '老板，这条商品帖不满足我们的要求，请重新发送。';
+const setting = (enabled, blocked_by = []) => ({enabled, saved_enabled: enabled, effective: enabled && !blocked_by.length,
+  activation_id: enabled ? 'activation' : null, started_at: enabled ? 123 : null, operator: enabled ? 'admin' : null, blocked_by});
+const view = (route, version, enabled, blockers = []) => ({route, name: '<授权群>', route_epoch: {id: `epoch-${route.binding_id}`, started_at: 100},
+  version, patrol: setting(enabled, blockers), reminders: setting(false, ['patrol_native_correction_21_missing'])});
+let snapshot = {managed: true, routes: [view(first, 3, true, ['patrol_roster_unavailable']), view(second, 0, false)], reminder_text: reminderText};
+const calls = [];
+let modal;
+const adminSession = {role: 'admin', operator: 'admin', authenticated: true, mode: 'connected'};
+const ctx = {ui: {}, state: {synthetic: false}, session: adminSession, icon: () => '', badge: String, formatTime: String,
+  escape: value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;'),
+  render() {}, openModal(value) { modal = value; }, closeModal() { modal = null; },
+  async api(url, options) {
+    assert.equal(url, path, 'controls must not depend on a roster read');
+    calls.push({url, options});
+    if (!options) return snapshot;
+    const body = options.body;
+    assert.equal(options.method, 'PUT');
+    const current = snapshot.routes.find(entry => key(entry.route) === key(body.route));
+    const result = {...current, version: current.version + 1, [body.target]: setting(body.enabled, current[body.target].blocked_by)};
+    if (body.target === 'patrol' && !body.enabled) result.reminders = setting(false, ['patrol_native_correction_21_missing']);
+    snapshot = {...snapshot, routes: snapshot.routes.map(entry => entry === current ? result : entry)};
+    return result;
+  }};
+const render = () => renderAdminPage('accounts', ctx);
+const panel = () => render().split('class="card admin-policy-card admin-patrol-controls"')[1].split('</section>')[0];
+const action = (name, element = {}) => handleAdminAction(name, {dataset: {}, ...element}, ctx);
+const read = () => action('admin-patrol-controls-read');
+const choose = route => action('admin-input', {dataset: {draft: 'patrol-controls-group'}, value: key(route)});
+const toggle = target => action('admin-patrol-controls-toggle', {dataset: {target}});
+
+assert.match(render(), /逐群巡检与整改提醒/);
+assert.equal(calls.length, 0);
+await read();
+assert.match(panel(), /&lt;授权群&gt;/);
+assert.match(panel(), /another-binding/);
+assert.doesNotMatch(panel(), /data-action="admin-patrol-controls-toggle"/);
+await choose(first);
+assert.match(panel(), /已保存开启.*当前不生效/s);
+assert.match(panel(), /当前群成员名单不可用/);
+assert.match(panel(), /版本 3/);
+assert.match(panel(), /123/);
+assert.match(panel(), /原生整改提醒能力尚未就绪（21）/);
+assert.match(panel(), /老板，这条商品帖不满足我们的要求，请重新发送。/);
+assert.doesNotMatch(panel(), /<textarea|contenteditable/);
+const shutdown = panel().match(/<button[^>]+data-action="admin-patrol-controls-toggle"[^>]+data-target="patrol"[^>]*>/)[0];
+assert.doesNotMatch(shutdown, / disabled/);
+await toggle('reminders');
+assert.equal(modal, undefined);
+assert.equal(calls.length, 1);
+await toggle('patrol');
+assert.match(modal.body, /关闭巡检将同时关闭整改提醒/);
+await modal.onSubmit();
+assert.deepEqual(calls.at(-1), {url: path, options: {method: 'PUT', body: {route: first, expected_version: 3,
+  route_epoch: 'epoch-binding', target: 'patrol', enabled: false}}});
+assert.match(panel(), /版本 4/);
+assert.match(panel(), /已保存关闭/);
+await toggle('patrol');
+assert.equal(modal, null);
+assert.equal(calls.length, 2, 'unavailable roster blocks enabling only');
+
+await choose(second);
+await toggle('patrol');
+assert.match(modal.body, /another-binding/);
+await modal.onSubmit();
+assert.deepEqual(calls.at(-1).options.body, {route: second, expected_version: 0,
+  route_epoch: 'epoch-another-binding', target: 'patrol', enabled: true});
+assert.match(panel(), /已保存开启.*当前生效/s);
+assert.equal(snapshot.routes[0].patrol.saved_enabled, false);
+
+ctx.session = {role: 'operator', authenticated: true, mode: 'connected'};
+await read();
+await choose(second);
+assert.match(panel(), /仅电脑端管理员可以修改/);
+assert.doesNotMatch(panel(), /data-action="admin-patrol-controls-toggle"/);
+const operatorCalls = calls.length;
+await toggle('patrol');
+assert.equal(calls.length, operatorCalls);
+ctx.session = adminSession;
+globalThis.window = {matchMedia: () => ({matches: true})};
+await read();
+await choose(second);
+assert.doesNotMatch(panel(), /data-action="admin-patrol-controls-toggle"/);
+delete globalThis.window;
+"""
+    result = run_command(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
+                         cwd=Path(__file__).resolve().parents[1], timeout=15)
+    assert result.returncode == 0, result.stderr
+
+
+def test_managed_patrol_controls_reject_stale_sessions_routes_and_conflicts():
+    script = r"""
+import assert from 'node:assert/strict';
+import {renderAdminPage, handleAdminAction} from './middle_platform/web/workbench/admin.js';
+
+const route = {scope: 'scope', account_id: 'account', binding_id: 'binding', group_id: 'R:approved'};
+const other = {...route, group_id: 'R:other'};
+const key = value => JSON.stringify(['scope', 'account_id', 'binding_id', 'group_id'].map(field => value[field]));
+const setting = {enabled: false, saved_enabled: false, effective: false, activation_id: null, started_at: null, operator: null, blocked_by: []};
+const entry = value => ({route: value, name: value.group_id, route_epoch: {id: 'epoch', started_at: 100}, version: 0,
+  patrol: {...setting}, reminders: {...setting, blocked_by: ['patrol_native_correction_21_missing']}});
+const snapshot = {managed: true, routes: [entry(route), entry(other)], reminder_text: '老板，这条商品帖不满足我们的要求，请重新发送。'};
+let modal;
+let respond = async () => snapshot;
+const calls = [];
+const session = {role: 'admin', authenticated: true, mode: 'connected'};
+const ctx = {ui: {}, state: {synthetic: false}, session, icon: () => '', badge: String, formatTime: String,
+  escape: value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;'),
+  render() {}, openModal(value) { modal = value; }, closeModal() { modal = null; },
+  async api(url, options) { calls.push({url, options}); return respond(url, options); }};
+const render = () => renderAdminPage('accounts', ctx);
+const action = (name, element = {}) => handleAdminAction(name, {dataset: {}, ...element}, ctx);
+const read = () => action('admin-patrol-controls-read');
+const choose = value => action('admin-input', {dataset: {draft: 'patrol-controls-group'}, value: key(value)});
+const toggle = () => action('admin-patrol-controls-toggle', {dataset: {target: 'patrol'}});
+
+await read();
+await choose(route);
+await toggle();
+const previousRoute = modal;
+await choose(other);
+await assert.rejects(previousRoute.onSubmit(), /已变化/);
+assert.equal(calls.length, 1);
+await toggle();
+const previousSession = modal;
+ctx.session = {...session};
+render();
+await assert.rejects(previousSession.onSubmit(), /已变化/);
+
+let finishRead;
+respond = () => new Promise(resolve => { finishRead = resolve; });
+const reading = read();
+await read();
+assert.equal(calls.length, 2);
+ctx.session = {...session};
+render();
+finishRead(snapshot);
+await reading;
+assert.match(render(), /尚未读取逐群巡检设置/);
+
+respond = async () => snapshot;
+await read();
+await choose(route);
+await toggle();
+let rejectSave;
+respond = () => new Promise((resolve, reject) => { rejectSave = reject; });
+const confirmation = modal;
+const saving = confirmation.onSubmit();
+await assert.rejects(confirmation.onSubmit(), /已变化/);
+rejectSave(Object.assign(new Error('conflict'), {status: 409}));
+await saving;
+assert.match(render(), /版本或群授权已变化/);
+assert.match(render(), /本次未保存/);
+const afterConflict = calls.length;
+await toggle();
+assert.equal(calls.length, afterConflict);
+assert.match(render(), /上次核实/);
+
+respond = async () => snapshot;
+await read();
+await toggle();
+respond = async () => { throw Object.assign(new Error('unavailable'), {status: 503}); };
+await modal.onSubmit();
+assert.match(render(), /启用条件尚未满足/);
+assert.match(render(), /已保存关闭/);
+assert.equal(snapshot.routes[0].patrol.saved_enabled, false);
+
+respond = async () => ({...snapshot, routes: [entry(route), entry(route)]});
+await read();
+assert.match(render(), /未能核实逐群巡检设置/);
+assert.match(render(), /上次未生效/);
+assert.doesNotMatch(render(), /当前生效/);
+const beforeInvalid = calls.length;
+await choose({...route, binding_id: 'forged'});
+await toggle();
+assert.equal(calls.length, beforeInvalid);
+
+respond = async () => ({...snapshot, routes: [entry(other)]});
+await read();
+assert.equal(ctx.ui.admin.patrolControls.routeKey, '');
+await toggle();
+assert.equal(calls.length, beforeInvalid + 1);
+ctx.session = {role: 'admin', authenticated: false, mode: 'connected'};
+assert.doesNotMatch(render(), /admin-patrol-controls-read/);
+await read();
+assert.equal(calls.length, beforeInvalid + 1);
+"""
+    result = run_command(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
+                         cwd=Path(__file__).resolve().parents[1], timeout=15)
+    assert result.returncode == 0, result.stderr
+
+
+def test_patrol_roster_can_reconfirm_an_empty_list_after_its_epoch_expires():
+    script = r"""
+import assert from 'node:assert/strict';
+import {renderAdminPage, handleAdminAction} from './middle_platform/web/workbench/admin.js';
+
+const route = {scope: 'scope', account_id: 'account', binding_id: 'binding', group_id: 'R:approved'};
+let snapshot = {available: true, route, roster_revision: 'new-epoch-revision', version: 3, confirmed_at: null, members: []};
+const calls = [];
+let modal;
+const ctx = {ui: {}, state: {}, session: {role: 'admin', authenticated: true}, icon: () => '', badge: String, formatTime: String,
+  escape: String, render() {}, openModal(value) { modal = value; }, closeModal() { modal = null; },
+  async api(url, options) {
+    assert.equal(url, '/api/workbench/wecom-patrol-members');
+    calls.push(options);
+    if (!options) return snapshot;
+    snapshot = {...snapshot, version: 4, confirmed_at: 123};
+    return snapshot;
+  }};
+await handleAdminAction('admin-patrol-members-read', {dataset: {}}, ctx);
+const panel = renderAdminPage('accounts', ctx);
+assert.match(panel, /名单尚未确认/);
+await handleAdminAction('admin-patrol-members-confirm', {dataset: {}}, ctx);
+assert.match(modal.body, /本次明确确认没有员工/);
+await modal.onSubmit();
+assert.deepEqual(calls[1].body, {route, roster_revision: 'new-epoch-revision', expected_version: 3, employee_ids: []});
+assert.match(renderAdminPage('accounts', ctx), /已确认巡查员工名单（0 名员工）/);
+"""
+    result = run_command(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
+                         cwd=Path(__file__).resolve().parents[1], timeout=15)
+    assert result.returncode == 0, result.stderr

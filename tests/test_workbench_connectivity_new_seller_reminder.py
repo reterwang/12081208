@@ -296,7 +296,7 @@ def test_first_lookup_permission_never_authorizes_new_seller_and_old_post_is_not
     ("route", "route_epoch_changed"), ("paused", "automatic_paused_or_disabled")])
 def test_prepare_rechecks_read_time_changes_against_the_original_planned_action(reminder, change, reason):
     case = reminder
-    expected_read = len(case.history_reads) + 2
+    expected_read = len(case.history_reads) + 3
 
     def change_at_prepare():
         if len(case.history_reads) != expected_read:
@@ -334,7 +334,7 @@ def test_prepare_rechecks_read_time_changes_against_the_original_planned_action(
 
 def test_accepted_exact_claim_suppresses_new_seller_before_claim_batch_is_processed(reminder):
     case = reminder
-    expected_read = len(case.history_reads) + 2
+    expected_read = len(case.history_reads) + 3
     claims = []
 
     def accept_claim_at_prepare():
@@ -471,3 +471,33 @@ def test_new_seller_machine_decision_is_strict_and_existing_request_survives_per
     changed["decision"]["membership_epoch"] = "another-epoch"
     assert case.native.request("POST", changed) == (409, {"error": "native_quote_action_conflict"})
     assert len(case.native.calls) == 1
+
+
+@pytest.mark.parametrize("change", ["unchanged", "rejoin", "history-revision"])
+def test_history_is_rechecked_after_later_prepare_product_reads(reminder, change):
+    case = reminder
+    case.day(4)
+    trigger_id, _ = case.publish(process=False)
+    changes = []
+    expected_read = len(case.history_reads) + 2
+
+    def alter_history_during_later_product_read():
+        if len(case.history_reads) < expected_read or changes:
+            return
+        case.clock.advance(1)
+        if change == "rejoin":
+            case.joined = int(case.clock())
+            case.membership_epoch = "synthetic-membership-rejoined-during-product-read"
+        elif change == "history-revision":
+            case.history_transform = lambda proof: {**proof, "orders": {**proof["orders"], "revision": "orders-after-read"}}
+        changes.append(change)
+
+    case.during_read = alter_history_during_later_product_read
+    case.recognize([seller_intent(source_message_ids=[trigger_id])])
+    row = case.record(trigger_id)
+    assert changes == [change]
+    assert row["status"] == ("submitted" if change == "unchanged" else "not_sent"), row
+    assert len(case.native.calls) == int(change == "unchanged")
+    if change != "unchanged":
+        assert row["reason"] == "new_seller_evidence_changed"
+        assert row["decision"]["membership_epoch"] == "synthetic-membership-1"

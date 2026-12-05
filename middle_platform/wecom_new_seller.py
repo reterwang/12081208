@@ -257,6 +257,11 @@ class WeComNewSeller:
             text=facts["text"], merchant=None if native else row["merchant_id"], sender=row["sender_id"], mention=False,
             purpose=NEW_SELLER_PURPOSE if native else None, decision=decision if native else None)
         facts.update(evidence_revision=revision, decision=decision)
+        if action:
+            current_history, _history, changed_gaps = self._history(row, trigger)
+            if changed_gaps or history_revision(current_history) != history_revision(proof):
+                facts["gaps"] = sorted(set([*facts["gaps"], *changed_gaps, "seller_history_changed"]))
+                return None, "new_seller_evidence_changed", facts
         if action and self._pending_claim(route, known):
             facts["gaps"] = ["accepted_claim_pending"]
             return None, "first_sale_unverified", facts

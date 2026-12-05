@@ -228,6 +228,8 @@ class RuntimeReadiness:
                     "orchestrator_outbox": manager.dispatcher is not None}
         scoped = {name: active.get(rule, []) for name, rule in rule_modules.items()}
         patrol_controls = service.posting.controls()
+        capabilities = list(channel.observed_capabilities.values()) if native else []
+        result["native_channel"]["observed_capabilities"] = capabilities
         reminder_routes = [row["route"] for row in patrol_controls["routes"] if row["reminders"]["effective"]]
         correction_contract = settings.wecom_correction_native_enabled and bool(reminder_routes) and all(any(
             proof.get("route") == route and proof.get("contract", {}).get("domain") == "provider_verified"

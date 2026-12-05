@@ -342,6 +342,42 @@ def test_correction_readiness_distinguishes_enabled_synthetic_path_from_formal_c
     assert case.native.calls == []
 
 
+def test_readiness_cannot_promote_the_latest_synthetic_correction_capability_to_formal(correction_case):
+    case = correction_case
+    case.enable()
+    case.enable_reminders()
+    formal = {**CORRECTION_CONTRACT, "domain": "provider_verified"}
+    case.patch.setattr(case.native.scrm, "WECOM_NATIVE_CORRECTION_CONTRACT", formal)
+    reads = []
+
+    def change_contract():
+        reads.append(True)
+        if len(reads) == 2:
+            case.patch.setattr(case.native.scrm, "WECOM_NATIVE_CORRECTION_CONTRACT", CORRECTION_CONTRACT)
+
+    case.native.technical_hook = change_contract
+    state = case.client.get("/api/workbench/state")
+    assert state.status_code == 200 and len(reads) == 2
+    channel = case.service.posting.outbound.channel
+    current = [proof for proof in channel.observed_capabilities.values() if proof["purposes"] == [CORRECTION_PURPOSE]]
+    assert len(current) == 1 and current[0]["contract"]["domain"] == "synthetic"
+    runtime = state.json["readiness"]["runtime"]
+    reminder = runtime["modules"]["patrol"]["reminders"]
+    assert reminder["dependencies"]["posting_publication_correction_contract"]["contract_verified"] is False
+    assert "posting_publication_correction_contract" in reminder["missing"]
+    assert [proof for proof in runtime["native_channel"]["observed_capabilities"]
+            if proof["purposes"] == [CORRECTION_PURPOSE]] == current
+    case.native.technical_hook = None
+    case.patch.setattr(case.native.scrm, "WECOM_NATIVE_CORRECTION_CONTRACT", formal)
+    restored = case.client.get("/api/workbench/state").json["readiness"]["runtime"]
+    restored_reminder = restored["modules"]["patrol"]["reminders"]
+    assert restored_reminder["dependencies"]["posting_publication_correction_contract"]["contract_verified"] is True
+    assert "posting_publication_correction_contract" not in restored_reminder["missing"]
+    assert [proof["contract"] for proof in restored["native_channel"]["observed_capabilities"]
+            if proof["purposes"] == [CORRECTION_PURPOSE]] == [formal]
+    assert case.native.calls == []
+
+
 @pytest.mark.parametrize("enable_after_intake", [False, True])
 def test_independent_reminder_switch_never_backfills_old_findings(correction_case, enable_after_intake):
     case = correction_case

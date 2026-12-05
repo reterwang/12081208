@@ -60,7 +60,9 @@ from scrm_trade_inbox import (
     trade_inbox_enabled, wecom_message_time,
 )
 from scrm_manual_group_send import (ManualGroupNotice, ManualGroupTargeted, PATH as MANUAL_NOTICE_PATH, PREFIX as MANUAL_NOTICE_PREFIX,
-                                    TARGETED_PATH as MANUAL_TARGETED_PATH, TARGETED_PREFIX as MANUAL_TARGETED_PREFIX)
+                                    TARGETED_PATH as MANUAL_TARGETED_PATH, TARGETED_PREFIX as MANUAL_TARGETED_PREFIX,
+                                    AutomaticGroupFollowup, AUTOMATIC_FOLLOWUP_PATH, AUTOMATIC_FOLLOWUP_PREFIX,
+                                    automatic_followup_json)
 from scrm_wecom_group_native import NativeGroupQuote, PATH as WECOM_NATIVE_PATH, PREFIX as WECOM_NATIVE_PREFIX
 from scrm_weling_clients import WelingDirectoryError, probe_client
 from scrm_wecom_test_quote import (ENABLED as WECOM_TEST_QUOTE_ENABLED, GROUP as WECOM_TEST_QUOTE_GROUP,
@@ -923,6 +925,8 @@ MANUAL_NOTICE_RECEIPT_VERIFIER = None
 MANUAL_TARGETED_SESSION = WeComQuoteSession()
 MANUAL_TARGETED_READER = None
 MANUAL_TARGETED_RECEIPT_VERIFIER = None
+AUTOMATIC_GROUP_FOLLOWUP_SESSION = WeComQuoteSession()
+AUTOMATIC_GROUP_FOLLOWUP_RECEIPT_VERIFIER = None
 WECOM_NATIVE_SESSION = WeComQuoteSession()
 WECOM_NATIVE_QUOTE_SENDER = None
 WECOM_NATIVE_QUOTE_VERIFIER = None
@@ -7187,9 +7191,13 @@ def manual_targeted_executor():
     return _manual_group_executor(targeted=True)
 
 
-def _manual_group_executor(*, targeted):
-    reason_prefix = "manual_targeted" if targeted else "manual_notice"
-    current_session = MANUAL_TARGETED_SESSION if targeted else MANUAL_NOTICE_SESSION
+def automatic_followup_executor():
+    return _manual_group_executor(targeted=False, automatic=True)
+
+
+def _manual_group_executor(*, targeted, automatic=False):
+    reason_prefix = "automatic_followup" if automatic else "manual_targeted" if targeted else "manual_notice"
+    current_session = AUTOMATIC_GROUP_FOLLOWUP_SESSION if automatic else MANUAL_TARGETED_SESSION if targeted else MANUAL_NOTICE_SESSION
 
     def identity():
         if trade_inbox_local_read_only():
@@ -7234,6 +7242,9 @@ def _manual_group_executor(*, targeted):
     if targeted:
         return ManualGroupTargeted(db_connect, lambda: db_connect(mode="ro"), identity, probe, command, CONFIG_LOCK,
             verifier=MANUAL_TARGETED_RECEIPT_VERIFIER, target_reader=MANUAL_TARGETED_READER, clock=now_ts)
+    if automatic:
+        return AutomaticGroupFollowup(db_connect, lambda: db_connect(mode="ro"), identity, probe, command, CONFIG_LOCK,
+                                      verifier=AUTOMATIC_GROUP_FOLLOWUP_RECEIPT_VERIFIER, clock=now_ts)
     return ManualGroupNotice(db_connect, lambda: db_connect(mode="ro"), identity, probe, command, CONFIG_LOCK,
                              verifier=MANUAL_NOTICE_RECEIPT_VERIFIER, clock=now_ts)
 
@@ -23442,16 +23453,19 @@ class CallbackHandler(BaseHTTPRequestHandler):
     def manual_targeted_request(self, parsed):
         self._manual_group_request(parsed, targeted=True)
 
-    def _manual_group_request(self, parsed, *, targeted):
-        reason_prefix = "manual_targeted" if targeted else "manual_notice"
-        machine_path = MANUAL_TARGETED_PATH if targeted else MANUAL_NOTICE_PATH
+    def automatic_followup_request(self, parsed):
+        self._manual_group_request(parsed, targeted=False, automatic=True)
+
+    def _manual_group_request(self, parsed, *, targeted, automatic=False):
+        reason_prefix = "automatic_followup" if automatic else "manual_targeted" if targeted else "manual_notice"
+        machine_path = AUTOMATIC_FOLLOWUP_PATH if automatic else MANUAL_TARGETED_PATH if targeted else MANUAL_NOTICE_PATH
         if self.client_address[0] not in {"127.0.0.1", "::1"} or any(
                 name.lower() in {"origin", "referer", "cookie", "transfer-encoding"} or name.lower().startswith("sec-fetch-")
                 for name in self.headers):
             self.write_json({"error": reason_prefix + "_requires_machine_loopback"}, status=403)
             return
         try:
-            executor = manual_targeted_executor() if targeted else manual_notice_executor()
+            executor = automatic_followup_executor() if automatic else manual_targeted_executor() if targeted else manual_notice_executor()
             headers = self.headers.get_all("Authorization", [])
             authorization = headers[0] if len(headers) == 1 else None
             executor.authorize(authorization)
@@ -23464,7 +23478,8 @@ class CallbackHandler(BaseHTTPRequestHandler):
                 lengths = self.headers.get_all("Content-Length", [])
                 if self.path != machine_path or len(lengths) != 1 or not 0 < int(lengths[0]) <= 32768:
                     raise ValueError
-                payload = json.loads(self.rfile.read(int(lengths[0])).decode("utf-8"))
+                raw = self.rfile.read(int(lengths[0])).decode("utf-8")
+                payload = automatic_followup_json(raw) if automatic else json.loads(raw)
                 result = executor.send(payload, authorization)
             self.write_json(result)
         except ChannelExecutionError as error:
@@ -23510,6 +23525,12 @@ class CallbackHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        if path == AUTOMATIC_FOLLOWUP_PATH:
+            if trade_inbox_local_read_only():
+                self.write_json({"error": "local_inbox_read_only"}, status=403)
+            else:
+                self.automatic_followup_request(parsed)
+            return
         if path == WECOM_NATIVE_PATH:
             if trade_inbox_local_read_only():
                 self.write_json({"error": "local_inbox_read_only"}, status=403)
@@ -24289,6 +24310,9 @@ class CallbackHandler(BaseHTTPRequestHandler):
 
         if path == WECOM_NATIVE_PATH:
             self.native_group_quote_request(parsed)
+            return
+        if path == AUTOMATIC_FOLLOWUP_PATH:
+            self.automatic_followup_request(parsed)
             return
         if path == MANUAL_NOTICE_PATH:
             self.manual_notice_request(parsed)
@@ -25110,6 +25134,8 @@ class CallbackHandler(BaseHTTPRequestHandler):
                         MANUAL_NOTICE_SESSION.observe(event)
                     if path == "/wecom" and local_callback and os.environ.get(MANUAL_TARGETED_PREFIX + "ENABLED") == "true":
                         MANUAL_TARGETED_SESSION.observe(event)
+                    if path == "/wecom" and local_callback and os.environ.get(AUTOMATIC_FOLLOWUP_PREFIX + "ENABLED") == "true":
+                        AUTOMATIC_GROUP_FOLLOWUP_SESSION.observe(event)
                     if path == "/wecom" and local_callback and os.environ.get(WECOM_NATIVE_PREFIX + "ENABLED") == "true":
                         WECOM_NATIVE_SESSION.observe(event)
                     owned, source_payload = middle_platform_bridge().wecom_source_event(event, recordable=recordable_message)

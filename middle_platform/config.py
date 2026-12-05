@@ -75,6 +75,9 @@ class Settings:
     manual_group_targeted_enabled: bool = False
     manual_group_targeted_url: str = ""
     manual_group_targeted_key_file: str = ""
+    automatic_group_followup_enabled: bool = False
+    automatic_group_followup_url: str = ""
+    automatic_group_followup_key_file: str = ""
     api_key_file: str = ""
     catalog_key_file: str = ""
     membership_key_file: str = ""
@@ -153,6 +156,15 @@ class Settings:
             raise ValueError("invalid manual WeCom group notice switch")
         if type(self.manual_group_targeted_enabled) is not bool:
             raise ValueError("invalid manual WeCom targeted group switch")
+        if type(self.automatic_group_followup_enabled) is not bool:
+            raise ValueError("automatic WeCom group followup switch must be a boolean")
+        if self.automatic_group_followup_enabled:
+            origin = (re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/?", self.automatic_group_followup_url)
+                      if isinstance(self.automatic_group_followup_url, str) else None)
+            if (self.sandbox_enabled or not origin or not 1 <= int(origin[1]) <= 65535
+                    or not isinstance(self.automatic_group_followup_key_file, str)
+                    or not Path(self.automatic_group_followup_key_file).is_absolute()):
+                raise ValueError("automatic WeCom group followups require a loopback origin and independent private key file")
         if type(self.wecom_group_native_enabled) is not bool:
             raise ValueError("invalid WeCom native group quote switch")
         if type(self.wecom_new_seller_native_enabled) is not bool:
@@ -219,6 +231,7 @@ class Settings:
             if field in {"send_enabled", "reply_planning_enabled", "background_enabled", "feishu_enabled", "sandbox_enabled",
                          "publication_links_required", "posting_compliance_enabled", "posting_reminders_enabled",
                          "wecom_test_quote_enabled", "manual_group_notice_enabled", "manual_group_targeted_enabled", "wecom_group_native_enabled",
+                         "automatic_group_followup_enabled",
                          "wecom_new_seller_native_enabled", "wecom_matched_native_enabled", "wecom_arrival_native_enabled"}:
                 if value.lower() not in {"true", "false", "1", "0"}:
                     raise ValueError("invalid boolean configuration: " + variable)
@@ -245,6 +258,8 @@ class Settings:
             "feishu_configured": bool(self.feishu_app_id and self.feishu_secret_file and self.feishu_chat_id and self.workbench_url),
             "feishu_enabled": self.feishu_enabled,
             "messenger_configured": bool(self.messenger_url and self.messenger_key_file),
+            "automatic_group_followup_configured": bool(self.automatic_group_followup_enabled
+                and self.automatic_group_followup_url and self.automatic_group_followup_key_file),
             "cloud_customer_service_configured": bool(self.customer_service_url and self.customer_service_key_file),
             "orchestrator_configured": bool(self.autoloop_url and self.autoloop_source_key_file),
             "sending_enabled": self.send_enabled,

@@ -116,6 +116,19 @@ def _wecom_source_id(binding: str, account: str, conversation: str, message_id: 
     return WECOM_EVENT_PREFIX + hashlib.sha256(coordinates.encode("utf-8")).hexdigest()
 
 
+def _reject_automatic_followup_key(environ, key, *, key_file=None):
+    configured = environ.get("MIDDLE_PLATFORM_AUTOMATIC_GROUP_FOLLOWUP_KEY_FILE", "")
+    if not configured:
+        return
+    path = Path(configured)
+    if not path.is_absolute() or key_file is not None and path.resolve() == Path(key_file).resolve():
+        raise ValueError("automatic_followup_key_must_be_independent")
+    with path.open("rb") as stream:
+        raw = stream.read(513)
+    if len(raw) > 512 or raw.strip() == key.encode("ascii"):
+        raise ValueError("automatic_followup_key_must_be_independent")
+
+
 def _accepted_wecom_source(connection: sqlite3.Connection, event_id: str, *, scope: str, binding: str,
                            account: str, group: str, start_at: int, allow_recovery: bool = False) -> dict | None:
     row = connection.execute(
@@ -702,6 +715,7 @@ class MiddlePlatformBridge:
         key = self.environ.get("MIDDLE_PLATFORM_API_KEY", "")
         if not key or key != key.strip() or any(ord(character) < 33 for character in key):
             raise ValueError("middle_platform_api_key_missing")
+        _reject_automatic_followup_key(self.environ, key)
         return middle_platform_url(settings["MIDDLE_PLATFORM_URL"]), key
 
     def _post(self, payload: bytes, settings: dict) -> dict:
@@ -917,6 +931,10 @@ class MiddlePlatformExecutor:
         if (not isinstance(expected, str) or not expected or not expected.isascii()
                 or any(ord(character) < 33 for character in expected)):
             raise ChannelExecutionError("middle_platform_executor_key_missing", 401)
+        try:
+            _reject_automatic_followup_key(self.environ, expected)
+        except (OSError, ValueError, UnicodeError):
+            raise ChannelExecutionError("middle_platform_executor_key_unavailable", 401) from None
         if (not isinstance(authorization, str) or not authorization.isascii()
                 or not hmac.compare_digest(authorization, "Bearer " + expected)):
             raise ChannelExecutionError("middle_platform_executor_unauthorized", 401)

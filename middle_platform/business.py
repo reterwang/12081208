@@ -1584,6 +1584,10 @@ class TradeService:
             if not batch or batch["group_id"] != group_id or conversation != group_id or not self.group_work_current(batch):
                 return None
             payload.update(_coordinates(batch["events"][0]), batch_id=batch["id"])
+            if followup is True:
+                from .workbench_group_send import freeze_followup_sources
+
+                payload["automatic_group_followup"] = freeze_followup_sources(self, payload["entries"])
         return self.store.queue(key, "message", entity["id"], payload, group_id=group_id, merchant_id=entity["merchant_id"])
 
     def _coalesce_seller_links(self) -> None:
@@ -1731,9 +1735,12 @@ class TradeService:
                 self._apply_action(self.store.action(action["action_key"]))
                 self.store.audit("technical-send:" + action["action_key"], "message_technical_sent", action["group_id"], action["subject"],
                                  "local_outbound_echo", {"receiver_visible": False, "recipient_read": False, "message_id": outcome["message_id"]})
-            elif isinstance(outcome, dict) and (outcome.get("definitely_not_sent") is True or outcome.get("definitely_not_executed") is True):
-                self.store.settle(action["action_key"], "blocked", outcome)
-                self._issue("action", action["action_key"], "retry_requires_decision", "已核实未执行，可由业务决定续办", action)
+            elif (isinstance(outcome, dict) and state not in {"unknown", "submitted", "executing"}
+                    and (outcome.get("definitely_not_sent") is True or outcome.get("definitely_not_executed") is True)):
+                with self.store.transaction():
+                    if self.store.settle(action["action_key"], "blocked", outcome):
+                        self._release_quota(action)
+                        self._issue("action", action["action_key"], "retry_requires_decision", "已核实未执行，可由业务决定续办", action)
         for action in self.store.due(("message", "backend")):
             key = action["action_key"]
             payload = action["payload"]
@@ -2013,10 +2020,11 @@ class TradeService:
             if body.get("expected_version") != version:
                 raise TradeConflict("decision target changed after review")
             decision = body.get("decision", body.get("action"))
+            automatic_pause = kind == "demand" and entity.get("state") == "paused" and entity.get("pause_reason") == "no_response"
             if kind == "publication" and entity.get("seller_report_anchor"):
                 raise TradeConflict("seller report associations are read-only; review the original sale action")
             if (self._execution_control is not None and kind in {"demand", "batch", "publication"}
-                    and decision == "resume" and not entity.get("human_paused") and "automation_after" in entity):
+                    and decision == "resume" and not entity.get("human_paused") and not automatic_pause and "automation_after" in entity):
                 return entity
             if kind == "issue" and entity.get("reason") == ISSUE_REASON:
                 return self.posting.decide(entity, body, operator)
@@ -2134,7 +2142,7 @@ class TradeService:
                 elif decision in {"resume", "continue"} or kind == "batch" and decision in {"correct", "associate"}:
                     changes.update(human_paused=False)
                     if kind == "demand":
-                        changes.update(state="active", unanswered=0)
+                        changes.update(state="active", unanswered=0, pause_reason="")
                     elif kind == "batch":
                         self._prepare_reassociation(kind, entity, resume_pending=decision in {"resume", "continue"}
                             and "recognition" not in body and entity["state"] in {"waiting", "processing", "blocked"})
@@ -2171,7 +2179,8 @@ class TradeService:
                         changes.update(resolved_collected_update=entity["collected_update"], collected_update=None)
                 else:
                     raise ValueError("unsupported decision")
-                if self._execution_control is not None and entity.get("human_paused") and changes.get("human_paused") is False:
+                if (self._execution_control is not None and (entity.get("human_paused") or automatic_pause)
+                        and changes.get("human_paused") is False):
                     changes.update(automation_after=max(self.clock(), entity.get("automation_after", 0)),
                                    pause_reason="", human_pause_detail="")
                 result = self.store.put(kind, identifier, {**entity, **changes}, expected_version=version)

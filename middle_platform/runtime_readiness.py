@@ -144,6 +144,11 @@ class RuntimeReadiness:
         controls = manager.management.list("control")
         policy = manager.policy()
         legacy = settings.readiness()
+        from .workbench_group_send import AutomaticGroupFollowupMessenger
+        ordinary = isinstance(service.messenger, AutomaticGroupFollowupMessenger)
+        result["automatic_group_followup"] = service.messenger.readiness() if ordinary else {
+            "configured": False, "adapter_loaded": False, "reason": "automatic_followup_adapter_missing",
+            "contract_verified": False, "live": "not_verified"}
         notifier = getattr(manager.notifications, "notifier", None)
         channel = service.group_replies.outbound.channel
         native = type(channel) is ScrmWeComGroupChannel
@@ -191,7 +196,8 @@ class RuntimeReadiness:
             "platform": (legacy["platform_configured"], _loaded(service.backend)),
             "recognizer": (legacy["recognizer_configured"], _loaded(service.recognizer, model=True)),
             "phone_catalog": (bool(settings.phone_catalog_file), getattr(service.recognizer, "catalog", None) is not None),
-            "message_channel": (legacy["messenger_configured"], _loaded(service.messenger)),
+            "message_channel": (legacy["messenger_configured"], _loaded(service.messenger.fallback if ordinary else service.messenger)),
+            "automatic_followup_channel": (result["automatic_group_followup"]["configured"], ordinary),
             "route_catalog": (service.group_whitelist.reader is not None, whitelist["available"]),
             "posting_classifier": (legacy["recognizer_configured"], _loaded(service.posting.classifier, model=True)),
             "roster": (False, service.posting.roster.reader is not None),
@@ -223,8 +229,12 @@ class RuntimeReadiness:
         paused = {group_id: manager._blocked(group_id) for group_id in group_ids}
         modules = {}
         for name, required in MODULES.items():
+            if name == "followups" and service.group_whitelist.managed:
+                required = ("platform", "automatic_followup_channel")
             module_groups = scoped.get(name, group_ids)
             switch_on = switches.get(name, bool(module_groups) if name in scoped else True)
+            if name == "followups" and service.group_whitelist.managed:
+                switch_on = switch_on and settings.automatic_group_followup_enabled
             current_dependencies = {**dependencies}
             if name == "new_seller":
                 current_dependencies["native_quote_channel"] = (settings.wecom_new_seller_native_enabled,
@@ -235,6 +245,9 @@ class RuntimeReadiness:
                 current_dependencies["native_mention_quote_channel"] = (settings.wecom_arrival_native_enabled,
                     offline or native and settings.wecom_arrival_native_enabled)
             missing = [dependency for dependency in required if not current_dependencies[dependency][1]]
+            if (name == "followups" and service.group_whitelist.managed
+                    and not result["automatic_group_followup"]["configured"] and "automatic_followup_channel" not in missing):
+                missing.append("automatic_followup_channel")
             scoped_to_groups = name in scoped or name == "patrol"
             if scoped_to_groups and not module_groups and not missing:
                 missing.append("no_enabled_group")

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from scrm_middle_platform import (ChannelExecutionError, _accepted_wecom_source, _identifier,
-                                  _wecom_id, _wecom_positive_int, _wecom_precise_time, _wecom_source_id)
+                                  _reject_automatic_followup_key, _wecom_id, _wecom_positive_int, _wecom_precise_time, _wecom_source_id)
 from scrm_manual_group_send import _technical_target
 
 
@@ -51,6 +51,7 @@ class NativeGroupQuote:
                 raise ValueError
             if key in (self.environ.get(name, "").strip() for name in ("MIDDLE_PLATFORM_API_KEY", "MIDDLE_PLATFORM_EXECUTOR_KEY")):
                 raise ValueError
+            _reject_automatic_followup_key(self.environ, key, key_file=path)
             for name in ("MIDDLE_PLATFORM_WECOM_TEST_QUOTE_KEY_FILE", "MIDDLE_PLATFORM_MANUAL_GROUP_NOTICE_KEY_FILE",
                          "MIDDLE_PLATFORM_OPERATOR_KEY_FILE"):
                 if not self.environ.get(name):

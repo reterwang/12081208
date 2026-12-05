@@ -24,6 +24,13 @@ NOTICE_PATH = "/v1/channel/wecom-manual-group-notice"
 NOTICE_CHANNEL = "wecom_manual_notice"
 TARGETED_PATH = "/v1/channel/wecom-manual-group-targeted"
 TARGETED_CHANNEL = "wecom_manual_targeted"
+AUTOMATIC_FOLLOWUP_PATH = "/v1/channel/wecom-automatic-group-followup"
+AUTOMATIC_FOLLOWUP_KIND = "automatic_group_followup"
+AUTOMATIC_FOLLOWUP_ENTITY = "automatic_wecom_group_followup"
+AUTOMATIC_SOURCE_PREFIX = b"automatic_group_followup/source-v1\x00"
+AUTOMATIC_SOURCE_BYTES = 1024 * 1024
+AUTOMATIC_SOURCE_DEPTH = 32
+AUTOMATIC_WIRE_BYTES = 32768
 TARGET_SOURCE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 TARGET_REVISION = re.compile(r"[0-9a-f]{64}")
 TARGETED_ACTION_FIELDS = (*ADDRESS, "operator", "role", "request_id", "kind", "text", "expires_at", "merchant_id",
@@ -46,6 +53,65 @@ def authorize_operator(operator):
     if operator.get("role") not in {"admin", "operator"} or not identifier(operator.get("id")):
         raise PermissionError("manual group sends require an operations account")
     return operator["id"]
+
+
+def automatic_source_digest(payload):
+    if not isinstance(payload, dict) or "delivery_mode" in payload:
+        raise NoticeUnavailable("automatic_followup_source_unverified")
+    pending = [(payload, 0)]
+    while pending:
+        value, depth = pending.pop()
+        if isinstance(value, (dict, list)):
+            if depth > AUTOMATIC_SOURCE_DEPTH:
+                raise NoticeUnavailable("automatic_followup_source_limit")
+            pending.extend((item, depth + 1) for item in (value.values() if isinstance(value, dict) else value))
+    try:
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, TypeError, UnicodeError, RecursionError):
+        raise NoticeUnavailable("automatic_followup_source_unverified") from None
+    if len(encoded) > AUTOMATIC_SOURCE_BYTES:
+        raise NoticeUnavailable("automatic_followup_source_limit")
+    content = payload.get("content")
+    if not isinstance(content, dict) or not isinstance(content.get("text"), str) or content.get("media") != []:
+        raise NoticeUnavailable("automatic_followup_image_source_unverified")
+    return hashlib.sha256(AUTOMATIC_SOURCE_PREFIX + encoded).hexdigest()
+
+
+def freeze_followup_sources(service, entries):
+    try:
+        if not isinstance(entries, list) or not 1 <= len(entries) <= 100:
+            raise NoticeUnavailable("automatic_followup_entries_limit")
+        frozen, demands = [], set()
+        for entry in entries:
+            demand_id, version = entry["demand_id"], entry["condition_version"]
+            demand = service.store.get("demand", demand_id)
+            if (not identifier(demand_id) or demand_id in demands or type(version) is not int or version < 1
+                    or not demand or demand["condition_version"] != version or demand.get("group_rule_source")
+                    or demand.get("group_rule_routes")):
+                raise NoticeUnavailable("automatic_followup_demand_changed")
+            demands.add(demand_id)
+            batch = service._source_batch(demand)
+            events = batch.get("events") if batch else None
+            if not isinstance(events, list) or not 1 <= len(events) <= 100:
+                raise NoticeUnavailable("automatic_followup_sources_limit")
+            sources, seen = [], set()
+            for event in events:
+                event_id = event.get("event_id")
+                record = service.store.event_record(event_id) if identifier(event_id) else None
+                if (event_id in seen or not record or record["payload"] != event
+                        or record["result"].get("accepted") is not True
+                        or not service.wecom_source_current(event, sending=True, expected_epoch=batch.get("wecom_epoch"))
+                        or event.get("type") != "wechat.message" or event.get("direction") != "in"
+                        or event.get("group_id") != demand.get("group_id")
+                        or event.get("conversation_id") != demand.get("group_id")):
+                    raise NoticeUnavailable("automatic_followup_source_unverified")
+                seen.add(event_id)
+                sources.append({"event_id": event_id, "sha256": automatic_source_digest(record["payload"])})
+            frozen.append({"demand_id": demand_id, "condition_version": version, "sources": sources})
+        return {"entries": frozen}
+    except (NoticeUnavailable, KeyError, TypeError, ValueError) as problem:
+        reason = str(problem) if isinstance(problem, NoticeUnavailable) else "automatic_followup_source_unverified"
+        return {"entries": [], "error": reason}
 
 
 @dataclass(frozen=True)
@@ -370,6 +436,196 @@ class ScrmTargetedChannel(ScrmNoticeChannel):
     path = TARGETED_PATH
     precheck_errors = frozenset(reason.replace("manual_notice_", "manual_targeted_") for reason in NOTICE_PRECHECK_ERRORS) | {
         "manual_targeted_reader_missing", "manual_targeted_target_unverified", "manual_targeted_target_changed"}
+
+
+class ScrmAutomaticFollowupChannel(ScrmNoticeChannel):
+    setting_prefix = "automatic_group_followup"
+    reason_prefix = "automatic_followup"
+    path = AUTOMATIC_FOLLOWUP_PATH
+    precheck_errors = frozenset({"local_inbox_read_only"} | {"automatic_followup_" + suffix for suffix in (
+        "disabled", "unauthorized", "key_unavailable", "route_not_allowed", "route_mismatch", "transport_disabled",
+        "lease_expired", "managed_route_unverified", "binding_unverified", "client_offline", "identity_changed",
+        "receipt_contract_unverified", "requires_machine_loopback", "source_unverified", "image_source_unverified",
+        "source_limit", "source_handoff_pending", "invalid_fields", "invalid_request", "entries_limit", "sources_limit",
+        "wire_limit", "key_conflict")})
+
+
+class AutomaticGroupFollowupMessenger:
+    def __init__(self, fallback, service):
+        self.fallback, self.service, self.store = fallback, service, service.store
+        self.channel = ScrmAutomaticFollowupChannel(lambda: self.service.settings)
+
+    def handles(self, payload):
+        return (self.service.group_whitelist.managed and payload.get("followup") is True
+                and all(identifier(payload.get(field)) for field in ADDRESS)
+                and payload.get("conversation_id") == payload.get("group_id"))
+
+    def _wire(self, payload, key):
+        frozen = payload.get("automatic_group_followup")
+        if not isinstance(frozen, dict) or frozen.get("error"):
+            raise NoticeUnavailable((frozen or {}).get("error", "automatic_followup_source_unverified"))
+        entries = frozen.get("entries")
+        if (not isinstance(entries, list) or not 1 <= len(entries) <= 100
+                or [entry.get("demand_id") for entry in entries] != [entry.get("demand_id") for entry in payload.get("entries", [])]
+                or [entry.get("condition_version") for entry in entries] != [entry.get("condition_version") for entry in payload.get("entries", [])]
+                or not identifier(key) or not identifier(payload.get("merchant_id"))
+                or payload.get("scope") != self.service.settings.scope):
+            raise NoticeUnavailable("automatic_followup_source_unverified")
+        text = payload.get("text")
+        if (not isinstance(text, str) or not 0 < len(text) <= 2000 or text != text.strip()
+                or any(not char.isprintable() and char not in "\r\n\t" for char in text)):
+            raise NoticeUnavailable("automatic_followup_text_limit")
+        wire = {**{field: payload[field] for field in ADDRESS}, "kind": AUTOMATIC_FOLLOWUP_KIND,
+                "action_key": key, "merchant_id": payload["merchant_id"], "text": text, "entries": entries}
+        try:
+            encoded = json.dumps(wire, allow_nan=False).encode("utf-8")
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            raise NoticeUnavailable("automatic_followup_source_unverified") from None
+        if len(encoded) > AUTOMATIC_WIRE_BYTES:
+            raise NoticeUnavailable("automatic_followup_wire_limit")
+        return wire
+
+    def _current(self, wire, payload):
+        before = self._local_state(wire)
+        action = self.store.action(wire["action_key"])
+        control = self.service._execution_control
+        if (not self.service.settings.send_enabled or not action or action["payload"] != payload
+                or not self.service.group_action_current(action)
+                or control is not None and (not control.action_allowed(action) or control.action_before_control_start(action))):
+            raise NoticeUnavailable("automatic_followup_control_changed")
+        if self.service._next_window() > self.service.clock():
+            raise NoticeUnavailable("automatic_followup_window_closed")
+        for entry in wire["entries"]:
+            demand = self.store.get("demand", entry["demand_id"])
+            if (not demand or demand["condition_version"] != entry["condition_version"] or demand.get("human_paused")
+                    or demand["state"] in {"completed", "cancelled", "split", "merged"}
+                    or demand.get("pending_notification") != wire["action_key"]
+                    or demand.get("merchant_id") != wire["merchant_id"]):
+                raise NoticeUnavailable("automatic_followup_demand_changed")
+        if freeze_followup_sources(self.service, payload["entries"]) != payload["automatic_group_followup"]:
+            raise NoticeUnavailable("automatic_followup_source_changed")
+        if before != self._local_state(wire):
+            raise NoticeUnavailable("automatic_followup_control_changed")
+        return before
+
+    def _local_state(self, wire):
+        from .wecom_group_whitelist import WHITELIST_KIND
+        control = self.service._execution_control
+        demands = [self.store.get("demand", entry["demand_id"]) for entry in wire["entries"]]
+        batches = [self.service._source_batch(demand) for demand in demands]
+        return {"action": self.store.action(wire["action_key"]), "demands": demands, "batches": batches,
+                "sources": [self.store.event_record(source["event_id"]) for entry in wire["entries"] for source in entry["sources"]],
+                "whitelist": self.store.get(WHITELIST_KIND, "current"), "hold": self.store.get("action_hold", wire["action_key"]),
+                "controls": control.management.list("control") if control is not None else [],
+                "policy": control.management.get("policy", "current") if control is not None else None,
+                "settings": self.service.settings}
+
+    @staticmethod
+    def _blocked(reason):
+        return {"state": "blocked", "reason": reason, "definitely_not_sent": True, "receiver_visible": False,
+                "purpose": AUTOMATIC_FOLLOWUP_KIND, "proof_basis": "automatic_followup_preflight"}
+
+    def _accepted(self, result, wire):
+        if (not isinstance(result, dict) or any(json.dumps(result.get(field), sort_keys=True, allow_nan=False)
+                != json.dumps(value, sort_keys=True, allow_nan=False) for field, value in wire.items())
+                or result.get("status") not in {"submitted", "unknown", "failed", "not_submitted"}
+                or result.get("receiver_visible") is not False or not isinstance(result.get("reason"), str)
+                or not re.fullmatch(r"(?:automatic_followup_[a-z_]{1,100}|local_inbox_read_only)", result["reason"])
+                or type(result.get("reserved_at")) not in (int, float) or not 0 < result["reserved_at"] < 1e12
+                or result.get("result_at") is not None and (type(result["result_at"]) not in (int, float)
+                    or not result["reserved_at"] <= result["result_at"] < 1e12)):
+            return None
+        raw = result.get("raw_result")
+        public = {field: value for field, value in (raw.items() if isinstance(raw, dict) else ())
+                  if field in {"type", "client", "conversation_id", "decision", "message_id", "receipt_id", "code", "success"}
+                  and (type(value) in (int, bool) or isinstance(value, str) and len(value) <= 256)}
+        status = result["status"]
+        outcome = {"state": "blocked" if status in {"failed", "not_submitted"} else status,
+                   "reason": result["reason"], "receiver_visible": False, "purpose": AUTOMATIC_FOLLOWUP_KIND,
+                   "action_key": wire["action_key"], "association_verified": True,
+                   "receipt": {"channel": "wecom_automatic_followup", "status": status, "reason": result["reason"],
+                               "reserved_at": result["reserved_at"], "result_at": result.get("result_at"), "raw_result": public}}
+        if status in {"failed", "not_submitted"}:
+            outcome["definitely_not_sent"] = True
+        return outcome
+
+    def _finish(self, record, outcome):
+        if record["outcome"] != outcome:
+            self.store.put(AUTOMATIC_FOLLOWUP_ENTITY, record["id"], {**record, "outcome": outcome}, expected_version=record["_version"])
+        return outcome
+
+    def _inspect(self, record):
+        if record["outcome"]["state"] == "blocked":
+            return record["outcome"]
+        wire = record["wire"]
+        try:
+            status, result = self.channel.request({field: wire[field] for field in (*ADDRESS, "kind", "action_key")})
+        except NoticeUnavailable:
+            return record["outcome"]
+        outcome = self._accepted(result, wire) if status == 200 else None
+        return self._finish(record, outcome) if outcome else record["outcome"]
+
+    def send(self, payload, idempotency_key):
+        if not self.handles(payload):
+            return self.fallback.send(payload, idempotency_key)
+        try:
+            wire = self._wire(payload, idempotency_key)
+        except NoticeUnavailable as problem:
+            return self._blocked(str(problem))
+        record = self.store.get(AUTOMATIC_FOLLOWUP_ENTITY, idempotency_key)
+        if record:
+            if record["wire"] != wire:
+                return {"state": "unknown", "reason": "automatic_followup_action_conflict", "receiver_visible": False}
+            return self._inspect(record)
+        try:
+            self.channel.configuration()
+            self._current(wire, payload)
+            reason = self.channel.availability({field: wire[field] for field in (*ADDRESS, "kind")})
+            if reason:
+                return self._blocked(reason)
+            current = self._current(wire, payload)
+        except NoticeUnavailable as problem:
+            return self._blocked(str(problem))
+        with self.store.transaction():
+            if self._local_state(wire) != current:
+                return self._blocked("automatic_followup_control_changed")
+            outcome = {"state": "unknown", "reason": "automatic_followup_submission_uncertain", "receiver_visible": False,
+                       "purpose": AUTOMATIC_FOLLOWUP_KIND, "action_key": idempotency_key}
+            record = self.store.put(AUTOMATIC_FOLLOWUP_ENTITY, idempotency_key, {"wire": wire, "outcome": outcome}, expected_version=0)
+        try:
+            self._current(wire, payload)
+        except NoticeUnavailable as problem:
+            return self._finish(record, self._blocked(str(problem)))
+        try:
+            status, result = self.channel.request(wire, submit=True)
+        except NoticeUnavailable:
+            return outcome
+        accepted = self._accepted(result, wire) if status == 200 else None
+        if status in {400, 401, 403, 413, 503} and result.get("error") in self.channel.precheck_errors:
+            accepted = self._blocked(result["error"])
+        return self._finish(record, accepted or outcome)
+
+    def inspect(self, action):
+        if not self.handles(action["payload"]):
+            return self.fallback.inspect(action)
+        record = self.store.get(AUTOMATIC_FOLLOWUP_ENTITY, action["action_key"])
+        if record is None:
+            return {"state": "unknown", "reason": "automatic_followup_reservation_unverified", "receiver_visible": False}
+        try:
+            if self._wire(action["payload"], action["action_key"]) != record["wire"]:
+                return {"state": "unknown", "reason": "automatic_followup_action_conflict", "receiver_visible": False}
+        except NoticeUnavailable:
+            return {"state": "unknown", "reason": "automatic_followup_action_conflict", "receiver_visible": False}
+        return self._inspect(record)
+
+    def readiness(self):
+        try:
+            self.channel.configuration()
+        except NoticeUnavailable as problem:
+            return {"configured": False, "adapter_loaded": True, "reason": str(problem), "live": "not_verified",
+                    "contract_verified": False}
+        return {"configured": True, "adapter_loaded": True, "reason": "automatic_followup_receipt_contract_unverified",
+                "live": "not_verified", "contract_verified": False}
 
 
 class ConnectedGroupNotices:

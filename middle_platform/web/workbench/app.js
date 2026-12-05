@@ -92,7 +92,10 @@ function conditionSummary(entity) {
   const filters = entity.filters || {};
   return [entity.quantity == null ? '数量未指定' : `${entity.quantity} 台${filters.model_options ? '（多机型共享）' : ''}`, specificationText(filters, 'color'), filters.price_max != null ? `预算 ≤ ${filters.price_max}` : ''].filter(Boolean).join(' / ');
 }
+function isNoResponsePaused(entity) { return entity.state === 'paused' && entity.pause_reason === 'no_response'; }
+function canResumeMatter(entity) { return Boolean(entity.human_paused || isNoResponsePaused(entity)); }
 function isPaused(entity) {
+  if (isNoResponsePaused(entity)) return true;
   if (typeof entity.effective_paused === 'boolean') return entity.effective_paused;
   return entity.human_paused || state.controls.some(control => control.paused && (
     control.scope_type === 'global' || control.scope_type === 'group' && control.scope_id === entity.group_id ||
@@ -117,6 +120,7 @@ function statusOf(entity, kind) {
   if (terminal.has(entity.state)) return [{ completed: '已结束', cancelled: '已取消', split: '已拆分', merged: '已合并', sold: '已售完' }[entity.state], 'neutral'];
   if (['unknown', 'submitted', 'executing'].includes(entity.state)) return [entity.state === 'unknown' ? '结果待核实' : entity.state === 'submitted' ? '已提交' : '执行中', 'warning'];
   if (entity.human_paused) return ['待人工确认', 'warning'];
+  if (kind === 'demand' && isNoResponsePaused(entity)) return ['无回应，普通跟进已暂停', 'warning'];
   if (isPaused(entity)) return ['范围已暂停', 'warning'];
   if (kind === 'demand') {
     const matchStatus = currentMatchStatus(entity);
@@ -757,7 +761,27 @@ function renderMessageReceipt(action) {
   return `<div class="drawer-status">${badge(label, tone)}<span class="caption muted">${formatTime(action.updated_at)}</span></div>
     <p class="muted">${escape(reason)}</p>${scrmRecorded ? '<p class="caption muted">SCRM 已登记发送指令，登记不等于发出。</p>' : ''}
     <div class="key-value"><span class="caption muted">${targetLabel}</span><p class="source-quote">${escape(target)}</p></div>
-    <div class="key-value"><span class="caption muted">拟发文案</span><p class="source-quote">${escape(action.payload?.text || '未提供')}</p></div>`;
+    <div class="key-value"><span class="caption muted">拟发文案</span><p class="source-quote">${escape(action.payload?.text || '未提供')}</p></div>${renderAutomaticFollowupReceipt(action)}`;
+}
+
+function renderAutomaticFollowupReceipt(action) {
+  const proof = action.outcome || {};
+  if (action.payload?.followup !== true || (!action.payload?.automatic_group_followup && proof.purpose !== 'automatic_group_followup')) return '';
+  const receipt = proof.receipt || {};
+  const labels = { submitted: '已受理', unknown: '结果未知', failed: '已核实未提交', not_submitted: '已核实未提交' };
+  const status = labels[receipt.status] || (proof.definitely_not_sent === true ? '已核实未提交' : '结果待核实');
+  const raw = receipt.raw_result || {};
+  const allowed = ['type', 'client', 'conversation_id', 'decision', 'message_id', 'receipt_id', 'code', 'success'];
+  const safe = Object.fromEntries(allowed.filter(field => Object.hasOwn(raw, field) &&
+    (typeof raw[field] === 'boolean' || typeof raw[field] === 'number' && Number.isFinite(raw[field]) || typeof raw[field] === 'string' && raw[field].length <= 256)).map(field => [field, raw[field]]));
+  return `<section class="detail-block" aria-label="普通跟进回执"><h3>普通跟进回执</h3><dl class="key-values">
+    <div class="key-value"><dt>业务用途</dt><dd>普通跟进（独立自动用途）</dd></div>
+    <div class="key-value"><dt>原动作键</dt><dd class="source-quote">${escape(action.action_key)}</dd></div>
+    <div class="key-value"><dt>同动作关联</dt><dd>${proof.association_verified === true ? '已核对' : '待核实'}</dd></div>
+    <div class="key-value"><dt>通道受理结果</dt><dd>${escape(status)}</dd></div>
+    ${typeof receipt.result_at === 'number' ? `<div class="key-value"><dt>回执记录时间</dt><dd>${formatTime(receipt.result_at, true)}</dd></div>` : ''}</dl>
+    <p class="caption muted">受理回执只记录原动作结果，收件人可见仍未核实。已提交或结果未知时保留原动作继续核对，不自动重发。</p>
+    ${Object.keys(safe).length ? `<details><summary>有限通道回执字段</summary><pre>${escape(JSON.stringify(safe, null, 2))}</pre></details>` : ''}</section>`;
 }
 
 function renderDemandReceipts(demand) {
@@ -896,6 +920,24 @@ function renderDemandMatch(subject) {
     ${renderStockRows(products, subject, Boolean(link) && environment().synthetic, Boolean(check?.quantity_reliable))}${valid && products.length < check.count ? `<p class="caption muted">仅展示前 ${products.length} 条库存明细。</p>` : ''}</section>${renderQueryReceipt(check?.query_receipt, check?.preferred_group_id)}`;
 }
 
+function renderFollowupStatus(demand) {
+  if (demand.group_rule_source || demand.group_rule_routes?.length) return '';
+  const policy = state.policies || {};
+  const values = policy.values || {};
+  const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(Number(state.now) * 1000));
+  const used = demand.quota?.[day] ?? 0;
+  const window = Number.isInteger(values.followup_start_hour) && Number.isInteger(values.followup_end_hour)
+    ? `${String(values.followup_start_hour).padStart(2, '0')}:00–${String(values.followup_end_hour).padStart(2, '0')}:00` : '未提供';
+  return `<section class="detail-block" aria-label="普通跟进状态"><h2>普通跟进状态</h2>
+    ${isNoResponsePaused(demand) ? '<div class="notice warning"><p>无回应次数达到上限，普通跟进已自动暂停。可直接恢复事项，重新判断后续动作。</p></div>' : ''}
+    <dl class="key-values"><div class="key-value"><dt>无回应次数 / 上限</dt><dd>${escape(demand.unanswered ?? '未提供')} / ${escape(values.unanswered_limit ?? '未提供')}</dd></div>
+    <div class="key-value"><dt>今日已用或占用额度 / 日额度</dt><dd>${escape(used)} / ${escape(values.followup_daily_limit ?? '未提供')} · 北京时间 ${escape(day)}</dd></div>
+    <div class="key-value"><dt>当前策略版本</dt><dd>v${escape(policy.version ?? '未提供')}</dd></div>
+    <div class="key-value"><dt>聚合间隔</dt><dd>${escape(values.aggregate_seconds ?? '未提供')} 秒</dd></div>
+    <div class="key-value"><dt>自动跟进窗口（北京时间）</dt><dd>${escape(window)}</dd></div></dl>
+    <p class="caption muted">恢复只解除本事项暂停并重置无回应计数，日额度和上级暂停继续生效，不补发旧动作。已提交与结果未知动作继续核对。</p></section>`;
+}
+
 function renderPurchaseIntakeFields(intent) {
   const filters = intent.filters || {};
   const options = intent.options || {};
@@ -1032,11 +1074,12 @@ function renderDrawer() {
   const productIds = subject.product_ids || [];
   const products = state.products.filter(product => productIds.includes(product.id));
   drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">${kindName}${selected.kind === 'issue' ? ` · ${escape(shortId(detail.id))}` : ''}</p><h1>${escape(kind === 'batch' ? '核对消息中的业务条件' : conditionTitle(subject))}</h1><p class="caption muted">${escape(shortId(identifier(subject)))} · ${escape(merchantName(subject.merchant_id))} ${escape(subject.merchant_id || '')} · ${escape(groupName(subject.group_id))}</p></div><button class="text-button" data-action="close-drawer">关闭</button></header>
-    <div class="drawer-status">${badge(status, tone)}<span class="caption muted">${historical ? '保留原记录，未纳入求购事项 · ' : `条件 v${subject.condition_version || 1} · `}更新于 ${formatTime(subject.updated_at || subject.created_at)}</span>${canDecide && !historical && !terminal.has(subject.state) ? `<button class="button secondary desktop-only" data-action="matter-pause">${subject.human_paused ? '恢复事项' : '暂停事项'}</button>` : ''}</div>
+    <div class="drawer-status">${badge(status, tone)}<span class="caption muted">${historical ? '保留原记录，未纳入求购事项 · ' : `条件 v${subject.condition_version || 1} · `}更新于 ${formatTime(subject.updated_at || subject.created_at)}</span>${canDecide && !historical && !terminal.has(subject.state) ? `<button class="button secondary desktop-only" data-action="matter-pause">${canResumeMatter(subject) ? '恢复事项' : '暂停事项'}</button>` : ''}</div>
     <div class="drawer-content">${subject.blocked_by?.length ? `<div class="notice warning"><p>${escape(controlSummary(subject.blocked_by))}</p><p>事项操作仅改变本事项，不解除上级控制。</p></div>` : ''}${selected.kind === 'issue' && detail.state === 'open' ? `<div class="notice warning"><p>${escape(issueSummary(detail))}</p></div>` : ''}
     ${kind !== 'batch' ? `<section class="detail-block"><div class="card-header"><h2>${kind === 'publication' ? '当前货源条件' : '当前生效条件'}</h2>${canDecide && !terminal.has(subject.state) ? '<button class="text-button desktop-only" data-action="correct">纠正条件</button>' : ''}</div><dl class="key-values">${fields.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd>${escape(value ?? '未指定')}</dd></div>`).join('')}</dl><p class="caption muted">明确的条件严格匹配；价格保留来源商品原价。</p></section>` : ''}
     ${kind === 'demand' ? renderDemandMatch(subject) : kind === 'publication' ? `<section class="detail-block"><h2>已关联商品</h2>${renderStockRows(products, subject, true) || `<p class="muted">当前未提供商品明细 · 关联编号：${escape(productIds.join(' / ') || '未关联')}</p>`}</section>${renderReferenceReceipts(subject)}${renderQueryReceipt(subject.query_receipt)}` : ''}
     ${kind === 'demand' ? wecomReplyPreview(subject) : ''}
+    ${kind === 'demand' ? renderFollowupStatus(subject) : ''}
     <section class="detail-block"><div class="card-header"><h2>来源与判断依据</h2><button class="text-button" data-action="trace">展开完整链路</button></div>${sourceContent(subject)}<p class="caption muted">${environment().connected ? '原中台识别与人工决定' : '有限场景规则识别'} · 已保留原文</p></section>
     ${renderSourceRecognition(subject)}
     ${kind === 'demand' ? renderDemandReceipts(subject) : ''}</div>
@@ -1681,7 +1724,7 @@ async function handleAction(action, element, event) {
   else if (action === 'correct') { selected.mode = 'correct'; renderDrawer(); }
   else if (action === 'drawer-back') { selected.mode = 'detail'; renderDrawer(); }
   else if (action === 'trace') { selected.mode = 'trace'; renderDrawer(); }
-  else if (action === 'matter-pause') { askMatterDecision(selected.subject.human_paused ? 'resume' : 'pause'); }
+  else if (action === 'matter-pause') { askMatterDecision(canResumeMatter(selected.subject) ? 'resume' : 'pause'); }
   else if (action === 'posting-decision') { askPostingDecision(element.dataset.decision); }
   else if (action === 'complete') { askMatterDecision('complete'); }
   else if (action === 'retry-action') {

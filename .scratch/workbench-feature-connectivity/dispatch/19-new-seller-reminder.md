@@ -1,12 +1,16 @@
 # 19 新卖家未成交提醒：完整接力准备合同
 
-主控准备，尚未授锁、建树或指定开工 SHA。沿用 Run `run_9a35a14b3d78`、唯一集成分支及总 PR #10。03/05/08/14所需代码独立验收、集成并push精确读回后开工；不增加15组合能力前置，不以正式外缺删除本票应做的历史接线。
+主控整票接力授权。固定开工SHA `3a13111ab106e503b3ec5cc66b0cd4475e7fef19` 已独立验收集成/push精确读回，03/05/08/14代码前置满足。独立树 `C:/Users/admin/orca/workspaces/自动化群运营系统/connectivity-local-19`、分支 `codex/connectivity-local-19`，复用原14 owner `/root/implement_17`；本合同以下完整产品/测试/说明锁一次授予，与11完整范围无交集。沿用 Run `run_9a35a14b3d78`、唯一集成分支及总 PR #10，不伪造新远程Task/Dispatch。不增加15组合能力前置，不以正式外缺删除本票应做的历史接线。
 
 读取根 AGENTS、GLOSSARY、tracker、父 spec、issues/19、CI决定及前置最终验收；主控忽略准备为 `runtime/17-19-local-preparation.md` 和 `runtime/channel-contract-preparation.md`。旧笔记行号不代替实际开工源码。
 
 ## 方法与必要证据
 
 复用既有 intake_gate/capture/run、new_seller_reader、原帖/认领/订单、03有效文案和14具名 native_quote 机器边界。仅新增独立新卖家用途，引用本次触发新帖、mention=[]；不依赖15组合、不用普通消息、私聊或其它原帖兜底，不新增runner/库存/事件队列。
+
+Sol方法决定：用途精确名为 `new_seller`。`capabilities(route, purpose=现有14用途)`保留旧调用合同，观察缓存按完整route及purpose隔离；机器GET capability也核精确purpose。中台配置及SCRM机器侧各增加显式、默认关闭的new_seller用途许可，既有native运输配置/密钥/route仍须满足；14已开不能自动授权19，也不更改14原decision结构。原键GET按保存请求核对，不因当前用途/提供方撤销换动作或补POST。
+
+19使用独立且严格的具名decision结构，保存并双端逐字段验证 `kind=new_seller`、`trigger_event_id`（等于quote.event_id）、稳定 `merchant_id`、当前 `membership_epoch`、`first_event_id`、实际自然日 `day`、保存窗口 `window`、`settings_version`、`reply_text_version` 和有界不透明 `evidence_revision`。字段类型、范围、完整键集合及正文/原帖关联必须明确；revision绑定已归一的各类权威来源/修订、身份/代次、区间、当前帖和03有效文案，不把原始提供方数据塞入外发或回执。薄归一模块确有必要，已在下列锁内；不新增通用schema/provider系统。
 
 窗口沿用既有首帖第1日后的默认第4–14个北京时间自然日及已保存配置，不改成入群日或滚动24小时。真实 joined_at/当前入群代次用于证明完整历史区间，不能由本地最早事件推断。保留同route同卖家一次限制，重入不清除已占用名额。
 

@@ -10,6 +10,8 @@
 
 2026-12-05中断收口：主控已核原outbound.attempt先独立占位、后在submit事务末保存action；外部已执行后进程中断会使后事务回滚，留下缺原动作的unknown。允许仅本票具名native分支在独立占位时，持久保存由原已接收求购、判定gate及contract导出的完整预期action，准备本身不外发。已有key先读原占位，后续同入站事务内prepare逐字段等于保存预期，仍保留原双guard、source/current及submit同锁；冲突零POST。不扩通用store/队列，不开放其它用途。重启只GET保存的原action核实，不能从新lookup/新名录重造目标或POST补发。须以具名合成SCRM外部已提交后不被Exception吞掉的中断使中台事务回滚，公开验证重启原unknown/action保留、仅GET核回及POST/效果一次，保留修前红例。
 
+2026-12-05独立Spec返工：候选dca产品/61说明尚未验收。公开正常链反例已证实最后capabilities后、POST前切换SCRM合同会按新source/version调用sender，而中台旧合同动作仅在回执阶段降为unknown。原owner在本票锁内最小修正：具名POST携带原占位预期contract的完整source/domain/version，两端严格验证；SCRM占位前、第二次当前来源/会话核验后及sender调用前都须与预期相同，不得先执行再以回执拒绝补救。首次冲突零provider调用，已持久原动作继续只读GET核对；不因换合同重造动作/重发，旧回执仍按保存的原合同读回。永久配对覆盖source/domain/version变化、占位后变化及原合同阳性，保留本次原红证据。新产品必须另冻SHA，经独立增量复审和固定反例绿验收后才可集成；不机械重跑未受影响矩阵或CI。
+
 正常规则参数/启停API、remote/bridge及标准full已有接线，复用而不重做。通过已有`group_rule_outbound`和明确的标准工厂装配接入一个具名SCRM原生引用边界；不新增runner、通用插件系统、独立发送队列或权限后台。源、占位、防重、控制起点和recovery继续复用已有契约。
 
 保留现有等待语义：在正常首查运行时消费当前已保存的等待参数，不借补版本把它改为登记时冻结。waiting和最终判定读回实际使用的等待、有效配置版本及到期依据。默认5分钟只用于未保存默认值，不覆盖当前设置。保存、读页、启停或重启不直接提交；启用前消息不回放。

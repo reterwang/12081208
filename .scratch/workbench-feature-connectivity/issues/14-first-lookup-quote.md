@@ -8,7 +8,9 @@ Status: ready-for-agent
 
 CI: 本轮经用户明确豁免，未执行/未通过不阻塞且不计通过；后续提交适用时加`[skip ci]`，必要独立审查和测试不减少。见[当前决定](../decision-ci-waiver-2026-12-04.md)。
 
-Execution: 已整票授锁接力，固定基线a15bd45032a520dbbc835511bc84207c12b04478已push精确读回，独立树/分支connectivity-local-14，复用原17 owner /root/implement_17；01/03/04/08及17共享代码已独立验收，正式外缺继续传递。完整合同见../dispatch/14-first-lookup-quote.md，与10全范围无交锁，无新远程Task/Dispatch。
+Execution: 隔离代码已独立验收集成/push精确读回，完整代码锁释放。返修产品e54aba203e18ce242d287a2f41cf29b207d7aa41，最终交付72842148a7a278329d8a8c6a0351a643d9ef7154，集成3a13111ab106e503b3ec5cc66b0cd4475e7fef19；独立树/分支connectivity-local-14，原owner /root/implement_17。正式主动引用合同与机器权限仍缺，不计整票关闭；见../evidence/14-sol-acceptance.md，无新远程Task/Dispatch。
+
+Review: 独立Spec首轮公开链证实的合同切换P1已在e54闭环；两独立轴增量通过，主控固定返修34项、最终同产品UI/browser 2项及串行集成6项通过。原84项、8项、红例与早期浏览器记录均保留，各矩阵重叠不累加。最终45步0error、三图及服务关闭已核，10/17并行内容保持；正式外缺继续传递。
 
 **规格覆盖：** US05–06、US17–21、US23、US47–49；T02–03、T09、T15。
 

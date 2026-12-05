@@ -63,6 +63,9 @@ class Settings:
     wecom_test_quote_enabled: bool = False
     wecom_test_quote_url: str = ""
     wecom_test_quote_key_file: str = ""
+    wecom_group_native_enabled: bool = False
+    wecom_group_native_url: str = ""
+    wecom_group_native_key_file: str = ""
     manual_group_notice_enabled: bool = False
     manual_group_notice_url: str = ""
     manual_group_notice_key_file: str = ""
@@ -142,6 +145,15 @@ class Settings:
             raise ValueError("invalid WeCom test purchase quote switch")
         if type(self.manual_group_notice_enabled) is not bool:
             raise ValueError("invalid manual WeCom group notice switch")
+        if type(self.wecom_group_native_enabled) is not bool:
+            raise ValueError("invalid WeCom native group quote switch")
+        if self.wecom_group_native_enabled:
+            origin = (re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/?", self.wecom_group_native_url)
+                      if isinstance(self.wecom_group_native_url, str) else None)
+            if (self.sandbox_enabled or not origin or not 1 <= int(origin[1]) <= 65535
+                    or not isinstance(self.wecom_group_native_key_file, str)
+                    or not Path(self.wecom_group_native_key_file).is_absolute()):
+                raise ValueError("WeCom native group quotes require a loopback origin and independent private key file")
         if self.wecom_test_quote_enabled:
             origin = (re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/?", self.wecom_test_quote_url)
                       if isinstance(self.wecom_test_quote_url, str) else None)
@@ -186,7 +198,7 @@ class Settings:
             value = environment[variable]
             if field in {"send_enabled", "reply_planning_enabled", "background_enabled", "feishu_enabled", "sandbox_enabled",
                          "publication_links_required", "posting_compliance_enabled", "posting_reminders_enabled",
-                         "wecom_test_quote_enabled", "manual_group_notice_enabled"}:
+                         "wecom_test_quote_enabled", "manual_group_notice_enabled", "wecom_group_native_enabled"}:
                 if value.lower() not in {"true", "false", "1", "0"}:
                     raise ValueError("invalid boolean configuration: " + variable)
                 value = value.lower() in {"true", "1"}

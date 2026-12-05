@@ -1,0 +1,272 @@
+"""One explicitly authorized first-lookup quote over a verified external contract."""
+
+import hmac
+import json
+import os
+import re
+import time
+from contextlib import closing
+from pathlib import Path
+
+from scrm_middle_platform import (ChannelExecutionError, _accepted_wecom_source, _identifier,
+                                  _wecom_id, _wecom_positive_int, _wecom_precise_time, _wecom_source_id)
+
+
+PATH = "/v1/channel/wecom-group-native"
+PREFIX = "MIDDLE_PLATFORM_WECOM_GROUP_NATIVE_"
+ADDRESS = ("scope", "account_id", "binding_id", "group_id")
+PURPOSE = "first_lookup_empty"
+OPERATION = "native_quote"
+TRANSPORT = "scrm_wecom_native"
+KEY = re.compile(r"[0-9a-f]{64}")
+RECEIPT = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+
+class NativeGroupQuote:
+    def __init__(self, connect, read_only, identity, probe, lock, *, provider=None, clock=time.time, environ=None):
+        self.connect, self.read_only, self.identity, self.probe = connect, read_only, identity, probe
+        self.lock, self.provider, self.clock = lock, provider, clock
+        self.environ = os.environ if environ is None else environ
+
+    def authorize(self, authorization):
+        if self.environ.get(PREFIX + "ENABLED") != "true":
+            raise ChannelExecutionError("native_quote_disabled", 403)
+        try:
+            path = Path(self.environ.get(PREFIX + "KEY_FILE", ""))
+            if not path.is_absolute():
+                raise ValueError
+            with path.open("rb") as stream:
+                raw = stream.read(513)
+            key = raw.decode("ascii").strip()
+            if len(raw) > 512 or not re.fullmatch(r"[!-~]{32,256}", key):
+                raise ValueError
+            if key in (self.environ.get(name, "").strip() for name in ("MIDDLE_PLATFORM_API_KEY", "MIDDLE_PLATFORM_EXECUTOR_KEY")):
+                raise ValueError
+            for name in ("MIDDLE_PLATFORM_WECOM_TEST_QUOTE_KEY_FILE", "MIDDLE_PLATFORM_MANUAL_GROUP_NOTICE_KEY_FILE",
+                         "MIDDLE_PLATFORM_OPERATOR_KEY_FILE"):
+                if not self.environ.get(name):
+                    continue
+                other = Path(self.environ[name])
+                if other.resolve() == path.resolve():
+                    raise ValueError
+                if other.is_absolute() and other.is_file():
+                    with other.open("rb") as stream:
+                        if stream.read(513).strip() == key.encode("ascii"):
+                            raise ValueError
+        except (OSError, ValueError, UnicodeError):
+            raise ChannelExecutionError("native_quote_key_unavailable", 401) from None
+        if not isinstance(authorization, str) or not authorization.isascii() or not hmac.compare_digest(authorization, "Bearer " + key):
+            raise ChannelExecutionError("native_quote_unauthorized", 401)
+        return key
+
+    @staticmethod
+    def _route(route):
+        if not isinstance(route, dict) or route.keys() != set(ADDRESS):
+            raise ValueError
+        for field in ADDRESS:
+            _identifier(route[field], field)
+        if not route["group_id"].startswith("R:") or len(route["group_id"]) <= 2:
+            raise ValueError
+
+    @staticmethod
+    def _valid_contract(contract):
+        return (isinstance(contract, dict) and contract.keys() == {"source", "domain", "version"}
+            and contract["domain"] in ("synthetic", "provider_verified")
+            and all(isinstance(contract[field], str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", contract[field])
+                    for field in ("source", "version")))
+
+    def _provider(self, expected=None):
+        provider = self.provider() if callable(self.provider) else None
+        if (not isinstance(provider, dict) or provider.keys() != {"sender", "verifier", "contract"}
+                or not callable(provider["sender"]) or not callable(provider["verifier"])
+                or not self._valid_contract(provider["contract"])):
+            raise ChannelExecutionError("native_quote_provider_contract_unverified", 503)
+        if expected is not None and provider["contract"] != expected:
+            raise ChannelExecutionError("native_quote_contract_changed", 409)
+        return {**provider, "contract": dict(provider["contract"])}
+
+    @classmethod
+    def _validate(cls, body):
+        try:
+            if (not isinstance(body, dict) or body.keys() != {"purpose", "action", "decision", "contract"}
+                    or body["purpose"] != PURPOSE or not cls._valid_contract(body["contract"])):
+                raise ValueError
+            action, decision = body["action"], body["decision"]
+            if (not isinstance(action, dict) or action.keys() != {"action_key", "route", "operation", "mention_member_ids", "quote", "text"}
+                    or not isinstance(action["action_key"], str) or not KEY.fullmatch(action["action_key"])
+                    or action["operation"] != OPERATION or action["mention_member_ids"] != []):
+                raise ValueError
+            cls._route(action["route"])
+            quote = action["quote"]
+            if not isinstance(quote, dict) or quote.keys() != {"event_id", "message_id", "sender_id", "text"}:
+                raise ValueError
+            for field in ("event_id", "message_id", "sender_id"):
+                _identifier(quote[field], field)
+            route = action["route"]
+            if quote["event_id"] != _wecom_source_id(route["binding_id"], route["account_id"], route["group_id"], quote["message_id"]):
+                raise ValueError
+            for text, limit in ((action["text"], 2000), (quote["text"], 10000)):
+                if (not isinstance(text, str) or not 0 < len(text.strip()) <= limit or len(text) > limit
+                        or any(not char.isprintable() and char not in "\r\n\t" for char in text)):
+                    raise ValueError
+            if (not isinstance(decision, dict) or decision.keys() != {"kind", "purchase_event_id", "condition_version",
+                    "settings_version", "reply_text_version"} or decision["kind"] != "empty"
+                    or decision["purchase_event_id"] != quote["event_id"]
+                    or type(decision["condition_version"]) is not int or decision["condition_version"] < 1
+                    or type(decision["settings_version"]) is not int or decision["settings_version"] < 0):
+                raise ValueError
+            version = decision["reply_text_version"]
+            if (not isinstance(version, dict) or version.keys() != {"group", "global"}
+                    or type(version["group"]) is not int or version["group"] < 0
+                    or version["global"] is not None and (type(version["global"]) is not int or version["global"] < 0)):
+                raise ValueError
+        except (ValueError, TypeError, KeyError):
+            raise ChannelExecutionError("native_quote_invalid_fields", 400) from None
+
+    def _current(self, route, authorization):
+        self.authorize(authorization)
+        if route["group_id"] != self.environ.get(PREFIX + "GROUP"):
+            raise ChannelExecutionError("native_quote_route_not_allowed", 403)
+        expected, session = self.identity()
+        if tuple(route[field] for field in ADDRESS) != expected:
+            raise ChannelExecutionError("native_quote_route_mismatch", 403)
+        self._provider()
+        return session
+
+    def _check(self, route, authorization):
+        session = self._current(route, authorization)
+        if self.probe(session, route["account_id"]) is not True:
+            raise ChannelExecutionError("native_quote_client_offline", 403)
+        if self._current(route, authorization) != session:
+            raise ChannelExecutionError("native_quote_identity_changed", 403)
+        return session
+
+    def _source(self, connection, request, session):
+        route, quote = request["action"]["route"], request["action"]["quote"]
+        start = max(session[1], session[2], session[4])
+        source = _accepted_wecom_source(connection, quote["event_id"], scope=route["scope"], binding=route["binding_id"],
+                                        account=route["account_id"], group=route["group_id"], start_at=start)
+        error = ChannelExecutionError("native_quote_source_unverified", 403)
+        if (not source or any(source.get(field) != quote[field] for field in ("event_id", "message_id", "sender_id"))
+                or source["occurred_at"] > self.clock() or source["content"].get("text") != quote["text"]
+                or source["content"].get("media") or source["content"].get("wecom_posting") != {"quote_status": "none"}):
+            raise error
+        rows = connection.execute("SELECT message_id,server_id,sender_id,receiver_id,client_id,conversation_type,"
+            "event_type,direction,send_time,received_at,raw_json FROM messages WHERE conversation_id=? AND account_id=? "
+            "AND (message_id=? OR server_id=?) LIMIT 2", (route["group_id"], route["account_id"], quote["message_id"], quote["message_id"])).fetchall()
+        if (len(rows) != 1 or tuple(rows[0])[:9] != (quote["message_id"], quote["message_id"], quote["sender_id"],
+                route["account_id"], session[0], "group", 11041, "in", source["occurred_at"])
+                or type(rows[0]["received_at"]) is not int or not 0 <= rows[0]["received_at"] - source["occurred_at"] <= 30):
+            raise error
+        try:
+            raw = json.loads(rows[0]["raw_json"])
+            data = raw["data"]
+            if (raw.get("channel") == "personal" or type(raw["type"]) is not int or raw["type"] != 11041
+                    or _wecom_positive_int(raw["client"], "client") != session[0] or data["conversation_id"] != route["group_id"]
+                    or data.get("direction") not in (None, "in") or _wecom_id(data["sender"], "sender") != quote["sender_id"]
+                    or _wecom_id(data["receiver"], "account") != route["account_id"]
+                    or _wecom_id(data["server_id"], "message_id") != quote["message_id"]
+                    or _wecom_precise_time(data["send_time"]) // 1000 != source["occurred_at"]
+                    or type(data["content_type"]) is not int or data["content_type"] not in (0, 2)
+                    or "quote" in data or data.get("reply_conversation_id", route["group_id"]) != route["group_id"]
+                    or data["content"] != quote["text"] or any(layer.get(field, False) not in (False, None, "0")
+                        for layer in (raw, data) for field in ("history", "is_history", "backfill", "is_offline", "is_replay"))):
+                raise error
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            raise error from None
+        pending = connection.execute("SELECT 1 FROM middle_platform_source_outbox WHERE scope=? AND binding_id=? "
+            "AND account_id=? AND conversation_id=? AND direction='in' AND status!='accepted' "
+            "AND json_extract(payload_json,'$.content.wecom_posting.quote_status')='linked' "
+            "AND json_extract(payload_json,'$.content.wecom_posting.quoted_message_id')=? "
+            "AND json_extract(payload_json,'$.sender_id')!=? AND json_extract(payload_json,'$.occurred_at')>=? LIMIT 1",
+            (*[route[field] for field in ("scope", "binding_id", "account_id", "group_id")], quote["message_id"],
+             quote["sender_id"], source["occurred_at"])).fetchone()
+        if pending:
+            raise ChannelExecutionError("native_quote_reply_handoff_pending", 409)
+
+    @staticmethod
+    def _read(connection, key):
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wecom_native_quotes'").fetchone():
+            return None, None
+        row = connection.execute("SELECT request_json,receipt_json FROM wecom_native_quotes WHERE action_key=?", (key,)).fetchone()
+        return (json.loads(row[0]), json.loads(row[1])) if row else (None, None)
+
+    def get(self, body, authorization):
+        self.authorize(authorization)
+        try:
+            if not isinstance(body, dict) or body.keys() not in (set(ADDRESS) | {"purpose", "operation"}, set(ADDRESS) | {"action_key"}):
+                raise ValueError
+            route = {field: body[field] for field in ADDRESS}
+            self._route(route)
+            if "action_key" in body:
+                if not isinstance(body["action_key"], str) or not KEY.fullmatch(body["action_key"]):
+                    raise ValueError
+            elif body["purpose"] != PURPOSE or body["operation"] != OPERATION:
+                raise ValueError
+        except (ValueError, TypeError, KeyError):
+            raise ChannelExecutionError("native_quote_invalid_fields", 400) from None
+        if "action_key" in body:
+            with closing(self.read_only()) as connection:
+                request, receipt = self._read(connection, body["action_key"])
+            if request is None or request["action"]["route"] != route:
+                raise ChannelExecutionError("native_quote_not_found", 404)
+            return receipt
+        with self.lock:
+            self._check(route, authorization)
+            contract = self._provider()["contract"]
+        return {"route": route, "operations": [OPERATION], "purposes": [PURPOSE], "transport": TRANSPORT,
+                "contract": contract, "receiver_visible": False}
+
+    def send(self, body, authorization):
+        secret = self.authorize(authorization)
+        try:
+            key = body["action"]["action_key"]
+            if not isinstance(key, str) or not KEY.fullmatch(key):
+                raise ValueError
+        except (TypeError, KeyError, ValueError):
+            raise ChannelExecutionError("native_quote_invalid_fields", 400) from None
+        with self.lock:
+            with closing(self.connect()) as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
+                previous, receipt = self._read(connection, key)
+                if previous is not None:
+                    if previous != body:
+                        raise ChannelExecutionError("native_quote_action_conflict", 409)
+                    return receipt
+                self._validate(body)
+                action = body["action"]
+                session = self._check(action["route"], authorization)
+                self._source(connection, body, session)
+                self._provider(body["contract"])
+                receipt = {"id": key, "action_key": key, "request": body, "status": "unknown", "receiver_visible": False,
+                    "reason": "native_quote_submission_uncertain", "receipt_id": None, "transport": TRANSPORT,
+                    "contract": dict(body["contract"]), "reserved_at": self.clock(), "result_at": None}
+                connection.execute("CREATE TABLE IF NOT EXISTS wecom_native_quotes "
+                    "(action_key TEXT PRIMARY KEY,request_json TEXT NOT NULL,receipt_json TEXT NOT NULL)")
+                connection.execute("INSERT INTO wecom_native_quotes VALUES (?,?,?)", (key, json.dumps(body), json.dumps(receipt)))
+            try:
+                if self._check(action["route"], authorization) != session:
+                    raise ChannelExecutionError("native_quote_identity_changed", 403)
+                with closing(self.read_only()) as connection:
+                    self._source(connection, body, session)
+                provider = self._provider(body["contract"])
+            except ChannelExecutionError as error:
+                receipt.update(status="not_sent", reason=error.code)
+            else:
+                try:
+                    raw = provider["sender"](session, body)
+                    verdict = provider["verifier"](raw, session, body)
+                    if (isinstance(verdict, dict) and verdict.get("request") == body and verdict.get("client_id") == session[0]
+                            and verdict.get("contract") == receipt["contract"] and verdict.get("status") in ("submitted", "failed")
+                            and isinstance(verdict.get("receipt_id"), str) and RECEIPT.fullmatch(verdict["receipt_id"])
+                            and secret not in verdict["receipt_id"]):
+                        receipt.update(status=verdict["status"], receipt_id=verdict["receipt_id"],
+                            reason="native_quote_delivery_unverified" if verdict["status"] == "submitted" else "native_quote_provider_rejected")
+                    else:
+                        receipt["reason"] = "native_quote_provider_receipt_unverified"
+                except Exception:
+                    receipt["reason"] = "native_quote_provider_outcome_unknown"
+            receipt["result_at"] = self.clock()
+            with closing(self.connect()) as connection, connection:
+                connection.execute("UPDATE wecom_native_quotes SET receipt_json=? WHERE action_key=?", (json.dumps(receipt), key))
+            return receipt

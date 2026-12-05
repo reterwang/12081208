@@ -34,6 +34,11 @@ REMEMBER_PATH = "/api/session/remembered"
 REMEMBER_LIFETIME = 30 * 24 * 60 * 60
 
 
+class BuyerAuthenticationError(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
 def _loopback(value):
     if not isinstance(value, str):
         return False
@@ -66,9 +71,11 @@ def _users(values):
 
 def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation", remote_url="http://127.0.0.1:19460",
                remote_username="e2e-operator", remote_password_file="",
-               remote_timeout=20, runtime=None, remember_login_key_file=None) -> Flask:
+               remote_timeout=20, runtime=None, remember_login_key_file=None, buyer_credential_reader=None) -> Flask:
     if mode not in {"simulation", "connected"}:
         raise ValueError("unsupported workbench mode")
+    if buyer_credential_reader is not None and not callable(buyer_credential_reader):
+        raise ValueError("buyer credential reader must be an explicit callable")
     accounts = _users(users)
     has_reply_admin = any(account["role"] == "reply_admin" for account in accounts.values())
     remember_signer = None
@@ -202,12 +209,25 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
             if selected is not None and (not selected or selected != selected.strip() or len(selected) > 200
                                          or any(ord(character) < 32 or 127 <= ord(character) <= 159 for character in selected)):
                 raise ValueError("invalid viewer identity")
-            authorization = request.headers.get("Authorization", "")
-            credential = ""
-            if authorization:
+            authorization = request.headers.get("Authorization")
+            if authorization is not None:
                 scheme, separator, credential = authorization.partition(" ")
-                if scheme.casefold() != "bearer" or not separator or not credential or any(character.isspace() or ord(character) < 32 for character in credential):
-                    raise PermissionError("buyer bearer credential required")
+                if scheme.casefold() != "bearer" or not separator:
+                    raise BuyerAuthenticationError("buyer_auth_failed")
+            else:
+                if buyer_credential_reader is None:
+                    raise BuyerAuthenticationError("buyer_auth_unavailable")
+                try:
+                    credential = buyer_credential_reader(request)
+                except PermissionError:
+                    raise BuyerAuthenticationError("buyer_auth_failed") from None
+                except Exception:
+                    raise BuyerAuthenticationError("buyer_auth_unavailable") from None
+                if credential is None or credential == "":
+                    raise BuyerAuthenticationError("buyer_auth_required")
+            if (not isinstance(credential, str) or not credential or len(credential) > 8192
+                    or any(ord(character) < 33 or ord(character) > 126 for character in credential)):
+                raise BuyerAuthenticationError("buyer_auth_failed")
             return {"credential": credential, "viewer_id": selected}
         if len(request.args.getlist("viewer_id")) > 1:
             raise ValueError("one synthetic viewer required")
@@ -266,6 +286,13 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
     @application.errorhandler(PermissionError)
     def denied(_error):
         return jsonify(error="无权访问此事项或范围"), 403
+
+    @application.errorhandler(BuyerAuthenticationError)
+    def buyer_authentication_failed(error):
+        status, message = {"buyer_auth_unavailable": (503, "买家认证接入未就绪"),
+                           "buyer_auth_required": (403, "须通过已认证买家入口"),
+                           "buyer_auth_failed": (403, "买家认证未通过")}[error.code]
+        return jsonify(error=message, error_code=error.code), status
 
     @application.errorhandler(KeyError)
     def absent(_error):
@@ -599,10 +626,16 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
 
     @application.get("/api/buyer/results/<identifier>")
     def buyer_result(identifier):
-        return call_runtime("buyer_result", identifier, viewer())
+        try:
+            return call_runtime("buyer_result", identifier, viewer())
+        except PermissionError:
+            raise BuyerAuthenticationError("buyer_auth_failed") from None
 
     @application.get("/api/buyer/goods/<identifier>")
     def buyer_goods(identifier):
-        return call_runtime("buyer_goods", identifier, viewer())
+        try:
+            return call_runtime("buyer_goods", identifier, viewer())
+        except PermissionError:
+            raise BuyerAuthenticationError("buyer_auth_failed") from None
 
     return application

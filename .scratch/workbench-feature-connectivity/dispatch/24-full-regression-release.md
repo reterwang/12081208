@@ -6,6 +6,10 @@
 
 本次授锁：单一tests/test_workbench_connectivity_release.py；以下六个具名fixture所在四文件中的精确用例；本票24证据、矩阵、25模板及必要docs索引。产品文件无预授锁。六项具体方案及三库四阶段/三类headless合同均沿下文和runtime/24-final-readonly-plan.md，不因准备已齐就记通过；若发生具体产品失败交主控原owner处理，强阻塞单列并继续独立可验项。CI豁免、不用Orca、不读真库或真实外发、06冻结及25/main/部署边界不变。
 
+主控新增具名文档锁：README.md完整业务入口中“原生发送仍只有离线通道”的陈旧句，与docs/integrations.md的24证据索引/构建边界说明。固定a849源码审查已确认标准工厂具备具名机器通道，而deploy.prepare不含SCRM、Compose不等于full/connected/SCRM同版部署；仅修这些说明及引用，不改变部署模板、运行时或默认开关。
+
+主控同版代表矩阵为219P/1F，唯一失败是`tests/test_workbench_connectivity_pause_resume.py::test_connected_group_resume_does_not_replay_backend_writes`未形成旧期望的queued backend。70de固定archive独立同错1F/2.56秒，两版该文件零差异；随后原输入诊断明确`intent_0`为current sale write permission/source/scope/expected versions unverified。批准第七项继承fixture兼容，只由/root改该函数内当前Backend实例的query/execute wrapper：补同source/scope/主体/群/版本的独立sale_permission，并先调用原execute真实扣量，再返回同action/attempt的权威合成effect。保留原queued→group pause/resume→旧key cancelled且零旧execute→新合法来源仅一次新key执行全部阳性与保护，补confirmed/关联回执/库存3→2检查。不改共享Backend/helpers/imports、其它测试或产品；此前六fixture固定947e094及主控21P/独立审查保持各自记录。整轮219P/1F和70de失败不抹去、不把不同轮数量相加为一次全绿。
+
 当前用户决定覆盖旧调度：不用Orca，采用本机独立树/Playwright headless；06强阻塞保留原树且不计通过，先完成16→20→21，再对可验范围执行24并准确报告06/正式依赖阻塞，不能宣称01–24全量完成。主控已在c67本机重跑下述四个旧测试，仍4F/6.90秒，工件`runtime/connectivity-acceptance/24-stale-tests-current-baseline.xml`；均落在已列04合同不一致处，未改产品或测试，不算16新增回归。24按下文已授权的四个具名测试精准更新，不能删用例或放宽跨群/合并数量语义。
 
 16必要相邻另暴露既有`tests/test_workbench_shared_controls.py::test_sale_reservation_uses_final_action_key_and_validated_snapshot_before_queue`；主控在未改产品的c67独立复现1F/1.38秒，`runtime/connectivity-acceptance/24-sale-shared-baseline.xml`。该旧Backend没有10已验收的独立写权限/权威回执信息，当前未产生reservation。主控已复核10真实合同及ignored `runtime/24-direct-preparation-followup.md`的具体hunk，批准24开工后仅该测试内包装现有query/execute，补同scope/商户/群/商品版本/source的独立sale_permission及实际执行后同动作/attempt的权威effect回执，保留真实合成库存扣减和全部reservation断言，增加confirmed/association/仅一次execute核对。不能全局更改Backend、把断言改零、删除阳性或放宽产品权限；相邻超量负向及10具名权限/回执接缝须复验。这仍是旧夹具兼容，不计16回归或24已经通过。

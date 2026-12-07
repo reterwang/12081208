@@ -224,6 +224,38 @@ def test_defaults_permissions_save_and_activation_are_separate(case):
     assert not case.backend.queries and not case.messenger.sends
 
 
+@pytest.mark.parametrize("value", [True, False])
+def test_mention_setting_persists_without_activating_or_sending(case, value):
+    initial = settings(case)[0]["settings"]
+    assert initial["purchase_reply_mention"] is False
+    payload = {"route": case.route, "settings": {**initial, "purchase_reply_mention": value}}
+    assert write(case, "/settings", payload).status_code == 200
+    current = settings(case)[0]
+    assert current["settings"]["purchase_reply_mention"] is value
+    assert current["activation"] == {} and current["records"] == []
+    assert not case.messenger.sends
+
+
+@pytest.mark.parametrize("value", ["true", "false", 1, 0, None, []])
+def test_mention_setting_rejects_nonboolean_values(case, value):
+    initial = settings(case)[0]["settings"]
+    assert write(case, "/settings", {"route": case.route,
+        "settings": {**initial, "purchase_reply_mention": value}}).status_code == 400
+    assert settings(case)[0]["settings"] == initial
+
+
+def test_legacy_saved_settings_default_to_no_mention_without_read_side_writes(case):
+    initial = settings(case)[0]["settings"]
+    legacy = {field: value for field, value in initial.items() if field != "purchase_reply_mention"}
+    rules = case.service.group_rules
+    key = rules._authorize(case.route)
+    saved = case.store.put(rules.settings_kind, key, {"settings": legacy, "operator": "legacy-admin"})
+    assert settings(case)[0]["settings"]["purchase_reply_mention"] is False
+    assert case.store.get(rules.settings_kind, key) == saved
+    assert write(case, "/settings", {"route": case.route, "settings": legacy}).status_code == 200
+    assert settings(case)[0]["settings"]["purchase_reply_mention"] is False
+
+
 def test_default_wait_same_seller_sources_and_pending_batch_quote(case):
     enable(case)
     one = purchase(case, "第一条求购")
@@ -414,7 +446,7 @@ import assert from 'node:assert/strict';
 import {renderAdminPage, handleAdminAction} from './middle_platform/web/workbench/admin.js';
 const route = {scope: 'synthetic', account_id: 'receiver', binding_id: 'binding', group_id: 'R:sample'};
 const settings = {purchase_wait_minutes: 5, followup_hours: 12, new_seller_gap_days: 3, new_seller_last_day: 14,
-  work_start: '09:00', work_end: '21:00', matched_text: 'matched', empty_text: 'empty', new_seller_text: 'seller'};
+  work_start: '09:00', work_end: '21:00', purchase_reply_mention: false, matched_text: 'matched', empty_text: 'empty', new_seller_text: 'seller'};
 const calls = [];
 let quoteReply;
 const ctx = {ui: {}, state: {}, session: {role: 'admin', operator: 'admin'}, escape: String, icon: () => '', badge: String,
@@ -438,6 +470,8 @@ assert.match(render(), /CSV 演练 · 未发送/);
 assert.match(render(), /引用求购原消息 original-purchase/);
 assert.match(render(), /求购 iPhone 15 Pro/);
 assert.match(render(), /本群有匹配/);
+assert.match(render(), /引用回复时是否 @ 求购人/);
+assert.match(render(), /选是：先引用回复/);
 quoteReply = {status: 'local_echo_confirmed', reason: 'native_quote_local_echo_not_delivered', updated_at: 130,
   submission: {state: 'unknown', proof_level: 'none'}, local_echo: {status: 'confirmed', message_id: '840001', observed_at: 129}};
 await action('admin-wecom-rules-read');
@@ -445,16 +479,29 @@ assert.match(render(), /发送账号已回传 · 收件未核实/);
 assert.match(render(), /原接口回执：结果待核实/);
 assert.match(render(), /发送账号原生回传消息：840001/);
 assert.match(render(), /对方是否收到、是否已读：尚未核实/);
+quoteReply = {status: 'partial', operation: 'native_quote_then_mention', updated_at: 130,
+  submission: {state: 'partial', proof_level: 'submission'},
+  steps: {quote: {state: 'submitted', reason: ''}, mention: {state: 'unknown', reason: 'native_mention_submission_unknown'}}};
+await action('admin-wecom-rules-read');
+assert.match(render(), /部分完成 · 查看分步结果/);
+assert.match(render(), /引用回复：已提交 · 未验证送达/);
+assert.match(render(), /@ 求购人：结果待核实 · 不重试/);
+calls.pop();
 calls.pop();
 await action('admin-input', {dataset: {draft: 'wecom-rules'}, name: 'purchase_wait_minutes', value: '7'});
+await action('admin-input', {dataset: {draft: 'wecom-rules'}, name: 'purchase_reply_mention', value: 'true'});
 await action('admin-wecom-rules-save', {closest: () => ({reportValidity: () => true})});
-assert.deepEqual(calls[1][1].body, {route, settings: {...settings, purchase_wait_minutes: 7}});
+assert.deepEqual(calls[1][1].body, {route, settings: {...settings, purchase_wait_minutes: 7, purchase_reply_mention: true}});
 await action('admin-wecom-rules-activate', {dataset: {rule: 'purchase_lookup', enabled: 'true'}});
 assert.deepEqual(calls[2][1].body, {route, rule: 'purchase_lookup', enabled: true});
 assert.match(render(), /已启用/);
+await action('admin-input', {dataset: {draft: 'wecom-rules'}, name: 'purchase_reply_mention', value: 'false'});
+await action('admin-wecom-rules-save', {closest: () => ({reportValidity: () => true})});
+assert.equal(calls.at(-1)[1].body.settings.purchase_reply_mention, false);
 ctx.session = {role: 'operator', operator: 'staff'};
 await action('admin-wecom-rules-read');
 assert.doesNotMatch(render(), /data-action="admin-wecom-rules-save"/);
+assert.match(render(), /name="purchase_reply_mention"[^>]*disabled/);
 """
     result = run_command(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
                          cwd=Path(__file__).resolve().parents[1], timeout=15)

@@ -347,6 +347,36 @@ def test_local_sample_reconciles_previous_session_without_resending(reply):
     reply.assert_history_unchanged()
 
 
+@pytest.mark.parametrize("matched", [True, False])
+def test_sample_runner_consumes_mention_setting_for_the_same_original_buyer(reply, matched):
+    rules = reply.service.group_rules
+    rules.save({"route": reply.route, "settings": {**rules._settings(route_key(reply.route)),
+        "purchase_reply_mention": True}}, "synthetic-admin")
+
+    def submit(method, path, body):
+        assert body["mention_author"] is True
+        receipt = reply.submit(method, path, body)
+        return {**receipt, "operation": "native_quote_then_mention", "mention_member_ids": [body["sender_id"]],
+                "submission": {"state": "submitted", "proof_level": "submission", "reason": ""},
+                "steps": {name: {"command": command, "state": "submitted", "proof_level": "submission", "reason": ""}
+                          for name, command in (("quote", 11068), ("mention", 11069))}}
+
+    reply.patch.setattr(reply.service.test_purchase_quotes.endpoint, "request", submit)
+    event, _ = reply.buy(filters=FILTERS if matched else {**FILTERS, "model": "iPhone 16 Pro"})
+    reply.run(60)
+    decision = reply.decision(event)
+    assert decision["state"] == ("matched" if matched else "empty")
+    assert decision["reply_preview"]["operation"] == "native_quote_then_mention"
+    assert decision["reply_preview"]["mention_member_ids"] == [event["sender_id"]]
+    result = reply.receipt(event)
+    assert result["status"] == "submitted" and result["steps"]["mention"]["state"] == "submitted"
+    reply.run(5)
+    reply.start()
+    reply.run(5)
+    assert len(reply.requests) == 1
+    reply.assert_history_unchanged()
+
+
 @pytest.mark.parametrize("marker", ["recovery", "fractional_timestamp"])
 def test_recovery_and_non_native_timestamp_never_enter_model_or_quote(reply, marker):
     fields = {"delivery_mode": "recovery"} if marker == "recovery" else {"occurred_at": reply.clock() + 0.5}

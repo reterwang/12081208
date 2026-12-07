@@ -239,14 +239,22 @@ function renderFirstReply(ctx, reply) {
 }
 
 function renderCsvReply(ctx, preview, reply) {
-  const states = {submitted: "已提交 · 未验证送达", unknown: "结果待核实 · 不重试", not_sent: "未发送",
+  const states = {submitted: "已提交 · 未验证送达", unknown: "结果待核实 · 不重试", not_sent: "未发送", blocked: "未发送",
+    partial: "部分完成 · 查看分步结果",
     local_echo_confirmed: "发送账号已回传 · 收件未核实"};
-  const label = states[reply?.status] ?? "未发送";
+  const mention = (reply?.operation ?? preview.operation) === "native_quote_then_mention";
+  const complete = reply?.steps?.quote?.state === "submitted" && reply?.steps?.mention?.state === "submitted";
+  const label = mention && reply?.status === "submitted"
+    ? complete ? "引用与 @ 已提交 · 未验证送达" : "引用已提交 · @ 结果待核实" : states[reply?.status] ?? "未发送";
+  const steps = reply?.steps ? `<div class="admin-cell-meta">${Object.entries({quote: "引用回复", mention: "@ 求购人"}).map(([name, title]) =>
+    `${title}：${escape(ctx, name === "quote" && reply.local_echo?.status === "confirmed"
+      ? states.local_echo_confirmed : states[reply.steps[name]?.state] ?? "结果待核实")} · ${escape(ctx, reply.steps[name]?.reason)}`).join("<br>")}</div>` : "";
   const evidence = reply?.submission ? `<details><summary>查看回执依据</summary><p>原接口回执：${escape(ctx,
-    ({submitted: "已提交", unknown: "结果待核实", blocked: "未发送"})[reply.submission.state] ?? "结果待核实")}。</p>
+    ({submitted: "已提交", unknown: "结果待核实", blocked: "未发送", partial: "部分完成"})[reply.submission.state] ?? "结果待核实")}。</p>
     ${reply.local_echo?.status === "confirmed" ? `<p>发送账号原生回传消息：${escape(ctx, reply.local_echo.message_id)} · ${time(ctx, reply.local_echo.observed_at)}</p>` : ""}
     <p>对方是否收到、是否已读：尚未核实。</p></details>` : "";
-  return `<strong>CSV 演练 · ${escape(ctx, label)}</strong>${reply ? `<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.updated_at)}</span>` : ""}<details><summary>引用求购原消息 ${escape(ctx, preview.quote?.message_id)}</summary>
+  return `<strong>CSV 演练 · ${escape(ctx, label)}</strong>${reply ? `<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.updated_at)}</span>` : ""}
+    <span class="admin-cell-meta">${mention ? `引用后单独 @ 原求购人 ${escape(ctx, preview.quote?.sender_id)}` : "未启用 @ 求购人"}</span>${steps}<details><summary>引用求购原消息 ${escape(ctx, preview.quote?.message_id)}</summary>
     <pre class="source-quote">${escape(ctx, preview.quote?.text)}</pre><p>${escape(ctx, preview.text)}</p></details>${evidence}`;
 }
 
@@ -295,11 +303,15 @@ function renderWecomRules(ctx) {
     ${store.error ? notice(ctx, store.error, "warning") : ""}
     ${store.snapshot && !entries.length ? notice(ctx, "没有已核实的企微规则授权路由。") : ""}
     ${entry?.inventory_source === "group-test-csv" ? notice(ctx, entry.test_quote_configured
-      ? "当前只查本群 CSV 样本库存。首查规则启用后，符合条件的新求购会在此测试群原生引用回复一次。"
+      ? "当前只查本群 CSV 样本库存。首查规则启用后，符合条件的新求购会按下方设置引用回复，可选随后单独 @ 求购人。"
       : "当前只查本群 CSV 样本库存。结果引用求购原消息，只有工作台预览，不发送。") : ""}
     ${entry ? `${select(ctx, "授权路由", "rule_route", options, store.route, `data-action="admin-input" data-draft="wecom-rules"${busy ? " disabled" : ""}`)}
       <form class="admin-wecom-rule-form">
         <div class="admin-field-grid">${Object.entries(WECOM_RULE_FIELDS).map(([name, label]) => field(ctx, label, name, store.draft[name], {type: name.startsWith("work_") ? "text" : "number", required: true, min: name.startsWith("work_") ? undefined : 1, disabled, draft: "wecom-rules"})).join("")}</div>
+        ${entry.inventory_source ? `${select(ctx, "引用回复时是否 @ 求购人", "purchase_reply_mention",
+          [{value: "false", label: "否"}, {value: "true", label: "是"}], String(store.draft.purchase_reply_mention === true || store.draft.purchase_reply_mention === "true"),
+          `data-action="admin-input" data-draft="wecom-rules"${disabled ? " disabled" : ""}`)}
+          <p class="admin-help">选是：先引用回复，引用提交成功后再单独 @ 原求购人。两步分别记录；结果不明或失败不自动补发。选否：只引用回复。保存不会发送历史消息。</p>` : ""}
         <div class="admin-field-grid">${Object.entries(WECOM_RULE_TEXTS).map(([name, label]) => `<label class="field admin-field"><span>${label}</span><textarea name="${name}" rows="3" maxlength="2000" required data-action="admin-input" data-draft="wecom-rules"${disabled ? " disabled" : ""}>\n${escape(ctx, store.draft[name])}</textarea></label>`).join("")}</div>
         ${editable ? button(ctx, "保存参数（不启用）", "admin-wecom-rules-save", {className: "primary", disabled: busy, disabledReason: "正在处理请求"}) : ""}
       </form>
@@ -324,6 +336,7 @@ async function useWecomRules(ctx, action, element) {
     if (!element.closest("form")?.reportValidity()) return;
     const settings = {...store.draft};
     for (const key of Object.keys(WECOM_RULE_FIELDS).filter((key) => !key.startsWith("work_"))) settings[key] = Number(settings[key]);
+    if (Object.hasOwn(settings, "purchase_reply_mention")) settings.purchase_reply_mention = settings.purchase_reply_mention === true || settings.purchase_reply_mention === "true";
     request = ["/settings", {route: entry.route, settings}];
   } else if (action === "admin-wecom-rules-activate" && Object.hasOwn(WECOM_RULE_LABELS, element.dataset.rule)) {
     request = ["/activation", {route: entry.route, rule: element.dataset.rule, enabled: element.dataset.enabled === "true"}];

@@ -16,6 +16,7 @@ from .wecom_group_whitelist import ROUTE_FIELDS, route_key
 RULES = ("purchase_lookup", "purchase_followup", "new_seller")
 SETTINGS = {"purchase_wait_minutes": 5, "followup_hours": 12, "new_seller_gap_days": 3,
             "new_seller_last_day": 14, "work_start": "09:00", "work_end": "21:00",
+            "purchase_reply_mention": False,
             "matched_text": "本群有符合条件的商品，请核对原帖。",
             "empty_text": "暂未查到符合条件的本群商品。",
             "new_seller_text": "欢迎本群关注这位尚未成交首台的新卖家，请核对原帖。"}
@@ -34,8 +35,12 @@ def _minutes(value, *, end=False):
 
 
 def _config(values):
+    if isinstance(values, dict) and values.keys() == SETTINGS.keys() - {"purchase_reply_mention"}:
+        values = {**values, "purchase_reply_mention": False}
     if not isinstance(values, dict) or values.keys() != SETTINGS.keys():
         raise ValueError("rule settings require the complete settings fields only")
+    if type(values["purchase_reply_mention"]) is not bool:
+        raise ValueError("purchase reply mention requires a boolean")
     for field, limit in {"purchase_wait_minutes": 1440, "followup_hours": 168,
                          "new_seller_gap_days": 14, "new_seller_last_day": 14}.items():
         if type(values[field]) is not int or not 1 <= values[field] <= limit:
@@ -98,7 +103,7 @@ class WeComGroupRules:
 
     def _settings(self, key):
         row = self.store.get(self.settings_kind, key)
-        return dict(row["settings"] if row else SETTINGS)
+        return {**SETTINGS, **(row["settings"] if row else {})}
 
     def _activation(self, key):
         row = self.store.get(self.activation_kind, key)
@@ -501,7 +506,10 @@ class WeComGroupRules:
         text = event["content"].get("text")
         if not isinstance(text, str) or not text.strip():
             return None
-        return {"source": TEST_INVENTORY_SOURCE, "sendable": False, "operation": "native_quote", "route": _coordinates(row),
+        mention = self._settings(route_key(row))["purchase_reply_mention"] is True
+        return {"source": TEST_INVENTORY_SOURCE, "sendable": False,
+                "operation": "native_quote_then_mention" if mention else "native_quote", "route": _coordinates(row),
+                "mention_member_ids": [event["sender_id"]] if mention else [],
                 "quote": {**{field: event[field] for field in ("event_id", "message_id", "sender_id")}, "text": text},
                 "text": PREVIEW_NOTICE + self._settings(route_key(row))[state + "_text"]}
 

@@ -16,6 +16,7 @@ from scrm_middle_platform import (
     WECOM_EVENT_PREFIX, WECOM_INGRESS_FLAG, WECOM_INGRESS_MODE, WECOM_POSTING_EVIDENCE, WECOM_POSTING_REMINDERS,
     _accepted_wecom_source, _identifier, _wecom_id, _wecom_positive_int, _wecom_precise_time,
 )
+from scrm_wecom_quote_mention import OPERATION, combined_result, initial_steps, quote_then_mention
 
 
 PATH = "/v1/channel/wecom-test-purchase-quote"
@@ -48,7 +49,7 @@ class WeComQuoteSession:
 
 
 def vendor_command(client, command, data, *, verify, lock):
-    if command not in (11035, 11068):
+    if command not in (11035, 11068, 11069):
         raise ValueError("unsupported_wecom_test_quote_command")
     payload = {"client": client, "type": command, "data": data}
     if command == 11035:
@@ -126,7 +127,8 @@ class WeComTestQuoteExecutor:
         return route, client, start
 
     def _validate(self, body, settings):
-        if not isinstance(body, dict) or body.keys() != self.fields:
+        if (not isinstance(body, dict) or body.keys() not in (self.fields, self.fields | {"mention_author"})
+                or "mention_author" in body and type(body["mention_author"]) is not bool):
             raise ChannelExecutionError("invalid_wecom_test_quote_body")
         try:
             for field in (*ROUTE_FIELDS, *SOURCE_FIELDS):
@@ -217,7 +219,15 @@ class WeComTestQuoteExecutor:
         interrupted = row["state"] == "sending"
         submission = {"state": "unknown" if interrupted else row["state"], "proof_level": row["proof_level"],
                       "reason": row["error_code"] or ("wecom_test_quote_submission_unknown" if interrupted else "")}
-        return {**{field: row[field] for field in (*ROUTE_FIELDS, "action_key")}, **submission,
+        extra = {}
+        if evidence.get("operation") == OPERATION:
+            steps = evidence["steps"]
+            state, reason, proof = combined_result(steps)
+            submission = {"state": state, "reason": reason, "proof_level": proof}
+            extra = {"operation": OPERATION, "mention_member_ids": evidence["mention_member_ids"],
+                     "steps": {name: {field: step[field] for field in ("command", "state", "proof_level", "reason")}
+                               for name, step in steps.items()}}
+        return {**{field: row[field] for field in (*ROUTE_FIELDS, "action_key")}, **submission, **extra,
                 "source_event_id": evidence["source_event_id"], "quoted_message_id": evidence["quoted_message_id"],
                 "submission": submission, "receiver_visible": False, "recipient_read": False}
 
@@ -248,7 +258,7 @@ class WeComTestQuoteExecutor:
         return data
 
     def _local_echo(self, connection, row, evidence):
-        if row["state"] not in {"unknown", "submitted", "sending"}:
+        if row["state"] not in {"unknown", "submitted", "sending", "partial"}:
             return None
         route = tuple(row[field] for field in ROUTE_FIELDS)
         account, group = row["account_id"], row["conversation_id"]
@@ -354,8 +364,13 @@ class WeComTestQuoteExecutor:
             receipt = self._receipt(row)
             echo = self._local_echo(connection, row, evidence)
             if echo:
-                receipt.update(state="local_echo_confirmed", proof_level="local_echo_confirmed",
-                               reason="wecom_test_quote_local_echo_not_delivery", local_echo=echo)
+                receipt["local_echo"] = echo
+                if receipt.get("operation") != OPERATION:
+                    receipt.update(state="local_echo_confirmed", proof_level="local_echo_confirmed",
+                                   reason="wecom_test_quote_local_echo_not_delivery")
+                elif receipt["steps"]["quote"]["state"] == "unknown":
+                    receipt.update(state="partial", proof_level="local_echo_confirmed",
+                                   reason="wecom_test_quote_echo_confirmed_mention_not_sent")
             return receipt
 
     def send(self, body, authorization):
@@ -366,9 +381,16 @@ class WeComTestQuoteExecutor:
         key = KEY_PREFIX + body["source_event_id"].removeprefix(WECOM_EVENT_PREFIX)
         scope = body["scope"]
         canonical = json.dumps({field: body[field] for field in self.fields - {"expires_at"}}, sort_keys=True)
+        if body.get("mention_author") is True:
+            canonical = json.dumps({**{field: body[field] for field in self.fields - {"expires_at"}},
+                                    "mention_author": True}, sort_keys=True)
         request_hash = hashlib.sha256(canonical.encode()).hexdigest()
         token, now = uuid.uuid4().hex, self.clock()
         evidence = {"source_event_id": body["source_event_id"], "quoted_message_id": body["message_id"], "client_id": client}
+        if body.get("mention_author") is True:
+            steps = initial_steps()
+            steps["quote"].update(state="unknown", reason="native_quote_submission_unknown")
+            evidence.update(operation=OPERATION, mention_member_ids=[body["sender_id"]], steps=steps)
         with closing(self.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             prior = connection.execute("SELECT * FROM middle_platform_outbound WHERE scope=? AND action_key=?",
@@ -390,6 +412,15 @@ class WeComTestQuoteExecutor:
             with closing(self.connect()) as connection:
                 self._verify_source(connection, body, client, start)
 
+        def save_steps(steps):
+            evidence["steps"] = steps
+            if "response" in steps["quote"]:
+                evidence["submission_response"] = steps["quote"]["response"]
+            with closing(self.connect()) as connection, connection:
+                connection.execute("UPDATE middle_platform_outbound SET evidence_json=?,updated_at=? "
+                                   "WHERE scope=? AND action_key=? AND attempt_token=? AND state='sending'",
+                                   (json.dumps(evidence), self.clock(), scope, key, token))
+
         state, reason, proof = "unknown", "wecom_test_quote_submission_unknown", "none"
         try:
             profile = self.command(client, 11035, {}, verify=reverify)
@@ -399,14 +430,22 @@ class WeComTestQuoteExecutor:
                 connection.execute("UPDATE middle_platform_outbound SET evidence_json=? "
                                    "WHERE scope=? AND action_key=? AND attempt_token=? AND state='sending'",
                                    (json.dumps(evidence), scope, key, token))
-            response = self.command(client, 11068, {"conversation_id": body["conversation_id"], "text": body["text"],
-                                                    "message_id": body["message_id"]}, verify=reverify)
-            evidence["submission_response"] = response
-            if (MiddlePlatformExecutor._wecom_submitted(response) and response.get("type", 11068) in (11068, "11068")
-                    and ("client" not in response or _wecom_positive_int(response["client"], "client") == client)):
-                state, reason, proof = "submitted", "", "submission"
+            if body.get("mention_author") is True:
+                steps = quote_then_mention(self.command, client, conversation_id=body["conversation_id"],
+                    message_id=body["message_id"], sender_id=body["sender_id"], text=body["text"],
+                    verify=reverify, save=save_steps)
+                state, reason, proof = combined_result(steps)
+            else:
+                response = self.command(client, 11068, {"conversation_id": body["conversation_id"], "text": body["text"],
+                                                        "message_id": body["message_id"]}, verify=reverify)
+                evidence["submission_response"] = response
+                if (MiddlePlatformExecutor._wecom_submitted(response) and response.get("type", 11068) in (11068, "11068")
+                        and ("client" not in response or _wecom_positive_int(response["client"], "client") == client)):
+                    state, reason, proof = "submitted", "", "submission"
         except ChannelExecutionError as exc:
             state, reason = "blocked", exc.code
+            if body.get("mention_author") is True:
+                evidence["steps"]["quote"].update(state="blocked", reason=reason)
         except (OSError, ValueError, http.client.HTTPException):
             pass
         with closing(self.connect()) as connection, connection:

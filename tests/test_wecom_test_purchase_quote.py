@@ -45,6 +45,7 @@ class QuoteHarness:
         self.commands, self.requests, self.inspections = [], [], []
         self.on_response = lambda _command: None
         self.quote_response = {"type": 11068, "code": 200, "client": CLIENT}
+        self.mention_response = {"type": 11069, "code": 200, "client": CLIENT}
         self.profile_account = ACCOUNT
         self.key = directory / "test-quote-machine.key"
         self.key.write_text(TOKEN, encoding="ascii")
@@ -121,11 +122,11 @@ class QuoteHarness:
         def record(method, path, body, headers):
             assert (method, path, headers) == ("POST", "/api/Client/ExecCommand", {"Content-Type": "application/json"})
             command = json.loads(body)
-            assert command["type"] in (11035, 11068)
+            assert command["type"] in (11035, 11068, 11069)
             self.commands.append(command)
             self.on_response(command)
             result = ({"type": 11035, "client": CLIENT, "data": {"user_id": self.profile_account}}
-                      if command["type"] == 11035 else self.quote_response)
+                      if command["type"] == 11035 else self.mention_response if command["type"] == 11069 else self.quote_response)
             connection.getresponse.return_value = VendorResponse(json.dumps(result).encode())
 
         connection.request.side_effect = record

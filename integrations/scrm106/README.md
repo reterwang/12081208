@@ -50,6 +50,8 @@
 
 同一独立凭据可调用 `POST /v1/channel/wecom-test-purchase-quote/inspect`，提交完整路由、`action_key`、`source_event_id` 和 `quoted_message_id`，只核对已有记录，不发送、不创建动作。原同步回执保留在 `submission`；同步响应可取得时另存于动作证据。仅在原生引用目标、账号、客户端、正文、时间及唯一性均核实时，返回 `local_echo_confirmed`，工作台显示“发送账号已回传 · 收件未核实”。未知格式、重复候选或缺证据保留待核实；重启、过期和重复核对都不补发。`receiver_visible` 与 `recipient_read` 始终为 `false`，收件人确认另行验收。
 
+求购回复可由工作台管理员按群配置是否 @ 原求购人。专用接口可选布尔字段 `mention_author`（缺省或 `false` 仍只引用）；`true` 时先原生引用 `11068`，可信提交后再原生单人 @ `11069`，正文固定「请查看上面的回复。」。只采用已核对入站的稳定原作者 ID，每步独立占位与重核，不支持前端任意人员或群发。组合回执回显 `operation=native_quote_then_mention`、`mention_member_ids` 和 `steps.quote/mention`，原始同步应答保留在各步证据；部分完成不自动补发。`inspect` 即使核实了引用回传，也不推断 @ 成功，不触发补 @，并保留原 `submission` 与分步结果。部署组件时需包含 `scrm_wecom_quote_mention.py` 和同版工作台，不能只替换入口文件。旧只引用请求、记录与回传核对继续兼容。
+
 在仓库根目录安装工作台的开发依赖后，运行 `python -m pytest -q tests/test_wecom_workbench_ingress.py`。测试使用临时数据、合成回调和进程内工作台，阻断网络连接和真实发送，不需要启动企微 SCRM。
 
 同样在仓库根目录运行 `python -m pytest -q tests/test_scrm_trade_inbox.py tests/test_scrm_local_test_quote.py`，验证正式收件箱登录与回复，以及本机只读入口、同源与授权群范围、媒体、原工作台交接和独立机器引用门禁。测试使用临时数据库和企微替身，不代表真实群送达。

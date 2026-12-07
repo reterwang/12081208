@@ -82,7 +82,7 @@ class LocalSampleQuotes(WeComTestPurchaseQuotes):
                     trade.settings.operator_key_file, trade.settings.model_key_file)}):
             raise ValueError("the local reply machine key is invalid or reused")
         self.key_digest = hashlib.sha256(credential.encode()).hexdigest()
-        self.endpoint = JsonEndpoint(configuration["quote_url"], configuration["quote_key_file"], timeout=12)
+        self.endpoint = JsonEndpoint(configuration["quote_url"], configuration["quote_key_file"], timeout=18)
 
     @property
     def configured(self):

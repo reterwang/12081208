@@ -30,7 +30,7 @@
 
 本机只读试点沿用原工作台的认证入站及事件回执，不走新版探测，不声称具有补同步保障。必须核对同一回调、绑定、数据库、已授权群、入站起点、工作台及来源凭据；默认禁止外发与提醒，拒绝把标有恢复语义的待发记录交给旧工作台。试点模式不迁移已有数据库。用相同启动环境加 `--check-local-trade-inbox` 可先校验，不启动监听；切换前另做一致备份并保留旧启动入口。只关环境开关不等于安全回退。
 
-单独获准测试求购引用回复时，才在上述原实例额外启用 `SCRM_TRADE_INBOX_LOCAL_TEST_QUOTE=1`，并配置 `MIDDLE_PLATFORM_WECOM_TEST_QUOTE_ENABLED=true`、同一个授权群和独立的 `MIDDLE_PLATFORM_WECOM_TEST_QUOTE_KEY_FILE`。网页仍只读；唯一机器接口为 `POST /v1/channel/wecom-test-purchase-quote`，拒绝浏览器请求和不明确的认证头。发送前重核绑定、当前客户端资料、原生入站及一次提交记录，其他执行器与提醒仍关闭。原生 `11035` 同步资料回包若未回显 `type`，须有严格整数或字符串 `200` 的成功码；显式类型、客户端、账号及错误状态仍核对。超时、不明和已失败记录不自动重试。完整本机适配与合成验证见[本机工作台工具](../../.scratch/workbench-main-switch/README.md)。
+单独获准测试求购引用回复时，才在上述原实例额外启用 `SCRM_TRADE_INBOX_LOCAL_TEST_QUOTE=1`，并配置 `MIDDLE_PLATFORM_WECOM_TEST_QUOTE_ENABLED=true`、同一个授权群和独立的 `MIDDLE_PLATFORM_WECOM_TEST_QUOTE_KEY_FILE`。网页仍只读；机器发送接口为 `POST /v1/channel/wecom-test-purchase-quote`，拒绝浏览器请求和不明确的认证头。发送前重核绑定、当前客户端资料、原生入站及一次提交记录，其他执行器与提醒仍关闭。原生 `11035` 同步资料回包若未回显 `type`，须有严格整数或字符串 `200` 的成功码；显式类型、客户端、账号及错误状态仍核对。超时、不明和已失败记录不自动重试。完整本机适配与合成验证见[本机工作台工具](../../.scratch/workbench-main-switch/README.md)。
 
 ### 真实群验收与回退
 
@@ -47,6 +47,10 @@
 ## 离线验证
 
 `POST /v1/channel/wecom-test-purchase-quote` 是单独启用、仅同机机器凭据可用的测试群入口，不使用通用 `/v1/channel/send`。配置与验收范围见[测试群 CSV 首查引用](../../docs/integrations.md#测试群-csv-首查引用)。在验证当前微灵构建支持原生引用并获准联调前保持关闭；请求回执不证明收件人可见。
+
+同一独立凭据可调用 `POST /v1/channel/wecom-test-purchase-quote/inspect`，提交完整路由、`action_key`、`source_event_id` 和 `quoted_message_id`，只核对已有记录，不发送、不创建动作。原同步回执保留在 `submission`；同步响应可取得时另存于动作证据。仅在原生引用目标、账号、客户端、正文、时间及唯一性均核实时，返回 `local_echo_confirmed`，工作台显示“发送账号已回传 · 收件未核实”。未知格式、重复候选或缺证据保留待核实；重启、过期和重复核对都不补发。`receiver_visible` 与 `recipient_read` 始终为 `false`，收件人确认另行验收。
+
+求购回复可由工作台管理员按群配置是否 @ 原求购人。专用接口可选布尔字段 `mention_author`（缺省或 `false` 仍只引用）；`true` 时先原生引用 `11068`，可信提交后再原生单人 @ `11069`，正文固定「请查看上面的回复。」。只采用已核对入站的稳定原作者 ID，每步独立占位与重核，不支持前端任意人员或群发。组合回执回显 `operation=native_quote_then_mention`、`mention_member_ids` 和 `steps.quote/mention`，原始同步应答保留在各步证据；部分完成不自动补发。`inspect` 即使核实了引用回传，也不推断 @ 成功，不触发补 @，并保留原 `submission` 与分步结果。部署组件时需包含 `scrm_wecom_quote_mention.py` 和同版工作台，不能只替换入口文件。旧只引用请求、记录与回传核对继续兼容。
 
 在仓库根目录安装工作台的开发依赖后，运行 `python -m pytest -q tests/test_wecom_workbench_ingress.py`。测试使用临时数据、合成回调和进程内工作台，阻断网络连接和真实发送，不需要启动企微 SCRM。
 

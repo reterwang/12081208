@@ -18,7 +18,7 @@ from middle_platform.business import TradeService
 from middle_platform.config import Settings
 from middle_platform.group_product_csv import PREVIEW_NOTICE
 from middle_platform.server import create_app
-from middle_platform.wecom_test_purchase_quote import PATH
+from middle_platform.wecom_test_purchase_quote import INSPECT_PATH, PATH
 from tests.test_group_posting_compliance import PostingBackend
 from tests.test_trade_business import Recognizer
 from tests.test_wecom_workbench_ingress import (ACCOUNT, BINDING, CLIENT, GROUP, TEXT, callback,
@@ -42,7 +42,7 @@ class QuoteHarness:
     def __init__(self, case, patch, directory):
         self.case, self.patch, self.scrm = case, patch, case.scrm
         self.clock, self.trade, self.store = case.trade.clock, case.trade, case.trade.store
-        self.commands, self.requests = [], []
+        self.commands, self.requests, self.inspections = [], [], []
         self.on_response = lambda _command: None
         self.quote_response = {"type": 11068, "code": 200, "client": CLIENT}
         self.profile_account = ACCOUNT
@@ -77,11 +77,13 @@ class QuoteHarness:
         upstream = case.open_upstream
 
         def open_fixture(request, timeout=None):
-            if request.full_url != ORIGIN + PATH:
+            if request.full_url not in (ORIGIN + PATH, ORIGIN + INSPECT_PATH):
                 return upstream(request, timeout)
             body = json.loads(request.data)
-            self.requests.append(body)
-            status, data = post_callback(self.scrm, body, path=PATH, headers=dict(request.header_items()))
+            inspecting = request.full_url == ORIGIN + INSPECT_PATH
+            (self.inspections if inspecting else self.requests).append(body)
+            status, data = post_callback(self.scrm, body, path=INSPECT_PATH if inspecting else PATH,
+                                         headers=dict(request.header_items()))
             if status != 200:
                 raise HTTPError(request.full_url, status, "fixture rejection", {}, io.BytesIO(data))
             return io.BytesIO(data)

@@ -416,6 +416,7 @@ const route = {scope: 'synthetic', account_id: 'receiver', binding_id: 'binding'
 const settings = {purchase_wait_minutes: 5, followup_hours: 12, new_seller_gap_days: 3, new_seller_last_day: 14,
   work_start: '09:00', work_end: '21:00', matched_text: 'matched', empty_text: 'empty', new_seller_text: 'seller'};
 const calls = [];
+let quoteReply;
 const ctx = {ui: {}, state: {}, session: {role: 'admin', operator: 'admin'}, escape: String, icon: () => '', badge: String,
   formatTime: String, render() {}, toast() {}, api: async (path, options) => {
     calls.push([path, options]);
@@ -424,6 +425,7 @@ const ctx = {ui: {}, state: {}, session: {role: 'admin', operator: 'admin'}, esc
     return {rules: ['purchase_lookup'], routes: [{route, settings, activation: {}, inventory_source: 'group-test-csv',
       records: [{event_id: 'native-event', message_id: 'message', state: 'unknown', reason: 'coverage'},
         {event_id: 'purchase-event', message_id: 'original-purchase', state: 'matched', reason: 'confirmed_group_posts',
+          test_quote_reply: quoteReply,
           reply_preview: {quote: {message_id: 'original-purchase', text: '求购 iPhone 15 Pro'}, text: '【样本库存】本群有匹配'}}]}]};
   }};
 const render = () => renderAdminPage('policies', ctx);
@@ -436,6 +438,14 @@ assert.match(render(), /CSV 演练 · 未发送/);
 assert.match(render(), /引用求购原消息 original-purchase/);
 assert.match(render(), /求购 iPhone 15 Pro/);
 assert.match(render(), /本群有匹配/);
+quoteReply = {status: 'local_echo_confirmed', reason: 'native_quote_local_echo_not_delivered', updated_at: 130,
+  submission: {state: 'unknown', proof_level: 'none'}, local_echo: {status: 'confirmed', message_id: '840001', observed_at: 129}};
+await action('admin-wecom-rules-read');
+assert.match(render(), /发送账号已回传 · 收件未核实/);
+assert.match(render(), /原接口回执：结果待核实/);
+assert.match(render(), /发送账号原生回传消息：840001/);
+assert.match(render(), /对方是否收到、是否已读：尚未核实/);
+calls.pop();
 await action('admin-input', {dataset: {draft: 'wecom-rules'}, name: 'purchase_wait_minutes', value: '7'});
 await action('admin-wecom-rules-save', {closest: () => ({reportValidity: () => true})});
 assert.deepEqual(calls[1][1].body, {route, settings: {...settings, purchase_wait_minutes: 7}});

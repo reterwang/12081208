@@ -104,6 +104,7 @@ class LocalSampleQuotes(WeComTestPurchaseQuotes):
     def run(self):
         if not self.configured:
             return
+        self.reconcile()
         for row in self.store.list(self.trade.group_rules.decision_kind):
             if (row["state"] in ("matched", "empty") and "test_quote_gate" in row
                     and row["occurred_at"] > self.started_at and row["created_at"] > self.started_at):

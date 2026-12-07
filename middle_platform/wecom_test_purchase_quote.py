@@ -1,5 +1,7 @@
 """One native quote per fresh CSV-test purchase, independent of ordinary senders."""
 
+import hashlib
+import math
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -9,9 +11,11 @@ from .wecom_group_rules import BEIJING, _coordinates, _minutes, route_key
 
 
 PATH = "/v1/channel/wecom-test-purchase-quote"
+INSPECT_PATH = PATH + "/inspect"
 KEY_PREFIX = "wecom-purchase-quote:"
 MAX_INTAKE_DELAY = 30
 MAX_DECISION_DELAY = 60
+INSPECT_INTERVAL = 15
 
 
 class WeComTestPurchaseQuotes:
@@ -22,6 +26,7 @@ class WeComTestPurchaseQuotes:
         settings = trade.settings
         self.started_at = trade.clock()
         self.session = uuid4().hex
+        self._next_inspections = {}
         self.endpoint = (JsonEndpoint(settings.wecom_test_quote_url, settings.wecom_test_quote_key_file, timeout=12)
                          if settings.wecom_test_quote_enabled else None)
 
@@ -71,15 +76,47 @@ class WeComTestPurchaseQuotes:
     def snapshot(self, row):
         receipt = self.store.get(self.kind, row["event_id"])
         if receipt and receipt["route"] == _coordinates(row):
-            return {field: receipt[field] for field in ("status", "reason", "action_key", "quoted_message_id", "updated_at")}
+            return {**{field: receipt[field] for field in ("status", "reason", "action_key", "quoted_message_id", "updated_at")},
+                    **{field: receipt[field] for field in ("submission", "local_echo") if field in receipt},
+                    "receiver_visible": False, "recipient_read": False}
         return None
 
     def run(self):
         if not self.configured:
             return
+        self.reconcile()
         for row in self.store.list(self.trade.group_rules.decision_kind):
             if row["state"] in ("matched", "empty") and "test_quote_gate" in row:
                 self._attempt(row)
+
+    def reconcile(self):
+        if not self.configured:
+            return
+        for entry in self.store.list(self.kind):
+            event_id = entry["id"]
+            if (entry["status"] not in ("unknown", "submitted")
+                    or self._next_inspections.get(event_id, 0) > self.trade.clock()):
+                continue
+            row = self.store.get(self.trade.group_rules.decision_kind, event_id)
+            key = KEY_PREFIX + event_id.removeprefix("scrm:wecom:")
+            if (not row or entry["route"] != _coordinates(row) or entry["action_key"] != key
+                    or entry["quoted_message_id"] != row["message_id"]):
+                continue
+            self._next_inspections[event_id] = self.trade.clock() + INSPECT_INTERVAL
+            body = {**{field: row[field] for field in ("scope", "binding_id", "account_id")},
+                    "conversation_id": row["group_id"], "source_event_id": event_id,
+                    "action_key": key, "quoted_message_id": row["message_id"]}
+            try:
+                receipt = self.endpoint.request("POST", INSPECT_PATH, body)
+            except Exception:
+                continue
+            updated = dict(entry)
+            expected = {**body, "message_id": row["message_id"], "text": row.get("reply_preview", {}).get("text")}
+            if not self._apply_receipt(receipt, expected, key, updated) or updated == entry:
+                continue
+            with self.store.transaction():
+                if self.store.get(self.kind, event_id) == entry:
+                    self.store.put(self.kind, event_id, updated, expected_version=entry["_version"])
 
     def _attempt(self, row):
         event_id, route = row["event_id"], _coordinates(row)
@@ -129,15 +166,44 @@ class WeComTestPurchaseQuotes:
                 "expires_at": int(self._expires(row, due))}, None
 
     def _submit(self, body, key, entry):
+        self._next_inspections[body["source_event_id"]] = self.trade.clock() + INSPECT_INTERVAL
         try:
             receipt = self.endpoint.request("POST", PATH, body)
         except Exception:
             return
+        self._apply_receipt(receipt, body, key, entry)
+
+    def _apply_receipt(self, receipt, body, key, entry):
+        if not isinstance(receipt, dict):
+            return False
         if (any(receipt.get(field) != body[field] for field in ("scope", "binding_id", "account_id", "conversation_id", "source_event_id"))
                 or receipt.get("action_key") != key or receipt.get("quoted_message_id") != body["message_id"]
-                or receipt.get("receiver_visible") is not False):
-            return
+                or receipt.get("receiver_visible") is not False or receipt.get("recipient_read", False) is not False):
+            return False
+        submission = receipt.get("submission")
+        if submission is None and receipt.get("state") in ("submitted", "blocked", "unknown"):
+            submission = {field: receipt.get(field) for field in ("state", "reason", "proof_level")}
+        valid_submission = (isinstance(submission, dict) and isinstance(submission.get("reason"), str)
+                            and (submission.get("state"), submission.get("proof_level"))
+                            in (("submitted", "submission"), ("blocked", "none"), ("unknown", "none")))
+        if receipt.get("state") == "local_echo_confirmed" and receipt.get("proof_level") == "local_echo_confirmed":
+            echo = receipt.get("local_echo")
+            if (not isinstance(echo, dict) or not valid_submission or submission["state"] == "blocked"
+                    or not isinstance(body.get("text"), str)):
+                return False
+            message, observed = echo.get("message_id"), echo.get("observed_at")
+            if (echo.get("status") != "confirmed" or not isinstance(message, str) or not 0 < len(message) <= 20 or not message.isascii()
+                    or not message.isdecimal() or not 0 < int(message) <= 2**64 - 1 or message == body["message_id"]
+                    or type(observed) not in (int, float) or not math.isfinite(observed) or not 0 < observed <= self.trade.clock()
+                    or echo.get("text_sha256") != hashlib.sha256(body["text"].encode("utf-8")).hexdigest()):
+                return False
+            entry.update(status="local_echo_confirmed", reason="native_quote_local_echo_not_delivered",
+                         submission=submission, local_echo=echo)
+            return True
+        if valid_submission:
+            entry["submission"] = submission
         if receipt.get("state") == "submitted" and receipt.get("proof_level") == "submission":
             entry.update(status="submitted", reason="native_quote_submitted_not_delivered")
         elif receipt.get("state") == "blocked" and receipt.get("proof_level") == "none":
             entry.update(status="not_sent", reason="native_quote_rejected_by_channel")
+        return True

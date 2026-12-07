@@ -239,9 +239,15 @@ function renderFirstReply(ctx, reply) {
 }
 
 function renderCsvReply(ctx, preview, reply) {
-  const label = ({submitted: "已提交 · 未验证送达", unknown: "结果待核实 · 不重试", not_sent: "未发送"})[reply?.status] ?? "未发送";
+  const states = {submitted: "已提交 · 未验证送达", unknown: "结果待核实 · 不重试", not_sent: "未发送",
+    local_echo_confirmed: "发送账号已回传 · 收件未核实"};
+  const label = states[reply?.status] ?? "未发送";
+  const evidence = reply?.submission ? `<details><summary>查看回执依据</summary><p>原接口回执：${escape(ctx,
+    ({submitted: "已提交", unknown: "结果待核实", blocked: "未发送"})[reply.submission.state] ?? "结果待核实")}。</p>
+    ${reply.local_echo?.status === "confirmed" ? `<p>发送账号原生回传消息：${escape(ctx, reply.local_echo.message_id)} · ${time(ctx, reply.local_echo.observed_at)}</p>` : ""}
+    <p>对方是否收到、是否已读：尚未核实。</p></details>` : "";
   return `<strong>CSV 演练 · ${escape(ctx, label)}</strong>${reply ? `<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.updated_at)}</span>` : ""}<details><summary>引用求购原消息 ${escape(ctx, preview.quote?.message_id)}</summary>
-    <pre class="source-quote">${escape(ctx, preview.quote?.text)}</pre><p>${escape(ctx, preview.text)}</p></details>`;
+    <pre class="source-quote">${escape(ctx, preview.quote?.text)}</pre><p>${escape(ctx, preview.text)}</p></details>${evidence}`;
 }
 
 function renderArrivalPush(ctx, push) {

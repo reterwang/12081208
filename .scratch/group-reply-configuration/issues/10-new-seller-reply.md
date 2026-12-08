@@ -36,3 +36,16 @@ Blocked by: 03（共享配置与发送接缝验收通过）
 ## Comments
 
 - 2026-12-08：拆分已批准，正式发布；未启动。机器占用仍为上一轮快照，后续按实际预检和已验收 PR 准确 head 接棒。
+- 2026-12-09：asus16（`ZZ-20241028SWYS`，`zz-20241028swys\administrator`）在 Run `run_e9a05746c0a5`、Task `task_40c53ced0d51`、Dispatch `ctx_96a483c7a3ad` 上核对了干净基线 `ff68ba4d3e05fe1e922dbe31b9df85ef25c16df2`、双父和 tree `49a39c51daa4e221cb7555a2e012c6444d21b501`。原 origin 后台无交互读取及独立分支 dry-run push 成功；固定 Python 3.12.13、Node 24.22.3、`pip check` 和 `requirements-dev.txt` 无网只读预检通过。最初缺 Git 作者／提交者身份，先停报；Sol 只授权该次提交进程使用既有的透明机器 Worker 元数据，无持久 Git 配置写入。
+- 本单只实现 S08：同次入站冻结；授权规则和 state 读回；原生逐段及实际 `create_app → FreshPurchaseRunner → WeComNewSeller → SCRM` 离线闭环。最初 Local 四组合测试先后暴露合成测试会话过期、模型替身错误提供空价格、证据替身漏 `original_status`；负例初轮发现替身把覆盖变旧与出货事实注入得比最后复核迟。修正替身及测试后重跑，未放宽识别、覆盖、成员、工作窗、机器授权或旧 echo 的安全断言。默认无真实历史／首单读方、Local 和 SCRM 专用开关默认关闭，真实收件、已读、部署或上线未验。
+
+最终源码修改后，运行以下完整验收（`python`、`node` 为已核对的固定版本），三组分别 **274、214、687 passed**，各组均是 **0 failed、0 skipped、0 cancelled**，两次 Node 语法检查和 `git diff --check` 都通过。不把前期定向检查计入总计。
+
+```text
+python -m pytest -q tests/test_workbench_wecom_new_seller.py tests/test_workbench_wecom_group_rules.py tests/test_workbench_wecom_group_replies.py tests/test_workbench_wecom_group_arrival_push.py tests/test_workbench_connectivity_reply_text.py tests/test_workbench_group_product_evidence.py tests/test_workbench_group_product_posts.py tests/test_trade_business.py tests/test_group_posting_compliance.py --tb=short -ra
+python -m pytest -q tests/test_wecom_reply_configuration.py tests/test_workbench_reply_configuration.py tests/test_workbench_reply_configuration_ui.py tests/test_configured_patrol_outbound.py tests/test_workbench_posting_counts_ui.py tests/test_workbench_remote.py --tb=short -ra
+python -m pytest -q tests/test_wecom_workbench_ingress.py tests/test_wecom_test_purchase_quote.py tests/test_wecom_purchase_quote_mention.py tests/test_scrm_wecom_test_correction.py tests/test_scrm_quote_echo_sequence.py tests/test_scrm_local_test_quote.py .scratch/workbench-main-switch .scratch/local-excel-mock-data --tb=short -ra
+node --check middle_platform/web/workbench/admin.js
+node --check middle_platform/web/workbench/app.js
+git diff --check
+```

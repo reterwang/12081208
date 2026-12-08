@@ -69,6 +69,103 @@ def reviewed(case, event):
                 if row["trigger"]["event_id"] == event["event_id"])
 
 
+def configure_exposure(case, quote, mention, *, text="initial @ display", mention_text="seller only"):
+    configuration = case.service.reply_configuration
+    current = configuration.snapshot()["scenarios"]["new_seller_exposure"]["global"]
+    configuration.save({"scenario": "new_seller_exposure", "route": None, "modes": {},
+        "values": {"quote_enabled": quote, "mention_enabled": mention, "quote_text": text,
+                   "mention_text": mention_text}, "expected_version": current["version"],
+        "expected_global_version": current["version"]}, {"role": "admin", "id": "synthetic"})
+
+
+@pytest.mark.parametrize("quote,mention,operations", [(True, True, ["native_quote", "native_mention"]),
+    (True, False, ["native_quote"]), (False, True, ["native_mention"]), (False, False, [])])
+def test_s08_uses_same_intake_snapshot_after_hot_save_and_restart(seller, quote, mention, operations):
+    seller.roster[0]["mentionable"] = True
+    seller.channel.capabilities = lambda route: {"route": route, "operations": ["native_quote", "native_mention"]}
+    configure_exposure(seller, quote, mention)
+    seller.clock.now = at(4)
+    event = post(seller, process=False)
+    configure_exposure(seller, True, False, text="replacement")
+    seller.start(reminders=False)
+    run(seller, 31)
+    assert [action["operation"] for action in seller.channel.calls] == operations
+    assert [action["text"] for action in seller.channel.calls] == (
+        (["initial @ display"] if quote else []) + (["seller only"] if mention else []))
+    assert all(action["quote"]["message_id"] == event["message_id"] for action in seller.channel.calls)
+    if mention:
+        assert seller.channel.calls[-1]["mention_member_ids"] == [event["sender_id"]]
+    row = reviewed(seller, event)
+    assert row["reply_plan"]["config_versions"]["global"] == 1
+    for name, enabled in (("quote", quote), ("mention", mention)):
+        assert row["steps"][name]["reason"] == ("offline_receipt_verified" if enabled else "configured_disabled")
+    if not operations:
+        assert row["reason"] == "configured_disabled"
+        assert reviewed(seller, post(seller))["status"] == "submitted"
+
+
+@pytest.mark.parametrize("invalid", ["missing", "oversized"])
+def test_qualification_and_quota_survive_invalid_frozen_enabled_segment(seller, invalid):
+    text = "{商户名称}" if invalid == "missing" else "{原消息内容}" + "长" * 1960
+    configure_exposure(seller, True, True, text=text)
+    seller.clock.now = at(4)
+    event = post(seller)
+    row = reviewed(seller, event)
+    assert row["qualified"] is True
+    assert row["reason"] == "reply_configuration_invalid" and row["opportunity"] == "available"
+    assert row["reply_plan"]["errors"][0]["reason"] == (
+        "variable_missing" if invalid == "missing" else "rendered_text_too_long")
+    assert not seller.channel.calls
+    configure_exposure(seller, True, False, text="合" * 2000, mention_text="{未知占位符}")
+    assert reviewed(seller, post(seller))["status"] == "submitted"
+    assert seller.channel.calls[0]["text"] == "合" * 2000
+    assert reviewed(seller, event) == row
+
+
+def test_frozen_original_work_window_cannot_be_extended(seller):
+    seller.clock.now = at(4, 20, 59, 50)
+    event = post(seller, process=False)
+    config = {**settings(seller)[0]["settings"], "work_end": "24:00"}
+    assert write(seller, "/settings", {"route": seller.route, "settings": config}).status_code == 200
+    run(seller, 31)
+    row = reviewed(seller, event)
+    assert row["reason"] == "silent_at_decision_or_attempt" and row["work_window"]["work_end"] == "21:00"
+    assert not seller.channel.calls
+    assert reviewed(seller, post(seller))["status"] == "submitted"
+
+
+@pytest.mark.parametrize("rejection", ["preflight", "failed", "unknown", "partial"])
+def test_s08_opportunity_tracks_entering_native_channel_not_rejection_labels(seller, monkeypatch, rejection):
+    worker = seller.service.new_seller
+    seller.roster[0]["mentionable"] = True
+    seller.channel.capabilities = lambda route: {"route": route, "operations": ["native_quote", "native_mention"]}
+    configure_exposure(seller, True, rejection == "partial")
+    seller.clock.now = at(4)
+    if rejection == "preflight":
+        event = post(seller, delivery_mode="recovery")
+    else:
+        def respond(action):
+            if rejection == "partial" and action["operation"] == "native_quote":
+                return {"action": action, "status": "submitted", "receipt_id": "synthetic-quote"}
+            return {"action": action, "status": "failed" if rejection == "failed" else "blocked", "receipt_id": "fixture"}
+
+        monkeypatch.setattr(seller.channel, "respond", respond)
+        event = post(seller)
+    first = reviewed(seller, event)
+    assert first["status"] == ("not_sent" if rejection == "preflight" else rejection)
+    assert first["opportunity"] == ("available" if rejection == "preflight" else "consumed")
+    parent, = [row for row in seller.store.list(worker.outbound.kind) if not row["id"].endswith((":quote", ":mention"))]
+    assert parent["opportunity"] == first["opportunity"]
+    quote = seller.store.get(worker.outbound.kind, parent["id"] + ":quote")
+    assert ("call_started_at" in quote) is (rejection != "preflight")
+    seller.channel.respond = None
+    seller.start(reminders=False)
+    second = reviewed(seller, post(seller))
+    assert second["status"] == ("submitted" if rejection == "preflight" else "not_sent")
+    if rejection != "preflight":
+        assert second["reason"] == "seller_attempt_already_reserved"
+
+
 @pytest.mark.parametrize("day,send", [(3, False), (4, True), (14, True), (15, False)])
 def test_beijing_window_and_exact_native_action(seller, day, send):
     first, = seller.history
@@ -324,13 +421,18 @@ import assert from 'node:assert/strict';
 import {renderAdminPage, handleAdminAction} from './middle_platform/web/workbench/admin.js';
 const route = {scope: 'offline', account_id: 'receiver', binding_id: 'binding', group_id: 'R:sample'};
 const review = {merchant_id: 'merchant', trigger: {message_id: 'native-trigger'}, first_post: {message_id: 'native-first'},
-  status: 'submitted', day: 4, window: {first_day: 4, last_day: 14}, gaps: [], receipt: {receipt_id: 'offline:sample'}};
+  status: 'submitted', day: 4, window: {first_day: 4, last_day: 14}, gaps: [], receipt: {receipt_id: 'offline:sample'},
+  qualified: true, opportunity: 'consumed', steps: {quote: {state: 'submitted'}},
+  reply_plan: {scenario: 'new_seller_exposure', valid: true, quote_enabled: true, mention_enabled: false,
+    quote_text: '&lt;quote&gt;', mention_text: 'backup', quote_target: {message_id: 'native-trigger'},
+    mention_target: 'stable-seller-id', config_versions: {global: 2, group: 1}, sources: {quote_text: 'group_override'}}};
 const ctx = {ui: {}, state: {}, session: {role: 'operator'}, escape: String, icon: () => '', badge: String,
   formatTime: String, render() {}, toast() {}, api: async () => ({rules: ['new_seller'],
     routes: [{route, settings: {}, records: [], new_seller_records: [review]}]})};
 await handleAdminAction('admin-wecom-rules-read', {dataset: {}}, ctx);
 const html = renderAdminPage('policies', ctx);
-for (const token of ['native-trigger', 'native-first', 'merchant', 'offline:sample', '4–14']) assert.ok(html.includes(token));
+for (const token of ['native-trigger', 'native-first', 'merchant', 'offline:sample', '4–14', 'stable-seller-id',
+  '配置关闭', '机会：已使用', '未验证送达', '通用 v2', 'backup', '&lt;quote&gt;']) assert.ok(html.includes(token), token);
 """
     result = run_command(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
                          cwd=Path(__file__).resolve().parents[1], timeout=15)

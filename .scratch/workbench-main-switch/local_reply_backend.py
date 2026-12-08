@@ -17,6 +17,7 @@ from middle_platform.contracts import IntegrationUnavailable, JsonEndpoint
 from middle_platform.inbound import is_wecom_recovery
 from middle_platform.phone_catalog import PhoneCatalog
 from middle_platform.recognition import CatalogPurchaseTradeRecognizer
+from middle_platform.wecom_new_seller import WeComNewSeller
 from middle_platform.wecom_test_purchase_quote import WeComTestPurchaseQuotes
 
 
@@ -218,12 +219,16 @@ class FreshPurchaseRunner:
                 service.posting.run(maintenance=False, action_filter=self.patrol_action_allowed)
             service.group_rules.run()
             service.test_purchase_quotes.run()
+        service.new_seller.run()
         return {"outcome": "done" if processed else "nothing", "summary": f"已处理 {processed} 个新测试群批次；样本查货与引用回执见群规则"}
 
 
-def create_app(filename, *, members_reader=None, recognizer=None, start_worker=True):
+def create_app(filename, *, members_reader=None, recognizer=None, start_worker=True,
+               new_seller_exposure_enabled=False, new_seller_reader=None, group_product_reader=None):
     from sample_inventory import LocalSampleInventoryBackend, LocalSampleRules
 
+    if type(new_seller_exposure_enabled) is not bool:
+        raise ValueError("local new seller exposure requires an explicit boolean")
     config = validate_config(filename)
     if members_reader is None:
         from wecom_members import WeComMembers
@@ -239,6 +244,14 @@ def create_app(filename, *, members_reader=None, recognizer=None, start_worker=T
     service.group_rules = LocalSampleRules(service, service.backend)
     service.test_purchase_quotes = LocalSampleQuotes(service, reply)
     service.group_product_posts.test_route = config["route"]
+    service.group_product_posts.evidence.reader = group_product_reader
+    local = None
+    if new_seller_exposure_enabled:
+        from local_new_seller_exposure import LocalNewSellerExposure
+
+        service.group_rules.available_rules += ("new_seller",)
+        local = LocalNewSellerExposure(service)
+    service.new_seller = WeComNewSeller(service, new_seller_reader, local=local)
     service.recognizer = recognizer or CatalogPurchaseTradeRecognizer(
         JsonEndpoint(service.settings.model_url, service.settings.model_key_file,
                      timeout=service.settings.request_timeout_seconds), service.settings.model_name,

@@ -16,11 +16,14 @@ ADVERTISEMENT_SCENARIO = "independent_advertisement"
 PUBLICATION_SCENARIOS = (SCENARIO, PROMOTION_SCENARIO)
 POSTING_CORRECTION_SCENARIOS = (*PUBLICATION_SCENARIOS, ADVERTISEMENT_SCENARIO)
 PURCHASE_SCENARIOS = {"matched": "purchase_first_matched", "empty": "purchase_first_empty"}
+NEW_SELLER_SCENARIO = "new_seller_exposure"
 SCENARIO_LABELS = {SCENARIO: "商品帖缺合规链接", PROMOTION_SCENARIO: "商品帖夹带无关引流",
                    ADVERTISEMENT_SCENARIO: "独立广告或引流",
+                   NEW_SELLER_SCENARIO: "新卖家曝光",
                    PURCHASE_SCENARIOS["matched"]: "求购首查有货",
                    PURCHASE_SCENARIOS["empty"]: "求购首查无货"}
 PURCHASE_BRANCHES = {scenario: branch for branch, scenario in PURCHASE_SCENARIOS.items()}
+LEGACY_BRANCHES = {**PURCHASE_BRANCHES, NEW_SELLER_SCENARIO: "new_seller"}
 LEGACY_RESULT_FIELDS = ("group_result", "other_result")
 FIELDS = ("quote_enabled", "mention_enabled", "quote_text", "mention_text")
 DEFAULT_VALUES = {
@@ -159,7 +162,7 @@ class WeComReplyConfiguration:
 
     def _global(self, scenario=SCENARIO):
         row = self.store.get(self.kind, self._key(None, scenario))
-        branch = PURCHASE_BRANCHES.get(scenario)
+        branch = LEGACY_BRANCHES.get(scenario)
         legacy = self.service.group_rules._reply_defaults() if branch and not row else None
         values = row["values"] if row else DEFAULT_VALUES if not branch else {
             "quote_enabled": True, "mention_enabled": False, "quote_text": legacy[branch],
@@ -172,13 +175,14 @@ class WeComReplyConfiguration:
 
     def _group(self, route, global_settings, scenario=SCENARIO):
         row = self.store.get(self.kind, self._key(route, scenario))
-        if not row and scenario in PURCHASE_BRANCHES:
+        if not row and scenario in LEGACY_BRANCHES:
             rules = self.service.group_rules
             if rules.routes.get(route_key(route)) == route:
-                branch = PURCHASE_BRANCHES[scenario]
+                branch = LEGACY_BRANCHES[scenario]
                 legacy = rules.effective_reply_text(route, branch)
                 settings = self.store.get(rules.settings_kind, route_key(route)) or {}
-                legacy_mention = settings.get("settings", {}).get("purchase_reply_mention")
+                legacy_mention = (settings.get("settings", {}).get("purchase_reply_mention")
+                                  if scenario in PURCHASE_BRANCHES else None)
                 overrides = {"mention_enabled": legacy_mention} if type(legacy_mention) is bool else {}
                 if legacy["mode"] == "override":
                     overrides["quote_text"] = legacy["text"]
@@ -313,11 +317,17 @@ class WeComReplyConfiguration:
             if route is None or not isinstance(event_id, str) or not event_id or len(event_id) > 128:
                 raise ValueError("原消息预览需要选择一个群并填写有效事件 ID")
             correction = scenario in POSTING_CORRECTION_SCENARIOS
-            record = self.store.get("posting_record" if correction else self.service.group_rules.decision_kind, event_id)
+            seller = scenario == NEW_SELLER_SCENARIO
+            if seller:
+                record = self.service.group_product_posts.get(event_id)
+                applicable = record is not None
+            else:
+                record = self.store.get("posting_record" if correction else self.service.group_rules.decision_kind, event_id)
+                applicable = record and (scenario in ({record["reason"]} | {hit["reason"] for hit in record.get("violations", ())})
+                                         if correction else record["state"] == PURCHASE_BRANCHES[scenario])
             source = self.store.event_record(event_id)
             event = source["payload"] if source and source["result"].get("accepted") is True else None
-            if (not record or (scenario not in ({record["reason"]} | {hit["reason"] for hit in record.get("violations", ())})
-                               if correction else record["state"] != PURCHASE_BRANCHES[scenario]) or not event
+            if (not applicable or not event or (seller and record["sender_id"] != event["sender_id"])
                     or any(event.get(field) != route[field] for field in ROUTE_FIELDS)
                     or not self.service.wecom_source_current(event)):
                 raise ValueError("在所选群内未找到符合场景的可预览原消息")

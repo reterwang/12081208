@@ -30,6 +30,9 @@ SUPPLY_NOTICE = "【群内商家自报货源｜请核对原帖与实时可售情
 KEY_PREFIX = "wecom-purchase-quote:"
 CORRECTION_ENABLED = "MIDDLE_PLATFORM_WECOM_TEST_CORRECTION_ENABLED"
 CORRECTION_PURPOSE = "posting_publication_correction"
+NEW_SELLER_ENABLED = "MIDDLE_PLATFORM_WECOM_TEST_NEW_SELLER_ENABLED"
+NEW_SELLER_PURPOSE = "new_seller_exposure"
+NEW_SELLER_PREFIX = "wecom-new-seller-exposure:"
 ADVERTISEMENT_CORRECTION = "independent_advertisement"
 CORRECTION_TEXT = "老板，这条商品帖不满足我们的要求，请重新发送。"
 MAX_INTAKE_DELAY = 30
@@ -274,6 +277,10 @@ class WeComTestQuoteExecutor:
                 **({"steps": {name: {field: step[field] for field in ("command", "state", "proof_level", "reason")}
                                for name, step in evidence["steps"].items()}} if "steps" in evidence else {}),
                  **({"purpose": evidence["purpose"]} if "purpose" in evidence else {}),
+                **({"expires_at": evidence["expires_at"],
+                    "new_seller_quote_local_echo_confirmed":
+                    evidence["steps"]["quote"].get("confirmation") == "local_outbound_echo"}
+                   if evidence.get("purpose") == NEW_SELLER_PURPOSE else {}),
                 **({"quote_local_echo_confirmed": True} if (evidence.get("configured_promotion") is True
                    or evidence.get("configured_advertisement") is True)
                    and evidence["steps"]["quote"].get("confirmation") == "local_outbound_echo" else {}),
@@ -353,6 +360,8 @@ class WeComTestQuoteExecutor:
             if len(candidates) != 1:
                 return None
             echo = candidates[0]
+            if evidence.get("purpose") == NEW_SELLER_PURPOSE and echo["send_time"] >= evidence["expires_at"]:
+                return None
             message = echo["message_id"]
             if not isinstance(message, str) or not message.isascii() or not message.isdecimal() or not 0 < int(message) <= 2**64 - 1:
                 return None
@@ -411,6 +420,8 @@ class WeComTestQuoteExecutor:
                 return None
 
     def inspect(self, body, authorization):
+        if type(self) is WeComTestQuoteExecutor and isinstance(body, dict) and body.get("purpose") == NEW_SELLER_PURPOSE:
+            return self._executor(WeComTestNewSellerExecutor).inspect(body, authorization)
         self.authorize(authorization)
         route = self._settings(inspecting=True)
         if not isinstance(body, dict) or body.keys() != self.inspect_fields:
@@ -434,6 +445,7 @@ class WeComTestQuoteExecutor:
                 raise ChannelExecutionError("wecom_test_quote_action_not_found", 404)
             evidence = json.loads(row["evidence_json"])
             if (tuple(row[field] for field in ROUTE_FIELDS) != route
+                    or "purpose" in self.inspect_fields and evidence.get("purpose") != NEW_SELLER_PURPOSE
                     or any(evidence.get(field) != body[field] for field in ("source_event_id", "quoted_message_id"))):
                 raise ChannelExecutionError("wecom_test_quote_identity_mismatch", 403)
             receipt = self._receipt(row)
@@ -441,7 +453,9 @@ class WeComTestQuoteExecutor:
             if echo:
                 receipt["local_echo"] = echo
                 if (receipt.get("operation") != OPERATION or "purpose" not in evidence
-                        and receipt["steps"].get("mention", {}).get("reason") == "configured_disabled"):
+                        and receipt["steps"].get("mention", {}).get("reason") == "configured_disabled"
+                        or evidence.get("purpose") == NEW_SELLER_PURPOSE
+                        and receipt["steps"]["mention"]["reason"] == "configured_disabled"):
                     receipt.update(state="local_echo_confirmed", proof_level="local_echo_confirmed",
                                    reason="wecom_test_quote_local_echo_not_delivery")
                 elif receipt["steps"]["quote"]["state"] == "unknown":
@@ -450,12 +464,18 @@ class WeComTestQuoteExecutor:
             return receipt
 
     def send(self, body, authorization):
-        executor = self
         if isinstance(body, dict) and "purpose" in body:
-            executor = WeComTestPostingCorrectionExecutor(self.connect, self.config,
-                lease_authorized=self.lease_authorized, cutoff=self.cutoff, command=self.command,
-                clock=self.clock, environ=self.environ)
-        return executor._send(body, authorization)
+            if body["purpose"] == CORRECTION_PURPOSE:
+                return self._executor(WeComTestPostingCorrectionExecutor)._send(body, authorization)
+            if body["purpose"] == NEW_SELLER_PURPOSE:
+                return self._executor(WeComTestNewSellerExecutor)._send(body, authorization)
+            self.authorize(authorization)
+            raise ChannelExecutionError("invalid_wecom_test_quote_body")
+        return self._send(body, authorization)
+
+    def _executor(self, executor_type):
+        return executor_type(self.connect, self.config, lease_authorized=self.lease_authorized,
+                             cutoff=self.cutoff, command=self.command, clock=self.clock, environ=self.environ)
 
     def _send(self, body, authorization):
         self.authorize(authorization)
@@ -483,6 +503,8 @@ class WeComTestQuoteExecutor:
             evidence.update(configured_promotion=True, mention_text=body["mention_text"])
         if body.get("reason") == ADVERTISEMENT_CORRECTION:
             evidence.update(configured_advertisement=True, mention_text=body["mention_text"])
+        if body.get("purpose") == NEW_SELLER_PURPOSE:
+            evidence.update(mention_text=body["mention_text"], expires_at=body["expires_at"])
         with closing(self.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             prior = connection.execute("SELECT * FROM middle_platform_outbound WHERE scope=? AND action_key=?",
@@ -583,3 +605,28 @@ class WeComTestPostingCorrectionExecutor(WeComTestQuoteExecutor):
             return {"quote_enabled": body["quote_enabled"], "mention_author": body["mention_enabled"],
                     "mention_text": body["mention_text"], "retain_disabled": True}
         return super()._reply_options(body)
+
+
+class WeComTestNewSellerExecutor(WeComTestQuoteExecutor):
+    fields = WeComTestQuoteExecutor.fields | {"purpose"}
+    inspect_fields = WeComTestQuoteExecutor.inspect_fields | {"purpose"}
+    key_prefix = NEW_SELLER_PREFIX
+
+    def authorize(self, authorization):
+        super().authorize(authorization)
+        if self.environ.get(NEW_SELLER_ENABLED) != "true":
+            raise ChannelExecutionError("wecom_test_new_seller_disabled", 403)
+
+    def _valid_shape(self, body):
+        return (isinstance(body, dict) and body.keys() == self.fields | self.configuration_fields
+                and type(body["quote_enabled"]) is bool and type(body["mention_enabled"]) is bool)
+
+    def _validate_content(self, body):
+        if body["purpose"] != NEW_SELLER_PURPOSE:
+            raise ValueError("invalid new seller purpose")
+        for name, text in (("quote", body["text"]), ("mention", body["mention_text"])):
+            if (not isinstance(text, str) or len(text) > 2000
+                    or any(not char.isprintable() and char not in "\r\n\t" for char in text)
+                    or body[name + "_enabled"] and not text.strip()):
+                raise ValueError("invalid new seller contents")
+            text.encode("utf-8")

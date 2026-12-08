@@ -178,6 +178,83 @@ def test_synchronous_submission_never_invokes_echo_confirmation(echo_quote):
     confirm.assert_not_called()
 
 
+@pytest.mark.parametrize("mode", ["none", "exact", "wrong", "late", "expires_between_steps"])
+def test_s08_exact_echo_absolute_expiry_and_read_only_inspect(echo_quote, mode):
+    quote, previous = echo_quote
+    module = sys.modules["scrm_wecom_test_quote"]
+    quote.patch.setenv(module.NEW_SELLER_ENABLED, "true")
+    executor = quote.scrm.wecom_test_quote_executor()
+    authorization = "Bearer " + TOKEN
+    body = {**previous, "text": "新商品 {按原样} @普通文字", "purpose": module.NEW_SELLER_PURPOSE,
+            "quote_enabled": True, "mention_enabled": True, "mention_text": "卖家提示 {纯文字}"}
+    if mode in ("late", "expires_between_steps"):
+        body["expires_at"] = int(quote.clock()) + 1
+
+    def respond(command):
+        if command["type"] != 11068 or mode == "none":
+            return
+        if mode == "late":
+            quote.clock.advance(1)
+        persist_echo(quote, echo_event(quote, body if mode != "wrong" else {**body, "text": "其他正文"}))
+        if mode == "expires_between_steps":
+            quote.clock.advance(1)
+
+    quote.on_response = respond
+    receipt = executor.send(body, authorization)
+    assert receipt["purpose"] == module.NEW_SELLER_PURPOSE
+    assert receipt["action_key"].startswith(module.NEW_SELLER_PREFIX)
+    assert receipt["expires_at"] == body["expires_at"]
+    assert receipt["receiver_visible"] is receipt["recipient_read"] is False
+    assert evidence(quote)["mention_text"] == body["mention_text"]
+    assert receipt["new_seller_quote_local_echo_confirmed"] is (mode in ("exact", "expires_between_steps"))
+    assert receipt["state"] == {"exact": "submitted", "expires_between_steps": "partial"}.get(mode, "unknown")
+    commands = [command["type"] for command in quote.commands]
+    assert commands == [11035, 11068] + ([11069] if mode == "exact" else [])
+    if mode == "exact":
+        assert quote.commands[-1]["data"] == {"conversation_id": GROUP, "content": body["mention_text"], "at_list": [BUYER]}
+    assert executor.send({**body, "expires_at": int(quote.clock()) + 60}, authorization) == receipt
+    with pytest.raises(module.ChannelExecutionError) as error:
+        executor.send({**body, "mention_text": "改过的正文"}, authorization)
+    assert error.value.code == "wecom_test_quote_identity_conflict"
+    inspect = {field: body[field] for field in (*module.ROUTE_FIELDS, "source_event_id", "purpose")}
+    inspect.update(action_key=receipt["action_key"], quoted_message_id=body["message_id"])
+    executor.lease_authorized = lambda: False
+    with pytest.raises(module.ChannelExecutionError):
+        executor.inspect({field: value for field, value in inspect.items() if field != "purpose"}, authorization)
+    before = deepcopy(quote.case.rows("middle_platform_outbound"))
+    read = executor.inspect(inspect, authorization)
+    assert read["expires_at"] == body["expires_at"] and read["receiver_visible"] is False
+    assert quote.case.rows("middle_platform_outbound") == before
+    assert [command["type"] for command in quote.commands] == commands
+
+
+def test_s08_machine_authorization_and_exact_payload_are_independent(echo_quote):
+    quote, previous = echo_quote
+    module = sys.modules["scrm_wecom_test_quote"]
+    quote.patch.setenv(module.CORRECTION_ENABLED, "true")
+    executor = quote.scrm.wecom_test_quote_executor()
+    authorization = "Bearer " + TOKEN
+    body = {**previous, "text": "", "purpose": module.NEW_SELLER_PURPOSE, "quote_enabled": False,
+            "mention_enabled": True, "mention_text": "仅艾特 @显示名 {普通文字}"}
+    with pytest.raises(module.ChannelExecutionError) as error:
+        executor.send(body, authorization)
+    assert error.value.code == "wecom_test_new_seller_disabled"
+    quote.patch.setenv(module.NEW_SELLER_ENABLED, "true")
+    for invalid in ({**body, "reason": "publication_link_missing"}, {**body, "mention_author": True},
+                    {**body, "quote_enabled": 0}, {**body, "mention_text": " "}, {**body, "mention_text": "中" * 2001},
+                    {**body, "purpose": "unknown-purpose"}, {**body, "conversation_id": OTHER},
+                    {**body, "sender_id": ACCOUNT}):
+        with pytest.raises(module.ChannelExecutionError):
+            executor.send(invalid, authorization)
+    with pytest.raises(module.ChannelExecutionError):
+        executor.send(body, "Bearer " + "invalid-key")
+    assert not quote.commands
+    receipt = executor.send(body, authorization)
+    assert [command["type"] for command in quote.commands] == [11035, 11069]
+    assert receipt["steps"]["quote"]["reason"] == "configured_disabled"
+    assert receipt["steps"]["mention"]["state"] == "submitted"
+
+
 @pytest.mark.parametrize("problem", [
     "group", "sender", "receiver", "client", "target", "missing_target", "ambiguous_target", "body",
     "content", "history", "replay", "recovery", "event_type", "personal", "direction", "is_self",

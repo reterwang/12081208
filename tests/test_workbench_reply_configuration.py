@@ -43,7 +43,7 @@ def application(case, tmp_path, monkeypatch, request):
     return create_app(tmp_path / "configuration-ui", users=USERS, mode="connected", runtime=runtime)
 
 
-@pytest.mark.parametrize("scenario", ["purchase_first_matched", "purchase_first_empty"])
+@pytest.mark.parametrize("scenario", ["purchase_first_matched", "purchase_first_empty", "new_seller_exposure"])
 def test_purchase_copy_sources_restore_backup_and_check_both_versions(application, case, scenario):
     admin = application.test_client()
     headers = login(admin, "reply_admin")
@@ -108,7 +108,7 @@ def test_connected_save_returns_only_the_structured_purchase_validation_error(ca
 
 
 @pytest.mark.parametrize("role", ["admin", "reply_admin"])
-@pytest.mark.parametrize("scenario", ["publication_link_missing", "independent_advertisement"])
+@pytest.mark.parametrize("scenario", ["publication_link_missing", "independent_advertisement", "new_seller_exposure"])
 def test_authorized_editor_saves_and_reads_through_the_real_runtime_roles(application, case, role, scenario):
     client = application.test_client()
     headers = login(client, role)

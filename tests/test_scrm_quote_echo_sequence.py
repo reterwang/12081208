@@ -314,10 +314,13 @@ def test_echo_timing_and_unique_reference_stay_bound_to_the_current_source(echo_
 def test_echo_arriving_during_the_bounded_wait_continues_without_requoting(echo_quote):
     quote, body = echo_quote
     module = sys.modules["scrm_wecom_test_quote"]
+    elapsed = {"now": 100.0}
     quote.patch.setattr(module, "ECHO_WAIT_SECONDS", 0.05)
     quote.patch.setattr(module, "ECHO_POLL_SECONDS", 0.001)
+    quote.patch.setattr(module.time, "monotonic", lambda: elapsed["now"])
 
-    def during_wait(_seconds):
+    def during_wait(seconds):
+        elapsed["now"] += seconds
         if not any(row["message_id"] == "920001" for row in quote.case.rows("messages")):
             persist_echo(quote, echo_event(quote, body))
 
@@ -325,6 +328,7 @@ def test_echo_arriving_during_the_bounded_wait_continues_without_requoting(echo_
     quote.patch.setattr(module.time, "sleep", sleep)
     receipt = send(quote, body)
     assert receipt["state"] == "submitted" and sleep.call_count >= 1
+    assert 100.0 < elapsed["now"] < 100.0 + module.ECHO_WAIT_SECONDS
     assert evidence(quote)["steps"]["quote"]["confirmation"] == "local_outbound_echo"
     assert [command["type"] for command in quote.commands] == [11035, 11068, 11069]
 
@@ -333,10 +337,13 @@ def test_echo_arriving_during_the_bounded_wait_continues_without_requoting(echo_
 def test_authorization_change_during_echo_wait_prevents_the_mention(echo_quote, change):
     quote, body = echo_quote
     module = sys.modules["scrm_wecom_test_quote"]
+    elapsed = {"now": 100.0}
     quote.patch.setattr(module, "ECHO_WAIT_SECONDS", 0.05)
     quote.patch.setattr(module, "ECHO_POLL_SECONDS", 0.001)
+    quote.patch.setattr(module.time, "monotonic", lambda: elapsed["now"])
 
-    def during_wait(_seconds):
+    def during_wait(seconds):
+        elapsed["now"] += seconds
         if not any(row["message_id"] == "920001" for row in quote.case.rows("messages")):
             persist_echo(quote, echo_event(quote, body))
             if change == "lease":
@@ -348,6 +355,7 @@ def test_authorization_change_during_echo_wait_prevents_the_mention(echo_quote, 
     quote.patch.setattr(module.time, "sleep", sleep)
     receipt = send(quote, body)
     assert sleep.call_count >= 1 and receipt["state"] == "partial"
+    assert 100.0 < elapsed["now"] < 100.0 + module.ECHO_WAIT_SECONDS
     assert receipt["steps"]["quote"]["state"] == "submitted"
     assert receipt["steps"]["mention"]["state"] == "blocked"
     assert evidence(quote)["steps"]["quote"]["confirmation"] == "local_outbound_echo"

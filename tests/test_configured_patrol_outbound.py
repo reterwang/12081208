@@ -105,6 +105,66 @@ def assert_no_business_fallback(patrol):
 
 PROMOTION = "publication_unrelated_promotion"
 MIXED_POST = LINKLESS + " 私加微信领优惠券"
+ADVERTISEMENT = "independent_advertisement"
+AD_TEXT = "进返利群领优惠券 https://example.test/offer"
+
+
+@pytest.mark.parametrize("mode", ["default", "both", "quote", "mention", "invalid", "unknown"])
+def test_independent_advertisement_uses_frozen_native_segments(configured_patrol, mode):
+    patrol = configured_patrol
+    patrol.trade.posting.classifier = lambda text: {"category": ADVERTISEMENT, "evidence": "进返利群领优惠券"}
+    quote_enabled = mode in {"both", "quote", "invalid", "unknown"}
+    mention_enabled = mode in {"both", "mention", "invalid", "unknown"}
+    if mode != "default":
+        patrol.configure(scenario=ADVERTISEMENT, quote_enabled=quote_enabled, mention_enabled=mention_enabled,
+                         quote_text="原文：{原消息内容}" if quote_enabled else "{群名称}",
+                         mention_text="{群名称}" if mode == "invalid" else "请勿发布无关广告 @普通文字")
+    if mode == "unknown":
+        patrol.channel.respond = lambda action: {"action": action, "status": "unknown"}
+    event = patrol.event(AD_TEXT)
+    assert patrol.trade.ingest(event)["accepted"]
+    patrol.configure(scenario=ADVERTISEMENT, quote_text="仅后续引用", mention_text="仅后续艾特")
+    patrol.run()
+    record, = patrol.trade.posting.state()["records"]
+    assert (record["category"], record["reason"], record["excerpt"]) == (ADVERTISEMENT, ADVERTISEMENT, "进返利群领优惠券")
+    assert [hit["reason"] for hit in record["violations"]] == [ADVERTISEMENT]
+    action = patrol.store.action(record["action_key"])
+    plan = action["payload"]["reply_plan"]
+    assert plan == record["reply_plan"] == action["outcome"]["reply_plan"]
+    assert (plan["quote_enabled"], plan["mention_enabled"]) == (quote_enabled, mention_enabled)
+    calls = patrol.channel.calls
+    expected = ([] if mode in {"default", "invalid"} else
+                (["native_quote"] if quote_enabled else []) + (["native_mention"] if mention_enabled and mode != "unknown" else []))
+    assert [call["operation"] for call in calls] == expected
+    assert all(call["quote"]["message_id"] == event["message_id"] and call["quote"]["sender_id"] == SELLER for call in calls)
+    assert [call["text"] for call in calls] == ["原文：" + AD_TEXT if name == "native_quote" else "请勿发布无关广告 @普通文字" for name in expected]
+    assert patrol.trade.posting.state()["violation_counts"][0]["count"] == 1
+    if mode == "invalid":
+        assert plan["reason"] == "mention_text:variable_missing:群名称"
+    if mode == "unknown":
+        assert action["outcome"]["steps"]["mention"]["state"] == "not_sent"
+    restart_without_replay(patrol, event, record)
+
+
+def test_advertisement_native_tail_rechecks_source_freshness_before_submitting(configured_patrol):
+    patrol = configured_patrol
+    patrol.trade.posting.classifier = lambda text: {"category": ADVERTISEMENT, "evidence": "进返利群领优惠券"}
+    patrol.configure(scenario=ADVERTISEMENT)
+    event = patrol.event(AD_TEXT)
+    assert patrol.trade.ingest(event)["accepted"]
+
+    def late_quote(action):
+        patrol.clock.advance(91)
+        return {"action": action, "status": "submitted", "receipt_id": "synthetic:quote"}
+
+    patrol.channel.respond = late_quote
+    patrol.run()
+    record, = patrol.trade.posting.state()["records"]
+    action = patrol.store.action(record["action_key"])
+    assert [call["operation"] for call in patrol.channel.calls] == ["native_quote"]
+    assert action["outcome"]["remediation_status"] == "partial"
+    assert action["outcome"]["steps"]["mention"]["reason"] == "reminder_no_longer_eligible"
+    restart_without_replay(patrol, event, record)
 
 
 @pytest.mark.parametrize("mode", ["mixed", "invalid", "too_long", "off", "zero_versions", "unknown_quote"])

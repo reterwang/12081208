@@ -226,7 +226,7 @@ function ruleState(ctx) {
   return store.wecomRules;
 }
 
-const REPLY_SCENARIOS = {publication_link_missing: "商品帖缺合规链接", publication_unrelated_promotion: "商品帖夹带无关引流", purchase_first_matched: "求购首查有货", purchase_first_empty: "求购首查无货"};
+const REPLY_SCENARIOS = {publication_link_missing: "商品帖缺合规链接", publication_unrelated_promotion: "商品帖夹带无关引流", independent_advertisement: "独立广告或引流", purchase_first_matched: "求购首查有货", purchase_first_empty: "求购首查无货"};
 
 function replyConfigurationState(ctx) {
   const identity = JSON.stringify([ctx.session?.operator, ctx.session?.role]);

@@ -6,17 +6,18 @@ from middle_platform.config import read_secret
 from middle_platform.contracts import JsonEndpoint
 from middle_platform.inbound import is_wecom_recovery
 from middle_platform.posting_compliance import (
-    PUBLICATION_REMINDER_TEXT, PUBLICATION_VIOLATIONS, configured_publication_plan, wecom_event_id,
+    CORRECTION_DECISION_GRACE, CORRECTION_MAX_INTAKE_DELAY, CORRECTION_VIOLATIONS, PUBLICATION_REMINDER_TEXT,
+    configured_publication_plan, wecom_event_id,
 )
 from middle_platform.wecom_group_whitelist import ROUTE_FIELDS
-from middle_platform.wecom_reply_configuration import PROMOTION_SCENARIO
+from middle_platform.wecom_reply_configuration import ADVERTISEMENT_SCENARIO, PROMOTION_SCENARIO
 
 
 USER_CONFIG = {
     "request_timeout_seconds": 20,
-    "max_intake_delay_seconds": 30,
+    "max_intake_delay_seconds": CORRECTION_MAX_INTAKE_DELAY,
     "submission_ttl_seconds": 45,
-    "decision_grace_seconds": 90,
+    "decision_grace_seconds": CORRECTION_DECISION_GRACE,
 }
 PATH = "/v1/channel/wecom-test-purchase-quote"
 PURPOSE = "posting_publication_correction"
@@ -96,7 +97,8 @@ class LocalPostingRemediation:
                 if enabled:
                     outcome["steps"][name].update(state="not_sent", reason=outcome["reason"])
             return outcome
-        if reason not in PUBLICATION_VIOLATIONS or not self.source_current(event) or not eligible():
+        if (reason not in CORRECTION_VIOLATIONS or (reason == ADVERTISEMENT_SCENARIO
+                and (plan or {}).get("scenario") != ADVERTISEMENT_SCENARIO) or not self.source_current(event) or not eligible()):
             outcome.update(state="blocked", remediation_status="not_sent", reason="posting_correction_no_longer_eligible",
                            definitely_not_sent=True)
             for name, enabled in (("quote", quote_enabled), ("mention", mention_enabled)):

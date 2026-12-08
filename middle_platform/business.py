@@ -15,7 +15,8 @@ from .group_product_csv import GroupTestInventory
 from .inbound import is_wecom_recovery, select_source_references, source_message_evidence
 from .group_product_posts import GroupProductPosts
 from .group_message_supplies import GroupMessageSupplies, SOURCE as MESSAGE_SUPPLY_SOURCE
-from .posting_compliance import GroupPostingCompliance, ISSUE_REASON, REMINDER_KIND, valid_id, wecom_event_id
+from .posting_compliance import (GroupPostingCompliance, INTAKE_REPLY_REVIEW, ISSUE_REASON, REMINDER_KIND,
+                                 posting_verdict, valid_id, wecom_event_id)
 from .posting_publication import PostingPublication
 from .posting_roster import PostingRoster
 from .store import TradeConflict, TradeStore, encode
@@ -418,9 +419,9 @@ class TradeService:
                              group_id=batch["group_id"], merchant_id=member["merchant_id"])
             self.store.put("batch", batch["id"], {**batch, "state": "processed"})
             return
-        patrol_violations = {event["event_id"] for event in batch["events"]
-                             if self.settings.posting_compliance_enabled
-                             and (self.posting.check_for_intake(event) or {}).get("state") == "violation"}
+        patrol_verdicts = {event["event_id"]: posting_verdict(self.posting.check_for_intake(event) or {})
+                           for event in batch["events"]} if self.settings.posting_compliance_enabled else {}
+        patrol_violations = {event_id for event_id, verdict in patrol_verdicts.items() if verdict[0] == "violation"}
         if patrol_violations and all(event["event_id"] in patrol_violations for event in batch["events"]):
             self.store.put("batch", batch["id"], {**batch, "state": "processed"})
             return
@@ -473,9 +474,14 @@ class TradeService:
                                 " ".join(SELLER_REASONS.get(reason, "请核对卖货原文。") for reason in reasons), batch)
                 return
         reply_intents = ("clarify", "customer_service")
-        patrol_violation = any(isinstance(intent, dict) and intent.get("intent") in reply_intents
-                               for intent in batch["recognition"]["intents"]) and any(
-            (self.posting.check_for_intake(event) or {}).get("state") == "violation" for event in batch["events"])
+        if any(isinstance(intent, dict) and intent.get("intent") in reply_intents
+               for intent in batch["recognition"]["intents"]):
+            for event in batch["events"]:
+                event_id = event["event_id"]
+                if not any(patrol_verdicts.get(event_id, ())):
+                    patrol_verdicts[event_id] = posting_verdict(self.posting.check_for_intake(event) or {})
+        patrol_violation = any(verdict[0] == "violation" for verdict in patrol_verdicts.values())
+        patrol_reply_review = any(verdict in INTAKE_REPLY_REVIEW for verdict in patrol_verdicts.values())
         for index, intent in enumerate(batch["recognition"]["intents"]):
             key = f"intent:{batch['id']}:{batch.get('recognition_revision', 0)}:{index}"
             with self.store.transaction():
@@ -484,9 +490,15 @@ class TradeService:
                     return
                 if self.store.event(key):
                     continue
-                if patrol_violation and isinstance(intent, dict) and intent.get("intent") in reply_intents:
-                    self.store.finish_event(key, intent, {"posting_review": True})
-                    continue
+                if isinstance(intent, dict) and intent.get("intent") in reply_intents:
+                    if patrol_reply_review:
+                        reason = "clarify" if intent["intent"] == "clarify" else "customer_service_review"
+                        self._issue("batch", batch["id"], reason, "巡检已记录本批交流，普通回复须人工确认", batch)
+                        self.store.finish_event(key, intent, {"review_required": True})
+                        continue
+                    if patrol_violation:
+                        self.store.finish_event(key, intent, {"posting_review": True})
+                        continue
                 try:
                     self._intent(intent, batch, key)
                 except (ValueError, TypeError, KeyError, IntegrationUnavailable) as exc:

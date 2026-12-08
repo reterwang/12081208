@@ -93,6 +93,25 @@ def test_posting_correction_accepts_the_other_confirmed_publication_reason(corre
     assert [command["type"] for command in transport.commands] == [11035, 11068, 11069]
 
 
+def test_independent_advertisement_requires_the_complete_configuration_shape_and_fingerprints_it(correction):
+    transport, body = correction
+    advertisement = {**body, "reason": "independent_advertisement"}
+    assert submit(transport, advertisement)[0] == 400
+    configured = configured_body(advertisement)
+    for field in ("quote_enabled", "mention_enabled", "mention_text"):
+        assert submit(transport, {key: value for key, value in configured.items() if key != field})[0] == 400
+    for field, value in (("quote_enabled", 1), ("mention_text", "\x00"), ("text", "长" * 2001), ("reason", "non_trade")):
+        assert submit(transport, {**configured, field: value})[0] == 400
+    assert submit(transport, {**configured, "sender_id": "another-author"})[0] == 403
+    assert not transport.commands
+    status, receipt = submit(transport, configured)
+    assert status == 200 and receipt["state"] == "submitted"
+    assert submit(transport, configured) == (200, receipt)
+    assert submit(transport, {**configured, "mention_text": "另一段正文"})[0] == 409
+    assert submit(transport, {**configured, "reason": "publication_link_missing"})[0] == 409
+    assert [command["type"] for command in transport.commands] == [11035, 11068, 11069]
+
+
 @pytest.mark.parametrize("field,value", [
     ("scope", "another-scope"),
     ("binding_id", "another-binding"),

@@ -455,6 +455,7 @@ const POSTING_REASONS = {
   quote_target_unavailable: '暂不能核实被引用的原消息', classification_uncertain: '证据不足，无法可靠分类',
   unsupported_content: '当前无法判定此消息类型', patrol_identity_unverified: '巡查身份待确认',
   publication_link_missing: '未附合规的小程序商品链接', publication_unrelated_promotion: '商品帖夹带无关引流',
+  independent_advertisement: '独立广告或引流', normal_communication: '正常交流（不违规）', legacy_non_trade_unresolved: '旧非交易分类待核',
   publication_link_unverified: '暂不能核实小程序商品链接',
 };
 const POSTING_DAY = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' });
@@ -479,7 +480,7 @@ function postingComplianceReason(record) {
 }
 
 function postingViolationEvidence(violations) {
-  return (violations || []).map(hit => `<small class="source-quote">${escape(POSTING_REASONS[hit.reason] || hit.reason)}${hit.evidence?.excerpt ? `：${escape(hit.evidence.excerpt)}` : ''}</small>`).join('');
+  return (violations || []).map(hit => `<small class="source-quote">${escape(POSTING_REASONS[hit.reason] || hit.reason)}${hit.evidence?.excerpt ? `：${escape(hit.evidence.excerpt)}` : ''}${hit.evidence?.rule === 'trade_group_no_unrelated_advertising' ? '（适用群规：禁止无关广告或引流）' : ''}</small>`).join('');
 }
 
 function postingReminder(record) {
@@ -709,6 +710,7 @@ function messageSendStatus(action) {
   if (action.kind === 'posting_reminder' && proof.reason === 'configured_disabled') return ['群回复已关闭', 'neutral', '本次两段均关闭；违规事实、次数及后台登记仍保留。'];
   if (action.kind === 'posting_reminder' && proof.reason === 'reply_configuration_invalid') return ['配置缺项、未发送', 'warning', `本次整组未发送：${postingReplyProblem(proof.reply_plan || action.payload?.reply_plan)}。后台登记仍保留。`];
   if (action.kind === 'posting_reminder' && proof.remediation_status === 'partial') return ['整改部分完成', 'warning', '引用已提交，单独 @ 尚未完成；请核对分步回执，不自动重发。'];
+  if (action.kind === 'posting_reminder' && proof.reason === 'patrol_roster_unverified') return ['确认未发', 'warning', '缺少当前已核验的巡检成员名单；不使用通用提醒代发。'];
   if (action.state === 'cancelled') return ['已取消', 'neutral', proof.reason === 'queued_message_reassessment' ? '发送前按最新条件重新核对，此版本拟发文案已取消。' : '这条发送指令已取消。'];
   if (action.state === 'queued') return isPaused(action) ? ['范围已暂停', 'warning', '当前暂停提交此通知。'] : ['待提交', 'neutral', '等待工作台按现有规则处理。'];
   if (action.state === 'executing') return ['发送处理中', 'warning', '尚未取得发送结果。'];
@@ -747,7 +749,7 @@ function renderMessageReceipt(action) {
   const [targetLabel, target] = messageTarget(action);
   const proof = action.outcome || {};
   const plan = proof.reply_plan || action.payload?.reply_plan;
-  const configured = action.kind === 'posting_reminder' && ['publication_link_missing', 'publication_unrelated_promotion'].includes(plan?.scenario);
+  const configured = action.kind === 'posting_reminder' && ['publication_link_missing', 'publication_unrelated_promotion', 'independent_advertisement'].includes(plan?.scenario);
   const frozenTarget = action.payload?.reply_target;
   const variableSources = {global_default: '通用配置', group_override: '本群设置', trusted_group_catalog: '可信群目录',
     verified_member_profile: '已核验成员档案', quoted_source_event: '原消息', posting_scenario: '违规场景', missing: '未提供'};

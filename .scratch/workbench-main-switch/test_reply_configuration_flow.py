@@ -501,15 +501,13 @@ def test_s04_independent_api_save_preview_and_restore_inheritance(configuration_
     assert not case.corrections
 
 
-@pytest.mark.parametrize("unknown_quote", [False, True])
-def test_local_api_to_real_scrm_and_persistent_merged_readback(deployment, wecom_workbench, tmp_path, monkeypatch, unknown_quote):
+def real_correction_transport(deployment, wecom_workbench, tmp_path, monkeypatch):
     ingress, patch = wecom_workbench
     transport = QuoteHarness(ingress, patch, tmp_path)
     real_request = JsonEndpoint.request
     local = ConfigurablePatrolHarness(deployment, monkeypatch)
     local.configuration_headers = login(local)
     route = local.route
-    scenario = "publication_unrelated_promotion"
     ingress.trade.application = local.application
     ingress.trade.settings = local.service.settings
     scrm = ingress.scrm
@@ -527,8 +525,16 @@ def test_local_api_to_real_scrm_and_persistent_merged_readback(deployment, wecom
     scrm.WECOM_QUOTE_SESSION.clock = local.clock
     scrm.WECOM_QUOTE_SESSION.live_since = local.clock() - 2
     patch.setattr(scrm, "now_ts", local.clock)
-    local.service.posting.classifier = lambda text: {"category": "publication_promotion", "evidence": "领优惠券"}
     patch.setattr(endpoint, "request", real_request.__get__(endpoint, JsonEndpoint))
+    return local, ingress, transport
+
+
+@pytest.mark.parametrize("unknown_quote", [False, True])
+def test_local_api_to_real_scrm_and_persistent_merged_readback(deployment, wecom_workbench, tmp_path, monkeypatch, unknown_quote):
+    local, ingress, transport = real_correction_transport(deployment, wecom_workbench, tmp_path, monkeypatch)
+    route = local.route
+    scenario = "publication_unrelated_promotion"
+    local.service.posting.classifier = lambda text: {"category": "publication_promotion", "evidence": "领优惠券"}
     if unknown_quote:
         transport.quote_response = {"type": 11068, "code": 500, "client": CLIENT}
 
@@ -579,3 +585,57 @@ def test_local_api_to_real_scrm_and_persistent_merged_readback(deployment, wecom
     local.run(1)
     assert correction_readback(local, event)[2] == action and transport.commands == commands
     assert not local.corrections and not local.requests
+
+
+@pytest.mark.parametrize("mode", ["off", "quote", "mention", "both", "unknown", "invalid_source"])
+def test_local_s06_configuration_uses_real_scrm_and_persistent_readback(deployment, wecom_workbench, tmp_path, monkeypatch, mode):
+    local, ingress, transport = real_correction_transport(deployment, wecom_workbench, tmp_path, monkeypatch)
+    scenario = "independent_advertisement"
+    route = local.route
+    original = "进返利群领优惠券 https://example.test/offer"
+    local.service.posting.classifier = lambda text: {"category": scenario, "evidence": "进返利群领优惠券"}
+    quote_enabled = mode in {"quote", "both", "unknown", "invalid_source"}
+    mention_enabled = mode in {"mention", "both", "unknown", "invalid_source"}
+    if mode != "off":
+        save_configuration(local, scenario=scenario, values={"quote_enabled": quote_enabled,
+            "mention_enabled": mention_enabled, "quote_text": "引用 {违规类型}", "mention_text": "艾特 {要求}"},
+            variables={"要求": "@纯文字 {保留}"})
+    if mode == "unknown":
+        transport.quote_response = {"type": 11068, "code": 500, "client": CLIENT}
+    raw = callback("870100", local.clock(), conversation=route["group_id"], sender="sender-original", text=original)
+    raw["data"]["receiver"] = route["account_id"]
+    if mode == "invalid_source":
+        raw["data"]["quote"] = {"display_text": original, "fields": []}
+    identifier = transport.publish(raw)
+    event = local.store.event_record(identifier)["payload"]
+    save_configuration(local, scenario=scenario, values={"mention_text": "仅后续生效"})
+    local.run(30)
+    if mode == "invalid_source":
+        assert not transport.requests and not transport.commands
+        assert not local.service.posting.state()["violation_counts"]
+        return
+    snapshot, record, action = correction_readback(local, event)
+    assert (record["reason"], record["category"], record["excerpt"]) == (scenario, scenario, "进返利群领优惠券")
+    assert snapshot["posting_compliance"]["violation_counts"][0]["count"] == 1
+    plan = record["reply_plan"]
+    assert (plan["quote_enabled"], plan["mention_enabled"]) == (quote_enabled, mention_enabled)
+    assert action["outcome"]["reply_plan"] == plan and not action["outcome"]["receiver_visible"]
+    assert action["state"] == ("blocked" if mode == "off" else "unknown" if mode == "unknown" else "submitted")
+    expected = ([] if mode == "off" else [11035]) + ([11068] if quote_enabled else []) + ([11069] if mention_enabled and mode != "unknown" else [])
+    assert [command["type"] for command in transport.commands] == expected
+    detail = local.client.get(PREFIX + "/matters/action/" + record["action_key"])
+    assert detail.status_code == 200 and detail.json["outcome"]["steps"] == action["outcome"]["steps"]
+    if expected:
+        body, = transport.requests
+        persisted, = ingress.rows("middle_platform_outbound")
+        assert body["reason"] == scenario and body["purpose"] == PURPOSE
+        assert persisted["text"] == body["text"] and json.loads(persisted["evidence_json"])["mention_text"] == body["mention_text"]
+        assert body["sender_id"] == "sender-original" and body["message_id"] == "870100"
+    else:
+        assert not transport.requests and not ingress.rows("middle_platform_outbound")
+    assert not local.corrections and not local.requests
+    preview = local.client.post(CONFIGURATION_PATH + "/preview", headers=local.configuration_headers, json={
+        **configuration_payload(local, group=True, scenario=scenario), "preview_event_id": identifier})
+    assert preview.status_code == 200 and preview.json["preview_target"] == {"message_id": "870100", "sender_id": "sender-original"}
+    assert preview.json["quote_text"] == plan["quote_text"] and preview.json["mention_text"] == "仅后续生效"
+    assert_merged_posting_ui(snapshot, detail.json, unknown_quote=mode == "unknown", advertisement=True)

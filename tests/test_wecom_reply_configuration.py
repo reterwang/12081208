@@ -5,7 +5,8 @@ import pytest
 
 from middle_platform.store import TradeConflict
 from middle_platform.wecom_group_whitelist import WeComGroupWhitelist
-from middle_platform.wecom_reply_configuration import DEFAULT_VALUES, FIELDS, SCENARIO, WeComReplyConfiguration
+from middle_platform.wecom_reply_configuration import (ADVERTISEMENT_SCENARIO, DEFAULT_VALUES, FIELDS, SCENARIO,
+                                                        WeComReplyConfiguration)
 from tests.test_group_posting_compliance import ACCOUNT, BINDING, GROUP, PostingHarness
 from tests.test_workbench_wecom_group_rules import case, offline
 
@@ -15,10 +16,10 @@ def configuration(case):
     return WeComReplyConfiguration(case.service)
 
 
-def edit(configuration, route=None, *, values=None, modes=None):
-    snapshot = configuration.snapshot()
+def edit(configuration, route=None, *, values=None, modes=None, scenario=SCENARIO):
+    snapshot = configuration.snapshot(scenario)
     current = next(item for item in snapshot["routes"] if item["route"] == route) if route else snapshot["global"]
-    return {"scenario": SCENARIO, "route": route, "values": {**current["values"], **(values or {})},
+    return {"scenario": scenario, "route": route, "values": {**current["values"], **(values or {})},
             "modes": {**current["modes"], **(modes or {})}, "expected_version": current["version"],
             "expected_global_version": snapshot["global"]["version"]}
 
@@ -32,6 +33,40 @@ def test_existing_reminder_defaults_are_read_without_migration_writes(configurat
     assert case.store.list(configuration.kind) == []
     assert (case.store.actions(), case.store.evidence()) == (actions, evidence)
     assert not case.service.settings.posting_reminders_enabled
+
+
+def test_advertisement_inheritance_and_versions_are_independent(configuration, case):
+    scenario = ADVERTISEMENT_SCENARIO
+    original = configuration.snapshot()
+    advertisement = original["scenarios"][scenario]
+    assert "违规类型" in advertisement["system_fields"]
+    assert not advertisement["global"]["values"]["quote_enabled"] and not advertisement["global"]["values"]["mention_enabled"]
+    assert "无关广告" in advertisement["global"]["values"]["quote_text"]
+    assert not case.store.list(configuration.kind)
+    stale = edit(configuration, case.route, scenario=scenario)
+    global_draft = edit(configuration, scenario=scenario, values={"quote_enabled": True, "quote_text": "请勿引流 {规则}"})
+    configuration.save({**global_draft, "variables": {"规则": "通用{普通文字}"}}, "editor")
+    with pytest.raises(TradeConflict):
+        configuration.save(stale, "editor")
+    group_draft = edit(configuration, case.route, scenario=scenario, values={"mention_enabled": True, "mention_text": "本群提醒 {规则}"},
+                       modes={"mention_enabled": "override", "mention_text": "override"})
+    group_draft["variables"] = {"规则": {"mode": "override", "value": "本群@普通文字"}}
+    preview = configuration.preview(group_draft)
+    configuration.save(group_draft, "editor")
+    plan = configuration.plan(case.route, scenario)
+    assert plan == {**preview, "config_versions": {"global": 1, "group": 1}}
+    assert plan["quote_text"] == "请勿引流 本群@普通文字" and plan["mention_text"] == "本群提醒 本群@普通文字"
+    assert plan["sources"]["quote_enabled"] == "global_default" and plan["sources"]["mention_enabled"] == "group_override"
+    other = configuration.plan(case.other, scenario)
+    assert other["quote_text"] == "请勿引流 通用{普通文字}" and not other["mention_enabled"]
+    with pytest.raises(TradeConflict):
+        configuration.save(group_draft, "editor")
+    restored = configuration.save(edit(configuration, case.route, scenario=scenario,
+                                        modes={"mention_enabled": "inherit", "mention_text": "inherit"}), "editor")
+    assert next(row for row in restored["routes"] if row["route"] == case.route)["values"]["mention_text"] == "本群提醒 {规则}"
+    assert not configuration.plan(case.route, scenario)["mention_enabled"]
+    assert {key: value for key, value in configuration.snapshot()["scenarios"].items() if key != scenario} == {
+        key: value for key, value in original["scenarios"].items() if key != scenario}
 
 
 def test_each_field_inherits_independently_and_retains_its_saved_override(configuration, case):

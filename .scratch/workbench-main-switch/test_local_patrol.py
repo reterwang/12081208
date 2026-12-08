@@ -68,10 +68,11 @@ class PatrolHarness(ReplyHarness):
 
     @staticmethod
     def classify(text):
-        for token, category in (("出售", "publication"), ("求购", "purchase")):
+        for token, category in (("出售", "publication"), ("求购", "purchase"),
+                                ("进返利群", "independent_advertisement"), ("大家晚上吃什么", "normal_communication")):
             if token in text:
                 return {"category": category, "evidence": token}
-        return {"category": "non_trade", "evidence": text.strip()}
+        return {"category": "uncertain"}
 
     def confirm_roster(self):
         roster = self.service.posting.roster
@@ -316,13 +317,15 @@ def test_queued_correction_rechecks_current_gates_before_any_transport(patrol, c
     assert not patrol.corrections
 
 
-def test_generic_violation_is_registered_without_using_product_correction_transport(patrol):
+def test_normal_communication_is_recorded_without_reminder_or_count(patrol):
     event = patrol.event("generic-chat", text="大家晚上吃什么")
     patrol.recognizer.plans[event["content"]["text"]] = {"intents": []}
-    patrol.ingest(event)
+    accepted = patrol.ingest(event)
     patrol.run(30)
     record, = patrol.service.posting.state()["records"]
-    assert record["reason"] == "non_trade_message" and "action_key" not in record
+    assert (record["state"], record["reason"]) == ("allowed", "normal_communication") and "action_key" not in record
+    assert not patrol.service.posting.state()["violation_counts"]
+    assert patrol.store.get("batch", accepted["batch_id"])["state"] == "processed"
     assert not patrol.corrections and not patrol.requests
 
 

@@ -1,13 +1,13 @@
 # 群回复配置：实施执行记录
 
 更新日期：2026-12-09
-最新确认：用户已确认两机执行 04–13、最后本机 14；唯一 PR #13 当前准确集成head为 `29e83dfd7067dbc7bed9b880a382c7db2544ee27`，06全部门槛已由Sol独立签收并释放写锁。08从该完整对象交付082280b，Sol原三组248／428／479及20独立探针、双JS／diff／两轴审查通过，现按离线范围签收，准备保全七项协调Markdown、保留Worker历史接回唯一PR；新准确集成完整CI及asus16自身可取性尚待，08整单锁继续保持，10未开工。07真实证据方法缺项仍暂挂，14依赖不放宽。首单已验收接棒起点仍保留为 `b732b04d94b4e56e8e2f8200a9d6d83496c604f2`，不因main移动换基线。当前分配、受管主控、现场预检、准确对象及派单见 [持续执行安排](continuation-plan.md)。下文保留首批发布前的历史快照，不能将其中“未建 PR／CI未运行／本轮不派”当成最新状态。
+最新确认：用户已确认两机执行 04–13、最后本机 14；唯一 PR #13 当前准确集成head为 `ff68ba4d3e05fe1e922dbe31b9df85ef25c16df2`。08全部门槛已独立签收。10原交付85fe的最终业务资格读回P2已由最小返工 `5757319e6d778b7a1d546a89f2ec37e0c7ae918c` 消除；Sol新准确快照完整三组277／214／689及原3禁网探针通过、双JS／diff／最终准确干净树通过，两轴无确证P1/P2。10按功能范围accepted-offline，准备保全协调文档并保留Worker原历史接回唯一PR；新准确集成完整CI及asus16自身可取性尚未产生／签收，10仍独占共享写锁。原链返工Task `task_bfb57e396ad6`／Dispatch `ctx_cae86261f52e`已succeeded；本机Run `run_d892ced028a8`、实际Worker Run `run_e9a05746c0a5`及默认Codex不变。07真实证据方法缺项仍暂挂，09仅只读准备、无实施派工，14依赖不放宽。首单已验收接棒起点仍保留为 `b732b04d94b4e56e8e2f8200a9d6d83496c604f2`，不因main移动换基线。当前分配、受管主控、现场预检、准确对象及派单见 [持续执行安排](continuation-plan.md)。下文保留首批发布前的历史快照，不能将其中“未建 PR／CI未运行／本轮不派”当成最新状态。
 
 记录阶段：本机离线签收、发布 PR 前的快照；发布后的 PR、准确 head、远端 ref 与 CI 以 PR 正文交付回执为准。
 正式工单：[工单与依赖总览](ticket-plan.md)
 调度与验收：[Orca 分配计划](orca-plan.md)
 
-## 最新执行记录：2026-12-09 05:00 +08:00，08独立离线签收／准确集成门槛待核
+## 最新执行记录：2026-12-09 07:23 +08:00，10完整离线签收，准备接回唯一PR
 
 本节覆盖下文发布前的 PR／CI／04+ 未派快照，保留原阶段历史。唯一受管 Sol caller 为 `orca_session_id:6d208fd2-07a4-4023-af74-a78e6241c7e5`，本机 Run 为 `run_d892ced028a8`，原 Desktop 主控此后只读。接棒身份、两机自身后台预检及原始回执关键值见[持续执行安排](continuation-plan.md)。
 
@@ -20,8 +20,9 @@
 | 05自身预检／旧测试决定 | 自身Git／干净HEAD／工具链预检通过；目标与时机断言最小调整已由Sol答复 | 仅更新与原求购一组消息冲突的旧断言，保留商品匹配证据、真实入站触发的最后真人回复复核与逐段安全门禁；原question `msg_874b3b02028f`已answered，不新增派工或改生产期限，见05派单补充决定 |
 | 06／asus16 | accepted-offline；唯一PR集成、准确完整push CI及自身可取性已分别独立签收，释放整单写锁 | 原Task `task_1903b6814367`／Dispatch `ctx_baef831e8733`交付完整752b，Sol完整三组129／316／324及22探针、双JS／diff／两轴审查通过。保全25d0及Worker752b为准确29e83df直接父，源码／测试／适配器／CI与752b全同，仅7协调Markdown差量。原链只读Task `task_ad7f982f9308`／Dispatch `ctx_986a2c85d08c`已succeeded，Sol独立读准确push48140115703四片ZIP成功，asus16完整对象可取／原树与全部引用不变亦核实 |
 | 07／asus16 | blocked-before-start，无Task／Dispatch | 当前无获准且可核对的未引用认领语境方法；真实裸1引用状态为unavailable，不能改none或猜最近商品。完整正例／投票接龙／纵向验收不降级，按强阻塞规则暂挂；14对07的依赖不放宽 |
-| 08／asus16 | accepted-offline，仍持有整单共享写锁 | 原Task `task_230ff31847f1`／Dispatch `ctx_391d740f0610`，实际Worker Run run_e9a05746c0a5；准确082280b直接父为批准29e83df、20文件+612/-118范围通过。Sol原三组248／428／479及20禁网探针、双JS／diff／两轴审查通过；准备精确保全七协调Markdown并保留082历史接回唯一PR，新准确完整CI及asus16自身对象可取性尚待，不以源CI代算 |
-| 09–14 | not-started | 按强阻塞继续规则先08再10及后续原分配；逐单签收、接回同一PR、核精确head及必要CI，07缺项另保留，14依赖不放宽 |
+| 08／asus16 | accepted-offline；唯一PR集成、准确完整push CI及自身可取性已分别独立签收，释放整单锁 | 原Task `task_230ff31847f1`／Dispatch `ctx_391d740f0610`交付082，Sol原三组248／428／479及20探针等通过；保全cd0c及082为准确ff68ba4直接父，其他mode／blob全同，仅七协调文档。只读Task task_49b034c66d53／Dispatch ctx_9d513aea4f6c succeeded，Sol独立读准确push48160881648完整四片ZIP成功、自身对象可取及原树／引用不变亦通过；本地实际分支无codex/前缀与远端交付名分开，不改原分支 |
+| 10／asus16 | accepted-offline；准备接回唯一PR，新准确集成完整CI及自身可取性尚未签收，整单锁保持 | 完整5757319直接父85fe、精确4文件+72/-16及远端可取性已核；Sol新完整三组277／214／689、原3禁网探针、双JS／diff／干净树均通过，两轴确认P2消除且无其他确证P1/P2。旧85fe原三组274／214／687与3探针失败分开保留。源push48179033011完整四片已由Sol独立读ZIP成功，不代算新集成CI；当前总分支及PR仍ff68ba4，下一单未释放 |
+| 09／11–14 | not-started | 10整单签收、接回同一PR、核精确head及完整CI／执行机自身可取性后继续laptop32原分配；07缺项另保留，14依赖不放宽 |
 | 本轮测试／交付 | Sol独立100 passed；338 passed／1 failed；34 passed | 既有50ms时序失败、准确旧基线及受控时钟诊断均如实记录于04 Comments；未放宽生产期限或unknown保护。交付SHA的完整CI run `48078391309` 四片全success，不替代新集成head的失败事实；本次只对测试时钟作最小返工 |
 | 04返工前完整CI（d17） | push run [48083715198](https://github.com/reterwang/12081208/actions/runs/48083715198)：failure，Sol已独立读回四片完整日志 | Ubuntu workbench 921 passed；Ubuntu core 1328 passed／1 failed／1 skipped；Windows workbench 921 passed；Windows core 1329 passed／1 skipped，均0 cancelled；唯一失败为既有echo授权变化lease测试。该head无pull_request工作流，main冲突未处理，不用旧merge ref代算 |
 | 04测试返工独立验收 | echo完整63 passed；目标3例五轮各3 passed；SCRM修正／首查契约132 passed | 准确2aeb隔离快照、Python 3.12.13，各组0 failed／0 skipped／0 cancelled；每轮60 deselected，重复不计新增覆盖。保留真实写库、原断言和生产期限／unknown保护；旧快照失败事实不追改 |
@@ -31,6 +32,7 @@
 | 06源交付准确完整CI | 源分支push [48133523425](https://github.com/reterwang/12081208/actions/runs/48133523425)：success，Sol已独立读回run／四job及ZIP | 完整752b；Ubuntu／Windows workbench各955 passed，core各1368 passed／1 skipped，0 failed／cancelled，准确SHA、完整四根及原矩阵保持。core skip按准确源码及环境归因为未设AUTOLOOP_TEST_REPO，-q仅汇总；不代算新集成head CI |
 | 06准确集成完整CI | 总分支push [48140115703](https://github.com/reterwang/12081208/actions/runs/48140115703)：attempt1 completed/success，Sol已独立读四片ZIP | 完整29e83df；Ubuntu／Windows workbench各955 passed，core各1368 passed／1 skipped，0 failed／cancelled。四片实际准确SHA／完整四根／原矩阵均核实；core skip按源码及环境归因为未设AUTOLOOP_TEST_REPO，-q仅汇总。准确head无pull_request run，PR open／未merged／dirty，旧base／merge ref不代算 |
 | 08源交付准确完整CI | 源push [48153709869](https://github.com/reterwang/12081208/actions/runs/48153709869)：completed/success，Sol已独立读run／四job及完整ZIP | 完整082280b；Ubuntu／Windows workbench各967 passed，core各1395 passed／1 skipped，0 failed／cancelled，四片实际准确SHA／完整四根／原矩阵保持。core skip按准确源码及环境归因为未设AUTOLOOP_TEST_REPO，-q仅汇总；仅源辅助证据，不代算未来集成head |
+| 08准确集成完整CI | 总分支push [48160881648](https://github.com/reterwang/12081208/actions/runs/48160881648)：attempt1 completed/success，Sol已独立读run／四job及完整ZIP | 完整ff68ba4；Ubuntu／Windows workbench各967 passed、core各1395 passed／1 skipped，0 failed／cancelled，四片准确SHA／完整四根／原矩阵核实。core skip按源码及环境归因为未设AUTOLOOP_TEST_REPO真实队列条件，-q仅汇总。准确head无pull_request run，PR open／未merged／dirty／merge_commit_sha=null，实时main仍完整8f33868，旧API base及合成对象不代算 |
 | 合并／部署／重启／真群／历史补发 | 禁止，未执行 | 本轮只离线开发与验收，不触碰原脏工作区或运行数据 |
 
 ## 1. 用户授权与既有默认规则的例外
@@ -203,3 +205,35 @@ asus16自身原origin无交互仅取完整29e83df成功、父链／tree及七协
 准确082源push48153709869的四片完整ZIP已由Sol独立读回：Ubuntu workbench `967/0/0/0`（147787303124）、Ubuntu core `1395/0/1/0`（147787303051）、Windows workbench `967/0/0/0`（147787302557）、Windows core `1395/0/1/0`（147787303069），均检出准确完整SHA、执行原完整四根及互补分片。计数为passed／failed／skipped／cancelled，core skip按准确源码及环境归因为未配置AUTOLOOP_TEST_REPO真实队列条件，-q未逐条打印理由，不算已执行。源success不替代待产生的新准确集成CI。
 
 本单S06分类／三类入站持久结果／零新增普通回复／独立冻结／两消费者及SQLite→UI读回按离线范围accepted-offline，不包含真实收件可见性。当前控制树4M＋3未跟踪协调Markdown将按精确七路径保全再保留原082历史整合，08 Comments保留双方原文，集成树相对082只能这七文档差量，其余模式及blob全同；不混main或force，原Desktop脏目录不动。合法caller、runtime及实际本机Run再次核实live且不变，远端总分支及PR仍完整29e83df，main仍完整8f33868。08整单锁保持到新准确完整CI及asus16自身可取性分别独立签收；10仅只读预研，无Task／Dispatch，07真实方法阻塞及14依赖不放宽，全部真实业务禁区保持。
+
+## 15. 08准确集成及只读CI跟进准备
+
+2026-12-09 05:05 +08:00，七协调Markdown保全提交 `cd0c9b56dbf49eec645a8048f538ca692c347b06` 与Worker完整082为准确集成 **`ff68ba4d3e05fe1e922dbe31b9df85ef25c16df2`** 的直接父，tree `49a39c51daa4e221cb7555a2e012c6444d21b501`。唯一08 Comments冲突保留双方原文／Worker三命令块、base Comments一次，其他六保全文档mode及blob不变，相对082恰七协调Markdown，所有源码／测试／适配器／CI及合同全同。Sol与额外只读一致性复核分别通过，没有main混入、覆盖原脏工作区或force。非force推送后本机／远端总分支／PR head／PR API一致；唯一PR追加脱敏签收摘要并GET逐字核原正文及增量完整，open／未merged／dirty，实时main仍完整8f33868。
+
+首次API未见准确push不当失败或成功，稍后已实际出现准确总分支push48160881648，in_progress／conclusion=null，Ubuntu workbench147812741001、Ubuntu core147812741916、Windows workbench147812741654、Windows core147812741735均in_progress。准备沿原08 Dispatch发送[固定ff68ba4只读核验](dispatches/08-integrated-ci-verification.md)，不重复慢测试、不改仓库／PR或重跑CI，具体新Task／Dispatch待实际回执；Sol收到Orca唤醒后独立读回准确完整四片日志及asus16自身可取性才释放08锁、派10。当前记录与新派单仅控制树未提交，不再推送改变在验对象；07及14门槛和全部真实业务禁区保持。
+
+2026-12-09 05:07 +08:00，原链只读跟进已实际开工：发送request `299ea771-32be-4c7c-b65c-a3875ca630e7`、mutation `ed4c3d0c-9631-4432-ab91-4f48c09e85f8`，Task `task_49b034c66d53`／Dispatch `ctx_9d513aea4f6c`、followUpOf ctx_391d740f0610；本机Run仍run_d892ced028a8，asus16自身worker-show实际Run为run_e9a05746c0a5、ready／live／working。启动回执ready／turnStart observed且input_accepted／turn_started，原树复用、setup不适用、默认codex及model／effort null，无需重派或草稿恢复。自身合法caller发送前再次live且未变；只核指定准确对象和CI，不重复慢测试／写仓库／重跑CI或开始10。08锁待Sol按Orca唤醒独立读回门槛再释放，当前3项状态修改及新派单未提交、不推动在验head，原Desktop脏目录和全部真实业务禁区保持。
+
+## 16. 08准确完整CI与执行机可取性独立签收
+
+2026-12-09 05:24 +08:00，原只读Task task_49b034c66d53／Dispatch ctx_9d513aea4f6c已succeeded、执行机worker-show核实settled。Sol用自己的原合法live caller／runtime及实际Run，自行读回正式总分支／PR API完整ff68ba4，读取准确总分支push48160881648 attempt1 run／四job及完整ZIP，completed/success。Ubuntu workbench `967/0/0/0`（147812741001）、Ubuntu core `1395/0/1/0`（147812741916）、Windows workbench `967/0/0/0`（147812741654）、Windows core `1395/0/1/0`（147812741735），顺序为passed／failed／skipped／cancelled；四片实际准确完整SHA／四根／原互补矩阵保持。core唯一skip按准确tests/test_autoloop_bridge.py:233及环境归因为未设AUTOLOOP_TEST_REPO真实队列条件，-q仅汇总，不算已执行。准确head的pull_request run数0，PR open／未merged／mergeable=false／dirty／merge_commit_sha=null，实时main仍完整8f33868，API旧base ecaabd及旧合成对象不代算。
+
+asus16自身原origin按完整ff68ba4无交互仅取对象成功，父链／tree／七Markdown差量及其余mode／blob与Sol一致，原HEAD082／干净树／全部引用及origin未变。本地实际分支group-reply-08-advertisement、codex/为远端交付名，修正先前预期而不改原分支。08功能、唯一PR集成、准确完整push CI及执行机自身可取性现已分别签收，释放08整单锁，仅授予待启动asus16工单10。原配对environment／Git ready／hostId=local／repoId及Codex发现已刷新，本Run所有Worker结清，其他历史不接管；10尚无Task／Dispatch，当前只作自足派单与方法审查，不改真实历史reader默认None或新增权限。07真实方法阻塞、14依赖、原Desktop脏目录及所有真实业务禁区保持，当前协调改动未提交、不推动已验ff68ba4。
+
+## 17. 10已在指定asus16实际开工
+
+2026-12-09 05:36 +08:00，Sol以自身原合法live caller、原runtime及本机Run run_d892ced028a8，重核完整ff68ba4与正式远端总分支／PR head一致、main仍8f33868及指定asus16 Git setup ready后，派发已两轴审过的10自足派单。启动request `2f496c98-2df4-44f6-9f02-af8bfca729d2`、mutation／prompt request `44b28827-9899-4042-aca3-a2c72a347b03`；实际Task `task_40c53ced0d51`／Dispatch `ctx_96a483c7a3ad`，回执ready／turnStart observed、input_accepted／turn_started。asus16自身worker-show读回同Task／Dispatch ready、live／working，实际Worker Run run_e9a05746c0a5。无重派、草稿恢复或终端操作。
+
+Orca新建 `C:/Users/Administrator/orca/workspaces/automated-group-operations/group-reply-10-new-seller` 独立顶层树，setup skip，默认codex、requested／effective model及effort均null。固定基线完整ff68ba4，Worker写前自身机器／用户／HEAD／干净树、后台Git及固定工具链复核仍待核，启动不等于交付或签收。10独占共享整单写锁，07真实方法阻塞、14依赖与全部真实业务禁区保持，09／11–14未开始；按原Dispatch和Orca唤醒独立验收，不同步控制树未提交资料，不为协调状态推动已验head，原Desktop脏工作区保持。
+
+05:40 +08:00补充：Worker已报告asus16 Administrator、干净准确HEAD／父链／tree、原origin非交互读／独立分支dry-run push及固定工具链／依赖通过，仅缺Git作者和提交者元数据而未写源码。Sol独立读取06／08原提交元数据相同，仅授权单次commit使用 `Orca Worker asus16 <orca-worker-asus16@users.noreply.invalid>`，不改持久配置／既有环境覆盖、不换远端认证／借自然人身份。原reply msg_57f77e6497b1失败terminal_not_found且effectsApplied=false，未投递；未盲重试。核原Dispatch执行机live／idle后，按CLI send帮助以自身sender向原Dispatch下达执行决定，message msg_c423991885d1、request dd726055-8ddf-4d6d-ba82-9b54b2fb9cfa、mutation ee2ab62c-9c56-4e78-ab2d-95cbb96eb5b8，current_delivery受理而delivered_at仍null，接收／复工待实际回执。原Task／Dispatch及写锁保持，不另开Task或操作终端。唯一PR已追加08最终CI签收／10开工脱敏摘要并GET逐字核原正文及增量一致，准确head未变；当前协调改动未提交，按Orca唤醒继续。
+
+## 18. 10准确源交付独立核对，完整验收中
+
+2026-12-09 06:18 +08:00，原Task／Dispatch已succeeded、执行机核实settled，实际Worker Run run_e9a05746c0a5。Sol自身合法caller／runtime／Run再次live且不变，原origin源分支及完整SHA仅取对象核实 `85fe25872b707a8e03b5a78026aa4703fae9ebd7`，唯一父ff68ba4、tree7bf30cbcfbc0fb46963d094e68cb3b49214fc6a2、15文件+773/-76均允许范围，作者／提交者均为获准透明Worker元数据。Worker自测三组274／214／687 passed及早期替身失败保留，不当Sol结果。Orca新建准确干净隔离验收树setup skip，SolPython3.12.13／Node24.15.0完整原三组回归已启动，两轴只读及权限隐私审查并行；首次TEMP脚本中文默认路径PowerShell错误解码未进入测试，已改当前目录参数，不改源码或全局环境。总分支／PR仍完整ff68ba4，10整单锁保持、09未派，07真实方法和14依赖不放宽，所有真实业务禁区与原脏工作区保持。
+
+## 19. 10最终资格事实残留已确证并交回原链返工
+
+2026-12-09 06:24 +08:00，Spec轴1项P2经Sol准确85fe禁网三探针复现：初次评估已将qualified写True，最终prepare因首单已发货／订单覆盖不全／off_shelf拒绝，三例reason正确且0发送，但facts合并残留旧True，概览／state／UI错误显示资格通过。3 failed、20.21秒，不误报为误发送；初轮TEMP探针未推进时钟触发同秒证据缓存的时机错误另保留，只修临时探针后全在目标资格断言失败。标准／安全及隐私／权限审查未见其他确证P1/P2，正文校验重复仅非阻断smell。
+
+原链[最小返工](dispatches/10-qualified-state-rework.md)已开工，request c51a1319-5455-4e54-ae90-1192e1a27c0c、mutation dfe3f18f-6a6e-4817-ae75-21f2df62101d，Task task_bfb57e396ad6／Dispatch ctx_cae86261f52e、followUpOf ctx_96a483c7a3ad。回执ready／turnStart observed、input_accepted／turn_started，asus16自身核同一跟进live／working、Run run_e9a05746c0a5；复用原树、setup不适用、默认codex及model／effort null，无重派或终端操作。仅生产资格事实最小修正、native／actual Local否例／本单Comments，最终完整三组重跑，不改其他合同／门禁／期限。原85fe完整Sol三组仍在准确隔离树运行、不代算返工；10锁保持、PR仍ff68ba4未接回、09仅只读准备，07与14门槛及全部真实业务禁区不变。

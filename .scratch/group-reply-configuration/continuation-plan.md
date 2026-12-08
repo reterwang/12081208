@@ -106,3 +106,88 @@
 - Sol另外核对两消费者、零版本兼容、可信名称与稳定目标、继承／备用值和旧快照；三轴只读复核无可证实P1/P2。真实SCRM普通花括号契约有独立回归；双JS及交付diff静态检查通过。交付SHA的完整CI run `48078391309` 为completed/success，Ubuntu／Windows × workbench／core四片全success，测试根与工作流未缩减。
 - 04按其功能范围记为`accepted-offline`，但05仍未释放。控制工作树原六项协调改动与自足派单已按精确路径先保存为 `3dca9f2efdad2547d7de5e7d2ab452a5092a6a21`；随后保留原交付提交历史进行整合，唯一文档冲突为04 Comments，保留主控历史及Worker交付说明双方内容，不覆盖原修改。新集成完整head、远端可取性和必要CI尚待读回。
 - 当前PR仍open、未merged；与已移动main的可合并性为dirty，不能据此换基线或合入main。04源分支CI成功不冒充待核的新集成head CI。05只读准备发现通用非test引用商品帖、Excel固定单引用两处既存差量，均须纳入05实际入口验收，而不是只验另一个样本入口。合main、部署、重启和真实／历史外发均未执行。
+
+### 22:42 +08:00：04 已接回 PR，准确集成 CI 只读跟进已开工
+
+- 唯一PR分支现为 `d17ab3159c3dafeb1777edf5cf2b0a0a06259243`，保留01–03、协调文档提交及原04交付的全部祖先；本机HEAD、远端PR分支和 `refs/pull/13/head` 已一致。生产、测试、适配器和工作流目录与04交付树完全一致，只有协调文档差量。main仍为 `8f33868c8e575fbe4ebdfa99bdf3c34a4be73c80`，未混入本批。
+- PR #13 已由唯一Sol追加04签收、精确head和测试／CI边界，并保留01–03原正文为历史；open、未merged，未创建第二个PR。集成head的完整CI尚待本次只读跟进核实，不以原交付CI替代，不提前释放05。
+- 按原04 Dispatch发送[只读后续](dispatches/04-integrated-ci-verification.md)，Orca在原独立工作树重开跟进Task `task_b3aa5ee1bc05`、Dispatch `ctx_5028738f8a57`，本机Run仍为 `run_d892ced028a8`。初始回执 `outcome_unknown/turn_start_unobserved`，没有重派；按专门恢复指引先worker-show/read确认同一Dispatch存活且原派单仍在输入草稿，随后仅补交一次Enter，不重发文字、不借用他人身份或终端。之后worker-show从laptop32读回ready，恢复request `af8d58ab-4850-4f27-8624-a35945566a70`。该次操作仅是CLI明确要求的原派单提交恢复，日常读取／指导仍只用Dispatch。
+- 跟进只核验本机身份／准确远端对象、PR状态和该head完整CI四片日志，可有界等待GitHub完成；不写源码、Git分支或PR，不重复慢测试、不启动05。结果由Orca唤醒Sol处理。05自足派单已在本机准备，13个单测文件和两个完整测试目录均存在，尚未发送；待准确head CI和可取性门槛通过后自动继续。
+
+### 23:09 +08:00：准确集成 CI 失败已独立核实，04最小测试返工准备
+
+- 当前受管caller仍为 `orca_session_id:6d208fd2-07a4-4023-af74-a78e6241c7e5`、live=true，本机Run仍为 `run_d892ced028a8`。只读跟进Task `task_b3aa5ee1bc05`／Dispatch `ctx_5028738f8a57`已succeeded；这是核验任务完成，不是CI通过。
+- Sol自行从正式远端再次核实总分支及 `refs/pull/13/head` 均为完整 `d17ab3159c3dafeb1777edf5cf2b0a0a06259243`，main未变；独立读取GitHub run／jobs及完整ZIP日志，准确push run [48083715198](https://github.com/reterwang/12081208/actions/runs/48083715198) 为completed/failure，非原源交付成功run。四片均检出准确d17并运行完整四个测试根。
+- 实际passed／failed／skipped／cancelled：Ubuntu workbench `921/0/0/0`，Ubuntu core `1328/1/1/0`，Windows workbench `921/0/0/0`，Windows core `1329/0/1/0`。两片core唯一skip均为未设置 `AUTOLOOP_TEST_REPO` 的真实上游队列条件，CI的-q未逐条打印原因，不能当已运行。唯一失败是既有echo租约变化50ms真实单调时钟依赖，与本机独立旧基线复现相符；失败事实不撤销、不改写。
+- PR仍open、未merged且与main冲突；准确d17只有上述push工作流，无当前head的pull_request工作流，旧合成merge ref不代算。本批不合main、不修主线冲突、不降CI门槛。
+- Sol决定向原04Worker链交回[单文件测试稳定化](dispatches/04-echo-wait-test-stabilization.md)：仅两个异步echo测试函数、三个参数实例使用会随sleep推进的局部受控单调时钟，保留真实回调写库、原断言、50ms预算及独立超时／迟到echo／unknown保护。生产代码、CI、其他工单均不动。派单已准备，实际新Task／Dispatch待发送回执再记，尚不声称返工开工。
+- 04功能仍为accepted-offline，准确集成CI门槛未通过，整单共享写锁继续保留，05–14未开工。无缺合法sender、机器或权限阻塞；当前阻塞是准确CI的一项测试失败，有既定最小返工路径，不借其他身份或终端处理。
+
+### 23:12 +08:00：04单文件测试返工已实际开工
+
+- 原04链的上一Dispatch `ctx_5028738f8a57`通过handoff重开本次Task `task_7fb29119738b`、Dispatch `ctx_2cc9d947018e`，本机Run `run_d892ced028a8`不变；发送request `c54126ed-7365-4350-a561-8c73391a43d4`，Orca mutation request `5a09212f-d55c-4c7f-8d64-a3adfbed88f2`。回执ready、turnStart observed，包含input_accepted／turn_started，随后从laptop32的worker-show独立读回ready，不需要草稿提交恢复或重派。
+- 复用原04独立工作树，默认codex，requested／effective model与effort均null；没有运行setup或启动业务服务。固定返工基线d17，允许先在干净原源分支快进，再仅修改指定测试文件的两个函数并交付一个提交；不是05授权。
+- 本机未提交协调文件继续原位保留，不为更新记录反复推送或改变准确CI对象。后续由Orca唤醒，Sol按实际交付核实单文件差量、原断言、期限和旧保护，接回同一PR并读回准确head完整CI后继续既定顺序；当前只证明返工开工，不证明返工通过。
+
+### 23:34 +08:00：04测试返工独立签收，唯一PR已快进，新准确CI待核
+
+- 返工Task `task_7fb29119738b`／Dispatch `ctx_2cc9d947018e`已succeeded；Sol自行从远端获取完整交付 `2aebaac5dd6105eae9b7b732c87fda9a559ad932`，直接父提交为d17，仅一个测试文件+10/-2。两个局部时钟每次sleep均推进、真实echo写库及全部原断言保留，lease／client、50ms／1ms与独立deadline／late-echo／attempt／unknown保护均未削弱；独立只读差量复核无可证实P1/P2。
+- Sol通过Orca创建准确2aeb隔离验收工作树、setup skip，以Python 3.12.13独立执行完整echo组63 passed（160.71s）；目标3例在五个独立pytest进程各3 passed、60 deselected；真实SCRM修正／首查契约组132 passed（391.61s）。各组均0 failed／0 skipped／0 cancelled，重复轮次不累计为新覆盖。新快照工作树干净，diff检查通过；此前338 passed／1 failed和旧d17 CI failure仍作为原快照结果保留，不追改。
+- 总分支从d17常规快进到完整2aeb并非force推送，保留Worker提交及全部历史；本机HEAD、远端总分支、`refs/pull/13/head`及PR API head已一致。快进前后逐文件SHA256核实7个本机未提交协调文件原样，未stash、reset、clean、switch或提交这些文档；没有同步未提交源码给Worker，原Desktop脏目录／运行数据未触碰。
+- 准确2aeb总分支的 [push run 48095153778](https://github.com/reterwang/12081208/actions/runs/48095153778) 已实际产生，当前in_progress；同SHA源分支push `48092264660`也仍in_progress，只作辅助，不代算总分支run。PR仍open、未merged、main冲突未处理，当前head未观察到pull_request工作流。不能将定向回归描述成完整CI已过。
+- [本次只读核验派单](dispatches/04-rework-ci-verification.md)固定准确2aeb和总分支run，待发送实际Task／Dispatch回执再记。05自足派单起点已改为实际2aeb，仍未发送；04继续持有整单写锁，新准确完整CI及目标身份可取性门槛通过后才释放05。
+
+### 23:37 +08:00：04返工准确完整CI只读跟进已开工
+
+- 原返工Dispatch `ctx_2cc9d947018e`通过handoff重开只读Task `task_c24eb4e39d23`／Dispatch `ctx_fe98d65cabc4`，本机Run仍为 `run_d892ced028a8`；发送request `8bf87e82-7ba9-425f-9e9d-4b1b3a3affbc`，mutation request `2d940847-0004-462c-8757-799b4dbf047a`，followUpOf为原返工Dispatch。回执ready、turnStart observed，随后laptop32 worker-show读回同一Task／Dispatch ready，无需重派或输入恢复。
+- 沿用原04独立工作树和默认codex，requested／effective model与effort均null，不运行setup。仅核验准确2aeb的后台可取性、PR及总分支run `48095153778`四片完整日志，有界等待GitHub，不写文件／Git引用／PR、不重跑慢测试、不轮询Orca。源分支同SHA run单列辅助，旧d17失败原样保留。
+- PR正文已由唯一Sol追加本次独立签收、新准确head与CI待核边界并读回一致，历史不覆盖。本机7项未提交协调文件继续保留，05派单虽已更新实际基线仍未发送。按Orca唤醒读回结果，准确门槛通过后自动继续，不以Task已开工或将来succeeded推定CI通过。
+
+### 23:50 +08:00：04准确完整CI独立签收，释放05派发门槛
+
+- 只读Task `task_c24eb4e39d23`／Dispatch `ctx_fe98d65cabc4`已succeeded，laptop32自身合法后台再次核实准确2aeb可取、源工作树干净且引用未变。唯一受管caller仍为 `orca_session_id:6d208fd2-07a4-4023-af74-a78e6241c7e5`、live=true，本机Run仍为 `run_d892ced028a8`；没有换身份或终端。
+- Sol已独立读取GitHub run／jobs及ZIP完整日志，准确 `2aebaac5dd6105eae9b7b732c87fda9a559ad932` 总分支 [push run 48095153778](https://github.com/reterwang/12081208/actions/runs/48095153778) completed/success，四片均实际检出准确SHA并运行完整四根 `tests deploy/test_prepare.py .scratch/workbench-main-switch .scratch/local-excel-mock-data`，工作流和覆盖无削减。
+- 实际passed／failed／skipped／cancelled：Ubuntu workbench `921/0/0/0`（job `147579130242`），Ubuntu core `1329/0/1/0`（job `147579129541`），Windows workbench `921/0/0/0`（job `147579130625`），Windows core `1329/0/1/0`（job `147579130353`）。每个平台合计2250 passed／1 skipped；core的各一skip按准确源码与工作流设置判定为未设置 `AUTOLOOP_TEST_REPO` 的真实外部队列集成，-q日志只列汇总，未逐条打印原因，不冒充已执行。源分支同SHA辅助push `48092264660`也completed/success，但不代算总分支run。
+- 本机HEAD、远端总分支、PR head和laptop32可取性一致；PR仍open、未merged、mergeable=false/dirty，main仍为 `8f33868c8e575fbe4ebdfa99bdf3c34a4be73c80`。准确head无pull_request工作流，冲突原样单列，不用旧合成对象或CI代算，也不擅自合main。
+- 04本单功能、最小测试返工和准确完整push CI已分别独立签收；旧本机338／1及旧d17的CI failure原样保留。现释放04整单共享写锁，仅授予待启动的laptop32工单05。05自足派单已补入准确CI和可取性证据，仍固定完整2aeb；派发正在进行，实际Task／Dispatch／工作树及开工状态以随后Orca回执记录，不因发出命令提前声称开工。
+
+### 23:53 +08:00：05已在指定laptop32实际开工
+
+- 05 Task为 `task_4da5a74eb045`，Dispatch为 `ctx_67a479e3f178`，本机Run为 `run_d892ced028a8`，远端server Run仍为 `run_2e917e7d019c`。派发request `018f3421-d3d8-4e63-bc07-dbcbc2da94ab`，mutation／prompt request `9b3b3ae7-88f9-4ac8-94f7-9039c9404f1c`；回执ready、turnStart observed，包含input_accepted／turn_started，随后laptop32 worker-show读回同一Task／Dispatch ready。
+- Orca在指定environment创建独立顶层工作树 `C:/Users/admin/orca/workspaces/automated-group-operations/group-reply-05-purchase`；worktree-show核实准确HEAD为完整 `2aebaac5dd6105eae9b7b732c87fda9a559ad932`、baseRef相同，机器repoId与项目登记匹配。初始Orca分支为 `group-reply-05-purchase`，Worker按派单使用自己的独立交付分支，不写总分支。setup requested／effective均skip，默认codex，model／effort requested／effective均null，未改provider或用户配置。
+- 工单05现在独占配置、UI、装配与SCRM合同等整单共享写锁；04全部Task已结清，asus16没有本批写入任务，06–14未开工。05涵盖S01／S02通用非test、CSV／群货源、LocalSampleRules／FreshPurchaseRunner及真实Excel装配与SCRM合同，不以单入口或预览代证实际消费；旧快照／unknown、真实数据和外发边界保持。
+- 自足派单13个独立测试文件及两个完整测试目录重新核实存在，laptop32 environment／setup ready及hostId=local已刷新；其自身后台精确对象可取性刚由原04只读Task证明，05仍须在自己的上下文核实身份／干净状态／工具路径。回执只证明开工，不证明交付或Sol签收，后续按Orca唤醒处理原Dispatch。
+- 本机协调修改继续原位未提交，不为状态记录推动新head或缩减完整CI；原Desktop保持只读。06只读预研已指出多违规提前return、S03专属冻结和SCRM S04拒绝等实际接缝，但不授权06实现，05签收后须在届时准确head重查。下一写入工单仍按确认顺序为asus16的06。
+
+### 23:57 +08:00：05自身预检通过，旧目标测试调整已答复
+
+- 05原Dispatch报告自身机器为 `ZZ-20260807WMKK/admin`、准确HEAD为2aeb且工作树干净；合法后台origin查询及独立交付分支dry-run push、Python／Node／pip check均符合派单。此为开工预检，不是功能验收。PR正文已由唯一Sol追加04准确完整CI通过、实际skip及05真实开工信息并读回一致，未推动新Git head。
+- Worker问题 `msg_874b3b02028f`指出既有 `tests/test_workbench_wecom_group_replies.py` 要求最多三个商品帖引用及多商品动作间真人回复的旧断言，与已批准S01／S02原求购一组消息目标冲突。Sol独立核对规格、旧测试和真实 `_prepare()` 前后两次_gate后，按[最小决定](dispatches/05-existing-test-adjustment-decision.md)答复一次：只调整失效目标／数量／时机断言，保留商品去重、查货／匹配证据，真人回复必须在较早检查通过后经真实入站生效、在提交前最后复核拦截且零通道调用，不能降成静态前置或mock allowed。
+- 回复 `msg_109e8282cd6a`对应原question已answered，回执request `941f0919-b5f5-41c3-ad32-0932fd637178`、mutation request `5cff0d8f-1f30-4840-b4da-f5b156a3168d`。不新建Task／Dispatch、不重复派工；原逐段守卫、quote unknown停后段、仅艾特、原生目标、旧快照及不续发保护均须保留，echo旧测试／生产期限／CI不改。后续仍在本单原Dispatch等待Orca唤醒，不轮询或操作终端。
+
+### 2026-12-09 00:55 +08:00：05交付独立核对后退回最小安全返工
+
+- 原05 Task／Dispatch已报告完成，完整交付 `be27a65fa514997fb02493e89ab96d92a800a545`，直接父为已批准2aeb；Sol自行ls-remote和按完整SHA fetch均一致，21文件+829/-196均在允许范围。唯一总PR分支仍为2aeb，未把未签收交付接回或混入main。当前受管caller和本机Run已再次实时核实不变，live=true。
+- 由Orca创建本机准确be27隔离验收工作树，setup skip，无业务服务。Python3.12.13、实际本机Node24.15.0；首轮误用只存在于Worker机的Node绝对路径，在运行pytest之前即明确失败，随后改用本机已核实工具，不写全局配置。完整配置／UI／首查组184 passed、0 failed／skipped／cancelled；协议组和两个scratch根仍执行，尚不声称全部通过。
+- 两轴只读审查确认通用非test、CSV／群货源、LocalSampleRules／FreshPurchaseRunner与真实Excel接入统一计划，旧指纹及SCRM逐段保护无已证实P1/P2。但首查新配置绕过既有未核验库存声明约束：Sol以禁网API→runner→离线通道独立复现，S02业务empty，字面文字或自定义变量“保证有货，现有99台，可直接下单”仍被API接受并提交。旧校验拒绝；此为可证实P2，不是真群发送。另一个旧群货源用例的零非法调用断言移到新fixture用例，须恢复原场景保护。
+- [最小安全返工](dispatches/05-inventory-copy-safety-rework.md)已沿原05 Dispatch handoff，原独立工作树和分支复用，新Task `task_6ddb74c34d63`／Dispatch `ctx_e533287e9795`、followUpOf `ctx_67a479e3f178`。发送request `b0774a80-b5e8-44a0-9282-85adc57eca80`，mutation request `4a4afc2a-91fc-4faa-b1c7-a5c11d0ecae4`；ready／turnStart observed，随后laptop32 worker-show读回同一Task／Dispatch ready，无需重派或终端恢复。默认codex、model／effort null，不启动setup。
+- 返工固定完整be27，仅恢复首查对运营编造声明的既有约束与原测试断言，区分可信系统字段／原文／已核验结果，保留普通@和非递归花括号、不误阻关闭备用段、不改变S03或生产期限。05继续持有整单共享写锁，06–14未开始；独立测试通过也不能撤销此确证问题。原未提交文档和原Desktop脏目录保持，未合main、部署、重启、真群外发或历史补发。
+
+### 原05准确be27独立三组验收收尾
+
+- Sol对最终be27快照完整运行原派单三组，结果依次为184 passed／134.61s、269 passed／764.40s、317 passed／338.11s，各组0 failed／0 skipped／0 cancelled；双JS语法和准确交付差量检查均通过。使用Python3.12.13和本机Node24.15.0，准确验收树干净，未因Worker最后仅跑14项而省略本机完整三组。
+- 三组通过不覆盖独立探针揭示的未测安全路径，不撤销两项P2或提前签收；正在原Worker链返工的新对象尚未交付，05写锁继续保持，06未派发。测试日志只留本机临时目录，不将原始日志／Orca mail／凭据提交仓库；本机原协调修改继续原位保留。
+
+### 2026-12-09 01:23 +08:00：05最小安全返工已交付，独立完整验收中
+
+- 当前自身合法caller再次由`orca status`核实为 `orca_session_id:6d208fd2-07a4-4023-af74-a78e6241c7e5`、live=true，runtime及实际绑定Run `run_d892ced028a8`均未变；没有换身份或借用终端。原05链返工Task `task_6ddb74c34d63`／Dispatch `ctx_e533287e9795`已报告完成，交付完整 `5171ada6ab0ec7b7d5413731a70a2c5c0b3d974a`，直接父为be27。Sol自行核对远端分支、完整SHA获取、父链及14文件+216/-18允许范围一致，原be27历史保留。
+- Orca已创建准确5171的本机隔离验收树、setup skip；Python3.12.13／本机Node24.15.0，正在完整运行原05三组及新增remote／货源／到货／新卖家边界回归。目前首组191 passed，协议及后续组尚未结束，不把Worker自报191／269／318或进行中命令当成本机全通过。两轴独立只读审查未发现可证实P1/P2，原测试零非法调用断言已回原场景；新校验仅约束S01/S02启用段实际使用的运营文字，不机械拒绝可信原文／库存结果，不影响S03及普通@／非递归花括号。
+- Sol复用禁网API→真实runner→离线通道探针，字面文字和自定义变量两种虚假库存承诺均被保存API明确拒绝为400；随后empty业务仍正常，离线通道只提交未被覆盖的安全旧默认正文，不是提交被拒的新正文。旧be27的200及不安全提交复现证据不追改，修复探针不代替完整回归或真实收件。
+- 唯一PR／本机总分支仍为已验收完整2aeb；PR open、未merged且与main冲突，main仍为完整8f33868，未混入。本次5171源分支push run `48115948093`实际为in_progress，仅是源交付辅助证据，不代算未来集成head CI。05继续持有整单共享写锁，06–14未开工；asus16只刷新setup ready／Agent发现及做本机只读派单准备，没有写入任务。原协调未提交文档与Desktop脏目录保持，禁止边界未变。
+
+### 2026-12-09：05返工独立离线签收，正在保全协调记录并接回唯一PR
+
+- Sol在准确完整 `5171ada6ab0ec7b7d5413731a70a2c5c0b3d974a` 的Orca隔离树上，以Python3.12.13／本机Node24.15.0完成原派单三组：191 passed（170.27s）、269 passed（826.86s）、318 passed（362.06s）；另完整执行remote、群货源、到货两入口和新卖家五文件252 passed（249.31s）。四组均0 failed／0 skipped／0 cancelled，交叉范围不重复累计；双JS和2aeb→5171差量检查全部exit0，验收树最终准确且干净。
+- 原两项P2已由两轴独立审查与Sol禁网真实API／runner探针确认消除，不以新增测试照抄代证。通用非test、CSV／群货源、LocalSampleRules／FreshPurchaseRunner及真实Excel装配已分别接入统一有效计划，原求购目标、四组合、资格、旧快照和逐段unknown保护保持。05本单功能记为accepted-offline，但不证明真实收件、部署或14全场景验收。
+- 源分支准确5171的push [48115948093](https://github.com/reterwang/12081208/actions/runs/48115948093)现已completed/success，Sol独立读回四job及ZIP日志，Ubuntu／Windows workbench各949 passed、core各1356 passed／1 skipped，0 failed／0 cancelled，完整四根和矩阵未缩减。core skip仍为未设置AUTOLOOP_TEST_REPO的外部真实队列条件，-q只给汇总，未将其算作已执行；源分支CI不替代待产生的新集成head CI。
+- 唯一Sol现在按精确路径保存控制树现存协调修改及自足派单，再保留be27与5171原提交历史接回同一PR分支；05 Comments若冲突保留主控历史和Worker说明双方，不覆盖原改动、不混main、不force。集成后生产／测试／CI树须与准确5171一致，协调文档差量单列，核实远端PR head及新完整CI后再释放05锁给asus16工单06。06只读准备已完成，不代表开工；原Desktop脏目录及所有真实业务边界保持。

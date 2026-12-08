@@ -308,7 +308,8 @@ def install_synthetic_native_quote(harness, directory, *, seller=False):
 
 @pytest.mark.parametrize("quote,mention,guard", [(True, True, None), (True, False, None), (False, True, None),
     (False, False, None), (True, True, "key"), (True, True, "membership"), (True, True, "pause"),
-    (True, True, "stale_coverage"), (True, True, "late_claim"), (True, True, "confirmed_first_sale")])
+    (True, True, "stale_coverage"), (True, True, "late_claim"), (True, True, "confirmed_first_sale"),
+    (True, True, "off_shelf"), (True, True, "evidence_error")])
 def test_fresh_runner_exposure_with_real_seller_recognizer_and_scrm(reply, tmp_path, quote, mention, guard):
     from middle_platform.phone_catalog import PhoneCatalog
     from middle_platform.recognition import CatalogTradeRecognizer
@@ -318,7 +319,8 @@ def test_fresh_runner_exposure_with_real_seller_recognizer_and_scrm(reply, tmp_p
     assert reply.service.new_seller.reader is reply.service.group_product_posts.evidence.reader is None
     assert "new_seller" not in reply.service.group_rules.available_rules
     history = []
-    receipt_counts = {"evidence": 0}
+    final_guards = {"stale_coverage", "late_claim", "confirmed_first_sale", "off_shelf", "evidence_error"}
+    preparing = False
     joined = reply.clock() - 60
     model = []
     link = "https://short.example/phone"
@@ -335,25 +337,31 @@ def test_fresh_runner_exposure_with_real_seller_recognizer_and_scrm(reply, tmp_p
                                               max_calls=6, max_tokens=4096)
 
     def membership(key):
-        if guard in ("stale_coverage", "confirmed_first_sale") and receipt_counts["evidence"] == 1:
-            reply.clock.advance(1)
+        nonlocal preparing
+        worker = reply.service.new_seller
+        for row in reply.store.list(worker.kind):
+            if guard in final_guards and row["trigger"]["event_id"] == events[-1]["event_id"] and row["status"] == "planned":
+                assert row["qualified"] is True
+                assert reply.store.get(worker.outbound.kind, row["id"])["opportunity"] == "reserved"
+                preparing = True
+                reply.clock.advance(1)
+                if guard == "evidence_error":
+                    raise ValueError("synthetic membership reader error")
         return {"key": deepcopy(key), "source": "synthetic-complete-membership", "joined_at": joined,
                 "complete_from": joined, "complete_through": reply.clock(), "event_ids": list(history),
                 "first_event_id": history[0]}
 
     def evidence(key):
         is_trigger = key["event_id"] == events[-1]["event_id"]
-        if is_trigger:
-            receipt_counts["evidence"] += 1
-        preparing = receipt_counts["evidence"] >= (2 if is_trigger else 1)
-        if guard == "late_claim" and is_trigger and preparing and receipt_counts["evidence"] == 2:
+        if guard == "late_claim" and is_trigger and preparing:
             claim = reply.event("830003", sender="second-merchant", text="1")
             claim["content"]["wecom_posting"] = {"quote_status": "linked", "reply_text": "1", "quoted_message_id": "830000"}
             assert reply.service.ingest(claim)["accepted"] is True
         orders = ([{"order_id": "synthetic-first-order", "product_id": key["event_id"], "status": "shipped",
                     "occurred_at": events[0]["occurred_at"]}]
                   if guard == "confirmed_first_sale" and preparing and not is_trigger else [])
-        return {"key": key, "product_id": key["event_id"], "source": "synthetic-complete-evidence", "availability": "sellable",
+        availability = "off_shelf" if guard == "off_shelf" and preparing and is_trigger else "sellable"
+        return {"key": key, "product_id": key["event_id"], "source": "synthetic-complete-evidence", "availability": availability,
                 "original_status": "active", "observed_at": reply.clock() - (1 if guard == "stale_coverage" and preparing else 0),
                 "claims_complete": True, "orders_complete": True, "orders": orders}
 
@@ -410,7 +418,18 @@ def test_fresh_runner_exposure_with_real_seller_recognizer_and_scrm(reply, tmp_p
     if guard:
         assert not calls and not reply.requests
         assert row["reason"] == {"key": "local_new_seller_channel_not_authorized", "stale_coverage": "first_sale_unverified",
-            "late_claim": "first_sale_unverified", "confirmed_first_sale": "first_sale_confirmed"}[guard], row
+            "late_claim": "first_sale_unverified", "confirmed_first_sale": "first_sale_confirmed",
+            "off_shelf": "trigger_not_recommendable", "evidence_error": "preflight_evidence_unavailable"}[guard], row
+        assert row["qualified"] is False and row["opportunity"] == "available"
+        if guard in final_guards:
+            assert preparing
+            assert reply.client.get(PREFIX + "/state").json["new_seller_records"] == [{"route": reply.route, "records": records}]
+        if guard == "confirmed_first_sale":
+            assert row["first_sale"]["evidence"]["order_id"] == "synthetic-first-order"
+        expected_gap = {"stale_coverage": "sale_coverage_stale", "late_claim": "accepted_claim_pending",
+                        "off_shelf": "off_shelf", "evidence_error": "evidence_reader_unavailable"}.get(guard)
+        if expected_gap:
+            assert expected_gap in row["gaps"]
         return
     assert row["qualified"] is True and row["day"] == 4 and row["first_post"]["event_id"] == first["event_id"], row
     assert row["reply_plan"]["config_versions"]["group"] == version

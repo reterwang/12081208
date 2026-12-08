@@ -101,6 +101,7 @@ def test_s08_uses_same_intake_snapshot_after_hot_save_and_restart(seller, quote,
         assert row["steps"][name]["reason"] == ("offline_receipt_verified" if enabled else "configured_disabled")
     if not operations:
         assert row["reason"] == "configured_disabled"
+        assert row["qualified"] is True and row["opportunity"] == "available"
         assert reviewed(seller, post(seller))["status"] == "submitted"
 
 
@@ -206,6 +207,9 @@ def test_pending_quote_at_submit_blocks_without_03_mutation(seller, monkeypatch)
     attempt = worker.outbound.attempt
 
     def late(key, identity, prepare):
+        parent = seller.store.get(worker.outbound.kind, key.removesuffix(":quote"))
+        assert parent["opportunity"] == "reserved"
+        assert seller.store.get(worker.kind, parent["id"])["qualified"] is True
         reply = seller.event("1", sender="buyer", quote_status="linked", quoted=first)
         accepted = seller.ingest(reply)
         assert seller.store.get("batch", accepted["batch_id"])["state"] == "waiting"
@@ -215,6 +219,7 @@ def test_pending_quote_at_submit_blocks_without_03_mutation(seller, monkeypatch)
     run(seller, 31)
     row = reviewed(seller, event)
     assert "accepted_claim_pending" in row["gaps"] and not seller.channel.calls
+    assert row["qualified"] is False and row["reason"] == "first_sale_unverified"
     assert seller.service.group_product_posts.evidence.view(seller.service.group_product_posts.get(first["event_id"]))[
         "first_sale"]["state"] == "no_evidence"
 
@@ -310,17 +315,35 @@ def test_custom_window_and_pre_activation_or_pre_join_originals(seller):
 
 
 @pytest.mark.parametrize("change,reason", [("stock", "trigger_not_recommendable"), ("silence", "silent_at_decision_or_attempt"),
-    ("pause", "automatic_paused_or_disabled"), ("activation", "activation_changed"), ("roster", "current_member_unverified")])
+    ("pause", "automatic_paused_or_disabled"), ("activation", "activation_changed"), ("roster", "current_member_unverified"),
+    ("shipment", "first_sale_confirmed"), ("coverage", "first_sale_unverified"),
+    ("evidence_error", "preflight_evidence_unavailable")])
 def test_last_submit_gate_refuses_changed_state(seller, monkeypatch, change, reason):
     seller.clock.now = at(4)
     event = post(seller, process=False)
-    outbound = seller.service.new_seller.outbound
+    worker = seller.service.new_seller
+    outbound = worker.outbound
     attempt = outbound.attempt
 
     def alter(key, identity, prepare):
+        parent_id = key.removesuffix(":quote")
+        assert seller.store.get(outbound.kind, parent_id)["opportunity"] == "reserved"
+        assert seller.store.get(worker.kind, parent_id)["qualified"] is True
         if change == "stock":
             seller.clock.advance(1)
             seller.stock[event["event_id"]] = "off_shelf"
+        elif change in ("shipment", "coverage"):
+            seller.clock.advance(1)
+            first = seller.history[0]["event_id"]
+            if change == "shipment":
+                seller.orders[first] = [{"order_id": "synthetic-late-shipment", "status": "shipped", "occurred_at": at(4)}]
+            else:
+                seller.coverage[first] = {"orders_complete": False}
+        elif change == "evidence_error":
+            def unavailable(_key):
+                raise ValueError("synthetic membership reader error")
+
+            monkeypatch.setattr(worker, "reader", unavailable)
         elif change == "silence":
             seller.clock.now = at(4, 21)
         elif change == "activation":
@@ -334,7 +357,17 @@ def test_last_submit_gate_refuses_changed_state(seller, monkeypatch, change, rea
 
     monkeypatch.setattr(outbound, "attempt", alter)
     run(seller, 31)
-    assert reviewed(seller, event)["reason"] == reason and not seller.channel.calls
+    row = reviewed(seller, event)
+    assert row["reason"] == reason and not seller.channel.calls
+    if change != "roster":
+        assert row["qualified"] is False
+    if change == "shipment":
+        assert row["first_sale"]["evidence"]["order_id"] == "synthetic-late-shipment"
+    expected_gap = {"stock": "off_shelf", "coverage": "shipment_history_uncovered",
+                    "evidence_error": "evidence_reader_unavailable"}.get(change)
+    if expected_gap:
+        assert expected_gap in row["gaps"]
+    assert any(row in entry["records"] for entry in seller.service.state()["new_seller_records"])
 
 
 @pytest.mark.parametrize("interrupted", [False, True])

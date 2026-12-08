@@ -168,7 +168,7 @@ class WeComNewSeller:
         return False
 
     def _evaluate(self, row):
-        facts = {"gaps": [], "first_post": None, "day": None, "window": None,
+        facts = {"qualified": False, "gaps": [], "first_post": None, "day": None, "window": None,
                  "membership": None, "first_sale": None, "sale_coverage": {}}
         if reason := self._live(row):
             return None, reason, facts
@@ -257,11 +257,11 @@ class WeComNewSeller:
 
     def _evaluate_safely(self, row):
         if "reply_plan" not in row["gate"] or "window_ends_at" not in row["gate"]:
-            return None, "reply_plan_missing", {"gaps": []}
+            return None, "reply_plan_missing", {"qualified": False, "gaps": []}
         try:
             return self._evaluate(row)
         except EVIDENCE_ERRORS:
-            return None, "preflight_evidence_unavailable", {"gaps": ["evidence_reader_unavailable"]}
+            return None, "preflight_evidence_unavailable", {"qualified": False, "gaps": ["evidence_reader_unavailable"]}
 
     def _prepare(self, key):
         row = self.store.get(self.kind, key)

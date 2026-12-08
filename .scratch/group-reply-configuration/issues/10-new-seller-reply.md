@@ -49,3 +49,7 @@ node --check middle_platform/web/workbench/admin.js
 node --check middle_platform/web/workbench/app.js
 git diff --check
 ```
+
+- 2026-12-09 返工：asus16（`ZZ-20241028SWYS`、`zz-20241028swys\administrator`）沿用实际 Worker Run `run_e9a05746c0a5`，新 Task `task_bfb57e396ad6`／Dispatch `ctx_cae86261f52e`，与 Sol 协调 Run `run_d892ced028a8` 分开。预检工作树干净，准确 HEAD `85fe25872b707a8e03b5a78026aa4703fae9ebd7`、唯一父 `ff68ba4d3e05fe1e922dbe31b9df85ef25c16df2`、tree `7bf30cbcfbc0fb46963d094e68cb3b49214fc6a2`；原 origin 非交互独立分支读取和 dry-run push、提交进程透明身份、固定 Python 3.12.13／Node 24.22.3、`pip check` 均核对。
+- 最终复核读到拒绝事实时，旧 `qualified=True` 被字典合并错误继承，发送虽已拦截，工作台却仍报告通过。本机先在未修生产代码上运行当次新增断言，结果 7 passed／14 failed（其中 13 例继承旧 True，另 1 例尚未核过为 null），21.48 秒。资格事实现在显式默认 False，历史缺快照及受支持的证据异常也明确 False；完整业务资格通过而仅配置全关或无效仍为 True。27 项修后定向检查通过（31.39 秒）；测试通过 native 和实际 Local runner 证实先完成资格、占位，再在末次复核引入拒绝事实，保持零发送及如实状态／授权规则读回。
+- 最终源码修改后，以固定 Python／Node 顺序重新运行上方代码块中三条完整 `python -m pytest` 命令、两条 `node --check` 及 `git diff --check`；三组结果分别为 **277 passed**（222.73 秒）、**214 passed**（31.31 秒）、**689 passed**（575.71 秒），均 0 failed／0 skipped／0 cancelled，两项语法检查和 diff 检查通过；返工提交另核对 `git diff HEAD^ HEAD --check`。不累计原交付或定向回归；真实历史／首单读方默认仍无，Local／SCRM 专用能力默认关闭，真实收件、已读和上线未验，待 Sol 独立签收。

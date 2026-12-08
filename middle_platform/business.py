@@ -127,6 +127,8 @@ class TradeService:
     def wecom_group_status(self, snapshot):
         if not snapshot.get("native"):
             return snapshot
+        route_capability = getattr(type(self.backend), "business_identity_capability", None)
+        default_capability = "pending" if isinstance(self.backend, MissingTradeBackend) else "requires_member_approval"
         for row in snapshot["routes"]:
             if not row["active"]:
                 continue
@@ -135,7 +137,7 @@ class TradeService:
             row["active"] = bool(evidence and evidence[0] == epoch["id"] and 0 <= self.clock() - evidence[1] <= 120
                 and self.posting.roster.effective_role(row["route"], evidence[2], evidence[3]) == "non_employee")
             row["status"] = "active" if row["active"] else "handoff_unverified"
-            row["business_identity"] = "pending" if isinstance(self.backend, MissingTradeBackend) else "requires_member_approval"
+            row["business_identity"] = route_capability(self.backend, row["route"]) if callable(route_capability) else default_capability
         return snapshot
 
     def wecom_source_current(self, event, *, sending=False, expected_epoch=None):

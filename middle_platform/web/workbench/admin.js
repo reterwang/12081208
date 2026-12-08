@@ -722,10 +722,12 @@ function renderGroupWhitelist(ctx) {
       `data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" aria-label="调整 ${escape(ctx, route.group_id)}（${escape(ctx, route.account_id)} / ${escape(ctx, route.binding_id)}）的分组"${editable ? "" : " disabled"}`);
     const effective = state === "confirmation_required" ? "待重新确认" : state === "handoff_unverified" ? "已选择，交接待核" :
       active && snapshot.native ? "已接管" : active ? "在白名单内" : "不参与";
+    const businessIdentity = {pending: "商户身份后端未就绪", requires_member_approval: "业务身份须逐人核准",
+      sample: "仅原群样本身份，非真实商户后端"}[identity];
     return [`<strong>${escape(ctx, name || route.group_id)}</strong>${patrolScope(ctx, route)}${snapshot.native ? `<small>人数：${count ?? "未知"}</small>` : ""}`,
       escape(ctx, GROUP_WHITELIST_LABELS[category]),
-      ctx.badge(effective, active ? "brand" : "neutral") + (identity === "pending" ? '<small>商户身份后端未就绪</small>' :
-        identity === "requires_member_approval" ? '<small>业务身份须逐人核准</small>' : ""), ...(canConfigure ? [adjustment] : [])];
+      ctx.badge(effective, active ? "brand" : "neutral") + (typeof businessIdentity === "string" ? `<small>${businessIdentity}</small>` : ""),
+      ...(canConfigure ? [adjustment] : [])];
   });
   const changes = groupWhitelistChanges(store);
   const status = busy === "read" ? "正在读取群白名单…" : busy === "save" ? "正在核对群白名单保存结果…"

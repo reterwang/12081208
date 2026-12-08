@@ -116,8 +116,12 @@ try {
   assert.equal(catalog.routes.filter((row) => row.category === 'off').length, 1);
   assert(catalog.routes.every((row) => row.active === false));
   assert(catalog.routes.some((row) => row.member_count === null));
-  await screenshot('01-groups.png');
+  assert.equal(catalog.routes.find((row) => row.name === 'Synthetic Apples').business_identity, 'sample');
+  assert.equal(catalog.routes.find((row) => row.name === 'Synthetic Berries').business_identity, 'requires_member_approval');
+  await wait(`${text('仅原群样本身份，非真实商户后端')} && ${text('业务身份须逐人核准')}`);
+  await screenshot('05-business-identity-capability.png');
   steps.push('Refreshed native directory; searched by original ID and name; selected two groups; saved and refreshed; the unselected group remained off and two saved routes explicitly awaited handoff.');
+  steps.push('The browser fixture supplied distinct per-route capabilities; the connected API and UI showed sample-only identity versus individual merchant approval without claiming either route was active. Real local-reply backend selection is separately checked by the Python composition test.');
 
   await click('[data-action=admin-global-employees-read]');
   await wait(text('Synthetic Staff'));

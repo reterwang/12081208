@@ -45,3 +45,13 @@ Windows laptop32，隔离 `.venv` 的 Python 3.13.17、Node 24.22.3、Edge。下
 - `git diff --check`：通过。GitHub Actions 两个 run 合计 8 jobs 因账户付款失败或额度限制未获 runner，没执行测试；未修改 CI、重试或变更 Billing。未使用真实供应商、真实账号、数据或渠道；Python 3.12/Linux 矩阵及受管现存实例留待验证。
 
 回退保持旧数据库、旧逐群记录和历史活动；不要将迁移后角色、恢复 outbox 或第二群历史重新排队。若计划恢复本 PR 之前配置，先关闭 native、核对 hold 与原群原样本/引用角色；新旧两端协同替换，隔离验收绑定、当前成员证明、epoch 与独立批准。运行快照及实际权限未核实，不得把本次离线验收当部署许可。
+
+## PR 12 第二轮：精确路由的业务后端状态
+
+laptop32，Task `task_daf5ce64fc5e`，Dispatch `ctx_78395313d255`；从 `d2ab138c5ec9212f3c2c08d7ee646f76a019c6b8` 追加，固定 base `ecaabd2dd9bb18712d1f2544b09989631227795d` 不变。
+
+- 状态通过 `business_identity_capability(route)` 区分原群精确样本 `sample`、同账号/绑定/作用域的其他群已配置独立后端 `requires_member_approval`、无配置或不匹配 `pending`。能力读取不查询商户后端、不授权成员；接管、试运行、当前成员、已批准商户与发送条件不变。无需数据迁移，回退此提交只恢复旧状态展示。
+- 先在原 head 加断言，执行 `.venv/Scripts/python.exe -X utf8 -m pytest -q '.scratch/workbench-main-switch/test_local_reply_backend.py::test_workbench_native_local_reply_combination[True]' --tb=short`：1 失败，实际接管后 API 返回 `pending` 而非 `requires_member_approval`。修复后真实 local-reply 装配用例同时覆盖已配置与未配置，保留 SCRM 交接、识别、库存与事项回读；未批准成员、员工、未选群、旧 epoch、成员/目录失效与禁发均有断言。三类前端标签由 Node 定向用例验证。
+- 最终 `.venv/Scripts/python.exe -X utf8 -m pytest -q .scratch/workbench-main-switch/test_local_reply_backend.py .scratch/workbench-main-switch/test_main_backend.py .scratch/workbench-main-switch/test_sample_inventory.py tests/test_workbench_wecom_group_whitelist.py tests/test_workbench_group_whitelist_ui.py --tb=short`：103 通过，0 失败或跳过，61.86 秒。首次实现因缺省后端动态属性触发 1 失败，改为仅调用类上明确声明的能力方法后整组复跑通过。Windows Python 3.13.17、Node 24.22.3；`git diff --check` 通过。
+- 合成 Edge headless 执行 `node .scratch/group-onboarding-global-members/browser_acceptance.mjs --output <临时目录>` 通过；`evidence/05-business-identity-capability.png` 显示样本与逐人核准标签均不代替接管证明。该浏览器 fixture 提供能力替身；实际装配的三个能力值由 Python 状态 API 回读验证。
+- 上一 head 的全量集由 Sol 独立完成：Python 3.12，`python -B -X utf8 -m pytest -q tests deploy/test_prepare.py .scratch/workbench-main-switch --durations=12`，1632 通过、2 跳过、exit 0；本轮仅跑受影响定向集，不把上一 head 的全量结果当作本轮或 Actions 的结果。Actions 因付款或额度未执行，Linux 矩阵与真实实例未验收；不部署、不合并。

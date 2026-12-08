@@ -13,7 +13,7 @@ from threading import RLock
 from types import SimpleNamespace
 
 from middle_platform.business import stable_id
-from middle_platform.contracts import IntegrationUnavailable, exact_match, validate_filters, validate_snapshot
+from middle_platform.contracts import IntegrationUnavailable, MissingTradeBackend, exact_match, validate_filters, validate_snapshot
 from middle_platform.group_product_csv import PREVIEW_NOTICE
 from middle_platform.inbound import native_reply_text_matches
 from middle_platform.posting_compliance import valid_id
@@ -113,6 +113,15 @@ class LocalSampleInventoryBackend(ScopedInventoryBackend):
                                  if current.get(sender) != membership)
             if sender in self._revoked:
                 raise PermissionError("the startup merchant membership is no longer current")
+
+    def business_identity_capability(self, route):
+        if route == self.route:
+            return "sample"
+        if (route["group_id"] != self.group_id
+                and all(route[field] == self.route[field] for field in ("scope", "account_id", "binding_id"))
+                and self.other_groups is not None and not isinstance(self.other_groups, MissingTradeBackend)):
+            return "requires_member_approval"
+        return "pending"
 
     def resolve_member(self, wechat_id, group_id):
         if self.other_groups is not None and group_id and group_id != self.group_id:

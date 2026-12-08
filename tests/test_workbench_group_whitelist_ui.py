@@ -151,6 +151,18 @@ await read();
 assert.match(panel(), /未能核实当前群白名单/);
 assert.doesNotMatch(panel(), /<select /);
 
+readOverride = () => ({...snapshot, native: true, mode: 'test', routes: [
+  {route: testRoute, name: '样本群', category: 'test', active: false, status: 'handoff_unverified', business_identity: 'sample'},
+  {route: productionRoute, name: '独立后端群', category: 'test', active: true, status: 'active', business_identity: 'requires_member_approval'},
+  {route: offRoute, name: '无后端群', category: 'test', active: false, status: 'handoff_unverified', business_identity: 'pending'},
+]});
+await read();
+const row = (name) => panel().split('<tr>').find((line) => line.includes(`<strong>${name}</strong>`));
+assert.match(row('样本群'), /交接待核.*仅原群样本身份，非真实商户后端/);
+assert.match(row('独立后端群'), /已接管.*业务身份须逐人核准/);
+assert.doesNotMatch(row('独立后端群'), /商户身份后端未就绪/);
+assert.match(row('无后端群'), /交接待核.*商户身份后端未就绪/);
+
 ctx.session = {...adminSession, mode: 'simulation'};
 const beforeSimulation = calls.length;
 assert.match(panel(), /本地演练不能配置正式接入范围/);

@@ -13,6 +13,7 @@ from werkzeug.serving import make_server
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from middle_platform.config import Settings
+from middle_platform.contracts import MissingTradeBackend
 from middle_platform.server import create_app
 from middle_platform.workbench import create_app as workbench_app
 
@@ -54,8 +55,17 @@ def main():
                 "nickname": "Synthetic Staff", "membership_id": route["group_id"] + ":join", "current": True,
                 "verified": True, "joined_at": int(time.time()) - 1000}]}
 
-        backend = make_server("127.0.0.1", arguments.backend_port,
-            create_app(settings, group_route_reader=catalog, posting_roster_reader=roster, native_groups=True), threaded=True)
+        class FixtureCapabilities(MissingTradeBackend):
+            def business_identity_capability(self, route):
+                if route == routes[0]["route"]:
+                    return "sample"
+                if route == routes[1]["route"]:
+                    return "requires_member_approval"
+                return "pending"
+
+        application = create_app(settings, group_route_reader=catalog, posting_roster_reader=roster, native_groups=True)
+        application.extensions["trade_service"].backend = FixtureCapabilities()
+        backend = make_server("127.0.0.1", arguments.backend_port, application, threaded=True)
         thread = Thread(target=backend.serve_forever, daemon=True)
         thread.start()
         workbench = make_server("127.0.0.1", arguments.workbench_port, workbench_app(str(root / "workbench"), mode="connected",

@@ -6,7 +6,7 @@ def test_purchase_scenarios_keep_separate_drafts_versions_and_preview_targets():
     script = r"""
 import assert from 'node:assert/strict';
 import {renderAdminPage, handleAdminAction} from './middle_platform/web/workbench/admin.js';
-const scenarios = Object.fromEntries(['publication_link_missing', 'purchase_first_matched', 'purchase_first_empty'].map((scenario, index) => {
+const scenarios = Object.fromEntries(['publication_link_missing', 'purchase_first_matched', 'purchase_first_empty', 'publication_unrelated_promotion'].map((scenario, index) => {
   const values = {quote_enabled: index !== 2, mention_enabled: true, quote_text: '引用', mention_text: '艾特'};
   return [scenario, {scenario, text_limit: 2000, system_fields: ['原消息内容'], routes: [],
     global: {values, variables: {}, modes: {}, version: index + 10}}];
@@ -38,6 +38,16 @@ assert.match(render(), /&lt;有货草稿&gt;/);
 await action('admin-reply-configuration-preview');
 assert.equal(requests.at(-1).expected_global_version, 11);
 assert.equal(requests.at(-1).values.mention_text, '<有货草稿>');
+await input('reply_configuration_scenario', 'publication_unrelated_promotion');
+await input('quote_text', '<引流独立草稿>');
+await action('admin-reply-configuration-preview');
+assert.equal(requests.at(-1).scenario, 'publication_unrelated_promotion');
+assert.equal(requests.at(-1).expected_global_version, 13);
+assert.match(render(), /商品帖夹带无关引流/);
+assert.match(render(), /本次违规商品原帖.*原发帖商户/);
+assert.match(render(), /&lt;引流独立草稿&gt;/);
+await input('reply_configuration_scenario', 'publication_link_missing');
+assert.doesNotMatch(render(), /引流独立草稿/);
 """
     result = run_command(["node", "--input-type=module", "-e", script], cwd=Path(__file__).resolve().parents[1],
                          capture_output=True, encoding="utf-8", check=False)

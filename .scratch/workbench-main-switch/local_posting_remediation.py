@@ -5,8 +5,11 @@ import hashlib
 from middle_platform.config import read_secret
 from middle_platform.contracts import JsonEndpoint
 from middle_platform.inbound import is_wecom_recovery
-from middle_platform.posting_compliance import PUBLICATION_REMINDER_TEXT, PUBLICATION_VIOLATIONS, wecom_event_id
+from middle_platform.posting_compliance import (
+    PUBLICATION_REMINDER_TEXT, PUBLICATION_VIOLATIONS, configured_publication_plan, wecom_event_id,
+)
 from middle_platform.wecom_group_whitelist import ROUTE_FIELDS
+from middle_platform.wecom_reply_configuration import PROMOTION_SCENARIO
 
 
 USER_CONFIG = {
@@ -106,7 +109,7 @@ class LocalPostingRemediation:
             "text": plan["quote_text"] if plan is not None else PUBLICATION_REMINDER_TEXT,
             "expires_at": int(self.trade.clock()) + USER_CONFIG["submission_ttl_seconds"],
             "purpose": PURPOSE, "reason": reason}
-        if plan is not None:
+        if plan is not None and (reason != PROMOTION_SCENARIO or configured_publication_plan(plan)):
             body.update(quote_enabled=quote_enabled, mention_enabled=mention_enabled,
                         mention_text=plan["mention_text"])
         key = KEY_PREFIX + event["event_id"].removeprefix("scrm:wecom:")
@@ -161,4 +164,7 @@ class LocalPostingRemediation:
                            "posting_correction_submission_unknown")
         outcome["steps"] = {name: {field: step[field] for field in ("command", "state", "proof_level", "reason")}
                             for name, step in steps.items()}
+        if quote["state"] == "submitted" and receipt.get("quote_local_echo_confirmed") is True:
+            outcome["local_echo_confirmed"] = True
+            outcome["steps"]["quote"]["confirmation"] = "local_outbound_echo"
         return outcome

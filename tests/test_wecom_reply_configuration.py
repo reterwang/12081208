@@ -178,9 +178,12 @@ def test_configuration_is_scope_bound_and_persists_without_replaying_actions(con
     before = case.store.actions()
     reopened = WeComReplyConfiguration(case.service)
     assert reopened.plan(case.route)["quote_text"] == "已保存的通用正文"
+    promotion = reopened.plan(case.route, "publication_unrelated_promotion")
+    assert promotion["quote_text"] == DEFAULT_VALUES["quote_text"]
+    assert promotion["config_versions"] == {"global": 0, "group": 0}
     assert case.store.actions() == before
     with pytest.raises(ValueError):
-        reopened.plan(case.route, "publication_unrelated_promotion")
+        reopened.plan(case.route, "unknown_publication_reason")
 
 
 def test_explicit_legacy_posting_route_keeps_defaults_configuration_and_inheritance_checks(tmp_path):

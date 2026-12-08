@@ -24846,6 +24846,10 @@ class CallbackHandler(BaseHTTPRequestHandler):
         recordable_message = should_record_message(event)
         trade_inbox_active = trade_inbox_enabled(CONFIG)
         local_callback = self.client_address[0] in {"127.0.0.1", "::1"}
+        if (CONFIG.get("MIDDLE_PLATFORM_WECOM_NATIVE_ONBOARDING") is True and not local_callback
+                and event.get("type") == 11041 and is_group_chat((event.get("data") or {}).get("conversation_id"))):
+            self.write_json({"error": "callback_requires_local_router"}, status=403)
+            return
         if trade_inbox_active and not local_callback:
             self.write_json({"error": "callback_requires_local_router"}, status=403)
             return

@@ -18,7 +18,7 @@ from .autoloop_client import AutoloopClient, AutoloopError, OutboxDispatcher
 from .business import TradeService
 from .config import Settings, read_secret
 from .contracts import IntegrationUnavailable, JsonEndpoint, Messenger, MissingTradeBackend, SemanticTradeBackend
-from .inbound import SCRM_HANDOFF_PROBE
+from .inbound import SCRM_HANDOFF_PROBE, SCRM_ONBOARDING_PROBE
 from .media import ScopedImageResolver
 from .notifications import FeishuIssueNotifier, IssueNotificationDispatcher
 from .phone_catalog import PhoneCatalog
@@ -31,7 +31,8 @@ LOGGER = logging.getLogger(__name__)
 KINDS = frozenset({"demand", "publication", "batch", "issue", "action"})
 
 
-def create_app(settings: Settings | None = None, *, service=None, autoloop=None, dispatcher=None, notifications=None) -> Flask:
+def create_app(settings: Settings | None = None, *, service=None, autoloop=None, dispatcher=None, notifications=None,
+               group_route_reader=None, posting_roster_reader=None, native_groups=False) -> Flask:
     """Dependency injection keeps acceptance independent of customer systems."""
     settings = settings or Settings.from_env()
     api_key = read_secret(settings.api_key_file)
@@ -72,7 +73,9 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
                                           vision_model=settings.vision_model_name, max_tokens=settings.model_max_tokens)
         recognizer = TradeRecognizer(controlled, backend, store, customer)
         posting_classifier = PostingTextClassifier(endpoint(settings.model_url, settings.model_key_file), settings.model_name)
-        service = TradeService(store, backend, messenger, recognizer, settings, posting_classifier=posting_classifier)
+        service = TradeService(store, backend, messenger, recognizer, settings, posting_classifier=posting_classifier,
+                               group_route_reader=group_route_reader, posting_roster_reader=posting_roster_reader,
+                               native_groups=native_groups)
     if autoloop is None and settings.autoloop_url:
         autoloop = AutoloopClient(settings.autoloop_url, settings.autoloop_source_key_file,
                                   settings.autoloop_owner_key_file, timeout_seconds=settings.request_timeout_seconds)
@@ -241,6 +244,8 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
             if event["scope"] != service.store.scope:
                 raise PermissionError("probe scope does not match deployment")
             return jsonify({**event, "status": "ready"})
+        if event.get("type") == SCRM_ONBOARDING_PROBE:
+            return jsonify(service.wecom_onboarding_probe(event))
         result = service.ingest(event)
         status = "duplicate" if result.get("duplicate") else "accepted"
         return jsonify({**result, "event_id": event["event_id"], "scope": service.store.scope, "status": status}), 202

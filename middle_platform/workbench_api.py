@@ -500,6 +500,19 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
             return call_runtime("posting_roster", operator, group_ids[0])
         return call_runtime("posting_roster", operator)
 
+    @application.get("/api/workbench/wecom-global-employees")
+    @require()
+    def wecom_global_employees():
+        return call_runtime("wecom_global_employees", current_operator())
+
+    @application.put("/api/workbench/wecom-global-employees")
+    @require("admin")
+    def save_wecom_global_employees():
+        payload = body()
+        if "_operator" in payload:
+            raise ValueError("operator identity must come from the local session")
+        return call_runtime("save_wecom_global_employees", payload, current_operator())
+
     @application.put("/api/workbench/wecom-patrol-members")
     @require("admin")
     def confirm_posting_roster():

@@ -142,7 +142,7 @@ class GroupProductEvidence:
                 if batch["state"] == "processed":
                     continue
                 try:
-                    member = self.posts.trade._resolve(event["sender_id"], event["group_id"])
+                    member = self.posts.trade._resolve(event["sender_id"], event["group_id"], event=event)
                 except (IntegrationUnavailable, PermissionError, OSError, ValueError, TypeError, KeyError):
                     gaps.add(target["event_id"])
                 else:

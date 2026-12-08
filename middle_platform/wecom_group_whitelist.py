@@ -68,13 +68,14 @@ def unavailable_whitelist(mode="", version=0):
 
 
 class WeComGroupWhitelist:
-    def __init__(self, store, clock, mode="", reader=None):
+    def __init__(self, store, clock, mode="", reader=None, *, native=False):
         if mode not in ("", *MANAGED_MODES):
             raise ValueError("unsupported WeCom group mode")
         self.store = store
         self.clock = clock
         self.mode = mode
         self.reader = reader
+        self.native = native
         if self.managed:
             with self.store.transaction():
                 self._current()
@@ -95,14 +96,18 @@ class WeComGroupWhitelist:
         entries = {}
         group_ids = set()
         for candidate in candidates:
-            if not isinstance(candidate, dict) or candidate.keys() != {"route", "name"}:
+            if (not isinstance(candidate, dict) or not {"route", "name"} <= candidate.keys()
+                    or candidate.keys() - {"route", "name", "member_count", "binding_revision"}):
                 return None
             route, name = candidate["route"], candidate["name"]
+            count, proof = candidate.get("member_count"), candidate.get("binding_revision")
             if (not _route_valid(route, self.store.scope) or route["group_id"] in group_ids
-                    or not isinstance(name, str) or len(name) > 200 or not name.strip() or not name.isprintable()):
+                    or not isinstance(name, str) or len(name) > 200 or not name.strip() or not name.isprintable()
+                    or count is not None and (type(count) is not int or count < 0)
+                    or (proof is not None or getattr(self, "native", False)) and not _valid_id(proof, 128)):
                 return None
             group_ids.add(route["group_id"])
-            entries[route_key(route)] = {"route": dict(route), "name": name}
+            entries[route_key(route)] = {**candidate, "route": dict(route)}
         return dict(sorted(entries.items()))
 
     def _revision(self, entries):
@@ -112,17 +117,35 @@ class WeComGroupWhitelist:
     def _version(saved):
         return saved["_version"] if saved else 0
 
-    def _write(self, saved, selections, *, actor=None):
+    def _write(self, saved, selections, entries, *, actor=None):
         previous = saved["selections"] if saved else {}
         old_epochs = saved["epochs"] if saved else {}
+        known = dict(saved.get("known", {})) if saved else {}
+        known.update({key: {field: entry[field] for field in ("route", "name")}
+                      for key, entry in entries.items() if key in selections})
+        known = {key: row for key, row in known.items() if key in selections}
+        revoked = set((saved or {}).get("revoked", ())) & selections.keys()
+        for key in selections:
+            if key not in entries or key in old_epochs and old_epochs[key].get("binding_revision") != entries[key].get("binding_revision"):
+                revoked.add(key)
+        if actor is not None:
+            revoked.difference_update(entries)
         epochs = {}
         for key, category in selections.items():
-            if category == self.mode:
-                epochs[key] = (old_epochs[key] if key in old_epochs and previous[key] == category
-                               else {"id": uuid4().hex, "started_at": self.clock()})
-        if previous == selections and old_epochs == epochs:
+            if category != self.mode or key not in entries:
+                continue
+            proof = entries[key].get("binding_revision")
+            old = old_epochs.get(key)
+            if old and previous[key] == category and old.get("binding_revision") == proof:
+                epochs[key] = old
+            elif actor is not None or (not self.native and key not in revoked and previous.get(key) == category):
+                epochs[key] = {"id": uuid4().hex, "started_at": self.clock(),
+                               **({"binding_revision": proof} if proof is not None else {})}
+        if (previous == selections and old_epochs == epochs and known == (saved or {}).get("known", {})
+                and revoked == set((saved or {}).get("revoked", ()))):
             return saved
-        saved = self.store.put(WHITELIST_KIND, "current", {"selections": selections, "epochs": epochs},
+        saved = self.store.put(WHITELIST_KIND, "current", {"selections": selections, "epochs": epochs, "known": known,
+                                                          "revoked": sorted(revoked)},
                                expected_version=self._version(saved))
         version = self._version(saved)
         self.store.audit(f"wecom-group-whitelist:{version}", "wecom_group_whitelist_changed", "", WHITELIST_KIND,
@@ -138,19 +161,22 @@ class WeComGroupWhitelist:
             return entries, None
         saved = self.store.get(WHITELIST_KIND, "current")
         if saved:
-            selections = {key: category for key, category in saved["selections"].items() if key in (entries or {})}
-            saved = self._write(saved, selections)
+            saved = self._write(saved, saved["selections"], entries or {})
         return entries, saved
 
     def _view(self, entries, saved):
         version = self._version(saved)
-        if entries is None:
-            return unavailable_whitelist(self.mode, version)
         selections = saved["selections"] if saved else {}
+        pending = [{**row, "category": selections[key], "active": False, "status": "directory_unverified"}
+                   for key, row in (saved or {}).get("known", {}).items() if key not in (entries or {})]
+        extra = {**({"native": True} if self.native else {}), **({"pending_routes": pending} if pending else {})}
+        if entries is None:
+            return {**unavailable_whitelist(self.mode, version), **extra}
         epochs = saved["epochs"] if saved else {}
-        return {"available": True, "mode": self.mode, "version": version,
+        return {"available": True, "mode": self.mode, "version": version, **extra,
                 "route_revision": self._revision(entries), "routes": [
-                    {**entry, "category": selections.get(key, "off"), "active": key in epochs}
+                    {**entry, "category": selections.get(key, "off"), "active": key in epochs,
+                     **({"status": "confirmation_required"} if selections.get(key) == self.mode and key not in epochs else {})}
                     for key, entry in entries.items()]}
 
     def snapshot(self):
@@ -201,15 +227,16 @@ class WeComGroupWhitelist:
             selections[key] = row["category"]
         if selections.keys() != entries.keys():
             raise ValueError("review and select a category for every trusted WeCom group route")
-        return {key: category for key, category in selections.items() if category != "off"}
+        return {key: category for key, category in {**(saved or {}).get("selections", {}), **selections}.items()
+                if category != "off"}
 
     def save(self, payload, actor):
         with self.store.transaction():
             entries, saved = self._current()
             try:
                 selections = self._review(payload, entries, saved)
-            except (IntegrationUnavailable, PermissionError, ValueError) as error:
+            except (IntegrationUnavailable, PermissionError, TradeConflict, ValueError) as error:
                 rejected = error
             else:
-                return self._view(entries, self._write(saved, selections, actor=actor))
+                return self._view(entries, self._write(saved, selections, entries, actor=actor))
         raise rejected

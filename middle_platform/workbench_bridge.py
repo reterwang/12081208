@@ -153,13 +153,14 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
 
     def demand_group(self, demand):
         identifiers = list(reversed(demand.get("source_batch_ids", [])))
-        sources = [(batch.get("group_id", ""), batch.get("sender_id", "")) for identifier in identifiers
+        sources = [(batch.get("group_id", ""), batch.get("sender_id", ""), batch["events"][0] if batch.get("events") else None)
+                   for identifier in identifiers
                    if (batch := self.store.get("batch", identifier)) and self.service.group_work_current(batch)]
         if self.service.group_whitelist.managed and not self.service._entity_group_current(demand):
             return ""
         if not sources and demand.get("group_id"):
-            sources = [(demand["group_id"], demand.get("sender_id", ""))]
-        for group, sender in dict.fromkeys(sources):
+            sources = [(demand["group_id"], demand.get("sender_id", ""), None)]
+        for group, sender, event in sources:
             if self.service.group_whitelist.managed and group != demand["group_id"]:
                 continue
             if not group or not self.group_allowed(group):
@@ -167,7 +168,7 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             if not sender:
                 continue
             try:
-                member = self.service.backend.resolve_member(sender, group)
+                member = self.service._resolve(sender, group, event=event)
             except (IntegrationUnavailable, PermissionError, TimeoutError, ConnectionError):
                 continue
             if member.get("approved") is True and member.get("merchant_id") == demand["merchant_id"]:
@@ -633,6 +634,17 @@ def register_workbench_bridge(application, service, settings, require, body, run
                     raise ValueError("one WeCom group_id selector is required")
                 return jsonify(manager.posting_roster(actor(), group_ids[0]))
             return jsonify(manager.posting_roster(actor()))
+
+    @application.get(PREFIX + "/wecom-global-employees")
+    @require("operator")
+    def bridge_wecom_global_employees():
+        with run_lock:
+            return jsonify(manager.wecom_global_employees(actor()))
+
+    @application.put(PREFIX + "/wecom-global-employees")
+    @require("operator")
+    def bridge_save_wecom_global_employees():
+        return mutate(manager.save_wecom_global_employees)
 
     @application.put(PREFIX + "/wecom-patrol-members")
     @require("operator")

@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .contracts import FILTER_KEYS, IntegrationUnavailable, exact_match, normalize_filters, validate_snapshot
+from .contracts import FILTER_KEYS, IntegrationUnavailable, MissingTradeBackend, exact_match, normalize_filters, validate_snapshot
 from .group_product_csv import GroupTestInventory
 from .inbound import is_wecom_recovery, select_source_references, source_message_evidence
 from .group_product_posts import GroupProductPosts
@@ -34,6 +34,7 @@ SIMPLE_BUY_CONDITION = re.compile(
     r"(?:[ \t]*[，,][ \t]*要[ \t]*[1-9][0-9]*[ \t]*台)?[ \t]*[。.]?",
     re.IGNORECASE,
 )
+NATIVE_MAX_INTAKE_DELAY = 30
 
 
 def stable_id(*parts: Any) -> str:
@@ -47,7 +48,7 @@ class TradeService:
     def __init__(self, store: TradeStore, backend, messenger, recognizer, settings, clock=time.time, *,
                  posting_classifier=None, group_product_reader=None, group_rule_routes=(), group_rule_catalog=None,
                  group_rule_reply=None, group_rule_outbound=None, new_seller_reader=None, posting_roster_reader=None,
-                 posting_product_reader=None, posting_outbound=None, group_route_reader=None):
+                 posting_product_reader=None, posting_outbound=None, group_route_reader=None, native_groups=False):
         if store.scope != settings.scope:
             raise ValueError("store and deployment scopes must match")
         self.store = store
@@ -57,9 +58,12 @@ class TradeService:
         self.settings = settings
         self.clock = clock
         self.workbench_control = None
+        self.native_started_at = self.clock() if native_groups else None
+        self.native_handoff = {}
         if group_route_reader is None and settings.wecom_group_routes_file:
             group_route_reader = wecom_group_route_file_reader(settings.wecom_group_routes_file)
-        self.group_whitelist = WeComGroupWhitelist(store, clock, mode=settings.wecom_group_mode, reader=group_route_reader)
+        self.group_whitelist = WeComGroupWhitelist(store, clock, mode=settings.wecom_group_mode, reader=group_route_reader,
+                                                   native=native_groups)
         test_inventory = None
         if settings.group_test_inventory_file:
             if any((group_product_reader, group_rule_routes, group_rule_catalog, group_rule_reply,
@@ -94,7 +98,47 @@ class TradeService:
         if type(occurred) not in (int, float) or not 0 < occurred <= self.clock() + 5:
             return None
         epoch = self.group_whitelist.epoch(_coordinates(event))
+        if self.group_whitelist.native and (not epoch or occurred <= self.native_started_at
+                or event.get("wecom_onboarding_epoch") != epoch["id"] or is_wecom_recovery(event)):
+            return None
         return epoch["id"] if epoch and occurred > epoch["started_at"] else None
+
+    def wecom_onboarding_probe(self, probe):
+        if not self.group_whitelist.native:
+            raise IntegrationUnavailable("native group onboarding is not configured")
+        route = _coordinates(probe)
+        sender, occurred = probe.get("sender_id"), probe.get("occurred_at")
+        if (set(probe) != set(route) | {"type", "sender_id", "occurred_at"} or not valid_id(sender)
+                or not all(valid_id(value) for value in route.values()) or route["scope"] != self.store.scope
+                or not route["group_id"].startswith("R:") or type(occurred) is not int
+                or not 0 < occurred <= self.clock() + 5):
+            raise ValueError("invalid native onboarding verification")
+        epoch = self.group_whitelist.epoch(route)
+        if not epoch:
+            return {**probe, "status": "not_active", "epoch": None}
+        if (occurred <= max(self.native_started_at, epoch["started_at"])
+                or self.clock() - occurred > NATIVE_MAX_INTAKE_DELAY):
+            return {**probe, "status": "outside_activation", "epoch": None}
+        role = self.posting.roster.effective_role(route, sender, occurred)
+        if role == "review":
+            self.native_handoff.pop(route["group_id"], None)
+        return {**probe, "status": role, "epoch": epoch["id"]}
+
+    def wecom_group_status(self, snapshot):
+        if not snapshot.get("native"):
+            return snapshot
+        route_capability = getattr(type(self.backend), "business_identity_capability", None)
+        default_capability = "pending" if isinstance(self.backend, MissingTradeBackend) else "requires_member_approval"
+        for row in snapshot["routes"]:
+            if not row["active"]:
+                continue
+            epoch = self.group_whitelist.epoch(row["route"])
+            evidence = self.native_handoff.get(row["route"]["group_id"]) if epoch else None
+            row["active"] = bool(evidence and evidence[0] == epoch["id"] and 0 <= self.clock() - evidence[1] <= 120
+                and self.posting.roster.effective_role(row["route"], evidence[2], evidence[3]) == "non_employee")
+            row["status"] = "active" if row["active"] else "handoff_unverified"
+            row["business_identity"] = route_capability(self.backend, row["route"]) if callable(route_capability) else default_capability
+        return snapshot
 
     def wecom_source_current(self, event, *, sending=False, expected_epoch=None):
         if sending and is_wecom_recovery(event):
@@ -108,7 +152,16 @@ class TradeService:
             if epoch is None or expected_epoch is not None and epoch != expected_epoch:
                 return False
             source = self.store.event_record(event["event_id"])
-            return bool(source and source["payload"] == event and source["result"].get("wecom_epoch") == epoch)
+            return bool(source and source["payload"] == event and source["result"].get("wecom_epoch") == epoch
+                        and (not self.group_whitelist.native or not source["result"].get("ignored"))
+                        and (not sending or not self.group_whitelist.native or self._wecom_approved(event)))
+
+    def _wecom_approved(self, event):
+        try:
+            self._resolve(event["sender_id"], event["group_id"], event=event)
+            return True
+        except IntegrationUnavailable:
+            return False
 
     @staticmethod
     def _wecom_recovery_batch(batch):
@@ -188,11 +241,27 @@ class TradeService:
                 return {**prior["result"], "duplicate": True}
             group_work = self.group_whitelist.managed and event["type"] != "catalog.changed" and self._group_related(event)
             epoch = self._input_epoch(event) if group_work else None
+            if epoch and self.group_whitelist.native and self.clock() - event["occurred_at"] > NATIVE_MAX_INTAKE_DELAY:
+                epoch = None
             if group_work and epoch is None:
                 result = {"accepted": True, "ignored": "wecom_group_not_active", "event_id": event["event_id"]}
                 self.store.finish_event(event["event_id"], {"ignored_digest": stable_id(original)}, result)
                 return result
             group_grant = {"wecom_epoch": epoch} if epoch else {}
+            if epoch and self.group_whitelist.native:
+                role = self.posting.roster.effective_role(_coordinates(event), event.get("sender_id"), event["occurred_at"])
+                if role != "non_employee":
+                    if role == "review":
+                        self.native_handoff.pop(event["group_id"], None)
+                    result = {"accepted": True, "ignored": "wecom_identity_" + role,
+                              "event_id": event["event_id"], **group_grant}
+                    self.store.finish_event(event["event_id"], event, result)
+                    self.store.audit("event:" + event["event_id"], "wecom_identity_" + role, event["group_id"],
+                                     event["event_id"], "current_native_roster")
+                    if role == "review":
+                        self._issue("event", event["event_id"], "wecom_native_membership_pending",
+                                    "Native membership or the legacy member role could not be verified.", event)
+                    return result
             if event.get("direction", "in") == "out":
                 self.store.put("outbound_observation", event["event_id"], {"event": event, "state": "pending", "observed_at": self.clock(), **group_grant})
                 for batch in self.store.list("batch"):
@@ -237,6 +306,8 @@ class TradeService:
             self.store.reschedule(work_key, batch["quiet_at"])
             result = {"accepted": True, "event_id": event["event_id"], "batch_id": batch["id"], "quiet_at": batch["quiet_at"], **group_grant}
             self.store.finish_event(event["event_id"], event, result)
+            if epoch and self.group_whitelist.native:
+                self.native_handoff[event["group_id"]] = (epoch, self.clock(), event["sender_id"], event["occurred_at"])
             self.store.audit("event:" + event["event_id"], "message_received" if event["type"] == "wechat.message" else event["type"],
                              batch["group_id"], batch["id"], "channel", {"event_id": event["event_id"]})
             self.posting.stage(event, batch["id"])
@@ -376,7 +447,11 @@ class TradeService:
                 self._refresh(demand, initial=False)
             self.store.settle(action["action_key"], "confirmed", {"refreshed": demand is not None}, token=claimed["lease_token"])
 
-    def _resolve(self, sender: str, group: str) -> dict:
+    def _resolve(self, sender: str, group: str, *, event=None) -> dict:
+        if self.group_whitelist.native and (group or self._group_related(event or {})):
+            if (not event or event.get("sender_id") != sender or event.get("group_id") != group
+                    or self.posting.roster.effective_role(_coordinates(event), sender, event["occurred_at"]) != "non_employee"):
+                raise IntegrationUnavailable("current native merchant identity is pending review")
         member = self.backend.resolve_member(sender, group)
         if (not isinstance(member, dict) or not isinstance(member.get("merchant_id"), str)
                 or not member["merchant_id"].strip() or member.get("approved") is not True):
@@ -387,6 +462,20 @@ class TradeService:
         with self.store.transaction():
             self.store.put("batch", batch["id"], {**batch, "state": "cancelled", "reason": "wecom_group_not_active"})
             self.store.settle(self._work_key(batch), "cancelled", {"reason": "wecom_group_not_active"})
+
+    def _hold_native_identity(self, batch):
+        self.store.put("batch", batch["id"], {**batch, "state": "blocked", "reason": "wecom_business_identity_pending"})
+        self._issue("batch", batch["id"], "wecom_business_identity_pending",
+                    "Current group membership and independent merchant approval are required.", batch)
+
+    def _batch_native_identity_current(self, batch, merchant):
+        if not self.group_whitelist.native or not self._group_related(batch):
+            return True
+        try:
+            return all(self._resolve(event["sender_id"], event["group_id"], event=event)["merchant_id"] == merchant
+                       for event in batch["events"])
+        except IntegrationUnavailable:
+            return False
 
     def _process_batch(self, batch: dict) -> None:
         if not self.group_work_current(batch):
@@ -412,8 +501,17 @@ class TradeService:
                              group_id=batch["group_id"], merchant_id=member["merchant_id"])
             self.store.put("batch", batch["id"], {**batch, "state": "processed"})
             return
-        member = self._resolve(batch["sender_id"], batch["group_id"])
+        try:
+            member = self._resolve(batch["sender_id"], batch["group_id"], event=batch["events"][0])
+        except IntegrationUnavailable:
+            if not self.group_whitelist.native or not self._group_related(batch):
+                raise
+            self._hold_native_identity(batch)
+            return
         merchant = member["merchant_id"]
+        if not self._batch_native_identity_current(batch, merchant):
+            self._hold_native_identity(batch)
+            return
         claims = self.group_product_posts.evidence.observe_claims(batch, member)
         batch = self.store.put("batch", batch["id"], {**batch, "state": "processing", "merchant_id": merchant})
         if len(claims) == len(batch["events"]) and claims:
@@ -433,6 +531,9 @@ class TradeService:
                 if not self.group_work_current(batch):
                     self._cancel_group_batch(batch)
                     return
+                if not self._batch_native_identity_current(batch, merchant):
+                    self._hold_native_identity(batch)
+                    return
                 batch = self.store.put("batch", batch["id"], {**batch, "recognition": recognition})
         intake = batch["recognition"].get("purchase_intake") or {}
         if intake.get("status") == "needs_review":
@@ -450,6 +551,9 @@ class TradeService:
             with self.store.transaction():
                 if not self.group_work_current(batch):
                     self._cancel_group_batch(batch)
+                    return
+                if not self._batch_native_identity_current(batch, merchant):
+                    self._hold_native_identity(batch)
                     return
                 if self.store.event(key):
                     continue
@@ -710,13 +814,19 @@ class TradeService:
 
     def _snapshot(self, demand: dict, *, preferred_group_id: str | None = None) -> dict:
         group_id = demand["group_id"] if preferred_group_id is None else preferred_group_id
-        sample = getattr(self.backend, "data_source", None) == "sample"
-        dataset = getattr(self.backend, "dataset_id", None) if sample else None
-        if sample and (not group_id or group_id != getattr(self.backend, "group_id", None)
-                       or self.store.scope != getattr(self.backend, "scope", None)
+        backend = self.backend
+        if self.group_whitelist.native and group_id and getattr(backend, "data_source", None) == "sample" and group_id != backend.group_id:
+            backend = getattr(backend, "other_groups", None)
+            if backend is None or getattr(backend, "data_source", None) == "sample":
+                raise IntegrationUnavailable("independent group inventory is unavailable")
+        sample = getattr(backend, "data_source", None) == "sample"
+        dataset = getattr(backend, "dataset_id", None) if sample else None
+        if sample and (not group_id or group_id != getattr(backend, "group_id", None)
+                       or self.store.scope != getattr(backend, "scope", None)
                        or not isinstance(dataset, str) or not dataset):
             raise PermissionError("sample inventory is outside the authorized scope or group")
-        snapshot = self.backend.query_goods(demand["buyer_id"], demand["filters"])
+        snapshot = backend.query_goods(demand["buyer_id"], demand["filters"],
+            **({"group_id": group_id} if self.group_whitelist.native and group_id else {}))
         data_source = snapshot.get("data_source") if isinstance(snapshot, dict) else None
         if sample != (data_source == "sample") or sample and snapshot.get("dataset_id") != dataset:
             raise IntegrationUnavailable("sample inventory provenance could not be verified")
@@ -1422,7 +1532,7 @@ class TradeService:
             if batch.get("merchant_id") == merchant_id:
                 return True
             try:
-                member = self._resolve(batch["sender_id"], batch["group_id"])
+                member = self._resolve(batch["sender_id"], batch["group_id"], event=batch["events"][0])
             except IntegrationUnavailable:
                 continue
             if member["merchant_id"] == merchant_id:

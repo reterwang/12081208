@@ -35,6 +35,7 @@ USER_CONFIG = {
     "MIDDLE_PLATFORM_EXECUTOR_ENABLED": False,
     "MIDDLE_PLATFORM_WECOM_INGRESS_ENABLED": False,
     "MIDDLE_PLATFORM_WECOM_INGRESS_MODE": "single_sample",
+    "MIDDLE_PLATFORM_WECOM_NATIVE_ONBOARDING": False,
     "MIDDLE_PLATFORM_WECOM_POSTING_EVIDENCE_ENABLED": False,
     "MIDDLE_PLATFORM_WECOM_POSTING_REMINDERS_ENABLED": False,
     "MIDDLE_PLATFORM_WECOM_GROUP": "",
@@ -56,6 +57,8 @@ MIDDLE_PLATFORM_DEFAULTS = {key: deepcopy(value) for key, value in USER_CONFIG.i
                             if key.startswith("MIDDLE_PLATFORM_")}
 WECOM_INGRESS_FLAG = "MIDDLE_PLATFORM_WECOM_INGRESS_ENABLED"
 WECOM_INGRESS_MODE = "MIDDLE_PLATFORM_WECOM_INGRESS_MODE"
+WECOM_NATIVE_ONBOARDING = "MIDDLE_PLATFORM_WECOM_NATIVE_ONBOARDING"
+WECOM_ONBOARDING_PROBE = "scrm.onboarding.v1"
 WECOM_SINGLE_SAMPLE = "single_sample"
 WECOM_CONTINUOUS = "continuous"
 WECOM_POSTING_EVIDENCE = "MIDDLE_PLATFORM_WECOM_POSTING_EVIDENCE_ENABLED"
@@ -160,7 +163,7 @@ def apply_middle_platform_environment(config: dict, environ: Mapping[str, str] |
         if value is None:
             continue
         if key in {"MIDDLE_PLATFORM_ENABLED", "MIDDLE_PLATFORM_PRIVATE_ENABLED", "MIDDLE_PLATFORM_EXECUTOR_ENABLED",
-                   WECOM_INGRESS_FLAG, WECOM_POSTING_EVIDENCE, WECOM_POSTING_REMINDERS}:
+                   WECOM_INGRESS_FLAG, WECOM_NATIVE_ONBOARDING, WECOM_POSTING_EVIDENCE, WECOM_POSTING_REMINDERS}:
             result[key] = _flag(value)
         elif key == "MIDDLE_PLATFORM_GROUPS":
             result[key] = json.loads(value)
@@ -265,6 +268,7 @@ class MiddlePlatformBridge:
         self.lease_seconds = float(lease_seconds)
         self.trade_inbox_active = trade_inbox_active
         self._trade_link: _TradeLinkObservation | None = None
+        self._native_link_generation = None
 
     def settings(self, *, require_url: bool = False) -> dict:
         """Validate routing coordinates; network availability never changes ownership."""
@@ -273,11 +277,14 @@ class MiddlePlatformBridge:
         result.pop("MIDDLE_PLATFORM_API_KEY", None)
         result.pop("MIDDLE_PLATFORM_EXECUTOR_KEY", None)
         if result.get("messaging_channel") == "wecom":
-            if any(type(result[flag]) is not bool for flag in (WECOM_INGRESS_FLAG, WECOM_POSTING_EVIDENCE, WECOM_POSTING_REMINDERS)):
+            if any(type(result[flag]) is not bool for flag in (WECOM_INGRESS_FLAG, WECOM_NATIVE_ONBOARDING,
+                                                              WECOM_POSTING_EVIDENCE, WECOM_POSTING_REMINDERS)):
                 raise ValueError("invalid_middle_platform_flag")
             mode = result[WECOM_INGRESS_MODE]
             if mode not in (WECOM_SINGLE_SAMPLE, WECOM_CONTINUOUS):
                 raise ValueError("invalid_middle_platform_wecom_mode")
+            if result[WECOM_NATIVE_ONBOARDING] and (not result[WECOM_INGRESS_FLAG] or mode != WECOM_CONTINUOUS):
+                raise ValueError("native_onboarding_requires_continuous_ingress")
             if mode == WECOM_CONTINUOUS and (result["MIDDLE_PLATFORM_WECOM_SENDER"] != ""
                                              or result["MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT"] != ""):
                 raise ValueError("invalid_middle_platform_wecom_continuous_sample")
@@ -420,36 +427,39 @@ class MiddlePlatformBridge:
             pass
         if message_id and self._wecom_task_owned(binding, conversation, [message_id]):
             return True, None
+        native = config.get(WECOM_NATIVE_ONBOARDING) is True
+        ignored = (native, None)
         if (not recordable or not config.get(WECOM_INGRESS_FLAG)
-                or conversation != config.get("MIDDLE_PLATFORM_WECOM_GROUP")):
-            return False, None
+                or not native and conversation != config.get("MIDDLE_PLATFORM_WECOM_GROUP")):
+            return ignored
         text = data.get("content")
         if type(data.get("content_type")) is not int or data["content_type"] not in {0, 2} or not isinstance(text, str):
-            return False, None
+            return ignored
         mode = config.get(WECOM_INGRESS_MODE, WECOM_SINGLE_SAMPLE)
         if mode == WECOM_SINGLE_SAMPLE:
             if text != config.get("MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT"):
-                return False, None
+                return ignored
         elif mode == WECOM_CONTINUOUS:
             if not 0 < len(text) <= WECOM_MAX_TEXT_CHARS or not text.strip():
-                return False, None
+                return ignored
         else:
             raise ValueError("invalid_middle_platform_wecom_mode")
         sender = _wecom_id(data.get("sender"), "sender")
         if (sender == self.environ.get("SCRM_WELING_USER_ID") or data.get("direction") == "out"
                 or (mode == WECOM_SINGLE_SAMPLE and sender != config.get("MIDDLE_PLATFORM_WECOM_SENDER"))):
-            return False, None
+            return ignored
         timestamp = _wecom_positive_int(data.get("send_time"), "send_time")
         if timestamp > 9999999999:
             timestamp //= 1000
         settings = self.settings()
-        if (not settings[WECOM_INGRESS_FLAG] or conversation != settings["MIDDLE_PLATFORM_WECOM_GROUP"]
+        if (not settings[WECOM_INGRESS_FLAG] or native != settings[WECOM_NATIVE_ONBOARDING]
+                or not native and conversation != settings["MIDDLE_PLATFORM_WECOM_GROUP"]
                 or mode != settings[WECOM_INGRESS_MODE]
                 or (mode == WECOM_SINGLE_SAMPLE and (sender != settings["MIDDLE_PLATFORM_WECOM_SENDER"]
                                                     or text != settings["MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT"]))):
             raise ValueError("middle_platform_wecom_settings_changed")
         if timestamp <= settings["MIDDLE_PLATFORM_WECOM_START_AT"]:
-            return False, None
+            return ignored
         if not message_id or binding != settings["binding_id"]:
             raise ValueError("invalid_middle_platform_wecom_message")
         receiver = _wecom_id(data.get("receiver"), "receiver")
@@ -457,13 +467,33 @@ class MiddlePlatformBridge:
         if receiver != settings["wecom_source_account"] or _wecom_positive_int(
                 event.get("client"), "client") != client:
             raise PermissionError("middle_platform_wecom_account_mismatch")
-        return True, {
+        payload = {
             "event_id": _wecom_source_id(binding, receiver, conversation, message_id),
             "scope": settings["MIDDLE_PLATFORM_SCOPE"], "type": "wechat.message",
             "message_id": message_id, "account_id": receiver, "binding_id": binding,
             "conversation_id": conversation, "group_id": conversation, "sender_id": sender,
             "occurred_at": timestamp, "direction": "in", "content": {"text": text, "media": []},
         }
+        if native:
+            identity = self._trade_identity(settings)
+            if identity is None:
+                return ignored
+            probe = {field: payload[field] for field in ("scope", "account_id", "binding_id", "group_id", "sender_id", "occurred_at")}
+            probe["type"] = WECOM_ONBOARDING_PROBE
+            try:
+                receipt = self._post(json.dumps(probe).encode("utf-8"), settings)
+            except (OSError, ValueError, TypeError, http.client.HTTPException):
+                self._observe_trade_link(identity, "offline")
+                return ignored
+            if any(receipt.get(field) != value for field, value in probe.items()):
+                return ignored
+            epoch = receipt.get("epoch")
+            if receipt.get("status") not in {"non_employee", "review"} or not isinstance(epoch, str) or not re.fullmatch(r"[a-f0-9]{32}", epoch):
+                return ignored
+            self._observe_trade_link(identity, "online")
+            payload["wecom_onboarding_epoch"] = epoch
+            payload["_native_link_generation"] = self._native_link_generation
+        return True, payload
 
     def with_wecom_posting_evidence(self, connection: sqlite3.Connection, event: dict, payload: dict) -> dict:
         """Attach only evidence from a known quote format and an accepted same-scope original."""
@@ -658,10 +688,15 @@ class MiddlePlatformBridge:
         current = self.clock()
         wecom = settings.get("messaging_channel") == "wecom"
         account = settings["wecom_source_account"] if wecom else settings["personal_wechat_account_wxid"]
-        group = settings["MIDDLE_PLATFORM_WECOM_GROUP"] if wecom else None
+        native = wecom and settings[WECOM_NATIVE_ONBOARDING]
+        group = settings["MIDDLE_PLATFORM_WECOM_GROUP"] if wecom and not native else None
         coordinates = (settings["MIDDLE_PLATFORM_SCOPE"], settings["binding_id"], account, int(wecom), group, group)
         source = (f"scope=? AND binding_id=? AND account_id=? AND ({WECOM_SOURCE_ROW})=? "
                   "AND (? IS NULL OR conversation_id=?) ")
+        if native:
+            source += "AND json_extract(payload_json,'$.wecom_onboarding_epoch') IS NOT NULL "
+        elif wecom:
+            source += "AND json_extract(payload_json,'$.wecom_onboarding_epoch') IS NULL "
         if trade_online_since is not None:
             source += TRADE_INBOUND_FILTER
             coordinates += (settings["MIDDLE_PLATFORM_WECOM_START_AT"],)
@@ -681,8 +716,12 @@ class MiddlePlatformBridge:
             if row is None:
                 return None
             record = dict(zip((column[1] for column in connection.execute("PRAGMA table_info(middle_platform_source_outbox)")), row))
-            if trade_online_since is not None and (record["created_at"] <= trade_online_since or record["attempts"]):
-                payload = json.loads(record["payload_json"])
+            payload = json.loads(record["payload_json"]) if native else None
+            if (native and (record["attempts"] or not self._native_link_generation
+                            or payload.get("_native_link_generation") != self._native_link_generation)
+                    or not native and trade_online_since is not None and
+                    (record["created_at"] <= trade_online_since or record["attempts"])):
+                payload = payload if native else json.loads(record["payload_json"])
                 if payload.get("delivery_mode") != TRADE_RECOVERY_MODE:
                     payload["delivery_mode"] = TRADE_RECOVERY_MODE
                     record["payload_json"] = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
@@ -720,7 +759,14 @@ class MiddlePlatformBridge:
         return receipt
 
     def _send(self, record: dict, settings: dict) -> str:
-        receipt = self._post(record["payload_json"].encode("utf-8"), settings)
+        raw = record["payload_json"]
+        if settings.get(WECOM_NATIVE_ONBOARDING) is True:
+            payload = json.loads(raw)
+            generation = payload.pop("_native_link_generation", None)
+            if not generation or generation != self._native_link_generation:
+                payload["delivery_mode"] = TRADE_RECOVERY_MODE
+            raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+        receipt = self._post(raw.encode("utf-8"), settings)
         if (receipt.get("scope") != record["scope"]
                 or receipt.get("event_id") != record["event_id"] or receipt.get("status") not in {"accepted", "duplicate"}):
             raise ValueError("middle_platform_invalid_receipt")
@@ -735,7 +781,7 @@ class MiddlePlatformBridge:
             return None
         return (origin, hashlib.sha256(key.encode("utf-8")).digest(), settings["MIDDLE_PLATFORM_SCOPE"],
                 settings["binding_id"], settings["wecom_source_account"], settings["MIDDLE_PLATFORM_WECOM_GROUP"],
-                settings["MIDDLE_PLATFORM_WECOM_START_AT"])
+                settings["MIDDLE_PLATFORM_WECOM_START_AT"], settings[WECOM_NATIVE_ONBOARDING])
 
     def _trade_observation(self, identity: tuple) -> _TradeLinkObservation | None:
         observation = self._trade_link
@@ -749,12 +795,16 @@ class MiddlePlatformBridge:
         online_since = None
         if state == "online":
             online_since = prior.online_since if prior and prior.state == "online" else current
+            if identity[-1] is True and (prior is None or prior.state != "online"):
+                self._native_link_generation = uuid.uuid4().hex
+        elif identity[-1] is True:
+            self._native_link_generation = None
         self._trade_link = _TradeLinkObservation(identity, state, current, online_since)
         return self._trade_link
 
     def _probe_trade_link(self, settings: dict, identity: tuple) -> _TradeLinkObservation:
         prior = self._trade_observation(identity)
-        if prior and self.clock() - prior.checked_at < USER_CONFIG["trade_probe_seconds"]:
+        if prior and identity[-1] is not True and self.clock() - prior.checked_at < USER_CONFIG["trade_probe_seconds"]:
             return prior
         probe = {"type": TRADE_HANDOFF_PROBE, "scope": settings["MIDDLE_PLATFORM_SCOPE"]}
         try:
@@ -772,7 +822,8 @@ class MiddlePlatformBridge:
         if not settings[enabled_flag]:
             return False
         identity, online_since = None, None
-        if enabled_flag == WECOM_INGRESS_FLAG and self.trade_inbox_active and self.trade_inbox_active():
+        if enabled_flag == WECOM_INGRESS_FLAG and (settings[WECOM_NATIVE_ONBOARDING]
+                                                   or self.trade_inbox_active and self.trade_inbox_active()):
             identity = self._trade_identity(settings)
             if identity is None:
                 return False

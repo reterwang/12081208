@@ -198,6 +198,11 @@ class GroupPostingCompliance:
         return None
 
     def _identity(self, event, roster_version):
+        if self.trade.group_whitelist.native:
+            route = {field: event.get(field) for field in ("scope", "account_id", "binding_id", "group_id")}
+            role = self.roster.effective_role(route, event["sender_id"], event["occurred_at"])
+            merchant = self._merchant(event) if role == "non_employee" else None
+            return ("merchant", merchant) if merchant else ("employee" if role == "employee" else "review", "")
         if roster_version is not None:
             return self.roster.role(event["sender_id"], version=roster_version, occurred_at=event["occurred_at"],
                                     group_id=event["group_id"]), ""

@@ -200,6 +200,163 @@ def reply(deployment, monkeypatch):
     case.ordinary_send.assert_not_called()
 
 
+@pytest.mark.parametrize("independent", [True, False])
+def test_workbench_native_local_reply_combination(reply, monkeypatch, independent):
+    import sqlite3
+    from contextlib import closing
+    from tests.test_wecom_workbench_ingress import _LocalResponse, callback
+
+    route = reply.route
+    second = {**route, "group_id": "R:second-native"}
+    unselected = {**route, "group_id": "R:unselected-native"}
+    root = Path(reply.deployment["file"]).parent
+    config = reply.deployment["config"]
+    config["native_group_onboarding"] = True
+    write_json(Path(reply.deployment["file"]), config)
+    original = json.loads(Path(config["original_settings_file"]).read_text(encoding="utf-8"))
+    platform_key = root / "independent-platform.key"
+    platform_key.write_text("synthetic-independent-platform" * 2, encoding="ascii")
+    if independent:
+        original["environment"].update(TRADE_PLATFORM_URL="http://127.0.0.1:19723", TRADE_PLATFORM_KEY_FILE=str(platform_key))
+    write_json(Path(config["original_settings_file"]), original)
+    directory = [{"route": item, "name": item["group_id"], "binding_revision": "client-proof"} for item in (route, second, unselected)]
+    roster_available = True
+
+    def members(group):
+        if not roster_available:
+            return None
+        return {"route": group, "binding_revision": "client-proof", "members": [
+            {**member, "nickname": "Synthetic", "joined_at": int(reply.clock()) - 500} for member in reply.members]}
+
+    queries = []
+    approvals = []
+
+    def platform(endpoint, method, path, body=None):
+        assert endpoint.url == "http://127.0.0.1:19723" and method == "POST"
+        assert body["group_id"] == second["group_id"]
+        if path == "/v1/trade/resolve-member":
+            approvals.append(body["wechat_id"])
+            return {"approved": body["wechat_id"] == "second-merchant", "merchant_id": "independent-merchant", "member_role": "merchant"}
+        assert path == "/v1/trade/query-goods"
+        assert body["viewer_id"] == "independent-merchant"
+        queries.append(body)
+        return {"products": [], "permission_checked": True, "quantity_reliable": True}
+
+    monkeypatch.setattr(JsonEndpoint, "request", platform)
+    app = local_reply_backend.create_app(reply.deployment["file"], members_reader=members, recognizer=reply.recognizer,
+                                         group_directory=lambda: directory, start_worker=False)
+    service = app.extensions["trade_service"]
+    client = app.test_client()
+    groups = service.group_whitelist.snapshot()
+    def save_groups(groups, second_category="test"):
+        return service.group_whitelist.save({"expected_version": groups["version"], "route_revision": groups["route_revision"],
+            "selections": [{"route": route, "category": "test"}, {"route": second, "category": second_category},
+                           {"route": unselected, "category": "off"}]}, "synthetic-admin")
+
+    save_groups(groups)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "integrations" / "scrm106"))
+    from scrm_middle_platform import MiddlePlatformBridge, ensure_middle_platform_schema
+
+    runtime = Path(write_json(root / "source-runtime.json", {"binding_id": route["binding_id"],
+        "weling_user_id": route["account_id"], "client_id": "73", "online": True}))
+    setting = {"messaging_channel": "wecom", "binding_id": route["binding_id"], "MIDDLE_PLATFORM_WECOM_INGRESS_ENABLED": True,
+        "MIDDLE_PLATFORM_WECOM_INGRESS_MODE": "continuous", "MIDDLE_PLATFORM_WECOM_NATIVE_ONBOARDING": True,
+        "MIDDLE_PLATFORM_WECOM_GROUP": route["group_id"], "MIDDLE_PLATFORM_WECOM_START_AT": int(reply.clock()) - 500,
+        "MIDDLE_PLATFORM_SCOPE": route["scope"], "MIDDLE_PLATFORM_URL": "http://127.0.0.1:19724"}
+
+    def connect():
+        return sqlite3.connect(root / "source.sqlite3")
+
+    with closing(connect()) as connection, connection:
+        ensure_middle_platform_schema(connection)
+
+    def transport(request, timeout):
+        assert request.full_url == setting["MIDDLE_PLATFORM_URL"] + "/api/events"
+        return _LocalResponse(client.post("/api/events", data=request.data, headers=dict(request.header_items())))
+
+    source = MiddlePlatformBridge(connect, lambda: setting, transport=transport, clock=reply.clock, environ={
+        "SCRM_BINDING_ID": route["binding_id"], "SCRM_WELING_USER_ID": route["account_id"], "SCRM_CLIENT_STATE_FILE": str(runtime),
+        "MIDDLE_PLATFORM_API_KEY": Path(reply.deployment["settings"].api_key_file).read_text()})
+    reply.clock.advance(2)
+    reply.recognizer.plans[BUY_TEXT] = {"intents": [{"intent": "buy", "filters": FILTERS, "quantity": 1}]}
+    def intake(message_id, target=second, sender="second-merchant", timestamp=None, deliver=True):
+        incoming = callback(message_id, int(reply.clock()) if timestamp is None else timestamp,
+                            conversation=target["group_id"], sender=sender, text=BUY_TEXT)
+        incoming["data"]["receiver"] = route["account_id"]
+        owned, payload = source.wecom_source_event(incoming)
+        assert owned
+        if payload and deliver:
+            with closing(connect()) as connection, connection:
+                source.persist_source_payload(connection, payload)
+            assert source.deliver_once()
+        return payload
+
+    assert intake("901")
+    reply.clock.advance(31)
+    client.post("/api/session", json={"username": service.settings.operator_id, "password": "operator" * 40})
+
+    def group_status():
+        before = (len(approvals), len(queries), len(reply.recognizer.requests))
+        response = client.get("/api/workbench/bridge/wecom-group-whitelist")
+        assert response.status_code == 200
+        assert before == (len(approvals), len(queries), len(reply.recognizer.requests))
+        return {row["route"]["group_id"]: row for row in response.json["routes"]}
+
+    status = group_status()
+    assert status[second["group_id"]]["active"] is True
+    assert status[second["group_id"]]["business_identity"] == ("requires_member_approval" if independent else "pending")
+    assert status[route["group_id"]]["business_identity"] == "sample"
+    assert status[route["group_id"]]["status"] == "handoff_unverified"
+    assert status[unselected["group_id"]]["active"] is False
+    for field in ("account_id", "binding_id", "scope"):
+        for group in (route, second):
+            assert service.backend.business_identity_capability({**group, field: "other"}) == "pending"
+
+    result = service.run({})
+    if independent:
+        assert result["outcome"] == "done"
+        assert service.store.get("match_check", service.store.list("demand")[0]["id"])["status"] == "checked"
+        assert queries
+    else:
+        assert not service.store.list("demand")
+        assert not approvals and not queries
+    assert not service.store.list(service.test_purchase_quotes.kind)
+    assert service.store.get("batch", "historical")["state"] == "waiting"
+    readback = client.get("/api/workbench/bridge/state").json
+    assert [demand["group_id"] for demand in readback["demands"]] == ([second["group_id"]] if independent else [])
+    assert len(reply.recognizer.requests) == int(independent)
+
+    domain = service.posting.roster.global_snapshot()["domains"][0]
+    service.posting.roster.save_global({"domain_id": domain["domain_id"], "roster_revision": domain["roster_revision"],
+        "expected_version": domain["version"], "employee_ids": ["employee-sender"]}, "synthetic-admin")
+    assert intake("902", sender="employee-sender") is None
+    assert intake("903", target=unselected) is None
+    assert intake("904", sender="unknown-sender")
+    reply.clock.advance(31)
+    service.run({})
+    assert len(reply.recognizer.requests) == int(independent)
+    assert any(batch.get("reason") == "wecom_business_identity_pending" for batch in service.store.list("batch"))
+    previous = intake("905", deliver=False)
+    assert previous
+    save_groups(service.group_whitelist.snapshot(), "off")
+    save_groups(service.group_whitelist.snapshot())
+    assert group_status()[second["group_id"]]["status"] == "handoff_unverified"
+    with closing(connect()) as connection, connection:
+        source.persist_source_payload(connection, previous)
+    assert source.deliver_once()
+    assert group_status()[second["group_id"]]["status"] == "handoff_unverified"
+    assert len(reply.recognizer.requests) == int(independent)
+    assert not service.group_whitelist.permit(second, sending=True)
+    reply.clock.advance(2)
+    assert intake("906")
+    assert group_status()[second["group_id"]]["active"] is True
+    roster_available = False
+    assert group_status()[second["group_id"]]["status"] == "handoff_unverified"
+    directory.clear()
+    assert not any(row["active"] for row in group_status().values())
+    reply.ordinary_send.assert_not_called()
+
+
 def test_preflight_is_read_only_and_sample_metadata_is_explicit(reply, monkeypatch):
     before = {name: rows(reply.deployment["directory"] / name)
         for name in ("trade.sqlite3", "workbench-management.sqlite3")}

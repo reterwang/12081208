@@ -1,6 +1,7 @@
 # 群回复配置：实施执行记录
 
 更新日期：2026-12-08
+记录阶段：本机离线签收、发布 PR 前的快照；发布后的 PR、准确 head、远端 ref 与 CI 以 PR 正文交付回执为准。
 正式工单：[工单与依赖总览](ticket-plan.md)
 调度与验收：[Orca 分配计划](orca-plan.md)
 
@@ -21,22 +22,22 @@
 | --- | --- | --- |
 | 执行位置 | 本机独立工作树 `group-reply-configuration-01-03` | 不复制原脏工作区或修改原运行数据；共享交付不记录机器绝对目录 |
 | 起始对象 | `ecaabd2dd9bb18712d1f2544b09989631227795d` | 本次选定的准确 origin/main 起点；不随移动分支更新 |
-| 01 | `implemented-awaiting-final-acceptance`；已提交 | 阶段提交 `176914700eb99b2f9c054dc64de00a4fd294887d`，父提交为上述起点；[复用取舍及阶段验证](baseline-reuse.md)已记录，并已释放本机 02；待首批最终全回归签收 |
-| 02 | `implemented-awaiting-final-acceptance`；当前未提交 | 配置继承、备用值、双版本冲突、样本首查两组合及只读核实已整合；已接续 03；new_seller 实际消费留 10，Excel 统一消费留 05 |
-| 03 | `implemented-awaiting-final-acceptance`；当前未提交 | S03 固定正文双段配置、全局／逐群解析、权限、消费者、协议及工作台读回已实现；[公共合同](reply-plan-contract.md)已形成；待最终全回归签收与 PR |
+| 01 | `accepted-offline` | 阶段提交 `176914700eb99b2f9c054dc64de00a4fd294887d`，父提交为上述起点；[复用取舍及阶段验证](baseline-reuse.md)已记录，首批离线验收通过 |
+| 02 | `accepted-offline` | 源码阶段提交 `db89305ef056799dbd8cf0bc00d5c628ef8edbaa`；继承、备用值、冲突、样本首查两组合及只读核实已验收；new_seller 实际消费留 10，Excel 统一消费留 05 |
+| 03 | `accepted-offline` | 同一源码阶段提交 `db89305ef056799dbd8cf0bc00d5c628ef8edbaa`；S03 固定正文配置、四组合、协议、持久化及详情／列表读回已离线验收；[公共合同](reply-plan-contract.md)已形成 |
 | 04–14 | `not-started` | 正式工单已发布；按真实 frontier 与接棒门槛排程 |
-| 首批同一 PR | 待创建 | 01／02／03 实施验收后由 Sol 填 PR 编号、URL |
-| 最终完整 head SHA | 最终填入 | 由 Sol 核对本地对象与远端实际 head，不能填移动 branch |
-| PR CI | 待创建后查询 | 各分片通过／失败／跳过／取消与缺口单列 |
-| 下游接棒验收 | 未释放 | 记录准确已验收 head、所含前置、远端执行身份可取证据 |
+| 首批同一 PR | 尚未创建 | PR 链接以创建后的 PR 正文交付回执为准 |
+| 最终完整 head／远端 ref | 尚待最终文档交付 | 完整 head、远端 ref 以 PR 正文交付回执为准；不在本提交中自引用最终文档提交 SHA |
+| PR CI | 尚未运行 | 各分片结果及缺口以 PR 正文交付回执为准，本机离线通过不等于 CI 通过 |
+| 下游接棒验收 | 未释放，本轮不派 04+ | Worker 开工再核实实际身份可取得包含所需前置的准确 head，CI 门槛仍待核 |
 | 合并／部署／真实群验收 | 均未执行 | 分别保留待授权／待执行，不由离线通过推定 |
 | Orca Run／Task／Dispatch | 未创建 | 首批本机执行；后续真实派发后才记录 |
 
-01–03 的代码已完成，阶段定向测试已执行；当前为首批最终两分片全回归核对中，不再是等待前单开工。各工单的验收框由 Sol 核对最终结果后签收，当前不预填全量通过、最终提交或 PR。04–14 均未启动，不能由公共接缝已存在推定这些消费者已完成。
+Sol 已核对首批两分片、末轮针对性修复复跑和独立只读审查，01–03 按本单范围签收为 `accepted-offline`。本机离线验收完成与远端接棒门槛分开记录：PR 尚未创建、CI 尚未运行、实际 Worker 身份可取性尚未核实，本轮不派 Orca 或 04+。04–14 均未启动，不能由公共接缝已存在推定这些消费者已完成。
 
-## 3. 本批阶段证据与最终交付待填项
+## 3. 本批离线验收证据与交付边界
 
-阶段结果只用于定位已核对范围，不相加成全量覆盖，也不代替最终准确 head 的结果。
+阶段结果用于定位各改动时点的核对范围，不与两分片重复相加。两分片对应各自执行时的源码快照；执行期间最终两处 P2 修复后，相关 12 项定向复跑全过，源码阶段提交为 `db89305ef056799dbd8cf0bc00d5c628ef8edbaa`。本记录没有声称该提交重新完整跑过两分片。
 
 | 证据 | 已确认结果 | 限制 |
 | --- | --- | --- |
@@ -44,11 +45,22 @@
 | S03 配置／API／UI 与三项旧群规则回归 | 46 passed | 对应当时改动时点；后续改动仍纳入最终两分片 |
 | connected 最小 shell／业务权限投影 | 4 passed，9 deselected | 对应 `tests/test_workbench_reply_configuration.py -k "shell or business"`；connected 上游环境未知保留 `synthetic: null` |
 | 权限桥接与验收工作台回归 | `python -m pytest -q tests/test_workbench_remote.py tests/test_wecom_acceptance_workbench.py`：124 passed | 已验证拒绝伪造 actor、旧两字段保存保留 new_seller，以及真实待复核或条件 fixture；不代表全套运行或真群通过 |
-| 最终 workbench 分片 | 待 Sol 填入准确命令、执行时点和 passed／failed／skipped／deselected | 目前正在执行；包含四个测试根，不能从阶段结果推定 |
-| 最终 core 分片 | 待 Sol 填入准确命令、执行时点和 passed／failed／skipped／deselected | 与 workbench 互补覆盖；缺口、失败、跳过、取消逐项说明 |
-| 最终审查与提交 | 待 Sol 填入准确差量核对、静态检查及本地完整提交 SHA | 02／03 仍为未提交改动；不得用 01 阶段提交冒充完整 head |
-| 首批 PR／远端完整 head | 待 Sol 创建后填入 PR 编号、URL、完整 head SHA 及远端可取证据 | 必须实际包含 01–03；PR 更新即重新验收 |
-| PR CI／下游释放 | 待 Sol 查询各系统／分片结果并说明缺口，再记录准确接棒 head 与释放工单 | 不等待 main 合并；CI 未核实不写通过，04+ 仍为 not-started |
+| 本机 workbench 分片 | 2026-12-08：918 passed，1318 deselected，586.03s | 准确命令见下方；四个测试根均保留 |
+| 本机 core 分片 | 2026-12-08：1316 passed，2 skipped，918 deselected，783.32s | 与 workbench 互补；两处分支缺口见下方，不伪称全平台覆盖 |
+| 末轮两处 P2 修复复跑 | `python -m pytest -q tests/test_workbench_posting_counts_ui.py tests/test_configured_patrol_outbound.py --tb=short`：12 passed，9.05s | UI 实际打开抽屉可见双目标／两份快照正文；中断后 action detail 与 state 采用一致的只读结果投影；包含在源码阶段提交，12 项不与两分片重复相加 |
+| 静态检查与独立审查 | `node --check middle_platform/web/workbench/admin.js`、`node --check middle_platform/web/workbench/app.js`、`git diff --check` 均通过；独立只读 review 无 P1／P2 | 审查与本机检查不替代远端 CI 或真实群结果 |
+| 源码阶段提交 | `db89305ef056799dbd8cf0bc00d5c628ef8edbaa`；父提交为 01 阶段 `176914700eb99b2f9c054dc64de00a4fd294887d` | 文档收口另行提交；该源码 SHA 不冒充最终 PR head |
+| 首批 PR／远端完整 head／CI | PR 尚未创建，CI 尚未运行 | 最终完整 head、PR 链接、远端 ref 及 CI 结果以 PR 正文交付回执为准；Worker 开工再核实身份可取 |
+| 下游释放 | 04+ 为 `not-started`；本轮不派 Orca | 无须 main 先合并，但必要 CI、准确前置及实际身份可取性门槛未自动通过 |
+
+两分片的准确命令：
+
+```text
+python -m pytest -q tests deploy/test_prepare.py .scratch/workbench-main-switch .scratch/local-excel-mock-data -k workbench --durations=10 --tb=short -ra
+python -m pytest -q tests deploy/test_prepare.py .scratch/workbench-main-switch .scratch/local-excel-mock-data -k "not workbench" --durations=10 --tb=short -ra
+```
+
+两分片合计 **2234 passed、2 skipped**；末轮 12 项属于受影响用例复跑，不再累计为新增通过数。两处 skip 分别为未设置 `AUTOLOOP_TEST_REPO` 的 autoloop 真实上游集成，以及当前 Windows 环境无法创建 symlink；其余对应的离线替身／路径防护回归不等于这两项已运行。
 
 03 的配置、协议及持久化专项证明的是隔离事件与合成协议链路。未部署、未重启受管工作台，未修改在用 SCRM 或真群开关，未执行真实群测试；历史 unknown 未续发。02 的 new_seller 解析与 UI 已完成，但实际新卖家消费者仍读取群备用正文，修正留工单 10；Excel 首查统一配置消费留工单 05。
 
@@ -64,4 +76,4 @@
 - 父 spec 原需求、验收条件、`ready-for-agent` 状态保留，仅追加本次实施授权及指向本记录的说明。
 - 工单总览、Orca 计划和各工单中的接棒基线规则已改为本次授权；原仓库文档与既有未提交工作未修改。
 - 最初发布工单时只写文档；随后已按用户授权完成本机 01–03 实现和阶段测试。该历史发布记录不能继续解读为本批尚未开发。
-- 本次收口只更新实施状态与证据边界，不代替 Sol 最终签收，不执行 staging、提交、推送、PR 创建、Orca 操作、服务重启或群消息。
+- 本次文档按 Sol 确认的离线结果收口并勾选 01–03 本单验收项，不执行 staging、提交、推送、PR 创建、Orca 操作、服务重启或群消息。最终完整 head、PR 链接、远端 ref 及 CI 结果以 PR 正文交付回执为准；Worker 开工再核实身份可取。

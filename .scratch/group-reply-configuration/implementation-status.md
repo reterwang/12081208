@@ -2,7 +2,7 @@
 
 更新日期：2026-12-08
 对应规格：[spec.md](spec.md)（Status: ready-for-agent）
-用途：先复用已有实现，再补差量。第 1–8 节保留规格形成时的历史盘点；第 10 节记录本批本机 01–03 的实现差量。整体回归仍在进行，本文件不代表最终验收、部署或真实群通过。
+用途：先复用已有实现，再补差量。第 1–8 节保留规格形成时的历史盘点；第 10 节记录本批本机 01–03 的实现与离线签收。首批为 `accepted-offline`，全套规格仍有 04+ 差量，T18 真实群未验；本文件不代表部署或真实群通过。
 
 ## 1. 历史基线和状态口径
 
@@ -167,7 +167,7 @@
 
 ## 10. 本批 01–03 实现差量与剩余边界
 
-本表记录从准确 origin/main 起点 `ecaabd2dd9bb18712d1f2544b09989631227795d` 开始的本机已完成实现差量，不提前宣称整体离线验收通过。01 已形成阶段提交 `176914700eb99b2f9c054dc64de00a4fd294887d`；02／03 代码已完成、当前未提交，待首批最终两分片全回归签收与同一 PR。准确最终提交、PR、必要 CI 和远端可取性尚待 Sol 写入实施执行记录；未更新受管实例、改真群开关或执行真实发送。
+本表记录从准确 origin/main 起点 `ecaabd2dd9bb18712d1f2544b09989631227795d` 开始的本机实现及首批离线签收。01 阶段提交为 `176914700eb99b2f9c054dc64de00a4fd294887d`，02／03 源码阶段提交为 `db89305ef056799dbd8cf0bc00d5c628ef8edbaa`，三单均已签收为 `accepted-offline`。PR 目前尚未创建、CI 尚未运行；最终完整 head、PR 链接、远端 ref 及 CI 结果以 PR 正文交付回执为准，Worker 开工再核实身份可取。未更新受管实例、改真群开关或执行真实发送。
 
 | 本批范围 | 已完成的实现差量 | 证据与本次签收边界 |
 | --- | --- | --- |
@@ -177,9 +177,9 @@
 | 03 S03 配置与 UI | “自动化策略 → 群回复配置”提供通用／精确群范围、两个开关、两份固定正文、逐项继承、备用值保留、有效值／来源／版本和同解析器草稿预览；关闭段不校验备用正文的占位符缺项 | [共享固定文字配置模块](../../middle_platform/wecom_reply_configuration.py)、[配置 API](../../middle_platform/workbench_api.py)、[配置 UI](../../middle_platform/web/workbench/admin.js)；只配置 S03，尚不提供变量及其他场景配置 |
 | 03 权限及冲突 | admin／reply_admin 专属写权限，operator 只读可预览；远端透传真实配置角色，CSRF／同源校验保留；reply_admin 最小 shell、导航隔离和专用远端配置请求；409 留草稿，其他范围脏草稿保留原 CAS | [配置权限与转发测试](../../tests/test_workbench_reply_configuration.py)、[UI 草稿与角色测试](../../tests/test_workbench_reply_configuration_ui.py)；不把配置员映射为通用 admin，不扩大普通业务写权限 |
 | 03 授权与兼容 | 按 scope＋账号＋绑定＋群精确隔离；复用既有群规则路由；仅非 managed 模式兼容已合法配置的精确 posting 路由，managed 始终受原白名单约束；保存不启用外发、不排队、不重放 | [授权、继承、保存与无副作用测试](../../tests/test_wecom_reply_configuration.py)；全局表示当前工作域内获准路由，不能扩大群授权 |
-| 03 S03 实际消费者与四组合 | 在新事件入站冻结有效计划，巡检、整改适配及 SCRM 合同消费固定正文与段开关；两开顺序引用后艾特，仅艾特不要求引用提交，全关保留巡检台账；计划无效或解析异常整次不发 | [巡检消费者](../../middle_platform/posting_compliance.py)、[本机整改适配](../workbench-main-switch/local_posting_remediation.py)、[SCRM 合同](../../integrations/scrm106/scrm_wecom_test_quote.py)、[贯通测试](../workbench-main-switch/test_reply_configuration_flow.py)、[出站回归](../../tests/test_configured_patrol_outbound.py)；协议替身及合成结果不作为真实群送达证据 |
+| 03 S03 实际消费者与四组合 | 在新事件入站冻结有效计划，巡检、整改适配及 SCRM 合同消费固定正文与段开关；两开顺序引用后艾特，仅艾特不要求引用提交，全关保留巡检台账；计划无效或解析异常整次不发；动作回执抽屉显示原帖／成员目标及两份快照正文，详情与列表采用一致的只读中断结果投影 | [巡检消费者](../../middle_platform/posting_compliance.py)、[本机整改适配](../workbench-main-switch/local_posting_remediation.py)、[SCRM 合同](../../integrations/scrm106/scrm_wecom_test_quote.py)、[贯通测试](../workbench-main-switch/test_reply_configuration_flow.py)、[出站回归](../../tests/test_configured_patrol_outbound.py)、[工作台回执](../../middle_platform/web/workbench/app.js)；协议替身及合成结果不作为真实群送达证据 |
 
-本批配置专项曾完成 46 项定向回归，覆盖 S03 配置／API／UI及修正后的三项既有群规则测试；connected 最小 shell 环境未知投影另有 4 项定向通过。权限桥接及验收工作台两文件后续全量为 124 passed。这些是相应改动时点的局部结果，不替代正在运行的最终两分片整体回归，也不从相加数字推定完整覆盖。最终准确命令、通过／失败／跳过及 head 以实施执行记录为准。
+阶段配置专项 46 项、connected 最小 shell 4 项及权限桥接／验收工作台 124 项均是对应改动时点的结果。首批两分片随后完成：workbench 918 passed；core 1316 passed、2 skipped，合计 2234 passed、2 skipped。两分片执行期间最后两处 P2 修复后相关 12 项复跑通过，未重新完整跑两分片，12 项不重复相加；双 JS 静态检查、diff 检查与独立只读 review 通过。准确命令、时间、skip 原因、源码阶段与交付边界见[实施执行记录](execution-record.md)。
 
 04–14 的实际执行状态均为 `not-started`。下表列出其差量，不能因已有基础代码而记为开工或完成；后续基线为本批最终已验收、远端实际可取得的 PR 完整 head，不依赖 main 先合并。
 

@@ -37,14 +37,20 @@ def main():
                    "member_count": count} for group, name, count in (("apples", "Synthetic Apples", 1),
                     ("berries", "Synthetic Berries", None), ("citrus", "Synthetic Citrus", 1))]
         fail = root / "directory-unavailable"
+        client = root / "client-revision"
+        identity = root / "identity-revision"
+
+        def revisions():
+            return {"binding_revision": "synthetic-client-v2" if client.exists() else "synthetic-version",
+                    "identity_revision": "synthetic-provider-v2" if identity.exists() else "synthetic-provider"}
 
         def catalog():
             if fail.exists():
                 raise OSError("synthetic directory fault")
-            return routes
+            return [{**row, **revisions()} for row in routes]
 
         def roster(route):
-            return {"route": route, "binding_revision": "synthetic-version", "members": [{"member_id": "synthetic-staff",
+            return {"route": route, **revisions(), "members": [{"member_id": "synthetic-staff",
                 "nickname": "Synthetic Staff", "membership_id": route["group_id"] + ":join", "current": True,
                 "verified": True, "joined_at": int(time.time()) - 1000}]}
 
@@ -57,7 +63,8 @@ def main():
             remote_password_file=str(keys["operator"]),
             users={"admin": {"password": "synthetic-browser-admin", "role": "admin"},
                    "staff": {"password": "synthetic-browser-staff", "role": "operator"}}), threaded=True)
-        print(json.dumps({"workbench": f"http://127.0.0.1:{workbench.server_port}", "fault_file": str(fail)}), flush=True)
+        print(json.dumps({"workbench": f"http://127.0.0.1:{workbench.server_port}", "fault_file": str(fail),
+                          "client_file": str(client), "identity_file": str(identity)}), flush=True)
         try:
             workbench.serve_forever()
         finally:

@@ -18,3 +18,30 @@ Windows 本机 `Python 3.13.17`（隔离 `.venv`，仓库 `requirements-dev.txt`
 - `pytest -q tests deploy/test_prepare.py .scratch/workbench-main-switch -k 'not workbench' --durations=10`：861 通过，770 未选，1 个依赖独立 Autoloop checkout 的测试跳过。
 - `node .scratch/group-onboarding-global-members/browser_acceptance.mjs`：通过，含真实浏览器登录、目录刷新、搜索、选择、保存、全局员工筛选与移除、目录失败、缺失 CSRF 及伪造 operator。
 - `git diff --check`：通过。真实绑定、原生供应商响应实测、真实商户后端、受管现存快照和真实渠道提交/收件人送达均未执行。
+
+## PR 12 首轮返工
+
+laptop32，Task `task_99348612f053`，Dispatch `ctx_00541c11c85d`。在 PR 原 head `19fa2c5aa66cfac41424c06a7f5c565d174d1a3c` 追加提交；base 仍为 `ecaabd2dd9bb18712d1f2544b09989631227795d`。未部署、未合并、未启用真实群或发送。PR：https://github.com/reterwang/automated-group-operations/pull/12
+
+| 编号 | 修复与合成验收 |
+|---|---|
+| R1 | `wecom_members.py` 分开稳定人员域与当前绑定证明。`posting_roster.py` 按通道/业务域/账号/绑定定位；核实同一供应商实例的绑定后，刷新 client/registry proof 并显式重确认群仍沿用员工；身份不能延续则可见待核。原 PR 旧键只在当前完整 proof 精确匹配时迁移；否则保留为未归域待核，不能用 raw ID 自动匹配为员工。 |
+| R2 | 只在该人员移除或显式重核时建立非员工事件边界；未改动的商户不重新确认，不废止其旧来源。真实消费者继续读同一角色解析。合成链路验证移除员工本人旧事件冻结但另一商户旧事件仍为非员工。 |
+| R3 | 旧代次不匹配和旧名单不可用均保留待核原因；同一人跨群冲突显示，未审核人员不随其他人保存自动解决。管理员显式重核后只对符合新边界和当前群证明的新事件生效。 |
+| R4 | 实际 CallbackHandler 对已有、已验证原群收件范围的员工、自发及图片写入原表；断开原文留存和旧业务分支。SQLite 回读原文/类型/方向并验证重复回调仅一条，无 legacy enqueue、needs 或普通发送。 |
+| R5 | SCRM outbox 保留在线代次；断连前未 claim 的 pending、retry、SCRM bridge 重建前 pending 按 recovery 留证且中台不产生新 batch。恢复后真正新消息完成识别和事项处理，重复与旧 epoch 不补发。 |
+| R6 | 只有成功接收且身份仍可核的当前 epoch 消息刷新接管证据；旧消息探针、超时、重建中台都不能标 active，业务身份资格状态与接管分开。 |
+| R7 | 实际 `local_reply_backend.create_app` 与 SCRM bridge 组合：第二群独立 approved/货盘查询都带原生群 ID，核实库存后事项可回读，计数为处理完成；旧历史 hold、第二群无引用提交。原群样本/引用由原有定向与分片回归覆盖。 |
+
+### 返工验证
+
+Windows laptop32，隔离 `.venv` 的 Python 3.13.17、Node 24.22.3、Edge。下列 pytest 使用 `.venv/Scripts/python.exe -m pytest`。
+
+- 上节完整十文件定向命令：最终版 176 通过（103.78 秒，包括加强后的第二群链路及新增真实 local-reply 组合）。
+- `-q .scratch/workbench-main-switch/test_main_backend.py::test_workbench_native_second_group_via_scrm .scratch/workbench-main-switch/test_local_reply_backend.py::test_workbench_native_local_reply_combination`：两条合成链路通过。原 head 证据：R6 旧探针使接管状态误变 active；将 R7 组合测试复制到 `git archive 19fa2c5aa66cfac41424c06a7f5c565d174d1a3c` 临时展开目录，返回 `nothing` 而不是 `done`。没有为每个 R 单独记录原 head 红测；R2 直接断言公共角色边界，未逐项重放每个商品/群规/发送场景。
+- `-q tests deploy/test_prepare.py .scratch/workbench-main-switch -k 'workbench' --durations=10`：771 通过、862 未选、1 失败（既有 `test_connected_workbench_reads_original_data_and_controls_its_worker_and_policy`，本次为恢复后回环 `/internal/run` 三秒 HTTP 读取超时，不是 HTTP 503 或业务断言）。`-q tests/test_workbench_end_to_end.py::test_connected_workbench_reads_original_data_and_controls_its_worker_and_policy` 单独复跑 1 通过，不代表全分片绿。
+- `-q tests deploy/test_prepare.py .scratch/workbench-main-switch -k 'not workbench' --durations=10`：861 通过、1 跳过（外部 Autoloop checkout）、772 未选。两分片在补强个别回归断言前启动，最终版本另跑定向用例。
+- `node .scratch/group-onboarding-global-members/browser_acceptance.mjs`：实际 Edge 复验通过；搜索、勾选、保存、目录读回、稳定域延续、待核后确认、员工移除与失败状态。证据在 `evidence/operations.md` 和同目录四张合成截图。
+- `git diff --check`：通过。GitHub Actions 两个 run 合计 8 jobs 因账户付款失败或额度限制未获 runner，没执行测试；未修改 CI、重试或变更 Billing。未使用真实供应商、真实账号、数据或渠道；Python 3.12/Linux 矩阵及受管现存实例留待验证。
+
+回退保持旧数据库、旧逐群记录和历史活动；不要将迁移后角色、恢复 outbox 或第二群历史重新排队。若计划恢复本 PR 之前配置，先关闭 native、核对 hold 与原群原样本/引用角色；新旧两端协同替换，隔离验收绑定、当前成员证明、epoch 与独立批准。运行快照及实际权限未核实，不得把本次离线验收当部署许可。

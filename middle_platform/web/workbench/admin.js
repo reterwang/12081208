@@ -859,13 +859,15 @@ function renderGlobalEmployees(ctx) {
   const domain = list(store.snapshot?.domains).find((row) => row.domain_id === store.domain);
   const editable = admin(ctx) && !mobile() && !store.busy && !store.stale && domain?.available;
   const statuses = {employee: "员工", non_employee: "非员工 · 商户权限另核", legacy_conflict: "旧角色冲突 · 待处理", review: "当前在群身份待核"};
+  const reasons = {identity_continuity_unproven: "原角色的身份延续待核", legacy_membership_changed: "旧入群代次不匹配", roster_unavailable: "当前原生名单待核"};
   const query = store.query.trim().toLowerCase();
   const rows = list(domain?.members).filter((member) => patrolSearchValue(member).includes(query)).map((member) =>
-    `<li><label class="admin-checkbox"><input type="checkbox" data-action="admin-input" data-draft="global-employee" value="${escape(ctx, member.member_id)}" ${store.selected?.has(member.member_id) ? "checked" : ""}${editable ? "" : " disabled"}> <span>${escape(ctx, member.nickname || "未提供昵称")} · ${escape(ctx, member.member_id)}<small class="admin-cell-meta">${escape(ctx, member.groups.join("、") || "当前不在可核实的接管群")}</small></span></label>${ctx.badge(statuses[member.status] || statuses.review, member.status === "employee" ? "brand" : "neutral")}</li>`);
+    `<li><label class="admin-checkbox"><input type="checkbox" data-action="admin-input" data-draft="global-employee" value="${escape(ctx, member.member_id)}" ${store.selected?.has(member.member_id) ? "checked" : ""}${editable && (member.groups.length || member.employee) ? "" : " disabled"}> <span>${escape(ctx, member.nickname || "未提供昵称")} · ${escape(ctx, member.member_id)}<small class="admin-cell-meta">${escape(ctx, member.groups.join("、") || "当前不在可核实的接管群")}</small></span></label>${ctx.badge(statuses[member.status] || statuses.review, member.status === "employee" ? "brand" : "neutral")}${reasons[member.review_reason] ? `<small>${reasons[member.review_reason]}</small>` : ""}</li>`);
   return `<section class="card admin-policy-card admin-patrol-card" aria-label="全局员工名单"><div class="admin-card-heading"><div><h2>全局员工名单</h2><p class="muted">同一账号和绑定中的原生成员只维护一次；不会授权商户交易。</p></div>${button(ctx, "刷新全局员工", "admin-global-employees-read", {disabled: store.busy})}</div>
     ${store.feedback ? notice(ctx, store.feedback, store.stale ? "warning" : "brand") : ""}
     ${store.snapshot?.configured === false ? '<p>中台尚未启用原生群接管。</p>' : ""}
     ${store.snapshot?.available === true && !domain ? '<p>当前没有可核实的已选群。</p>' : ""}
+    ${list(store.snapshot?.unassigned_legacy_employee_ids).length ? `<p>未能关联到当前身份域的旧员工记录（待核）：${escape(ctx, store.snapshot.unassigned_legacy_employee_ids.join("、"))}</p>` : ""}
     ${domain ? `${select(ctx, "身份域", "employee_domain", store.snapshot.domains.map((row) => ({value: row.domain_id,
       label: `${row.scope} · ${row.account_id} / ${row.binding_id}`})), domain.domain_id, 'data-action="admin-input" data-draft="employee-domain"')}
       ${!domain.available ? notice(ctx, "至少一个当前成员名单不可核实，不能保存。", "warning") : ""}
@@ -878,6 +880,7 @@ function selectGlobalDomain(store, key) {
   const domain = list(store.snapshot?.domains).find((row) => row.domain_id === key);
   store.domain = domain?.domain_id;
   store.selected = new Set(list(domain?.members).filter((member) => member.employee).map((member) => member.member_id));
+  store.reviewed = new Set();
 }
 
 async function useGlobalEmployees(ctx, action) {
@@ -893,6 +896,7 @@ async function useGlobalEmployees(ctx, action) {
     const result = save ? await ctx.api(GLOBAL_EMPLOYEES_PATH, {method: "PUT", body: {
       domain_id: domain.domain_id, expected_version: domain.version, roster_revision: domain.roster_revision,
       employee_ids: [...store.selected].sort(),
+      review_ids: [...store.reviewed].sort(),
     }}) : await ctx.api(GLOBAL_EMPLOYEES_PATH);
     if (store.session !== ctx.session) return;
     if (!Array.isArray(result?.domains) || result.domains.some((row) => !Array.isArray(row.members)
@@ -1509,6 +1513,8 @@ function updateDraft(ctx, element) {
         && domain.members.some((member) => member.member_id === element.value)) {
       if (value) store.selected.add(element.value);
       else store.selected.delete(element.value);
+      if (domain.members.some((member) => member.member_id === element.value && member.groups.length
+          && ["review", "legacy_conflict"].includes(member.status))) store.reviewed.add(element.value);
     }
     return;
   }

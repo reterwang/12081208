@@ -2365,7 +2365,7 @@ def record_message(event, *, durable_handoff=None, wecom_handoff=None, trade_inb
     conversation_id = data.get("conversation_id")
     if not conversation_id:
         return
-    legacy_automation = not trade_inbox_enabled(CONFIG)
+    legacy_automation = trade_inbox_account is None and not trade_inbox_enabled(CONFIG)
     if not legacy_automation and wecom_handoff is None and trade_inbox_account is None:
         return
 
@@ -24862,6 +24862,13 @@ class CallbackHandler(BaseHTTPRequestHandler):
                     owned, source_payload = middle_platform_bridge().wecom_source_event(event, recordable=recordable_message)
                     result = (record_message(event, wecom_handoff=source_payload)
                               if local_callback and source_payload is not None else None)
+                    if (owned and local_callback and source_payload is None and recordable_message
+                            and CONFIG.get("MIDDLE_PLATFORM_WECOM_NATIVE_ONBOARDING") is True):
+                        route = managed_trade_inbox_route()
+                        if route is not None and (event.get("data") or {}).get("conversation_id") == route.group:
+                            client = middle_platform_bridge()._wecom_client(route.binding, route.account)
+                            if trade_inbox_callback_allowed(event, route, client):
+                                record_message(event, trade_inbox_account=route.account)
                 if owned:
                     if not local_callback:
                         self.write_json({"error": "callback_requires_local_router"}, status=403)

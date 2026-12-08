@@ -261,7 +261,8 @@ class NativeBatchRunner:
                 else:
                     store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"])
                 processed += 1
-        return {"outcome": "done" if processed else "nothing", "summary": f"Processed {processed} current WeCom batches"}
+        return {"outcome": "done" if processed else "nothing", "summary": f"Processed {processed} current WeCom batches",
+                "processed": processed}
 
 
 def start_native_worker(application, runner, poll_seconds):

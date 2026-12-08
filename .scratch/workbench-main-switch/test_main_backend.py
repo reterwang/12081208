@@ -237,18 +237,20 @@ def test_workbench_native_second_group_via_scrm(deployment, tmp_path, monkeypatc
     write_json(Path(deployment["file"]), deployment["config"])
 
     proof = "fixture-binding-revision"
+    identity = "fixture-stable-identity"
     rows = [{"route": route, "name": name, "binding_revision": proof, "member_count": count}
             for route, name, count in ((original, "Original", 4), (second, "Second", None), (unselected, "Unselected", 4))]
     directory_failed = False
     now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
     joined, nickname = now - 100, "Synthetic employee"
     reviewed, rejected = "fixture-employee", "unknown"
 
     def directory():
-        return None if directory_failed else rows
+        return None if directory_failed else [{**row, "binding_revision": proof, "identity_revision": identity} for row in rows]
 
     def members(route):
-        return {"route": route, "binding_revision": proof, "members": [
+        return {"route": route, "binding_revision": proof, "identity_revision": identity, "members": [
             {"member_id": sender, "membership_id": f"{route['group_id']}:{sender}:{joined}", "nickname": nickname,
              "current": True, "verified": True, "joined_at": joined} for sender in (BUYER, reviewed, rejected, ACCOUNT)]}
 
@@ -289,10 +291,15 @@ def test_workbench_native_second_group_via_scrm(deployment, tmp_path, monkeypatc
         MIDDLE_PLATFORM_WECOM_START_AT=now - 500, MIDDLE_PLATFORM_WECOM_SENDER="", MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT="",
         internal_sender_ids=[BUYER])
     monkeypatch.setattr(case.scrm, "now_ts", lambda: now)
+    monkeypatch.setattr(case.scrm, "schedule_message_image_persist", Mock())
     receipts = []
+    disconnected = False
+    reject_event = False
 
     def source_open(_opener, request, timeout=None):
         assert request.full_url == "http://127.0.0.1:19873/api/events"
+        if disconnected or reject_event and "event_id" in json.loads(request.data):
+            raise OSError("synthetic disconnect")
         response = upstream.post("/api/events", data=request.data, headers=dict(request.header_items()))
         receipts.append(response.json)
         return _LocalResponse(response)
@@ -320,7 +327,19 @@ def test_workbench_native_second_group_via_scrm(deployment, tmp_path, monkeypatc
     assert submit("401", unselected) == (200, b"ok")
     assert submit("402", second, reviewed) == (200, b"ok")
     assert submit("403", second, timestamp=epoch["started_at"]) == (200, b"ok")
-    assert not case.rows("middle_platform_source_outbox")
+    assert next(row for row in upstream.get(whitelist_path).json["routes"] if row["route"] == second)["active"] is False
+    assert not case.rows("middle_platform_source_outbox"), receipts
+    assert submit("409", original, reviewed) == (200, b"ok")
+    assert submit("409", original, reviewed) == (200, b"ok")
+    assert {row["message_id"] for row in case.rows("messages")} == {"409"}
+    image = callback("410", now, conversation=original["group_id"])
+    image["data"]["content_type"] = 101
+    assert case.submit(image) == (200, b"ok")
+    assert submit("411", original, ACCOUNT) == (200, b"ok")
+    inbox = {row["message_id"]: row for row in case.rows("messages")}
+    assert json.loads(inbox["409"]["raw_json"])["data"]["content"] == TEXT
+    assert json.loads(inbox["410"]["raw_json"])["data"]["content_type"] == 101
+    assert inbox["411"]["direction"] == "out"
     assert submit("404", second) == (200, b"ok")
     accepted = assert_delivered("404", second)
     assert "batch_id" in accepted
@@ -338,6 +357,36 @@ def test_workbench_native_second_group_via_scrm(deployment, tmp_path, monkeypatc
     readback = upstream.get("/api/workbench/bridge/state").json
     assert {demand["group_id"] for demand in readback["demands"]} == selected
     assert any(row["route"] == second and row["active"] for row in upstream.get(whitelist_path).json["routes"])
+    assert submit("412", second) == (200, b"ok")
+    now += 11
+    disconnected = True
+    assert not case.deliver_once()
+    assert next(row for row in case.rows("middle_platform_source_outbox") if row["message_id"] == "412")["attempts"] == 0
+    now += 11
+    disconnected = False
+    recovered_pending = assert_delivered("412", second)
+    assert recovered_pending["ignored"] == "wecom_group_not_active"
+    assert submit("413", second) == (200, b"ok")
+    assert "batch_id" in assert_delivered("413", second)
+    assert service.run({})["outcome"] == "done"
+    assert submit("414", second) == (200, b"ok")
+    reject_event = True
+    assert case.deliver_once()
+    retry = next(row for row in case.rows("middle_platform_source_outbox") if row["message_id"] == "414")
+    assert retry["status"] == "pending" and retry["attempts"] == 1
+    reject_event = False
+    now = max(now + 1, int(retry["available_at"]) + 1)
+    assert assert_delivered("414", second)["ignored"] == "wecom_group_not_active"
+    assert submit("415", second) == (200, b"ok")
+    bridge = case.scrm.middle_platform_bridge()
+    monkeypatch.setattr(case.scrm, "MIDDLE_PLATFORM_BRIDGE", type(bridge)(
+        bridge.connect, bridge.config, clock=lambda: now, environ=bridge.environ))
+    assert assert_delivered("415", second)["ignored"] == "wecom_group_not_active"
+    assert submit("416", second) == (200, b"ok")
+    assert "batch_id" in assert_delivered("416", second)
+    assert service.run({})["outcome"] == "done"
+    now += 121
+    assert next(row for row in upstream.get(whitelist_path).json["routes"] if row["route"] == second)["active"] is False
 
     rows.append({"route": future, "name": "Future", "binding_revision": proof})
     assert save_groups(upstream.get(whitelist_path).json, selected | {future["group_id"]}).status_code == 200
@@ -348,12 +397,14 @@ def test_workbench_native_second_group_via_scrm(deployment, tmp_path, monkeypatc
     joined = now
     assert service.posting.roster.effective_role(second, reviewed, now) == "review"
     assert service.posting.roster.effective_role(second, reviewed, now + 1) == "employee"
+    joined = now - 100
     domain = upstream.get(global_path).json["domains"][0]
     assert {row["nickname"] for row in domain["members"]} == {nickname}
     assert upstream.put(global_path, headers=headers, json={**payload, "employee_ids": [],
         "expected_version": domain["version"], "roster_revision": domain["roster_revision"]}).status_code == 200
     assert service.posting.roster.effective_role(second, reviewed, now) == "review"
     assert service.posting.roster.effective_role(second, reviewed, now + 1) == "non_employee"
+    assert service.posting.roster.effective_role(second, BUYER, now - 1) == "non_employee"
 
     from middle_platform.posting_roster import ROSTER_KIND, _digest
 
@@ -390,7 +441,40 @@ def test_workbench_native_second_group_via_scrm(deployment, tmp_path, monkeypatc
     assert not case.deliver_once()
     restarted = backend.create_app(deployment["file"], members_reader=members, group_directory=directory, start_worker=False)
     assert restarted.extensions["trade_service"].group_whitelist.epoch(second) == service.group_whitelist.epoch(second)
+    restarted_service = restarted.extensions["trade_service"]
+    assert not any(row["active"] for row in restarted_service.wecom_group_status(restarted_service.group_whitelist.snapshot())["routes"])
     assert restarted.extensions["trade_service"].run({})["outcome"] == "nothing"
+    domain = upstream.get(global_path).json["domains"][0]
+    assert upstream.put(global_path, headers=headers, json={**payload, "expected_version": domain["version"],
+        "roster_revision": domain["roster_revision"]}).status_code == 200
+    proof = "new-client-and-binding-metadata"
+    awaiting = upstream.get(whitelist_path).json
+    assert not any(row["active"] for row in awaiting["routes"])
+    assert save_groups(awaiting, selected).status_code == 200
+    now += 1
+    assert service.posting.roster.effective_role(second, reviewed, now) == "employee"
+    assert upstream.get(global_path).json["domains"][0]["domain_id"] == domain["domain_id"]
+    identity = "new-unproven-native-provider"
+    assert save_groups(upstream.get(whitelist_path).json, selected).status_code == 200
+    now += 1
+    assert service.posting.roster.effective_role(second, reviewed, now) == "review"
+    assert next(row for row in upstream.get(global_path).json["domains"][0]["members"] if row["member_id"] == reviewed)[
+        "review_reason"] == "identity_continuity_unproven"
+    service.store.put(ROSTER_KIND, _digest(original), {"route": original, "confirmed_at": now - 10,
+        "memberships": {reviewed: "previous-join"}, "employee_ids": [reviewed]})
+    service.store.put(ROSTER_KIND, _digest(second), {"route": second, "confirmed_at": now - 10,
+        "memberships": {BUYER: "previous-buyer-join"}, "employee_ids": [BUYER]})
+    domain = upstream.get(global_path).json["domains"][0]
+    assert next(row for row in domain["members"] if row["member_id"] == BUYER)["review_reason"] == "legacy_membership_changed"
+    assert service.posting.roster.effective_role(second, BUYER, now) == "review"
+    assert upstream.put(global_path, headers=headers, json={**payload, "employee_ids": [rejected],
+        "expected_version": domain["version"], "roster_revision": domain["roster_revision"]}).status_code == 200
+    assert service.posting.roster.effective_role(second, BUYER, now + 1) == "review"
+    domain = upstream.get(global_path).json["domains"][0]
+    assert upstream.put(global_path, headers=headers, json={**payload, "review_ids": [reviewed, BUYER],
+        "expected_version": domain["version"], "roster_revision": domain["roster_revision"]}).status_code == 200
+    assert service.posting.roster.effective_role(second, BUYER, now) == "review"
+    assert service.posting.roster.effective_role(second, BUYER, now + 1) == "non_employee"
     case.legacy.assert_not_called()
     case.legacy_needs.assert_not_called()
     forbidden.assert_not_called()

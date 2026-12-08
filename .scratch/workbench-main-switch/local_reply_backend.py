@@ -174,7 +174,7 @@ class FreshPurchaseRunner:
             service.group_rules.run()
             service.test_purchase_quotes.run()
             if self.native_runner:
-                self.native_runner.run(excluded_group=self.route["group_id"])
+                processed += self.native_runner.run(excluded_group=self.route["group_id"])["processed"]
         return {"outcome": "done" if processed else "nothing", "summary": f"已处理 {processed} 个新测试群批次；样本查货与引用回执见群规则"}
 
 

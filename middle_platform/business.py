@@ -116,11 +116,12 @@ class TradeService:
         epoch = self.group_whitelist.epoch(route)
         if not epoch:
             return {**probe, "status": "not_active", "epoch": None}
-        self.native_handoff[epoch["id"]] = self.clock()
         if (occurred <= max(self.native_started_at, epoch["started_at"])
                 or self.clock() - occurred > NATIVE_MAX_INTAKE_DELAY):
             return {**probe, "status": "outside_activation", "epoch": None}
         role = self.posting.roster.effective_role(route, sender, occurred)
+        if role == "review":
+            self.native_handoff.pop(route["group_id"], None)
         return {**probe, "status": role, "epoch": epoch["id"]}
 
     def wecom_group_status(self, snapshot):
@@ -130,7 +131,9 @@ class TradeService:
             if not row["active"]:
                 continue
             epoch = self.group_whitelist.epoch(row["route"])
-            row["active"] = bool(epoch and self.clock() - self.native_handoff.get(epoch["id"], float("-inf")) <= 120)
+            evidence = self.native_handoff.get(row["route"]["group_id"]) if epoch else None
+            row["active"] = bool(evidence and evidence[0] == epoch["id"] and 0 <= self.clock() - evidence[1] <= 120
+                and self.posting.roster.effective_role(row["route"], evidence[2], evidence[3]) == "non_employee")
             row["status"] = "active" if row["active"] else "handoff_unverified"
             row["business_identity"] = "pending" if isinstance(self.backend, MissingTradeBackend) else "requires_member_approval"
         return snapshot
@@ -246,6 +249,8 @@ class TradeService:
             if epoch and self.group_whitelist.native:
                 role = self.posting.roster.effective_role(_coordinates(event), event.get("sender_id"), event["occurred_at"])
                 if role != "non_employee":
+                    if role == "review":
+                        self.native_handoff.pop(event["group_id"], None)
                     result = {"accepted": True, "ignored": "wecom_identity_" + role,
                               "event_id": event["event_id"], **group_grant}
                     self.store.finish_event(event["event_id"], event, result)
@@ -299,6 +304,8 @@ class TradeService:
             self.store.reschedule(work_key, batch["quiet_at"])
             result = {"accepted": True, "event_id": event["event_id"], "batch_id": batch["id"], "quiet_at": batch["quiet_at"], **group_grant}
             self.store.finish_event(event["event_id"], event, result)
+            if epoch and self.group_whitelist.native:
+                self.native_handoff[event["group_id"]] = (epoch, self.clock(), event["sender_id"], event["occurred_at"])
             self.store.audit("event:" + event["event_id"], "message_received" if event["type"] == "wechat.message" else event["type"],
                              batch["group_id"], batch["id"], "channel", {"event_id": event["event_id"]})
             self.posting.stage(event, batch["id"])
@@ -805,13 +812,19 @@ class TradeService:
 
     def _snapshot(self, demand: dict, *, preferred_group_id: str | None = None) -> dict:
         group_id = demand["group_id"] if preferred_group_id is None else preferred_group_id
-        sample = getattr(self.backend, "data_source", None) == "sample"
-        dataset = getattr(self.backend, "dataset_id", None) if sample else None
-        if sample and (not group_id or group_id != getattr(self.backend, "group_id", None)
-                       or self.store.scope != getattr(self.backend, "scope", None)
+        backend = self.backend
+        if self.group_whitelist.native and group_id and getattr(backend, "data_source", None) == "sample" and group_id != backend.group_id:
+            backend = getattr(backend, "other_groups", None)
+            if backend is None or getattr(backend, "data_source", None) == "sample":
+                raise IntegrationUnavailable("independent group inventory is unavailable")
+        sample = getattr(backend, "data_source", None) == "sample"
+        dataset = getattr(backend, "dataset_id", None) if sample else None
+        if sample and (not group_id or group_id != getattr(backend, "group_id", None)
+                       or self.store.scope != getattr(backend, "scope", None)
                        or not isinstance(dataset, str) or not dataset):
             raise PermissionError("sample inventory is outside the authorized scope or group")
-        snapshot = self.backend.query_goods(demand["buyer_id"], demand["filters"])
+        snapshot = backend.query_goods(demand["buyer_id"], demand["filters"],
+            **({"group_id": group_id} if self.group_whitelist.native and group_id else {}))
         data_source = snapshot.get("data_source") if isinstance(snapshot, dict) else None
         if sample != (data_source == "sample") or sample and snapshot.get("dataset_id") != dataset:
             raise IntegrationUnavailable("sample inventory provenance could not be verified")

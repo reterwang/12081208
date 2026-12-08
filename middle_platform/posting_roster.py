@@ -72,10 +72,13 @@ class PostingRoster:
             return None
         return self._proof(route, proof)
 
-    def _proof(self, route, proof, binding_revision=None):
+    def _proof(self, route, proof, binding_revision=None, identity_revision=None):
         fields = {"route", "members"} | ({"binding_revision"} if binding_revision is not None else set())
+        if identity_revision is not None:
+            fields.add("identity_revision")
         if (not isinstance(proof, dict) or set(proof) != fields or proof["route"] != route
-                or binding_revision is not None and proof["binding_revision"] != binding_revision):
+                or binding_revision is not None and proof["binding_revision"] != binding_revision
+                or identity_revision is not None and proof["identity_revision"] != identity_revision):
             return None
         members = proof["members"]
         if not isinstance(members, list) or len(members) > MAX_MEMBERS:
@@ -95,14 +98,33 @@ class PostingRoster:
         return current
 
     @staticmethod
-    def _domain(route, proof):
-        return _digest(["wecom", route["scope"], route["account_id"], route["binding_id"], proof])
+    def _coordinates(route):
+        return ["wecom", route["scope"], route["account_id"], route["binding_id"]]
 
-    def _native_members(self, route, revision):
+    def _native_members(self, route, revision, identity=None):
         try:
-            return self._proof(route, self.reader(dict(route)), revision)
+            return self._proof(route, self.reader(dict(route)), revision, identity)
         except Exception:
             return None
+
+    def _global_saved(self, route, revision, identity):
+        coordinates = self._coordinates(route)
+        key = _digest(coordinates)
+        with self.store.transaction():
+            saved = self.store.get(GLOBAL_KIND, key)
+            old = self.store.get(GLOBAL_KIND, _digest([*coordinates, revision]))
+            if saved is None and old is not None:
+                saved = self.store.put(GLOBAL_KIND, key, {**old, "coordinates": coordinates,
+                    "identity_revision": identity, "migrated_from": old["id"],
+                    "role_changed_at": {member: old["confirmed_at"] for member in old["reviewed_ids"]}}, expected_version=0)
+            unresolved = self._unassigned_employees(self.store.list(GLOBAL_KIND))
+        return key, saved, unresolved
+
+    @staticmethod
+    def _unassigned_employees(records):
+        adopted = {row.get("migrated_from") for row in records if row.get("coordinates")}
+        return {member for row in records if not row.get("coordinates") and row["id"] not in adopted
+                for member in row["employee_ids"]}
 
     def _native_domains(self, snapshot):
         domains = {}
@@ -110,8 +132,9 @@ class PostingRoster:
             if not row["active"]:
                 continue
             route, proof = row["route"], row["binding_revision"]
-            key = self._domain(route, proof)
-            domains.setdefault(key, []).append((route, self._native_members(route, proof)))
+            identity = row.get("identity_revision")
+            key = _digest(self._coordinates(route))
+            domains.setdefault(key, []).append((route, self._native_members(route, proof, identity)))
         return domains
 
     def _legacy_votes(self, native_groups):
@@ -122,47 +145,61 @@ class PostingRoster:
                 continue
             for member, membership in legacy["memberships"].items():
                 if current is None:
-                    votes.setdefault(member, set()).add("unverified")
+                    votes.setdefault(member, set()).add("roster_unavailable")
                 elif current.get(member, {}).get("membership_id") == membership:
                     votes.setdefault(member, set()).add("employee" if member in legacy["employee_ids"] else "non_employee")
+                else:
+                    votes.setdefault(member, set()).add("legacy_membership_changed")
         return votes
 
-    def _legacy_groups(self, route, proof, checked_groups):
+    def _legacy_groups(self, route, proof, identity, checked_groups):
         checked = {row["group_id"]: current for row, current in checked_groups}
         return [(row["route"], checked[row["route"]["group_id"]] if row["route"]["group_id"] in checked else
-                 self._native_members(row["route"], proof)) for row in self.store.list(ROSTER_KIND)
+                 self._native_members(row["route"], proof, identity)) for row in self.store.list(ROSTER_KIND)
                 if all(row["route"][field] == route[field] for field in ("scope", "account_id", "binding_id"))]
 
     def _global_view(self, key, groups, catalog):
-        saved = self.store.get(GLOBAL_KIND, key)
-        known = set((saved or {}).get("employee_ids", []))
-        reviewed = set((saved or {}).get("reviewed_ids", []))
         route = groups[0][0]
-        binding_revision = next(row["binding_revision"] for row in catalog["routes"] if row["route"] == route)
-        legacy_groups = self._legacy_groups(route, binding_revision, groups)
+        entry = next(row for row in catalog["routes"] if row["route"] == route)
+        binding_revision, identity_revision = entry["binding_revision"], entry.get("identity_revision")
+        identity = identity_revision or binding_revision
+        _, saved, unresolved = self._global_saved(route, binding_revision, identity)
+        known = set((saved or {}).get("employee_ids", []))
+        pending = set((saved or {}).get("pending_reverification", []))
+        same_identity = saved is None or saved.get("identity_revision") == identity
+        reviewed = set((saved or {}).get("reviewed_ids", [])) if same_identity else set()
+        legacy_groups = self._legacy_groups(route, binding_revision, identity_revision, groups)
         votes = self._legacy_votes(legacy_groups)
         members = {}
-        for route, current in groups:
-            for identity, proof in (current or {}).items():
-                if identity == route["account_id"]:
+        for group_route, current in groups:
+            for member, proof in (current or {}).items():
+                if member == group_route["account_id"]:
                     continue
-                row = members.setdefault(identity, {"member_id": identity, "nickname": proof["nickname"], "groups": []})
-                row["groups"].append(route["group_id"])
-        for identity in known:
-            members.setdefault(identity, {"member_id": identity, "nickname": "", "groups": []})
-        available = all(current is not None for _, current in groups)
+                row = members.setdefault(member, {"member_id": member, "nickname": proof["nickname"], "groups": []})
+                row["groups"].append(group_route["group_id"])
+        for member in known | pending | {member for member, roles in votes.items() if roles - {"non_employee"}}:
+            if member != route["account_id"]:
+                members.setdefault(member, {"member_id": member, "nickname": "", "groups": []})
+        available = all(current is not None for _, current in groups) and len({
+            row.get("identity_revision", row["binding_revision"]) for row in catalog["routes"]
+            if row["route"] in [group_route for group_route, _ in groups]}) == 1
         version = saved["_version"] if saved else 0
         revision = _digest([catalog["route_revision"], catalog["version"],
                             [(route, self._memberships(current)) for route, current in groups],
                             {identity: sorted(roles) for identity, roles in votes.items()}]) if available else None
-        for identity, row in members.items():
-            legacy = votes.get(identity, set()) if identity not in reviewed else set()
-            row["employee"] = identity in known or legacy == {"employee"}
+        for member, row in members.items():
+            legacy = votes.get(member, set()) if member not in reviewed else set()
+            row["employee"] = (member in known and same_identity) or legacy == {"employee"}
+            reason = ("identity_continuity_unproven" if member in pending or member in known and not same_identity
+                      or member in unresolved and member not in reviewed
+                      else next((reason for reason in ("roster_unavailable", "legacy_membership_changed") if reason in legacy), None))
             row["status"] = ("legacy_conflict" if {"employee", "non_employee"} <= legacy else
-                             "review" if not row["groups"] or "unverified" in legacy else
+                             "review" if not row["groups"] or reason else
                              "employee" if row["employee"] else "non_employee")
+            if reason:
+                row["review_reason"] = reason
         return {"domain_id": key, "scope": route["scope"], "account_id": route["account_id"],
-                "binding_id": route["binding_id"], "available": available, "version": version,
+                "binding_id": route["binding_id"], "identity_revision": identity, "available": available, "version": version,
                 "roster_revision": revision, "members": [members[identity] for identity in sorted(members)]}
 
     def global_snapshot(self):
@@ -170,18 +207,35 @@ class PostingRoster:
         if not whitelist.native:
             return {"configured": False, "available": False, "domains": []}
         catalog = whitelist.snapshot()
-        return {"configured": True, "available": catalog["available"], "domains": [
-            self._global_view(key, groups, catalog) for key, groups in self._native_domains(catalog).items()]}
+        domains = {key: self._global_view(key, groups, catalog) for key, groups in self._native_domains(catalog).items()}
+        records = self.store.list(GLOBAL_KIND)
+        for row in records:
+            if row["id"] in domains or not row.get("coordinates"):
+                continue
+            _, scope, account, binding = row["coordinates"]
+            historical = sorted(set(row["employee_ids"]) | set(row.get("pending_reverification", [])))
+            if historical:
+                domains[row["id"]] = {"domain_id": row["id"], "scope": scope, "account_id": account, "binding_id": binding,
+                    "available": False, "roster_revision": None, "version": row["_version"], "members": [
+                        {"member_id": member, "nickname": "", "groups": [], "employee": member in row["employee_ids"],
+                         "status": "review", "review_reason": "roster_unavailable"} for member in historical]}
+        return {"configured": True, "available": catalog["available"], "domains": list(domains.values()),
+                "unassigned_legacy_employee_ids": sorted(self._unassigned_employees(records))}
 
     def save_global(self, payload, actor):
+        fields = {"domain_id", "roster_revision", "expected_version", "employee_ids"}
         if (not isinstance(payload, dict)
-                or payload.keys() != {"domain_id", "roster_revision", "expected_version", "employee_ids"}
+                or not fields <= payload.keys() or payload.keys() - fields - {"review_ids"}
                 or not _valid_id(payload["domain_id"]) or not _valid_id(payload["roster_revision"])
                 or type(payload["expected_version"]) is not int or payload["expected_version"] < 0
                 or not isinstance(payload["employee_ids"], list) or len(payload["employee_ids"]) > MAX_MEMBERS
                 or not all(_valid_id(identity) for identity in payload["employee_ids"])
                 or len(set(payload["employee_ids"])) != len(payload["employee_ids"])):
             raise ValueError("invalid global employee selection")
+        review_ids = payload.get("review_ids", [])
+        if (not isinstance(review_ids, list) or len(review_ids) > MAX_MEMBERS
+                or not all(_valid_id(member) for member in review_ids) or len(set(review_ids)) != len(review_ids)):
+            raise ValueError("invalid member review selection")
         with self.store.transaction():
             snapshot = self.global_snapshot()
             if not snapshot["available"]:
@@ -195,17 +249,30 @@ class PostingRoster:
             if (payload["expected_version"] != domain["version"]
                     or payload["roster_revision"] != domain["roster_revision"]):
                 raise TradeConflict("global employee directory changed after review")
-            employees = sorted(payload["employee_ids"])
             candidates = {row["member_id"] for row in domain["members"] if row["groups"] or row["employee"]}
-            if not set(employees) <= candidates:
+            reviewable = {row["member_id"] for row in domain["members"] if row["groups"] and row["status"] in {"review", "legacy_conflict"}}
+            if not set(payload["employee_ids"]) <= candidates or not set(review_ids) <= reviewable:
                 raise PermissionError("employee is outside of the reviewed identity domain")
-            if any(row["status"] == "review" and row["groups"] for row in domain["members"]):
-                raise IntegrationUnavailable("legacy member roles cannot be verified against the current roster")
             saved = self.store.get(GLOBAL_KIND, key)
-            reviewed = sorted(candidates | set((saved or {}).get("reviewed_ids", [])))
-            if not saved or saved["employee_ids"] != employees or saved["reviewed_ids"] != reviewed:
-                saved = self.store.put(GLOBAL_KIND, key, {"employee_ids": employees, "reviewed_ids": reviewed,
-                    "confirmed_at": self.trade.clock()}, expected_version=domain["version"])
+            same_identity = saved and saved.get("identity_revision") == domain["identity_revision"]
+            review_required = reviewable - set(review_ids)
+            employees = sorted((set(payload["employee_ids"]) - review_required)
+                               | (set(saved["employee_ids"]) & review_required if same_identity else set()))
+            reviewed = sorted((candidates - review_required) | set(saved["reviewed_ids"] if same_identity else []))
+            boundaries = dict(saved.get("role_changed_at", {})) if same_identity else {}
+            pending = set((saved or {}).get("pending_reverification", []))
+            if saved and not same_identity:
+                pending.update(saved["employee_ids"])
+            pending = sorted(pending - set(review_ids))
+            for row in domain["members"]:
+                member = row["member_id"]
+                if member in candidates - review_required and member not in employees and (row["employee"] or member in review_ids):
+                    boundaries[member] = self.trade.clock()
+            if (not same_identity or saved["employee_ids"] != employees or saved["reviewed_ids"] != reviewed
+                    or saved.get("role_changed_at") != boundaries or saved.get("pending_reverification", []) != pending):
+                saved = self.store.put(GLOBAL_KIND, key, {**(saved or {}), "employee_ids": employees, "reviewed_ids": reviewed,
+                    "role_changed_at": boundaries, "confirmed_at": self.trade.clock(), "pending_reverification": pending,
+                    "coordinates": self._coordinates(domain), "identity_revision": domain["identity_revision"]}, expected_version=domain["version"])
                 self.store.audit(f"global-employees:{key}:{saved['_version']}", "wecom_global_employees_changed", "",
                                  key, "authenticated_operator", {"operator": actor, "employee_count": len(employees)})
             return self.global_snapshot()
@@ -220,16 +287,18 @@ class PostingRoster:
         if sender == route["account_id"]:
             return "employee"
         revision = epoch["binding_revision"]
-        current = self._native_members(route, revision)
+        identity = epoch.get("identity_revision")
+        current = self._native_members(route, revision, identity)
         member = (current or {}).get(sender)
         if not member or member["joined_at"] >= occurred_at or whitelist.epoch(route) != epoch:
             return "review"
-        key = self._domain(route, revision)
-        saved = self.store.get(GLOBAL_KIND, key)
-        if saved and sender in saved["reviewed_ids"]:
+        _, saved, unresolved = self._global_saved(route, revision, identity or revision)
+        if saved and saved["identity_revision"] == (identity or revision) and sender in saved["reviewed_ids"]:
             return ("employee" if sender in saved["employee_ids"] else
-                    "review" if occurred_at <= saved["confirmed_at"] else "non_employee")
-        legacy_groups = self._legacy_groups(route, revision, [(route, current)])
+                    "review" if occurred_at <= saved.get("role_changed_at", {}).get(sender, 0) else "non_employee")
+        if sender in unresolved or saved and (sender in saved["employee_ids"] or sender in saved.get("pending_reverification", [])):
+            return "review"
+        legacy_groups = self._legacy_groups(route, revision, identity, [(route, current)])
         votes = self._legacy_votes(legacy_groups).get(sender, set())
         return "employee" if votes == {"employee"} else "non_employee" if votes in (set(), {"non_employee"}) else "review"
 

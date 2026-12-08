@@ -85,7 +85,8 @@ class LocalSampleInventoryBackend(ScopedInventoryBackend):
     def _members(self):
         try:
             proof = self.current_members_reader(deepcopy(self.route))
-            if (not isinstance(proof, dict) or set(proof) not in ({"route", "members"}, {"route", "members", "binding_revision"})
+            if (not isinstance(proof, dict) or set(proof) not in ({"route", "members"}, {"route", "members", "binding_revision"},
+                    {"route", "members", "binding_revision", "identity_revision"})
                     or proof["route"] != self.route or not isinstance(proof["members"], list)
                     or len(proof["members"]) > USER_CONFIG["max_members"]):
                 return None

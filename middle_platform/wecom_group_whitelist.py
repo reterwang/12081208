@@ -97,14 +97,16 @@ class WeComGroupWhitelist:
         group_ids = set()
         for candidate in candidates:
             if (not isinstance(candidate, dict) or not {"route", "name"} <= candidate.keys()
-                    or candidate.keys() - {"route", "name", "member_count", "binding_revision"}):
+                    or candidate.keys() - {"route", "name", "member_count", "binding_revision", "identity_revision"}):
                 return None
             route, name = candidate["route"], candidate["name"]
             count, proof = candidate.get("member_count"), candidate.get("binding_revision")
+            identity = candidate.get("identity_revision", proof)
             if (not _route_valid(route, self.store.scope) or route["group_id"] in group_ids
                     or not isinstance(name, str) or len(name) > 200 or not name.strip() or not name.isprintable()
                     or count is not None and (type(count) is not int or count < 0)
-                    or (proof is not None or getattr(self, "native", False)) and not _valid_id(proof, 128)):
+                    or (proof is not None or getattr(self, "native", False)) and not _valid_id(proof, 128)
+                    or identity is not None and not _valid_id(identity, 128)):
                 return None
             group_ids.add(route["group_id"])
             entries[route_key(route)] = {**candidate, "route": dict(route)}
@@ -126,7 +128,8 @@ class WeComGroupWhitelist:
         known = {key: row for key, row in known.items() if key in selections}
         revoked = set((saved or {}).get("revoked", ())) & selections.keys()
         for key in selections:
-            if key not in entries or key in old_epochs and old_epochs[key].get("binding_revision") != entries[key].get("binding_revision"):
+            if key not in entries or key in old_epochs and any(old_epochs[key].get(field) != entries[key].get(field)
+                    for field in ("binding_revision", "identity_revision")):
                 revoked.add(key)
         if actor is not None:
             revoked.difference_update(entries)
@@ -136,11 +139,13 @@ class WeComGroupWhitelist:
                 continue
             proof = entries[key].get("binding_revision")
             old = old_epochs.get(key)
-            if old and previous[key] == category and old.get("binding_revision") == proof:
+            identity = entries[key].get("identity_revision")
+            if old and previous[key] == category and old.get("binding_revision") == proof and old.get("identity_revision") == identity:
                 epochs[key] = old
             elif actor is not None or (not self.native and key not in revoked and previous.get(key) == category):
                 epochs[key] = {"id": uuid4().hex, "started_at": self.clock(),
-                               **({"binding_revision": proof} if proof is not None else {})}
+                               **({"binding_revision": proof} if proof is not None else {}),
+                               **({"identity_revision": identity} if identity is not None else {})}
         if (previous == selections and old_epochs == epochs and known == (saved or {}).get("known", {})
                 and revoked == set((saved or {}).get("revoked", ()))):
             return saved

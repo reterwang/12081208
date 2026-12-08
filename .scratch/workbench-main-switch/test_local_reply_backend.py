@@ -200,6 +200,92 @@ def reply(deployment, monkeypatch):
     case.ordinary_send.assert_not_called()
 
 
+def test_workbench_native_local_reply_combination(reply, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from tests.test_wecom_workbench_ingress import _LocalResponse, callback
+
+    route = reply.route
+    second = {**route, "group_id": "R:second-native"}
+    root = Path(reply.deployment["file"]).parent
+    config = reply.deployment["config"]
+    config["native_group_onboarding"] = True
+    write_json(Path(reply.deployment["file"]), config)
+    original = json.loads(Path(config["original_settings_file"]).read_text(encoding="utf-8"))
+    platform_key = root / "independent-platform.key"
+    platform_key.write_text("synthetic-independent-platform" * 2, encoding="ascii")
+    original["environment"].update(TRADE_PLATFORM_URL="http://127.0.0.1:19723", TRADE_PLATFORM_KEY_FILE=str(platform_key))
+    write_json(Path(config["original_settings_file"]), original)
+    directory = [{"route": item, "name": item["group_id"], "binding_revision": "client-proof"} for item in (route, second)]
+
+    def members(group):
+        return {"route": group, "binding_revision": "client-proof", "members": [
+            {**member, "nickname": "Synthetic", "joined_at": int(reply.clock()) - 500} for member in reply.members]}
+
+    queries = []
+
+    def platform(endpoint, method, path, body=None):
+        assert endpoint.url == "http://127.0.0.1:19723" and method == "POST"
+        assert body["group_id"] == second["group_id"]
+        if path == "/v1/trade/resolve-member":
+            return {"approved": body["wechat_id"] == "second-merchant", "merchant_id": "independent-merchant", "member_role": "merchant"}
+        assert path == "/v1/trade/query-goods"
+        assert body["viewer_id"] == "independent-merchant"
+        queries.append(body)
+        return {"products": [], "permission_checked": True, "quantity_reliable": True}
+
+    monkeypatch.setattr(JsonEndpoint, "request", platform)
+    app = local_reply_backend.create_app(reply.deployment["file"], members_reader=members, recognizer=reply.recognizer,
+                                         group_directory=lambda: directory, start_worker=False)
+    service = app.extensions["trade_service"]
+    client = app.test_client()
+    groups = service.group_whitelist.snapshot()
+    service.group_whitelist.save({"expected_version": groups["version"], "route_revision": groups["route_revision"],
+        "selections": [{"route": item["route"], "category": "test"} for item in groups["routes"]]}, "synthetic-admin")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "integrations" / "scrm106"))
+    from scrm_middle_platform import MiddlePlatformBridge, ensure_middle_platform_schema
+
+    runtime = Path(write_json(root / "source-runtime.json", {"binding_id": route["binding_id"],
+        "weling_user_id": route["account_id"], "client_id": "73", "online": True}))
+    setting = {"messaging_channel": "wecom", "binding_id": route["binding_id"], "MIDDLE_PLATFORM_WECOM_INGRESS_ENABLED": True,
+        "MIDDLE_PLATFORM_WECOM_INGRESS_MODE": "continuous", "MIDDLE_PLATFORM_WECOM_NATIVE_ONBOARDING": True,
+        "MIDDLE_PLATFORM_WECOM_GROUP": route["group_id"], "MIDDLE_PLATFORM_WECOM_START_AT": int(reply.clock()) - 500,
+        "MIDDLE_PLATFORM_SCOPE": route["scope"], "MIDDLE_PLATFORM_URL": "http://127.0.0.1:19724"}
+
+    def connect():
+        return sqlite3.connect(root / "source.sqlite3")
+
+    with closing(connect()) as connection, connection:
+        ensure_middle_platform_schema(connection)
+
+    def transport(request, timeout):
+        assert request.full_url == setting["MIDDLE_PLATFORM_URL"] + "/api/events"
+        return _LocalResponse(client.post("/api/events", data=request.data, headers=dict(request.header_items())))
+
+    source = MiddlePlatformBridge(connect, lambda: setting, transport=transport, clock=reply.clock, environ={
+        "SCRM_BINDING_ID": route["binding_id"], "SCRM_WELING_USER_ID": route["account_id"], "SCRM_CLIENT_STATE_FILE": str(runtime),
+        "MIDDLE_PLATFORM_API_KEY": Path(reply.deployment["settings"].api_key_file).read_text()})
+    reply.clock.advance(2)
+    reply.recognizer.plans[BUY_TEXT] = {"intents": [{"intent": "buy", "filters": FILTERS, "quantity": 1}]}
+    incoming = callback("901", int(reply.clock()), conversation=second["group_id"], sender="second-merchant", text=BUY_TEXT)
+    incoming["data"]["receiver"] = route["account_id"]
+    owned, payload = source.wecom_source_event(incoming)
+    assert owned and payload
+    with closing(connect()) as connection, connection:
+        source.persist_source_payload(connection, payload)
+    assert source.deliver_once()
+    reply.clock.advance(31)
+    assert service.run({})["outcome"] == "done"
+    assert service.store.get("match_check", service.store.list("demand")[0]["id"])["status"] == "checked"
+    assert queries and not service.store.list(service.test_purchase_quotes.kind)
+    assert service.store.get("batch", "historical")["state"] == "waiting"
+    client.post("/api/session", json={"username": service.settings.operator_id, "password": "operator" * 40})
+    readback = client.get("/api/workbench/bridge/state").json
+    assert readback["demands"][0]["group_id"] == second["group_id"]
+    assert len(reply.recognizer.requests) == 1
+    reply.ordinary_send.assert_not_called()
+
+
 def test_preflight_is_read_only_and_sample_metadata_is_explicit(reply, monkeypatch):
     before = {name: rows(reply.deployment["directory"] / name)
         for name in ("trade.sqlite3", "workbench-management.sqlite3")}

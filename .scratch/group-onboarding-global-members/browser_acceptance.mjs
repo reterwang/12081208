@@ -23,7 +23,7 @@ let browser, socket;
 const steps = [];
 
 try {
-  const [{workbench, fault_file: fault}] = await Promise.race([
+  const [{workbench, fault_file: fault, client_file: clientRevision, identity_file: identityRevision}] = await Promise.race([
     (async () => { for await (const line of createInterface({input: fixture.stdout})) return [JSON.parse(line)]; })(),
     new Promise((_, reject) => fixture.once('exit', (code) => reject(new Error(`Fixture exit ${code}`)))),
   ]);
@@ -133,12 +133,39 @@ try {
   assert.equal(roster.domains[0].members[0].employee, true);
   await evaluate(`${selector('[data-draft=global-employee]')}.scrollIntoView(); true`);
   await screenshot('02-global-employee.png');
+  const stableDomain = roster.domains[0].domain_id;
+  const reconfirm = async (proofFile) => {
+    await writeFile(proofFile, 'synthetic proof change');
+    await click('[data-action=admin-group-whitelist-read]');
+    await wait(text('待重新确认'));
+    await click('[data-action=admin-group-whitelist-confirm]');
+    await click('[data-modal-submit]');
+    await wait(text('已核实群分组保存结果'));
+    await click('[data-action=admin-global-employees-read]');
+    await wait(text('Synthetic Staff'));
+    return read('wecom-global-employees');
+  };
+  roster = await reconfirm(clientRevision);
+  assert.equal(roster.domains[0].domain_id, stableDomain);
+  assert.equal(roster.domains[0].members[0].employee, true);
+  roster = await reconfirm(identityRevision);
+  assert.equal(roster.domains[0].domain_id, stableDomain);
+  assert.equal(roster.domains[0].members[0].status, 'review');
+  assert.equal(roster.domains[0].members[0].review_reason, 'identity_continuity_unproven');
+  await wait(text('原角色的身份延续待核'));
+  await evaluate(`${selector('[data-draft=global-employee]')}.scrollIntoView(); true`);
+  await screenshot('04-identity-continuity-pending.png');
+  await click('[data-draft=global-employee][type=checkbox]');
+  await click('[data-action=admin-global-employees-save]');
+  await wait(text('已保存并读回全局员工名单'));
+  assert.equal((await read('wecom-global-employees')).domains[0].members[0].employee, true);
   await click('[data-draft=global-employee][type=checkbox]');
   await click('[data-action=admin-global-employees-save]');
   await wait(text('已保存并读回全局员工名单'));
   roster = await read('wecom-global-employees');
   assert.equal(roster.domains[0].members[0].employee, false);
   steps.push('Searched by stable member ID; one row covered two groups; saved employee and read back true; removed and read back false without a merchant grant.');
+  steps.push('Changed the synthetic client proof and reconfirmed the groups: employee remained on the same domain; changed identity evidence and reconfirmed routes: original identity was pending until explicit confirmation.');
   const domain = roster.domains[0];
   const savePayload = {domain_id: domain.domain_id, expected_version: domain.version,
     roster_revision: domain.roster_revision, employee_ids: ['synthetic-staff']};
@@ -166,7 +193,7 @@ try {
   await screenshot('03-directory-unavailable.png');
   steps.push('Simulated directory failure; refreshed both panels; both saved groups remained pending with no active grant; employee writes were unavailable.');
   await writeFile(path.join(output, 'operations.md'), '# Synthetic Edge acceptance\n\n' + steps.map((step) => `- ${step}`).join('\n') + '\n');
-  console.log('PASS: synthetic Edge connected workbench (3 screenshots)');
+  console.log('PASS: synthetic Edge connected workbench (4 screenshots)');
 } finally {
   socket?.close();
   browser?.kill();

@@ -126,7 +126,9 @@ class WeComMembersTests(unittest.TestCase):
             reader.group_directory()
         self.state["weling_user_id"] = ROUTE["account_id"]
         self.registered["version"] += 1
-        assert reader.group_directory()[0]["binding_revision"] != directory[0]["binding_revision"]
+        updated = reader.group_directory()[0]
+        assert updated["binding_revision"] != directory[0]["binding_revision"]
+        assert updated["identity_revision"] == directory[0]["identity_revision"]
 
     def test_default_does_not_cache_confirmation_reads(self):
         reader = self.reader()

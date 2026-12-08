@@ -1,5 +1,7 @@
 """Configuration API and connected forwarding acceptance with in-memory transports."""
 from copy import deepcopy
+from io import BytesIO
+from urllib.error import HTTPError
 
 import pytest
 
@@ -76,6 +78,33 @@ def test_purchase_copy_sources_restore_backup_and_check_both_versions(applicatio
     effective = next(item["effective"] for item in restored.json["routes"] if item["route"] == case.route)
     assert effective["quote_text"] == "本群备用 本群备用值" and effective["sources"]["quote_text"] == "group_override"
     assert effective["variables"]["片段"]["source"] == "group_override"
+
+
+def test_connected_save_returns_only_the_structured_purchase_validation_error(case, tmp_path, monkeypatch):
+    runtime = WorkbenchRemoteRuntime(base_url="http://127.0.0.1:1", username="offline",
+                                    password_file=str(tmp_path / "never-read.key"))
+    runtime._csrf = case.csrf["X-CSRF-Token"]
+
+    def reject_in_memory(request, *, timeout):
+        assert request.get_method() == "PUT" and request.selector == BRIDGE_PATH
+        upstream = case.client.put(BRIDGE_PATH, headers=case.csrf, data=request.data, content_type="application/json")
+        assert upstream.status_code == 400
+        raise HTTPError(request.full_url, 400, "Bad Request", upstream.headers, BytesIO(upstream.data))
+
+    monkeypatch.setattr(runtime._opener, "open", reject_in_memory)
+    application = create_app(tmp_path / "connected-stock-claim", users=USERS, mode="connected", runtime=runtime)
+    client = application.test_client()
+    headers = login(client, "reply_admin")
+    scenario = "purchase_first_empty"
+    version = case.service.reply_configuration.snapshot(scenario)["global"]["version"]
+    draft = {"scenario": scenario, "route": None, "modes": {}, "expected_version": version,
+             "expected_global_version": version, "values": {"quote_enabled": True, "mention_enabled": False,
+             "quote_text": "保证有货，现有99台，可直接下单", "mention_text": ""}}
+    response = client.put(PATH, headers=headers, json=draft)
+    assert response.status_code == 400
+    assert response.json == {"scenario": scenario, "field": "quote_text", "reason": "unverified_inventory_claim",
+                             "error": scenario + " quote_text：首查正文不能添加未经核实的数字、链接或可售承诺"}
+    assert case.service.reply_configuration.snapshot(scenario)["global"]["version"] == version
 
 
 @pytest.mark.parametrize("role", ["admin", "reply_admin"])

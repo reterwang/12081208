@@ -310,7 +310,8 @@ function replyConfigurationPayload(store) {
 
 function replyConfigurationProblem(plan) {
   const labels = {enabled_text_empty: "开启后正文不能为空", invalid_placeholder: "占位符语法无效", unknown_variable: "未知变量",
-    variable_missing: "变量缺值", invalid_rendered_characters: "含不可用字符", rendered_text_too_long: "渲染正文超过 2000 字"};
+    variable_missing: "变量缺值", invalid_rendered_characters: "含不可用字符", rendered_text_too_long: "渲染正文超过 2000 字",
+    unverified_inventory_claim: "首查正文不能添加未经核实的数字、链接或可售承诺"};
   return list(plan.errors).map(error => `${error.route ? `${error.route.group_id} · ` : ""}${REPLY_CONFIGURATION_FIELDS[error.field] || error.field}：${labels[error.reason] || error.reason}${error.variable ? ` ${error.variable}` : ""}`).join("；") || plan.reason;
 }
 

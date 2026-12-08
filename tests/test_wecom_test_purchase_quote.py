@@ -369,6 +369,7 @@ def test_linked_post_enters_supply_then_verified_stock_matches_and_uses_existing
     assert row["reply_preview"]["text"].startswith(NOTICE)
     assert quote.commands[-1] == {"type": 11068, "client": CLIENT, "data": {"conversation_id": GROUP,
         "message_id": "820010", "text": row["reply_preview"]["text"]}}
+    quote.case.forbidden.assert_not_called()
 
 
 @pytest.mark.parametrize("branch", ["matched", "empty"])

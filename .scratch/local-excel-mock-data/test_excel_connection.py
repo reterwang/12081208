@@ -183,6 +183,47 @@ def test_excel_missing_trusted_name_stops_both_segments_but_keeps_checked_supply
     assert all(step["state"] == "not_sent" for step in receipt["steps"].values())
 
 
+def test_excel_first_check_allows_verified_evidence_but_blocks_an_operator_claim(excel, tmp_path):
+    from middle_platform.wecom_group_rules import PREVIEW_NOTICE
+
+    excel.post()
+    path, headers, draft = save_configured_purchase(excel, "matched", True, False)
+    draft["values"]["quote_text"] = "{group_result}\n原求购：{原消息内容}"
+    draft["values"]["mention_text"] = "{承诺}"
+    draft["variables"]["承诺"] = {"mode": "override", "value": "保证有货，现有99台，可直接下单"}
+    saved = excel.client.put(path, headers=headers, json=draft)
+    assert saved.status_code == 200, saved.json
+    draft["expected_version"] = saved.json["routes"][0]["version"]
+    calls, seed = install_synthetic_native_quote(excel, tmp_path)
+    event = excel.purchase("820104")
+    seed(event)
+    excel.run(60)
+    assert [kind for kind, _ in calls] == [11035, 11068]
+    sent = calls[-1][1]["text"]
+    assert sent.startswith(PREVIEW_NOTICE) and LINK in sent and "4台可推荐" in sent and BUY_TEXT in sent
+    assert "99台" not in sent
+
+    draft["values"]["mention_enabled"] = True
+    preview = excel.client.post(path + "/preview", headers=headers, json={**draft, "preview_event_id": event["event_id"]})
+    error = {"field": "mention_text", "reason": "unverified_inventory_claim", "variable": "承诺"}
+    assert preview.status_code == 200 and preview.json["errors"] == [error]
+    assert excel.client.put(path, headers=headers, json=draft).status_code == 400
+    config = excel.service.reply_configuration
+    key = config._key(excel.route, draft["scenario"])
+    excel.store.put(config.kind, key, {field: draft[field] for field in ("scenario", "route", "values", "modes", "variables")},
+                    expected_version=draft["expected_version"])
+    blocked = excel.purchase("820105")
+    seed(blocked)
+    excel.run(60)
+    row = excel.decision(blocked)
+    assert row["state"] == "matched" and row["matches"][0]["sku"] == SKU
+    check = excel.store.get("match_check", row["demand_id"])
+    assert check["status"] == "checked" and check["count"] == 1
+    receipt = excel.receipt(blocked)
+    assert receipt["status"] == "not_sent" and receipt["reply_plan"]["errors"] == [error]
+    assert [kind for kind, _ in calls] == [11035, 11068]
+
+
 def test_new_post_registers_source_specs_quantity_price_excel_and_native_purchase_quote(excel):
     source = excel.post()
     supply, = excel.supplies()

@@ -21,7 +21,7 @@ from .sandbox_state import MERCHANTS
 from .scoped_inventory import ScopedInventoryBackend
 from .store import TradeConflict, TradeStore, encode
 from .workbench_group_send import UNAVAILABLE
-from .wecom_reply_configuration import require_reply_configuration_actor
+from .wecom_reply_configuration import UnverifiedInventoryClaim, require_reply_configuration_actor
 from .workbench_runtime import DEFAULT_POLICIES, WorkbenchBackend, WorkbenchRuntime, WorkbenchTradeService, require_object, require_operator, require_reason
 from .workbench_simulation import DEFAULT_PRODUCTS, DIRECTORY, SCENARIOS
 
@@ -599,7 +599,10 @@ def register_workbench_bridge(application, service, settings, require, body, run
         payload = body()
         operator = reply_configuration_actor(payload)
         with run_lock:
-            return jsonify(manager.save_wecom_reply_configuration(payload, operator))
+            try:
+                return jsonify(manager.save_wecom_reply_configuration(payload, operator))
+            except UnverifiedInventoryClaim as error:
+                return jsonify(error.response()), 400
 
     @application.post(PREFIX + "/directory/<kind>/<identifier>")
     @require("operator")

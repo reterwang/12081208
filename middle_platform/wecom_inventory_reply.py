@@ -15,9 +15,10 @@ DEFAULT_REPLY_TEMPLATES = {
 _GROUP_RESULT = "{group_result}"
 _OTHER_RESULT = "{other_result}"
 _LINK_OR_PROMISE = re.compile(
-    r"[\\/@]|[a-z0-9-]+[.．][a-z0-9-]+|https?\s*[:：]|可(?:直接)?下单|保证(?:有货|可售)|包(?:有货|到货)|真实可售",
+    r"[\\/]|[a-z0-9-]+[.．][a-z0-9-]+|https?\s*[:：]|可(?:直接)?下单|保证(?:有货|可售)|包(?:有货|到货)|真实可售",
     re.IGNORECASE,
 )
+_UNVERIFIED_NUMBER = re.compile(r"[0-9]|[一二两三四五六七八九十百千万]+\s*[台部件个套]")
 _FIXED_UNKNOWN = "暂未能核实"
 
 
@@ -104,6 +105,11 @@ def read_reply_templates(store):
             "_version": stored["_version"]}
 
 
+def has_unverified_inventory_claim(text):
+    literal = unicodedata.normalize("NFKC", text)
+    return bool(_UNVERIFIED_NUMBER.search(literal) or _LINK_OR_PROMISE.search(literal))
+
+
 def validate_reply_text(branch, template, *, group=False, legacy=False):
     limit = 2000 if legacy else 500
     if not isinstance(template, str) or not template.strip() or len(template) > limit:
@@ -115,9 +121,8 @@ def validate_reply_text(branch, template, *, group=False, legacy=False):
             raise ValueError("WeCom reply templates must retain each verified result in order")
         literal = template.replace(_GROUP_RESULT, "").replace(_OTHER_RESULT, "")
     literal = unicodedata.normalize("NFKC", literal)
-    if (any(character in "{}" or (not character.isprintable() and character not in ("\r\n\t" if legacy else "\n"))
-            for character in literal) or re.search(r"[0-9]|[一二两三四五六七八九十百千万]+\s*[台部件个套]", literal)
-            or _LINK_OR_PROMISE.search(literal)):
+    if (any(character in "{}@" or (not character.isprintable() and character not in ("\r\n\t" if legacy else "\n"))
+            for character in literal) or has_unverified_inventory_claim(literal)):
         raise ValueError("WeCom reply templates cannot add unverified numbers, links or sale promises")
     return template
 

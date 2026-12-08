@@ -30,20 +30,24 @@ def valid_variable_name(name):
     return _valid_name(name) and name not in SYSTEM_NAMES
 
 
-def render_segments(scenario, values, variables, context_reader=None, *, compatibility_fields=()):
+def render_segments(scenario, values, variables, context_reader=None, *, compatibility_fields=(),
+                    empty_compatibility_fields=(), operator_text_rejected=None):
     available = (*system_fields(scenario), *compatibility_fields)
     segments = {field: list(TOKEN.finditer(values[field])) for field in ("quote_text", "mention_text")
                 if values[field.replace("_text", "_enabled")]}
-    requested = {match[1] for tokens in segments.values() for match in tokens if match[1] in available}
+    requested = {match[1] for tokens in segments.values() for match in tokens
+                 if match[1] in available and match[1] not in empty_compatibility_fields}
     context = context_reader(requested) if context_reader is not None and requested else {}
     texts, errors, pending, used = dict(values), [], [], {}
     for field, tokens in segments.items():
         parts, problems, waiting = [], [], []
+        operator_runs = [[]]
         known_length = 0
         for match in tokens:
             literal, name = match[0], match[1]
             if not literal.startswith(("{", "}")):
                 parts.append(literal)
+                operator_runs[-1].append(literal)
                 known_length += len(literal)
                 continue
             if not _valid_name(name):
@@ -52,9 +56,12 @@ def render_segments(scenario, values, variables, context_reader=None, *, compati
             if name not in available and name not in variables:
                 problems.append({"reason": "unknown_variable", "variable": name})
                 continue
+            if name in empty_compatibility_fields:
+                continue
             if name in available and context_reader is None:
                 waiting.append({"reason": "system_field_pending_event", "variable": name})
                 parts.append(literal)
+                operator_runs.append([])
                 continue
             item = context.get(name, {"value": None, "source": "missing"}) if name in available else variables[name]
             value = item["value"]
@@ -70,6 +77,14 @@ def render_segments(scenario, values, variables, context_reader=None, *, compati
                 used[name] = item
                 parts.append(value)
                 known_length += len(value)
+                if name in available:
+                    operator_runs.append([])
+                else:
+                    operator_runs[-1].append(value)
+                    if operator_text_rejected and operator_text_rejected(value):
+                        problems.append({"reason": "unverified_inventory_claim", "variable": name})
+        if not problems and operator_text_rejected and any(operator_text_rejected("".join(run)) for run in operator_runs):
+            problems.append({"reason": "unverified_inventory_claim"})
         if not problems:
             if known_length > MAX_TEXT_LENGTH:
                 problems.append({"reason": "rendered_text_too_long"})

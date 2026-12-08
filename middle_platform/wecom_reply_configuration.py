@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from .store import TradeConflict
 from .wecom_group_whitelist import ROUTE_FIELDS, _route_valid, route_key
+from .wecom_inventory_reply import has_unverified_inventory_claim
 from .wecom_reply_template import MAX_TEXT_LENGTH, printable, render_segments, system_fields, valid_variable_name
 
 
@@ -26,7 +27,27 @@ VARIABLE_LIMIT = 64
 SAVE_FIELDS = frozenset({"scenario", "route", "values", "modes", "expected_version", "expected_global_version"})
 ERROR_LABELS = {"enabled_text_empty": "已开启段正文不能为空", "invalid_placeholder": "占位符语法无效",
                 "unknown_variable": "未知变量", "variable_missing": "变量缺值",
-                "invalid_rendered_characters": "含不可用字符", "rendered_text_too_long": "渲染正文超过 2000 字"}
+                "invalid_rendered_characters": "含不可用字符", "rendered_text_too_long": "渲染正文超过 2000 字",
+                "unverified_inventory_claim": "首查正文不能添加未经核实的数字、链接或可售承诺"}
+
+
+class UnverifiedInventoryClaim(ValueError):
+    reason = "unverified_inventory_claim"
+
+    def __init__(self, scenario, field):
+        self.scenario, self.field = scenario, field
+        super().__init__(f"{scenario} {field}：{ERROR_LABELS[self.reason]}")
+
+    def response(self):
+        return {"error": str(self), "scenario": self.scenario, "field": self.field, "reason": self.reason}
+
+    @classmethod
+    def from_response(cls, payload):
+        if isinstance(payload, dict) and payload.get("reason") == cls.reason:
+            scenario, field = payload.get("scenario"), payload.get("field")
+            if isinstance(scenario, str) and scenario in PURCHASE_BRANCHES and field in FIELDS[2:]:
+                return cls(scenario, field)
+        return None
 
 
 def require_reply_configuration_actor(operator, *, editing=False):
@@ -178,7 +199,8 @@ class WeComReplyConfiguration:
         variables = _effective_variables(global_settings, group)
         compatibility = LEGACY_RESULT_FIELDS if scenario in PURCHASE_BRANCHES else ()
         rendered, errors, pending, used = render_segments(scenario, _values(values), variables, context_reader,
-                                                          compatibility_fields=compatibility)
+            compatibility_fields=compatibility, empty_compatibility_fields=("other_result",) if compatibility else (),
+            operator_text_rejected=has_unverified_inventory_claim if compatibility else None)
         return {"scenario": scenario, **rendered, "valid": not errors, "pending": pending, "variables": used,
                 "reason": "" if not errors else ":".join(errors[0][key] for key in ("field", "reason", "variable")
                                                        if key in errors[0]), "errors": errors,
@@ -205,8 +227,7 @@ class WeComReplyConfiguration:
         if "原消息内容" in fields:
             values["原消息内容"] = {"value": event["content"].get("text"), "source": "quoted_source_event"}
         if verified_result is not None:
-            values.update(group_result={"value": verified_result, "source": "verified_inventory_result"},
-                          other_result={"value": "", "source": "no_cross_group_lookup"})
+            values["group_result"] = {"value": verified_result, "source": "verified_inventory_result"}
         return values
 
     def _snapshot(self, scenario):
@@ -305,6 +326,8 @@ class WeComReplyConfiguration:
             scenario = payload["scenario"]
             if not effective["valid"]:
                 error = effective["errors"][0]
+                if error["reason"] == UnverifiedInventoryClaim.reason:
+                    raise UnverifiedInventoryClaim(scenario, error["field"])
                 group = error.get("route", {}).get("group_id", "当前范围")
                 detail = ERROR_LABELS[error["reason"]]
                 if "variable" in error:

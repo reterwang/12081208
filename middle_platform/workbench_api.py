@@ -21,7 +21,7 @@ from werkzeug.exceptions import HTTPException
 from .contracts import IntegrationUnavailable
 from .store import TradeConflict
 from .workbench_group_send import authorize_operator, simulation_group_sends
-from .wecom_reply_configuration import reply_configuration_shell
+from .wecom_reply_configuration import UnverifiedInventoryClaim, reply_configuration_shell
 
 
 WEB_DIRECTORY = Path(__file__).parent / "web" / "workbench"
@@ -451,7 +451,10 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
     @application.put("/api/workbench/wecom-reply-configuration")
     @require("reply_templates")
     def save_wecom_reply_configuration():
-        return call_runtime("save_wecom_reply_configuration", body(), current_operator())
+        try:
+            return call_runtime("save_wecom_reply_configuration", body(), current_operator())
+        except UnverifiedInventoryClaim as error:
+            return jsonify(error.response()), 400
 
     @application.get("/api/workbench/wecom-group-arrivals")
     @require()

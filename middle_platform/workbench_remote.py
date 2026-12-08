@@ -14,7 +14,7 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 
 from .contracts import IntegrationUnavailable
-from .wecom_reply_configuration import require_reply_configuration_actor
+from .wecom_reply_configuration import UnverifiedInventoryClaim, require_reply_configuration_actor
 from .posting_roster import unavailable_roster
 from .store import TradeConflict
 from .wecom_group_whitelist import unavailable_whitelist
@@ -140,7 +140,19 @@ class WorkbenchRemoteRuntime:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as error:
             status = error.code
-            error.close()
+            problem = None
+            try:
+                if (status == 400 and method == "PUT" and path == BRIDGE_PREFIX + "/wecom-reply-configuration"
+                        and error.fp is not None):
+                    raw = error.read(4097)
+                    if len(raw) <= 4096:
+                        problem = UnverifiedInventoryClaim.from_response(json.loads(raw))
+            except (OSError, ValueError, RecursionError, http.client.HTTPException):
+                pass
+            finally:
+                error.close()
+            if problem is not None:
+                raise problem from None
             raise _RemoteStatus(status) from None
         except (OSError, urllib.error.URLError, ValueError, http.client.HTTPException):
             raise IntegrationUnavailable(REQUEST_FAILED) from None

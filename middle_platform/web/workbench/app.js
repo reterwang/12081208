@@ -677,7 +677,8 @@ function postingCorrectionSteps(action) {
 function postingReplyProblem(plan) {
   const segments = {quote_text: '引用正文', mention_text: '艾特正文'};
   const reasons = {variable_missing: '变量缺值', rendered_text_too_long: '渲染正文超过 2000 字', invalid_rendered_characters: '含不可用字符',
-    unknown_variable: '未知变量', invalid_placeholder: '占位符语法无效', enabled_text_empty: '启用段正文为空'};
+    unknown_variable: '未知变量', invalid_placeholder: '占位符语法无效', enabled_text_empty: '启用段正文为空',
+    unverified_inventory_claim: '首查正文不能添加未经核实的数字、链接或可售承诺'};
   return (plan?.errors || []).map(error => `${segments[error.field] || error.field}：${reasons[error.reason] || error.reason}${error.variable ? ` ${error.variable}` : ''}`).join('；')
     || (plan?.reason === 'reply_configuration_unavailable' ? '无法读取群回复配置' : plan?.reason) || '请核对群回复配置';
 }

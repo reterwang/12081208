@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import local_main_inbox
 from middle_platform import server
 from middle_platform.config import Settings
 from middle_platform.inbound import SCRM_HANDOFF_PROBE
@@ -100,6 +101,110 @@ def test_check_reads_only_metadata_and_preserves_both_databases(deployment, monk
     backend.main(["--config", deployment["file"], "--check"])
     for name, content in before.items():
         assert rows(deployment["directory"] / name) == content
+
+
+def test_local_patrol_override_is_exact_and_validates_without_app_or_database_changes(deployment, monkeypatch):
+    patrol = {"enabled": True, "reminders_enabled": True, "route": deployment["route"]}
+    deployment["config"]["local_patrol"] = patrol
+    write_json(Path(deployment["file"]), deployment["config"])
+    before = {name: rows(deployment["directory"] / name) for name in ("trade.sqlite3", "workbench-management.sqlite3")}
+    monkeypatch.setattr(backend.server, "create_app", lambda *_: pytest.fail("validation constructed an application"))
+    config = backend.validate_config(deployment["file"])
+    assert config["local_patrol"] == patrol
+    assert not config["settings"].posting_compliance_enabled
+    assert not config["settings"].posting_reminders_enabled
+    assert not config["settings"].send_enabled and config["settings"].wecom_group_mode == "test"
+    assert before == {name: rows(deployment["directory"] / name) for name in before}
+
+
+@pytest.mark.parametrize("override", [
+    None, {}, {"enabled": False, "reminders_enabled": False},
+    {"enabled": 1, "reminders_enabled": True}, {"enabled": True, "reminders_enabled": 1},
+    {"enabled": True, "reminders_enabled": True, "extra": "unreviewed"},
+    {"enabled": True, "reminders_enabled": True, "route": {"group_id": "R:other"}},
+])
+def test_local_patrol_override_rejects_partial_or_unauthorized_configuration(deployment, override):
+    deployment["config"]["local_patrol"] = ({"route": deployment["route"], **override}
+                                              if isinstance(override, dict) else override)
+    write_json(Path(deployment["file"]), deployment["config"])
+    before = rows(deployment["directory"] / "trade.sqlite3")
+    with pytest.raises(ValueError, match="local patrol"):
+        backend.validate_config(deployment["file"])
+    assert rows(deployment["directory"] / "trade.sqlite3") == before
+
+
+@pytest.fixture
+def inbox_deployment(deployment, tmp_path):
+    route = deployment["route"]
+    original = json.loads(Path(deployment["config"]["original_settings_file"]).read_text(encoding="utf-8"))
+    original["environment"]["TRADE_POSTING_REMINDERS_ENABLED"] = "false"
+    original["backend_port"] = 19484
+    source = write_json(tmp_path / "inbox-original.json", original)
+    params = json.loads(Path(original["authorized_route_params_file"]).read_text(encoding="utf-8"))
+    root = tmp_path / "inbox"
+    base = root / "multi-account" / "instances" / "synthetic-instance"
+    (base / "state").mkdir(parents=True)
+    database = base / "customer_service.db"
+    database.touch()
+    registry = root / "multi-account" / "registry.db"
+    endpoint = local_main_inbox.USER_CONFIG["provider_url"]
+    with sqlite3.connect(registry) as connection:
+        connection.execute("CREATE TABLE scrm_instances (instance_id,tenant_id,base_dir,db_path,listen_host,listen_port)")
+        connection.execute("CREATE TABLE bindings (binding_id,state,instance_id,weling_id,client_id)")
+        connection.execute("CREATE TABLE weling_instances (weling_id,endpoint)")
+        connection.execute("INSERT INTO scrm_instances VALUES (?,?,?,?,?,?)",
+            ("synthetic-instance", "synthetic-tenant", str(base), str(database), "127.0.0.1", 18082))
+        connection.execute("INSERT INTO bindings VALUES (?,?,?,?,?)",
+            (route["binding_id"], "active", "synthetic-instance", "synthetic-provider", 42))
+        connection.execute("INSERT INTO weling_instances VALUES (?,?)", ("synthetic-provider", endpoint))
+    write_json(base / "instance-manifest.json", {"instance_id": "synthetic-instance", "tenant_id": "synthetic-tenant",
+        "base_dir": str(base), "db_path": str(database), "callback_url": "http://127.0.0.1:18079/wecom",
+        "wecom_api": endpoint, "listen_host": "127.0.0.1", "listen_port": 18082,
+        "binding_id": route["binding_id"], "account_id": route["account_id"]})
+    write_json(base / "shared-v0.json", {"messaging_channel": "wecom", "endpoint": endpoint,
+        "weling_user_id": route["account_id"]})
+    write_json(base / "state" / "runtime-client.json", {"binding_id": route["binding_id"],
+        "weling_user_id": route["account_id"], "client_id": 42})
+    write_json(base / "customer_service_config.json", {"messaging_channel": "wecom", "auth_enabled": False,
+        "MIDDLE_PLATFORM_EXECUTOR_ENABLED": False, "MIDDLE_PLATFORM_SCOPE": route["scope"],
+        "MIDDLE_PLATFORM_WECOM_GROUP": route["group_id"], "MIDDLE_PLATFORM_WECOM_START_AT": params["Q13_WECOM_START_AT"]})
+    key = tmp_path / "inbox-quote.key"
+    key.write_text("synthetic-inbox-quote-key-" * 3, encoding="ascii")
+    reply = {"original_settings_file": source, "backend_port": 19484, "ui_port": 19483,
+        "local_reply": {"enabled": True, "quote_key_file": str(key), "quote_url": "http://127.0.0.1:18082"},
+        "local_patrol": {"enabled": True, "reminders_enabled": True, "route": route}}
+    reply_file = write_json(tmp_path / "inbox-reply.json", reply)
+    options = {"data_root": str(root), "release_dir": str(tmp_path / "synthetic-release"),
+        "deployment_file": source, "reply_deployment_file": reply_file}
+    return {"options": options, "reply": reply, "reply_file": reply_file}
+
+
+@pytest.mark.parametrize("reminders_enabled", [False, True])
+def test_inbox_derives_scoped_correction_switch_and_clears_it_for_legacy(inbox_deployment, reminders_enabled):
+    reply = inbox_deployment["reply"]
+    reply["local_patrol"]["reminders_enabled"] = reminders_enabled
+    write_json(Path(inbox_deployment["reply_file"]), reply)
+    inbox = local_main_inbox.LocalMainInbox(inbox_deployment["options"])
+    environment = inbox.child_environment(False)
+    assert environment["MIDDLE_PLATFORM_WECOM_TEST_CORRECTION_ENABLED"] == str(reminders_enabled).lower()
+    assert environment["MIDDLE_PLATFORM_WECOM_TEST_QUOTE_ENABLED"] == "true"
+    assert environment["MIDDLE_PLATFORM_EXECUTOR_ENABLED"] == "false"
+    legacy = inbox.child_environment(True)
+    assert "MIDDLE_PLATFORM_WECOM_TEST_CORRECTION_ENABLED" not in legacy
+    assert legacy["MIDDLE_PLATFORM_WECOM_TEST_QUOTE_ENABLED"] == "false"
+    assert "SCRM_TRADE_INBOX_LOCAL_TEST_QUOTE" not in legacy
+
+
+@pytest.mark.parametrize("override", [
+    {}, {"enabled": False}, {"enabled": 1}, {"reminders_enabled": 1},
+    {"route": {"group_id": "R:other"}}, {"unexpected": True},
+])
+def test_inbox_rejects_unverified_or_extended_correction_configuration(inbox_deployment, override):
+    reply = inbox_deployment["reply"]
+    reply["local_patrol"] = {**reply["local_patrol"], **override} if override else {}
+    write_json(Path(inbox_deployment["reply_file"]), reply)
+    with pytest.raises(ValueError, match="本机商品整改配置与原测试群不符"):
+        local_main_inbox.LocalMainInbox(inbox_deployment["options"])
 
 
 def test_held_main_preserves_original_rows_rules_and_policy(deployment):

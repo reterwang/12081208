@@ -1,0 +1,473 @@
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sys
+import xml.etree.ElementTree as ElementTree
+import zipfile
+
+import pytest
+from openpyxl import Workbook
+
+WORKBENCH_DIRECTORY = str(Path(__file__).resolve().parent.parent / "workbench-main-switch")
+if WORKBENCH_DIRECTORY not in sys.path:
+    sys.path.insert(0, WORKBENCH_DIRECTORY)
+
+import excel_reply_backend
+from excel_inventory import EXCEL_SOURCE, ExcelInventory, GOODS_HEADERS, STOCK_HEADERS, USER_CONFIG
+from middle_platform.contracts import IntegrationUnavailable
+from middle_platform.inbound import extract_source_links
+from test_local_reply_backend import ReplyHarness
+from test_main_backend import deployment, rows, write_json
+
+
+SKU = "TEST-IP15P-256-BK"
+LINK = USER_CONFIG["link_base"] + SKU
+FILTERS = {"brand": "苹果", "model": "iPhone 15 Pro", "capacity": "256G", "color": "黑色", "condition": "靓机"}
+SELL_TEXT = "【测试商品，不下单】\n手上有4台iPhone 15 Pro，256G，黑色，靓机，2900元一台。有需要的老板看下面商品链接。\n" + LINK
+BUY_TEXT = "收一台iPhone 15 Pro，256G，黑色，靓机，预算3100元以内，有货的老板联系一下。"
+
+
+def fixture_workbook(filename):
+    workbook = Workbook()
+    stock = workbook.active
+    stock.title = "库存订单"
+    goods = workbook.create_sheet("商品资料")
+    for sheet, headers, values in (
+        (stock, STOCK_HEADERS, (SKU, "在架", 4, "无订单", 0, "是", "未认领", "是", 1, "2026-12-08T00:00:00+08:00", "")),
+        (goods, GOODS_HEADERS, (SKU, "S01", "苹果", "iPhone 15 Pro", "", "256G", "黑色", "靓机", 2900, LINK)),
+    ):
+        for column, header in enumerate(headers, 2):
+            sheet.cell(6, column, header)
+        for column, value in enumerate(values, 2):
+            sheet.cell(7, column, value)
+        sheet.cell(8, 2, "")
+    workbook.save(filename)
+    workbook.close()
+
+
+def fixture_cells(filename, changes):
+    namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    with zipfile.ZipFile(filename) as source:
+        files = {info.filename: source.read(info.filename) for info in source.infolist()}
+    sheet = ElementTree.fromstring(files["xl/worksheets/sheet1.xml"])
+    for cell in sheet.iter("{" + namespace + "}c"):
+        if cell.attrib.get("r") not in changes:
+            continue
+        value = changes[cell.attrib["r"]]
+        for child in list(cell):
+            cell.remove(child)
+        if value is None:
+            cell.attrib.pop("t", None)
+        elif isinstance(value, str):
+            cell.set("t", "inlineStr")
+            ElementTree.SubElement(ElementTree.SubElement(cell, "{" + namespace + "}is"), "{" + namespace + "}t").text = value
+        else:
+            cell.set("t", "n")
+            ElementTree.SubElement(cell, "{" + namespace + "}v").text = str(value)
+    files["xl/worksheets/sheet1.xml"] = ElementTree.tostring(sheet, encoding="utf-8", xml_declaration=True)
+    with zipfile.ZipFile(filename, "w", zipfile.ZIP_DEFLATED) as output:
+        for name, content in files.items():
+            output.writestr(name, content)
+
+
+class ExcelHarness(ReplyHarness):
+    def start(self):
+        directory = Path(self.deployment["file"]).parent
+        self.excel_file = directory / "mock.xlsx"
+        if not self.excel_file.exists():
+            shutil.copyfile(USER_CONFIG["workbook"], self.excel_file)
+        snapshot = ExcelInventory(self.excel_file).snapshot()
+        write_json(directory / "excel-source.json", {"schema_version": 1, "enabled": True,
+            "route": self.route, "workbook": str(self.excel_file), "goods_sha256": snapshot["goods_sha256"],
+            "dataset_id": USER_CONFIG["dataset_id"], "seller_binding": "first_verified_test_post"})
+        self.recognizer.direct_seller_supply = True
+        self.application = excel_reply_backend.create_app(self.deployment["file"],
+            members_reader=self.read_members, recognizer=self.recognizer, start_worker=False)
+        self.application.config.update(TESTING=True)
+        self.client = self.application.test_client()
+        self.service = self.application.extensions["trade_service"]
+        self.store = self.service.store
+        self.manager = self.application.extensions["workbench_bridge"]
+        self.runner = self.application.extensions["local_sample_runner"]
+        self.patch.setattr(self.service.test_purchase_quotes.endpoint, "request", self.submit)
+
+    def post(self, message="new-seller-post", *, sender="second-merchant", link=LINK, filters=None, price=2900):
+        text = SELL_TEXT.replace(LINK, link)
+        event = self.event(message, sender=sender, text=text)
+        self.recognizer.plans[text] = {"intents": [{"intent": "sell", "filters": deepcopy(FILTERS if filters is None else filters),
+            "quantity": 4, "quoted_price": price, "source_links": [link], "source_message_ids": [event["event_id"]],
+            "catalog_model_id": "iphone-15-pro", "model_name": "iPhone 15 Pro"}],
+            "seller_intake": {"status": "recognized", "reasons": []}, "purchase_intake": {"status": "no_draft"}}
+        self.ingest(event)
+        self.run(30)
+        return event
+
+    def purchase(self, message="fresh-excel-purchase", *, filters=None):
+        return self.buy(message, text=BUY_TEXT, filters={**FILTERS, "price_max": 3100} if filters is None else filters)[0]
+
+    def supplies(self):
+        return self.store.list("publication")
+
+    def enable_patrol(self):
+        self.deployment["config"]["local_patrol"] = {
+            "enabled": True, "reminders_enabled": True, "route": deepcopy(self.route)}
+        write_json(Path(self.deployment["file"]), self.deployment["config"])
+        for member in self.members:
+            member["nickname"] = member["member_id"]
+        self.start()
+        self.service.posting.classifier = lambda text: {"category": "publication", "evidence": "手上有"}
+        roster = self.service.posting.roster.snapshot(self.route["group_id"])
+        self.service.posting.roster.confirm({"route": self.route, "roster_revision": roster["roster_revision"],
+            "expected_version": roster["version"], "employee_ids": ["employee-sender", self.route["account_id"]]},
+            "synthetic-admin")
+        self.clock.advance(1)
+
+
+@pytest.fixture
+def excel(deployment, monkeypatch):
+    source = Path(deployment["file"]).with_name("synthetic-source.xlsx")
+    fixture_workbook(source)
+    monkeypatch.setitem(USER_CONFIG, "workbook", str(source))
+    original = hashlib.sha256(source.read_bytes()).hexdigest()
+    case = ExcelHarness(deployment, monkeypatch)
+    yield case
+    case.ordinary_send.assert_not_called()
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == original
+
+
+@pytest.mark.parametrize("filename", ["", "relative.xlsx"])
+def test_workbook_source_requires_an_explicit_absolute_path(filename):
+    with pytest.raises(ValueError, match="explicit absolute workbook path"):
+        ExcelInventory(filename)
+
+
+def test_new_post_registers_source_specs_quantity_price_excel_and_native_purchase_quote(excel):
+    source = excel.post()
+    supply, = excel.supplies()
+    assert supply["text"] == SELL_TEXT and supply["event_id"] == source["event_id"]
+    assert supply["source_links"] == [LINK] and supply["source"] == "group_message"
+    assert supply["quantity"] == 4 and supply["quoted_price"] == 2900
+    assert supply["inventory_check"]["status"] == "available"
+    assert supply["inventory_check"]["quantity"] == 4
+    assert supply["inventory_check"]["sku"] == SKU
+    assert supply["inventory_check"]["data_source"] == "sample"
+    state = excel.manager.snapshot({"id": "synthetic-admin", "role": "admin"})
+    assert state["readiness"]["inventory_source"] == EXCEL_SOURCE
+    assert state["readiness"]["match_source"] == "registered_group_supplies"
+    assert state["publications"][0]["inventory_check"]["sku"] == SKU
+    assert len(excel.store.list("local_excel_mock_seller_binding")) == 1
+    event = excel.purchase()
+    excel.run(30)
+    assert excel.decision(event)["state"] == "waiting" and not excel.requests
+    excel.run(30)
+    decision = excel.decision(event)
+    assert decision["state"] == "matched" and len(decision["matches"]) == 1
+    assert decision["matches"][0]["supply_id"] == supply["id"]
+    assert decision["reply_preview"]["source"] == EXCEL_SOURCE
+    assert decision["reply_preview"]["operation"] == "native_quote"
+    assert LINK in excel.requests[0]["text"] and "2900元一台" in excel.requests[0]["text"]
+    assert "4台可推荐" in excel.requests[0]["text"]
+    assert excel.requests[0]["message_id"] == event["message_id"]
+    assert excel.receipt(event)["status"] == "submitted"
+    assert excel.receipt(event)["reason"] == "native_quote_submitted_not_delivered"
+    assert excel.store.get("match_check", decision["demand_id"])["products"][0]["supply_id"] == supply["id"]
+    assert excel.ingest(source)["duplicate"] is True
+    excel.run(5)
+    assert len(excel.requests) == 1 and len(excel.supplies()) == 1
+    excel.assert_history_unchanged()
+
+
+def test_excel_rows_do_not_become_group_supplies_without_a_new_post(excel):
+    event = excel.purchase()
+    excel.run(60)
+    assert excel.decision(event)["state"] == "empty" and not excel.supplies()
+    assert LINK not in excel.requests[0]["text"]
+    excel.assert_history_unchanged()
+
+
+@pytest.mark.parametrize("changes,status,decision", [
+    ({"E7": "待付款", "F7": 1}, "pending", "unknown"),
+    ({"E7": "待发货", "F7": 1}, "out_of_stock", "empty"),
+    ({"E7": "已发货", "F7": 1}, "out_of_stock", "empty"),
+    ({"E7": "已取消", "F7": 1}, "available", "matched"),
+    ({"E7": "已退款", "F7": 1}, "pending", "unknown"),
+    ({"D7": 0}, "out_of_stock", "empty"),
+    ({"C7": "下架"}, "off_shelf", "empty"),
+    ({"H7": "已认领"}, "out_of_stock", "empty"),
+    ({"H7": "未知", "I7": "否"}, "pending", "unknown"),
+    ({"E7": "未知", "G7": "否"}, "pending", "unknown"),
+    ({"E7": "已取消", "F7": 1, "H7": "已认领"}, "out_of_stock", "empty"),
+])
+def test_changed_sku_is_reloaded_for_matching_without_restart(excel, changes, status, decision):
+    excel.post()
+    fixture_cells(excel.excel_file, {**changes, "J7": 2})
+    event = excel.purchase()
+    excel.run(60)
+    assert excel.supplies()[0]["inventory_check"]["status"] == status
+    assert excel.supplies()[0]["inventory_check"]["excel_version"] == 2
+    assert excel.decision(event)["state"] == decision
+    if decision == "unknown":
+        assert not excel.requests and excel.receipt(event) is None
+        demand = excel.store.get("demand", excel.decision(event)["demand_id"])
+        assert demand["match_status"] == "unavailable" and demand["match_count"] is None
+    elif decision == "empty":
+        assert LINK not in excel.requests[0]["text"]
+
+
+def test_available_again_uses_the_same_sku_and_publication(excel):
+    excel.post()
+    before, = excel.supplies()
+    fixture_cells(excel.excel_file, {"E7": "待发货", "F7": 1, "J7": 2})
+    excel.service.run()
+    assert excel.supplies()[0]["inventory_check"]["status"] == "out_of_stock"
+    fixture_cells(excel.excel_file, {"E7": "已取消", "J7": 3})
+    excel.service.run()
+    after, = excel.supplies()
+    assert after["id"] == before["id"] and after["inventory_check"]["status"] == "available"
+
+
+@pytest.mark.parametrize("change", ["pending_shipment", "native_claim", "missing_file", "blank_stock", "pause"])
+def test_last_moment_change_blocks_prepared_reply(excel, change):
+    source = excel.post()
+    event = excel.purchase()
+    excel.run(30)
+    excel.clock.advance(30)
+    excel.service.group_rules.run()
+    assert excel.decision(event)["state"] == "matched" and not excel.requests
+    if change == "pending_shipment":
+        fixture_cells(excel.excel_file, {"E7": "待发货", "F7": 1, "J7": 2})
+    elif change == "native_claim":
+        claim = excel.event("late-native-claim", text="1")
+        claim["content"]["wecom_posting"] = {"quote_status": "linked", "quoted_message_id": source["message_id"],
+            "quoted_event_id": source["event_id"], "quoted_sender_id": source["sender_id"], "reply_text": "1"}
+        excel.ingest(claim)
+    elif change == "missing_file":
+        excel.excel_file.rename(excel.excel_file.with_suffix(".unavailable"))
+    elif change == "blank_stock":
+        fixture_cells(excel.excel_file, {"D7": None})
+    else:
+        excel.pause(True)
+    excel.service.test_purchase_quotes.run()
+    assert not excel.requests and excel.receipt(event)["status"] == "not_sent"
+
+
+def test_native_claim_completes_supply_without_excel_refresh_or_restart_reopening_it(excel):
+    source = excel.post()
+    claim = excel.event("native-claim", text="1")
+    claim["content"]["wecom_posting"] = {"quote_status": "linked", "quoted_message_id": source["message_id"],
+        "quoted_event_id": source["event_id"], "quoted_sender_id": source["sender_id"], "reply_text": "1"}
+    excel.ingest(claim)
+    excel.recognizer.plans["1"] = {"intents": [{"intent": "chat"}]}
+    excel.run(30)
+    supply, = excel.supplies()
+    assert supply["state"] == "completed" and supply["end_reason"] == "native_quote_claim"
+    assert supply["end_claim"]["event_id"] == claim["event_id"]
+    assert supply["quantity"] == 4
+    excel.service.message_supplies.refresh()
+    assert excel.supplies() == [supply]
+    excel.start()
+    excel.run(1)
+    assert excel.supplies() == [supply]
+    event = excel.purchase()
+    excel.run(60)
+    assert excel.supplies() == [supply]
+    assert excel.decision(event)["state"] == "empty"
+    assert all(LINK not in request["text"] for request in excel.requests)
+
+
+@pytest.mark.parametrize("failure", ["wrong_link", "wrong_specs", "wrong_price", "seller_conflict"])
+def test_mismatched_source_is_pending_instead_of_inventing_stock(excel, failure):
+    if failure == "seller_conflict":
+        excel.post()
+    excel.post("different-post", sender="sender-original" if failure == "seller_conflict" else "second-merchant",
+        link=USER_CONFIG["link_base"] + "TEST-NOT-FOUND" if failure == "wrong_link" else LINK,
+        filters={**FILTERS, "capacity": "512G"} if failure == "wrong_specs" else None,
+        price=2800 if failure == "wrong_price" else 2900)
+    supply = next(item for item in excel.supplies() if item["message_id"] == "different-post")
+    assert supply["inventory_check"]["status"] == "pending"
+
+
+@pytest.mark.parametrize("sender", ["employee-sender", "unknown-sender", "account-original"])
+def test_unapproved_and_employee_posts_do_not_bind_or_publish(excel, sender):
+    excel.post(sender=sender)
+    assert not excel.supplies() and not excel.store.list("local_excel_mock_seller_binding")
+    assert not excel.requests
+
+
+def test_restart_preserves_supplies_and_never_replays_old_purchases(excel):
+    excel.post()
+    source, = excel.supplies()
+    event = excel.purchase()
+    excel.run(30)
+    original = excel.decision(event)
+    excel.start()
+    excel.run(60)
+    assert excel.decision(event) == original and not excel.requests
+    assert excel.supplies()[0]["id"] == source["id"]
+    excel.clock.advance(1)
+    new_event = excel.purchase("purchase-after-restart")
+    excel.run(60)
+    assert excel.decision(new_event)["state"] == "matched" and len(excel.requests) == 1
+    excel.assert_history_unchanged()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_pending_seller_batch_blocks_only_current_runtime(excel, restart):
+    text = "出售iPhone 15 Pro 256G，黑色，1台，4500元，九成新。"
+    unresolved = excel.event("unresolved-seller-post", text=text)
+    excel.recognizer.plans[text] = {"intents": [], "seller_intake": {
+        "status": "needs_review", "reasons": ["product_link_missing"]},
+        "purchase_intake": {"status": "no_draft"}}
+    accepted = excel.ingest(unresolved)
+    excel.run(30)
+    original = excel.store.get("batch", accepted["batch_id"])
+    assert original["state"] == "blocked"
+    if restart:
+        excel.start()
+        excel.clock.advance(1)
+    excel.post()
+    event = excel.purchase()
+    excel.run(60)
+    assert excel.decision(event)["state"] == ("matched" if restart else "unknown")
+    assert len(excel.requests) == (1 if restart else 0)
+    assert excel.store.get("batch", original["id"]) == original
+    excel.assert_history_unchanged()
+
+
+def test_historical_native_claim_still_blocks_after_restart(excel):
+    source = excel.post()
+    claim = excel.event("historical-native-claim", text="1")
+    claim["content"]["wecom_posting"] = {"quote_status": "linked", "quoted_message_id": source["message_id"],
+        "quoted_event_id": source["event_id"], "quoted_sender_id": source["sender_id"], "reply_text": "1"}
+    accepted = excel.ingest(claim)
+    original = excel.store.get("batch", accepted["batch_id"])
+    excel.clock.advance(1)
+    excel.start()
+    excel.clock.advance(1)
+    event = excel.purchase()
+    excel.run(60)
+    assert excel.supplies()[0]["inventory_check"]["native_claim_pending"] is True
+    assert excel.decision(event)["state"] == "unknown" and not excel.requests
+    assert excel.store.get("batch", original["id"]) == original
+
+
+def test_health_is_explicit_and_direct_old_json_inventory_is_unavailable(excel):
+    health = excel.client.get("/healthz").json
+    assert health["local_excel_source"]["enabled"]
+    assert health["local_sample_reply"]["inventory_source"] == EXCEL_SOURCE
+    assert health["local_excel_source"]["match_from"] == "registered_group_supplies"
+    assert str(excel.excel_file) not in json.dumps(health)
+    member = excel.service.backend.resolve_member("sender-original", excel.route["group_id"])
+    with pytest.raises(IntegrationUnavailable):
+        excel.service.backend.query_goods(member["merchant_id"], {})
+    before = {name: rows(excel.deployment["directory"] / name) for name in ("trade.sqlite3", "workbench-management.sqlite3")}
+    excel_reply_backend.validate_config(excel.deployment["file"], Path(excel.deployment["file"]).with_name("excel-source.json"))
+    assert before == {name: rows(excel.deployment["directory"] / name) for name in before}
+
+
+def test_patrol_accepts_known_excel_test_link_without_promoting_its_authority(excel):
+    excel.enable_patrol()
+    event = excel.post()
+    record = excel.store.get("posting_record", event["event_id"])
+    assert (record["state"], record["reason"]) == ("allowed", "publication")
+    reader = excel.service.posting.publication.reader
+    proof = reader(excel.route, event["event_id"], [LINK])
+    assert proof == {"route": excel.route, "event_id": event["event_id"], "links": [LINK],
+        "status": "verified_product_link", "source": EXCEL_SOURCE, "data_source": "sample", "synthetic": True,
+        "dataset_id": USER_CONFIG["dataset_id"], "basis": "known_excel_test_product_url"}
+    supply, = excel.supplies()
+    assert supply["inventory_check"]["data_source"] == "sample"
+    assert not excel.service.posting.state()["violation_counts"]
+    assert not excel.requests
+    health = excel.client.get("/healthz").json["local_excel_source"]
+    assert health["posting_link_check"] == "known_excel_test_product_url"
+    assert health["data_source"] == "sample"
+
+
+@pytest.mark.parametrize("changes,status", [
+    ({"D7": 0}, "out_of_stock"),
+    ({"C7": "下架"}, "off_shelf"),
+    ({"E7": "未知", "G7": "否"}, "pending"),
+])
+def test_patrol_link_type_does_not_depend_on_inventory_availability(excel, changes, status):
+    excel.enable_patrol()
+    fixture_cells(excel.excel_file, {**changes, "J7": 2})
+    event = excel.post()
+    record = excel.store.get("posting_record", event["event_id"])
+    assert (record["state"], record["reason"]) == ("allowed", "publication")
+    assert excel.supplies()[0]["inventory_check"]["status"] == status
+    assert not excel.service.posting.state()["violation_counts"]
+
+
+@pytest.mark.parametrize("suffix", [
+    USER_CONFIG["link_base"] + "TEST-UNKNOWN",
+    "https://unknown.example.invalid/product/123",
+    LINK + "\nhttps://unknown.example.invalid/product/123",
+    LINK + "\n" + USER_CONFIG["link_base"] + "TEST-IP17PM-512",
+    LINK + "\nhttp:/unparsed.example.invalid/product/123",
+])
+def test_patrol_unknown_multiple_or_unparsed_links_remain_review(excel, suffix):
+    excel.enable_patrol()
+    text = SELL_TEXT.replace(LINK, suffix)
+    event = excel.event("link-review", sender="second-merchant", text=text)
+    links = extract_source_links(text)
+    excel.recognizer.plans[text] = {"intents": [{"intent": "sell", "filters": deepcopy(FILTERS),
+        "quantity": 4, "quoted_price": 2900, "source_links": links,
+        "source_message_ids": [event["event_id"]]}], "seller_intake": {"status": "recognized", "reasons": []},
+        "purchase_intake": {"status": "no_draft"}}
+    excel.ingest(event)
+    excel.run(30)
+    record = excel.store.get("posting_record", event["event_id"])
+    assert (record["state"], record["reason"]) == ("review", "publication_link_unverified")
+    assert excel.service.posting.publication.reader(excel.route, event["event_id"], links) is None
+    assert not excel.service.posting.state()["violation_counts"]
+    assert not excel.requests
+
+
+@pytest.mark.parametrize("field", ["scope", "account_id", "binding_id", "group_id"])
+def test_patrol_link_reader_rejects_a_different_route_without_mutation(excel, field):
+    excel.enable_patrol()
+    event = excel.post()
+    before = {name: rows(excel.deployment["directory"] / name)
+        for name in ("trade.sqlite3", "workbench-management.sqlite3")}
+    route = {**excel.route, field: "R:other" if field == "group_id" else "other"}
+    assert excel.service.posting.publication.reader(route, event["event_id"], [LINK]) is None
+    assert before == {name: rows(excel.deployment["directory"] / name) for name in before}
+
+
+@pytest.mark.parametrize("failure", ["event_id", "links", "duplicate_links", "media", "quote", "recovery"])
+def test_patrol_link_reader_requires_the_accepted_original_and_exact_candidates(excel, failure):
+    excel.enable_patrol()
+    event = excel.event("source-bound-link", sender="second-merchant", text=SELL_TEXT)
+    if failure == "media":
+        event["content"]["media"] = [{"type": "image", "url": "https://unknown.example.invalid/image.png"}]
+    elif failure == "quote":
+        event["content"]["wecom_posting"] = {"quote_status": "unavailable"}
+    elif failure == "recovery":
+        event["delivery_mode"] = "recovery"
+    excel.ingest(event)
+    links = [LINK, LINK] if failure == "duplicate_links" else [LINK + "?other"] if failure == "links" else [LINK]
+    event_id = "scrm:wecom:" + "0" * 64 if failure == "event_id" else event["event_id"]
+    assert excel.service.posting.publication.reader(excel.route, event_id, links) is None
+    assert not excel.supplies() and not excel.requests
+
+
+def test_patrol_verified_link_does_not_bypass_existing_excel_seller_ownership(excel):
+    excel.enable_patrol()
+    original = excel.post()
+    other = excel.post("other-seller", sender="sender-original")
+    records = {event["event_id"]: excel.store.get("posting_record", event["event_id"])
+        for event in (original, other)}
+    assert all(record["state"] == "allowed" for record in records.values())
+    supply = next(item for item in excel.supplies() if item["event_id"] == other["event_id"])
+    assert supply["inventory_check"]["status"] == "pending"
+    assert "归属待核" in supply["inventory_check"]["reason"]
+    assert len(excel.store.list("local_excel_mock_seller_binding")) == 1
+    assert not excel.requests
+
+
+def test_excel_patrol_reader_is_not_installed_without_explicit_local_patrol(excel):
+    assert excel.service.posting.publication.reader is None
+    assert excel.client.get("/healthz").json["local_excel_source"]["posting_link_check"] == "disabled"

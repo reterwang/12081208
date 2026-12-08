@@ -138,6 +138,8 @@ class GroupProductPosts:
         admitted = []
         for event_id, event in events.items():
             mappings = mapped.get(event_id, [])
+            if self.trade.message_supplies.enabled:
+                mappings = [mapping for index, mapping in enumerate(mappings) if mapping not in mappings[:index]]
             if len(mappings) != 1 or self.get(event_id) is not None:
                 continue
             links, message_ids, products = mappings[0]

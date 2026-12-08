@@ -23,6 +23,10 @@ const posting = {enabled: true, reminders_enabled: true, group_id: group, record
   finding('待核样本', {state: 'review', reason: 'publication_link_unverified'}),
 ], violation_counts: [aggregate(group, sender, '2026-11-14', 3), aggregate(otherGroup, sender, '2026-11-14'),
   aggregate(group, otherSender, '2026-11-14'), aggregate(group, sender, '2026-11-13')]};
+posting.group_id = '';
+posting.runtime = {group_id: group, publication_reminders_effective: false, last_finished_at: later,
+  blocked_by: ['test_group_remediation_transport_unavailable', 'native_mention_and_quote_provider_missing',
+    'generic_patrol_sender_missing']};
 const actions = [
   {action_key: 'blocked', state: 'blocked', outcome: {synthetic: true, definitely_not_sent: true,
     reason: 'native_capability_unverified'}},
@@ -69,6 +73,11 @@ assert.match(element.innerHTML, /id="filter-posting-group"/);
 assert.match(element.innerHTML, /id="filter-posting-sender".*?<option value="stable-sender-01"/s);
 assert.match(element.innerHTML, /<option value="stable-sender-02"/);
 assert.match(element.innerHTML, /日期（北京时间）/);
+assert.match(element.innerHTML, /巡检已启用，提醒受阻/);
+assert.match(element.innerHTML, /最近一次巡检执行/);
+assert.match(element.innerHTML, /商品帖的引用及单独 @/);
+assert.match(element.innerHTML, /其他群规的通用提醒发送通道尚未接通/);
+assert.doesNotMatch(element.innerHTML, /未配置群|test_group_remediation_transport_unavailable/);
 assert.match(counts(), />6 次</);
 await apply('posting-group', group);
 assert.match(counts(), />5 次</);
@@ -84,6 +93,14 @@ assert.doesNotMatch(details(), /午夜前样本/);
 assert.match(row('阻断样本'), /确认未发.*原生引用加 @/s);
 assert.match(row('提交样本'), /合成提交已记录.*不代表真实群里可见/s);
 assert.match(row('不明样本'), /发送结果待核实.*不自动重发/s);
+posting.runtime = {...posting.runtime, publication_reminders_effective: true,
+  blocked_by: ['generic_sender_missing']};
+actions.find(action => action.action_key === 'unknown').outcome = {purpose: 'posting_publication_correction',
+  remediation_status: 'partial', steps: {quote: {state: 'submitted'}, mention: {state: 'unknown'}}};
+await apply('posting-date', '2026-11-14');
+assert.match(element.innerHTML, /巡检及商品帖整改已启用/);
+assert.match(element.innerHTML, /先引用原帖，确认提交后再单独 @ 原作者/);
+assert.match(row('不明样本'), /整改部分完成.*不自动重发.*引用：已提交；单独 @：结果待核/s);
 assert.match(row('待核样本'), /待核实/);
 assert.doesNotMatch(details(), /接收方可见已核实/);
 assert.deepEqual(journal, ['/api/session', '/api/workbench/state']);

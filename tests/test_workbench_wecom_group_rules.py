@@ -449,3 +449,36 @@ assert.doesNotMatch(render(), /data-action="admin-wecom-rules-save"/);
     result = run_command(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
                          cwd=Path(__file__).resolve().parents[1], timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+def test_admin_rules_page_shows_both_native_steps_and_partial_completion():
+    script = r"""
+import assert from 'node:assert/strict';
+import {renderAdminPage, handleAdminAction} from './middle_platform/web/workbench/admin.js';
+const route = {scope: 'synthetic', account_id: 'receiver', binding_id: 'binding', group_id: 'R:sample'};
+const settings = {purchase_wait_minutes: 5, followup_hours: 12, new_seller_gap_days: 3, new_seller_last_day: 14,
+  work_start: '09:00', work_end: '21:00', matched_text: 'matched', empty_text: 'empty', new_seller_text: 'seller'};
+const reply = {status: 'partial', reason: 'native_quote_submitted_mention_unknown', steps: {
+  quote: {state: 'submitted', reason: ''}, mention: {state: 'unknown', reason: '<unsafe>&'}}};
+const ctx = {ui: {}, state: {}, session: {role: 'admin', operator: 'admin'},
+  escape: text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'),
+  icon: () => '', badge: String, formatTime: String, render() {}, toast() {}, api: async () => ({routes: [{
+    route, settings, activation: {}, records: [{event_id: 'purchase', message_id: 'original', state: 'empty',
+      reply_preview: {operation: 'native_quote_then_mention', source: 'group_message',
+        quote: {message_id: 'original', text: '求购'}, text: '无匹配'}, test_quote_reply: reply}]}]})};
+await handleAdminAction('admin-wecom-rules-read', {dataset: {}}, ctx);
+const render = () => renderAdminPage('policies', ctx);
+assert.match(render(), /群内商家自报货源 · 引用已提交 · @ 未完成/);
+assert.match(render(), /引用回复：已提交 · 未验证送达/);
+assert.match(render(), /单独 @ 原消息作者：结果待核实 · 不重试/);
+assert.match(render(), /引用回复后，单独 @ 原消息作者 original/);
+assert.match(render(), /&lt;unsafe&gt;&amp;/);
+assert.doesNotMatch(render(), /<unsafe>/);
+reply.status = 'submitted';
+reply.steps.mention = {state: 'submitted', reason: ''};
+assert.match(render(), /单独 @ 原消息作者：已提交 · 未验证送达/);
+assert.doesNotMatch(render(), /@ 未完成/);
+"""
+    result = run_command(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
+                         cwd=Path(__file__).resolve().parents[1], timeout=15)
+    assert result.returncode == 0, result.stderr

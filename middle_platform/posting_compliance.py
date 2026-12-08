@@ -67,6 +67,7 @@ class GroupPostingCompliance:
         self.trade, self.classifier = trade, classifier
         self.store, self.clock = trade.store, trade.clock
         self.roster, self.publication, self.outbound = roster, publication, outbound
+        self.test_remediation = None
         self.activation = uuid.uuid4().hex
         self.started_at = self.clock()
 
@@ -98,6 +99,13 @@ class GroupPostingCompliance:
         control = self.trade.workbench_control
         return control is None or control.group_allowed(group)
 
+    def _test_publication_source_current(self, event):
+        try:
+            return bool(self.test_remediation is not None and self.trade.group_whitelist.mode == "test"
+                        and self.test_remediation.source_current(event))
+        except Exception:
+            return False
+
     def stage(self, event, batch_id):
         if (not self.settings.posting_compliance_enabled or not self._in_scope(event)
                 or not self.started_at < event["occurred_at"] <= self.clock() + 5):
@@ -106,6 +114,8 @@ class GroupPostingCompliance:
         self.store.queue("posting-check:" + event_id, "posting_check", event_id, {
             "batch_id": batch_id, "activation": self.activation,
             "reminders_at_intake": self._send_enabled() and self.trade.wecom_source_current(event, sending=True),
+            **({"publication_reminders_at_intake": self._send_enabled() and self._test_publication_source_current(event)}
+               if self.test_remediation is not None else {}),
             **({"roster_version": self.roster.version(event["group_id"])} if self.roster.configured else {}),
         }, group_id=event["group_id"])
 
@@ -243,7 +253,8 @@ class GroupPostingCompliance:
                     "group_id": event["group_id"], "merchant_id": merchant, "state": "open", "pause_scope": "none",
                     "evidence_ids": [identifier]})
                 record["issue_id"] = issue_id
-                if self._send_enabled() and payload["reminders_at_intake"]:
+                if self._send_enabled() and (payload["reminders_at_intake"]
+                        or targeted and payload.get("publication_reminders_at_intake") is True):
                     key = "posting-reminder:" + identifier
                     self.store.queue(key, REMINDER_KIND, identifier, self._payload(event, targeted), group_id=event["group_id"], merchant_id=merchant)
                     record["action_key"] = key
@@ -301,11 +312,14 @@ class GroupPostingCompliance:
             return None
         event = source["payload"]
         targeted = record["reason"] in PUBLICATION_VIOLATIONS
+        source_current = (self._test_publication_source_current(event)
+                          if targeted and self.test_remediation is not None and self.trade.group_whitelist.mode == "test"
+                          else self.trade.wecom_source_current(event, sending=True))
         if (not self.settings.posting_compliance_enabled or not self._send_enabled()
                 or record["activation"] != self.activation or record["state"] != "violation" or record.get("resolution")
                 or record.get("action_key") != action["action_key"] or record["sender_id"] != event["sender_id"]
                 or not self._in_scope(event) or action["group_id"] != event["group_id"]
-                or not self.trade.wecom_source_current(event, sending=True)
+                or not source_current
                 or action["payload"] != self._payload(event, targeted)):
             return None
         roster_version = record.get("roster_version")
@@ -313,6 +327,15 @@ class GroupPostingCompliance:
                 not self.roster.configured or roster_version is None or self._identity(event, roster_version)[0] != "merchant"):
             return None
         return event, targeted
+
+    def _test_reminder(self, action, event):
+        def eligible():
+            live = self.store.action(action["action_key"])
+            return bool(live and live["state"] == "executing" and live["lease_token"] == action["lease_token"]
+                        and self._group_allowed(event["group_id"]) and self._reminder_source(live) == (event, True))
+
+        record = self.store.get("posting_record", action["subject"])
+        return self.test_remediation.send(action, event, record["reason"], eligible)
 
     def _native_reminder(self, action, event):
         key = action["action_key"]
@@ -354,7 +377,9 @@ class GroupPostingCompliance:
             return
         try:
             if targeted:
-                outcome = self._native_reminder(claimed, event)
+                outcome = (self._test_reminder(claimed, event)
+                           if self.test_remediation is not None and self.trade.group_whitelist.mode == "test"
+                           else self._native_reminder(claimed, event))
             else:
                 if not self._group_allowed(event["group_id"]) or self._reminder_source(claimed) != (event, False):
                     self.store.settle(key, "cancelled", {"reason": "reminder_no_longer_eligible"}, token=claimed["lease_token"])
@@ -367,9 +392,10 @@ class GroupPostingCompliance:
                 self.store.audit("posting-dispatch:" + key, "group_posting_reminder_" + outcome["state"], action["group_id"],
                                  action["subject"], "channel_executor", {"action_key": key, "receiver_visible": False})
 
-    def run(self, *, maintenance):
+    def run(self, *, maintenance, action_filter=None):
         enabled = self.settings.posting_compliance_enabled
-        work = self.store.actions(("queued", "executing"))
+        work = [action for action in self.store.actions(("queued", "executing"))
+                if action_filter is None or action_filter(action)]
         for action in work:
             if action["kind"] in ("posting_check", REMINDER_KIND) and action["state"] == "executing":
                 self.store.recover_expired(action["action_key"])
@@ -383,9 +409,11 @@ class GroupPostingCompliance:
                 if self._run_check(action):
                     checked += 1
         for action in self.store.due((REMINDER_KIND,)):
-            self._dispatch(action)
+            if action_filter is None or action_filter(action):
+                self._dispatch(action)
         return not maintenance and enabled and any(action["kind"] == "posting_check" and action["payload"]["activation"] == self.activation
-                   and self._group_allowed(action["group_id"]) for action in self.store.due(("posting_check",)))
+                   and self._group_allowed(action["group_id"]) and (action_filter is None or action_filter(action))
+                   for action in self.store.due(("posting_check",)))
 
     def decide(self, issue, body, operator):
         decision, reason = body.get("decision"), body.get("reason")
@@ -415,7 +443,14 @@ class GroupPostingCompliance:
                    == (settings.posting_group_id, settings.posting_binding_id, settings.posting_account_id)]
         counts = Counter((record["group_id"], record["sender_id"], datetime.fromtimestamp(record["occurred_at"], BEIJING).date().isoformat())
                          for record in records if record["state"] == "violation" and record.get("resolution") != "mark_false_positive")
-        return {"enabled": settings.posting_compliance_enabled, "reminders_enabled": settings.posting_reminders_enabled,
+        state = {"enabled": settings.posting_compliance_enabled, "reminders_enabled": settings.posting_reminders_enabled,
                 "group_id": "" if self.trade.group_whitelist.managed else settings.posting_group_id, "records": records,
                 "violation_counts": [{"group_id": group, "sender_id": sender, "date": date, "count": count}
                                      for (group, sender, date), count in sorted(counts.items())]}
+        if runtime := getattr(self.trade, "local_test_patrol_runtime", None):
+            state["runtime"] = {**runtime, "blocked_by": list(runtime["blocked_by"])}
+            effective = bool(self.test_remediation is not None and self.test_remediation.configured)
+            state["runtime"]["publication_reminders_effective"] = effective
+            if settings.posting_reminders_enabled and not effective:
+                state["runtime"]["blocked_by"].append("publication_remediation_transport_unavailable")
+        return state

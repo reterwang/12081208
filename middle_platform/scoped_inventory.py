@@ -7,7 +7,8 @@ from pathlib import Path
 from threading import Lock
 
 from .business import stable_id
-from .contracts import MissingTradeBackend, exact_match, validate_filters
+from .contracts import (IntegrationUnavailable, MissingTradeBackend, PRODUCT_CONDITION_FIELDS,
+                        exact_match, match_conditions, validate_filters)
 
 
 MANIFEST_LIMIT = 1024 * 1024
@@ -29,7 +30,7 @@ def _sample_key(value):
 
 
 def _product(record):
-    if not isinstance(record, dict) or not REQUIRED_FIELDS <= record.keys() <= REQUIRED_FIELDS | {"memory"}:
+    if not isinstance(record, dict) or not REQUIRED_FIELDS <= record.keys() <= REQUIRED_FIELDS | {"memory"} | PRODUCT_CONDITION_FIELDS:
         raise ValueError("invalid sample inventory product fields")
     if any(not _sample_key(record[field]) for field in ("id", "stock_id", "seller_id")):
         raise ValueError("invalid sample inventory product identity")
@@ -44,6 +45,15 @@ def _product(record):
     for field, minimum in (("quantity", 0), ("version", 1)):
         if type(record[field]) is not int or not minimum <= record[field] <= 2_147_483_647:
             raise ValueError("invalid sample inventory quantity or version")
+    if "battery_health" in record and (type(record["battery_health"]) not in (int, float) or not 0 <= record["battery_health"] <= 100):
+        raise ValueError("invalid sample battery health")
+    if "original" in record and type(record["original"]) is not bool:
+        raise ValueError("sample original evidence must be boolean")
+    if "warranty_days" in record and (type(record["warranty_days"]) is not int or record["warranty_days"] < 0):
+        raise ValueError("invalid sample warranty evidence")
+    for field in ("location", "purchase_channel"):
+        if field in record and (not isinstance(record[field], str) or not record[field].strip() or len(record[field]) > 120):
+            raise ValueError("invalid sample region or channel evidence")
     return record
 
 
@@ -112,6 +122,9 @@ class ScopedInventoryBackend(MissingTradeBackend):
         if seller_id != "" and (not isinstance(seller_id, str) or seller_id not in self._sellers):
             raise PermissionError("sample inventory does not include this seller")
         filters = validate_filters(filters)
+        if any((not seller_id or product["seller_id"] == seller_id) and product["status"] == "available"
+               and product["quantity"] > 0 and match_conditions(product, filters) is None for product in self._products):
+            raise IntegrationUnavailable("样本货源缺少求购条件所需参数，无法核实")
         products = [dict(product) for product in self._products
                     if (not seller_id or product["seller_id"] == seller_id) and exact_match(product, filters)]
-        return {"products": products, "permission_checked": True, "quantity_reliable": True, **self._provenance()}
+        return {"products": products, "permission_checked": True, "quantity_reliable": True, "complete": True, **self._provenance()}

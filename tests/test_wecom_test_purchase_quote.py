@@ -1,4 +1,4 @@
-"""Offline acceptance from WeCom callback to one scoped native quote submission."""
+"""Offline acceptance from WeCom callback to one scoped quote-and-mention reply."""
 
 import csv
 import io
@@ -6,6 +6,7 @@ import json
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,10 +19,12 @@ from middle_platform.business import TradeService
 from middle_platform.config import Settings
 from middle_platform.group_product_csv import PREVIEW_NOTICE
 from middle_platform.server import create_app
+from middle_platform.wecom_group_rules import WeComGroupRules
 from middle_platform.wecom_test_purchase_quote import PATH
 from tests.test_group_posting_compliance import PostingBackend
+from tests.test_catalog_seller_trade import catalog
 from tests.test_trade_business import Recognizer
-from tests.test_wecom_workbench_ingress import (ACCOUNT, BINDING, CLIENT, GROUP, TEXT, callback,
+from tests.test_wecom_workbench_ingress import (ACCOUNT, BINDING, BUYER, CLIENT, GROUP, TEXT, callback,
                                                _LocalResponse, post_callback, wecom_workbench)
 from tests.test_workbench_group_product_posts import LINK
 from tests.test_workbench_wecom_group_whitelist import submission
@@ -45,6 +48,7 @@ class QuoteHarness:
         self.commands, self.requests = [], []
         self.on_response = lambda _command: None
         self.quote_response = {"type": 11068, "code": 200, "client": CLIENT}
+        self.mention_response = {"type": 11069, "code": 200, "client": CLIENT}
         self.profile_account = ACCOUNT
         self.key = directory / "test-quote-machine.key"
         self.key.write_text(TOKEN, encoding="ascii")
@@ -74,6 +78,7 @@ class QuoteHarness:
         patch.setattr(self.scrm.AUTH_CONTROLLER, "enabled", True)
         patch.setattr(self.scrm.AUTH_CONTROLLER, "device_lease_authorized", lambda: True)
         patch.setattr(sys.modules["scrm_wecom_test_quote"], "HTTPConnection", self.vendor_connection)
+        patch.setattr(sys.modules["scrm_wecom_test_quote"], "ECHO_WAIT_SECONDS", 0)
         upstream = case.open_upstream
 
         def open_fixture(request, timeout=None):
@@ -119,11 +124,11 @@ class QuoteHarness:
         def record(method, path, body, headers):
             assert (method, path, headers) == ("POST", "/api/Client/ExecCommand", {"Content-Type": "application/json"})
             command = json.loads(body)
-            assert command["type"] in (11035, 11068)
+            assert command["type"] in (11035, 11068, 11069)
             self.commands.append(command)
             self.on_response(command)
             result = ({"type": 11035, "client": CLIENT, "data": {"user_id": self.profile_account}}
-                      if command["type"] == 11035 else self.quote_response)
+                      if command["type"] == 11035 else self.quote_response if command["type"] == 11068 else self.mention_response)
             connection.getresponse.return_value = VendorResponse(json.dumps(result).encode())
 
         connection.request.side_effect = record
@@ -177,6 +182,109 @@ def quote(tmp_path, wecom_workbench):
     return QuoteHarness(case, patch, tmp_path)
 
 
+class NativeQuoteRules(WeComGroupRules):
+    def _test_reply_preview(self, row, state):
+        preview = super()._test_reply_preview(row, state)
+        if preview:
+            return {**{field: value for field, value in preview.items() if field != "mention_member_ids"},
+                    "operation": "native_quote"}
+        return None
+
+
+@pytest.fixture
+def single_quote(quote):
+    quote.service.group_rules = NativeQuoteRules(quote.service,
+        test_inventory=quote.service.group_rules.test_inventory)
+    quote.channel_receipt = {"operation": "native_quote", "state": "submitted", "proof_level": "submission"}
+
+    def transport(method, path, body, token):
+        assert (method, path, token) == ("POST", PATH, TOKEN)
+        quote.requests.append(body)
+        return {**{field: body[field] for field in (
+            "scope", "binding_id", "account_id", "conversation_id", "source_event_id")},
+            "action_key": "wecom-purchase-quote:" + body["source_event_id"].removeprefix("scrm:wecom:"),
+            "quoted_message_id": body["message_id"], "receiver_visible": False, **quote.channel_receipt}
+
+    quote.service.test_purchase_quotes.endpoint.transport = transport
+    return quote
+
+
+@pytest.mark.parametrize("operation", [None, "native_quote"])
+def test_explicit_single_quote_adapter_accepts_only_its_quote_receipt(single_quote, operation):
+    single_quote.write_inventory(available=False)
+    single_quote.channel_receipt["operation"] = operation
+    event_id = single_quote.buy()
+    single_quote.run(300)
+    reply = single_quote.review(event_id)
+    assert reply["reply_preview"]["operation"] == "native_quote"
+    receipt = reply["test_quote_reply"]
+    assert receipt["operation"] == "native_quote" and receipt["status"] == "submitted"
+    assert receipt["reason"] == "native_quote_submitted_not_delivered"
+    assert not receipt.get("mention_member_ids")
+    assert receipt["steps"] == {"quote": {"command": 11068, "state": "submitted",
+                                           "proof_level": "submission", "reason": ""}}
+    single_quote.run(5)
+    assert len(single_quote.requests) == 1
+    assert single_quote.requests[0]["message_id"] == "820001"
+    single_quote.case.forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", [None, "native_quote"])
+def test_single_quote_payload_and_receipt_do_not_downgrade_default_combination(single_quote, operation):
+    single_quote.service.group_rules = WeComGroupRules(single_quote.service,
+        test_inventory=single_quote.service.group_rules.test_inventory)
+    single_quote.channel_receipt["operation"] = operation
+    single_quote.write_inventory(available=False)
+    event_id = single_quote.buy(operation="native_quote")
+    single_quote.run(300)
+    reply = single_quote.review(event_id)
+    assert reply["reply_preview"]["operation"] == "native_quote_then_mention"
+    receipt = reply["test_quote_reply"]
+    assert receipt["operation"] == "native_quote_then_mention" and receipt["status"] == "partial"
+    assert receipt["reason"] == "native_quote_submitted_mention_unverified"
+    assert receipt["steps"]["quote"]["state"] == "submitted"
+    assert receipt["steps"]["mention"]["state"] == "unknown"
+
+
+@pytest.mark.parametrize("channel_receipt,status,step_state", [
+    ({"state": "unknown", "proof_level": "none"}, "unknown", "unknown"),
+    ({"state": "blocked", "proof_level": "none"}, "not_sent", "not_sent"),
+    ({"operation": "native_quote_then_mention"}, "unknown", "unknown"),
+    ({"conversation_id": OTHER}, "unknown", "unknown"),
+    ({"quoted_message_id": "another-message"}, "unknown", "unknown"),
+    ({"receiver_visible": True}, "unknown", "unknown"),
+    ({"proof_level": "none"}, "unknown", "unknown"),
+])
+def test_single_quote_keeps_uncertain_or_rejected_results_without_replay(single_quote, channel_receipt, status, step_state):
+    single_quote.channel_receipt.update(channel_receipt)
+    single_quote.write_inventory(available=False)
+    event_id = single_quote.buy()
+    single_quote.run(300)
+    receipt = single_quote.review(event_id)["test_quote_reply"]
+    assert receipt["operation"] == "native_quote" and receipt["status"] == status
+    assert receipt["steps"]["quote"]["state"] == step_state
+    single_quote.start()
+    single_quote.run(5)
+    assert single_quote.review(event_id)["test_quote_reply"] == receipt
+    assert len(single_quote.requests) == 1
+
+
+def test_single_quote_rechecks_the_server_preview_contract_before_submission(single_quote):
+    single_quote.write_inventory(available=False)
+    event_id = single_quote.buy()
+    single_quote.run(299)
+    single_quote.clock.advance(1)
+    single_quote.service.group_rules.run()
+    assert single_quote.decision(event_id)["reply_preview"]["operation"] == "native_quote"
+    single_quote.service.group_rules = WeComGroupRules(single_quote.service,
+        test_inventory=single_quote.service.group_rules.test_inventory)
+    single_quote.service.test_purchase_quotes.run()
+    receipt = single_quote.review(event_id)["test_quote_reply"]
+    assert receipt["status"] == "not_sent" and receipt["reason"] == "test_quote_preview_changed"
+    assert receipt["steps"]["quote"]["state"] == "not_sent"
+    assert single_quote.requests == []
+
+
 @pytest.mark.parametrize("available,expected", [(True, "matched"), (False, "empty")])
 def test_wait_csv_result_native_quote_and_durable_deduplication(quote, available, expected):
     quote.write_inventory(available=available)
@@ -190,7 +298,11 @@ def test_wait_csv_result_native_quote_and_durable_deduplication(quote, available
     preview = reply["reply_preview"]
     assert preview["text"].startswith(PREVIEW_NOTICE) and preview["sendable"] is False
     assert quote.commands == [{"type": 11035, "data": {}, "client": CLIENT, "getData": True},
-        {"type": 11068, "client": CLIENT, "data": {"conversation_id": GROUP, "message_id": "820001", "text": preview["text"]}}]
+        {"type": 11068, "client": CLIENT, "data": {"conversation_id": GROUP, "message_id": "820001", "text": preview["text"]}},
+        {"type": 11069, "client": CLIENT, "data": {"conversation_id": GROUP, "content": "请查看上面的回复。", "at_list": [BUYER]}}]
+    assert preview["operation"] == "native_quote_then_mention" and preview["mention_member_ids"] == [BUYER]
+    assert reply["test_quote_reply"]["steps"]["quote"]["state"] == "submitted"
+    assert reply["test_quote_reply"]["steps"]["mention"]["state"] == "submitted"
     request, = quote.requests
     with ThreadPoolExecutor(max_workers=3) as executor:
         replays = list(executor.map(quote.send_again, [request] * 3))
@@ -202,9 +314,50 @@ def test_wait_csv_result_native_quote_and_durable_deduplication(quote, available
     quote.run(15)
     row, = quote.case.rows("middle_platform_outbound")
     assert row["state"] == "submitted" and row["proof_level"] == "submission"
-    assert len(quote.commands) == 2 and len(quote.requests) == 1
+    assert len(quote.commands) == 3 and len(quote.requests) == 1
     assert not quote.service.group_whitelist.permit(quote.route, sending=True)
     assert not quote.service.group_rules.before_send(event_id)["allowed"]
+    quote.case.forbidden.assert_not_called()
+
+
+def test_linked_post_enters_supply_then_verified_stock_matches_and_uses_existing_quote_contract_offline(quote, catalog):
+    from middle_platform.group_message_supplies import NOTICE
+    from middle_platform.recognition import CatalogTradeRecognizer
+    from tests.test_catalog_purchase_trade import ScriptedModel, tool_call
+    from tests.test_catalog_seller_trade import SAMPLES, seller
+
+    quote.recognizer = CatalogTradeRecognizer(ScriptedModel(), "offline", catalog, max_calls=6, max_tokens=4096)
+    quote.start()
+    quote.clock.advance(1)
+
+    def external_forbidden(*args, **kwargs):
+        pytest.fail("group-message supplies must not query external inventory")
+
+    quote.patch.setattr(quote.service.group_rules.test_inventory, "_rows", external_forbidden)
+    quote.patch.setattr(quote.service.backend, "query_goods", external_forbidden)
+    quote.patch.setattr(quote.service.backend, "resolve_product_reference", external_forbidden, raising=False)
+    event_id = quote.publish(callback("810010", int(quote.clock()), sender=SELLER, text=SAMPLES[1][0] + " " + LINK))
+    intent = {**seller(SAMPLES[1], event_id), "source_links": [LINK]}
+    quote.recognizer.endpoint = ScriptedModel(tool_call("finish", {"intents": []}),
+        tool_call("lookup_phone_models", {"query": "13"}), tool_call("finish", {"intents": [intent]}))
+    quote.run(30)
+    supply, = quote.store.list("publication")
+    assert supply["inventory_check"]["status"] == "pending" and supply["event_id"] == event_id
+    quote.service.decide("publication", supply["id"], {"decision": "correct", "expected_version": supply["_version"],
+        "reason": "offline current-stock confirmation", "inventory_status": "available", "inventory_quantity": 2}, "offline-reviewer")
+    quote.clock.advance(1)
+    buy_id = quote.publish(callback("820010", int(quote.clock()), text="求购国行13 256白色 1台"))
+    purchase = {"intent": "buy", "brand_source": "catalog", "model_name": "13", "catalog_model_id": "13",
+                "filters": {"brand": "苹果", "model": "iPhone 13", "capacity": "256G", "color": "白色"}, "quantity": 1}
+    quote.recognizer.endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": "13"}),
+                                             tool_call("finish", {"intents": [purchase]}))
+    quote.run(300)
+    row = quote.review(buy_id)
+    assert row["state"] == "matched" and row["test_quote_reply"]["status"] == "submitted"
+    assert row["matches"][0]["supply_id"] == supply["id"]
+    assert row["reply_preview"]["text"].startswith(NOTICE)
+    assert quote.commands[-2] == {"type": 11068, "client": CLIENT, "data": {"conversation_id": GROUP,
+        "message_id": "820010", "text": row["reply_preview"]["text"]}}
     quote.case.forbidden.assert_not_called()
 
 
@@ -301,7 +454,7 @@ def test_scrm_formatted_quote_of_one_excludes_the_product_before_its_batch_runs(
     quote.run(1)
     row = quote.review(event_id)
     assert row["state"] == "empty" and row["test_quote_reply"]["status"] == "submitted"
-    assert quote.commands[-1]["data"]["message_id"] == "820001"
+    assert quote.commands[-2]["data"]["message_id"] == "820001"
 
 
 @pytest.mark.parametrize("change", ["late_human", "inventory_changed", "paused_at_attempt"])
@@ -408,6 +561,196 @@ def test_uncertain_vendor_submission_is_not_retried_or_reported_as_delivered(quo
     assert status == 200 and json.loads(response)["state"] == "unknown"
     quote.run(20)
     assert [command["type"] for command in quote.commands] == [11035, 11068]
+
+
+def test_each_native_step_is_durable_before_transport_and_mention_uses_the_original_author(quote):
+    quote.write_inventory(available=False)
+    event_id = quote.buy()
+
+    def inspect(command):
+        if command["type"] == 11035:
+            return
+        row, = quote.case.rows("middle_platform_outbound")
+        evidence = json.loads(row["evidence_json"])
+        assert evidence["operation"] == "native_quote_then_mention"
+        assert evidence["mention_member_ids"] == [BUYER]
+        if command["type"] == 11068:
+            assert evidence["steps"]["quote"]["state"] == "unknown"
+            assert evidence["steps"]["mention"]["state"] == "not_sent"
+        else:
+            assert row["state"] == "partial" and row["proof_level"] == "submission"
+            assert evidence["steps"]["quote"]["state"] == "submitted"
+            assert evidence["steps"]["mention"]["state"] == "unknown"
+            assert command["data"] == {"conversation_id": GROUP, "content": "请查看上面的回复。", "at_list": [BUYER]}
+
+    quote.on_response = inspect
+    quote.run(300)
+    assert quote.review(event_id)["test_quote_reply"]["status"] == "submitted"
+
+
+@pytest.mark.parametrize("problem", ["timeout", "rejected", "non_ack", "wrong_command", "wrong_client", "nested_failure"])
+def test_mention_failure_preserves_quote_and_is_not_retried_after_restart(quote, problem):
+    quote.write_inventory(available=False)
+    event_id = quote.buy()
+    if problem == "timeout":
+        def timeout(command):
+            if command["type"] == 11069:
+                raise TimeoutError("synthetic mention timeout")
+
+        quote.on_response = timeout
+    else:
+        quote.mention_response = {
+            "rejected": {"type": 11069, "code": 500}, "non_ack": {"success": True},
+            "wrong_command": {"type": 11068, "code": 200},
+            "wrong_client": {"type": 11069, "code": 200, "client": CLIENT + 1},
+            "nested_failure": {"type": 11069, "code": 200, "data": {"success": False}},
+        }[problem]
+    quote.run(300)
+    reply = quote.review(event_id)["test_quote_reply"]
+    assert reply["status"] == "partial" and reply["reason"] == "native_quote_submitted_mention_unknown"
+    assert reply["steps"]["quote"]["state"] == "submitted"
+    assert reply["steps"]["mention"]["state"] == "unknown"
+    request, = quote.requests
+    quote.mention_response = {"type": 11069, "code": 200, "client": CLIENT}
+    quote.on_response = lambda command: None
+    quote.start()
+    status, raw = quote.send_again(request)
+    receipt = json.loads(raw)
+    assert status == 200 and receipt["state"] == "partial" and receipt["proof_level"] == "submission"
+    assert receipt["receiver_visible"] is False and receipt["steps"] == reply["steps"]
+    quote.run(10)
+    assert quote.review(event_id)["test_quote_reply"]["status"] == "partial"
+    assert [command["type"] for command in quote.commands] == [11035, 11068, 11069]
+
+
+@pytest.mark.parametrize("change", ["client", "lease", "group", "expired", "disabled", "human_reply"])
+def test_mention_revalidates_authorization_after_quote_is_accepted(quote, change):
+    quote.write_inventory(available=False)
+    event_id = quote.buy()
+
+    def change_after_quote(command):
+        if command["type"] != 11068:
+            return
+        if change == "client":
+            quote.update_client(client_id=CLIENT + 1)
+        elif change == "lease":
+            quote.patch.setattr(quote.scrm.AUTH_CONTROLLER, "device_lease_authorized", lambda: False)
+        elif change == "group":
+            quote.patch.setenv("MIDDLE_PLATFORM_WECOM_TEST_QUOTE_GROUP", OTHER)
+        elif change == "expired":
+            quote.clock.advance(61)
+        elif change == "disabled":
+            quote.patch.setenv("MIDDLE_PLATFORM_WECOM_TEST_QUOTE_ENABLED", "false")
+        else:
+            assert quote.case.submit(human_reply(quote, formatted=True)) == (200, b"ok")
+
+    quote.on_response = change_after_quote
+    quote.run(300)
+    reply = quote.review(event_id)["test_quote_reply"]
+    assert reply["status"] == "partial" and reply["reason"] == "native_quote_submitted_mention_not_sent"
+    assert reply["steps"]["quote"]["state"] == "submitted"
+    assert reply["steps"]["mention"]["state"] == "blocked"
+    assert [command["type"] for command in quote.commands] == [11035, 11068]
+
+
+@pytest.mark.parametrize("moment", ["after_quote", "during_mention"])
+def test_interrupted_combination_keeps_step_evidence_without_replaying_either_message(quote, moment):
+    class ProcessStopped(BaseException):
+        pass
+
+    quote.write_inventory(available=False)
+    quote.buy()
+    if moment == "after_quote":
+        module = sys.modules["scrm_wecom_test_quote"]
+        original = module.quote_then_mention
+
+        def stop_after_save(*args, save, **kwargs):
+            def persist(steps):
+                save(steps)
+                if steps["quote"]["state"] == "submitted" and steps["mention"]["state"] == "not_sent":
+                    raise ProcessStopped()
+
+            return original(*args, save=persist, **kwargs)
+
+        quote.patch.setattr(module, "quote_then_mention", stop_after_save)
+    else:
+        def interrupt(command):
+            if command["type"] == 11069:
+                raise ProcessStopped()
+
+        quote.on_response = interrupt
+    with pytest.raises(ProcessStopped):
+        quote.run(300)
+    request, = quote.requests
+    quote.start()
+    status, raw = quote.send_again(request)
+    receipt = json.loads(raw)
+    assert status == 200 and receipt["state"] == "partial"
+    assert receipt["steps"]["quote"]["state"] == "submitted"
+    assert receipt["steps"]["mention"]["state"] == ("not_sent" if moment == "after_quote" else "unknown")
+    quote.run(10)
+    assert [command["type"] for command in quote.commands] == [11035, 11068] + ([] if moment == "after_quote" else [11069])
+
+
+def test_workbench_requires_both_verified_steps_and_treats_legacy_quote_receipt_as_partial(quote):
+    quote.write_inventory(available=False)
+    event_id = quote.buy()
+    quote.run(300)
+    body, = quote.requests
+    status, raw = quote.send_again(body)
+    receipt = json.loads(raw)
+    assert status == 200
+    baseline = quote.store.get(quote.service.test_purchase_quotes.kind, event_id)
+    baseline.update(status="unknown", reason="test_quote_submission_unknown")
+    for step in baseline["steps"].values():
+        step.update(state="unknown", proof_level="none")
+
+    invalid = []
+    for field, value in (("mention_member_ids", [SELLER]), ("conversation_id", OTHER),
+                         ("quoted_message_id", "another-message"), ("receiver_visible", True),
+                         ("operation", "unrelated_operation")):
+        invalid.append({**receipt, field: value})
+    for name, field, value in (("mention", "state", "not_sent"), ("mention", "proof_level", "none"),
+                               ("mention", "command", 11068), ("quote", "state", "unknown")):
+        changed = deepcopy(receipt)
+        changed["steps"][name][field] = value
+        invalid.append(changed)
+    for changed in invalid:
+        quote.patch.setattr(quote.service.test_purchase_quotes.endpoint, "request", lambda *args, value=changed: value)
+        entry = deepcopy(baseline)
+        quote.service.test_purchase_quotes._submit(body, receipt["action_key"], entry)
+        assert entry["status"] == "unknown" and entry["steps"]["mention"]["state"] == "unknown"
+
+    legacy = {field: value for field, value in receipt.items() if field not in ("operation", "steps", "mention_member_ids")}
+    quote.patch.setattr(quote.service.test_purchase_quotes.endpoint, "request", lambda *args: legacy)
+    entry = deepcopy(baseline)
+    quote.service.test_purchase_quotes._submit(body, receipt["action_key"], entry)
+    assert entry["status"] == "partial" and entry["reason"] == "native_quote_submitted_mention_unverified"
+    assert entry["steps"]["quote"]["state"] == "submitted" and entry["steps"]["mention"]["state"] == "unknown"
+
+
+def test_duplicate_requests_during_each_step_cannot_start_another_native_submission(quote):
+    quote.write_inventory(available=False)
+    event_id = quote.buy()
+    observed = []
+
+    def duplicate(command):
+        if command["type"] == 11035:
+            return
+        body, = quote.requests
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            replies = list(executor.map(quote.send_again, [body, body]))
+        for status, raw in replies:
+            receipt = json.loads(raw)
+            assert status == 200 and receipt["state"] == ("unknown" if command["type"] == 11068 else "partial")
+            assert receipt["steps"]["mention"]["state"] == ("not_sent" if command["type"] == 11068 else "unknown")
+        observed.append(command["type"])
+
+    quote.on_response = duplicate
+    quote.run(300)
+    assert observed == [11068, 11069]
+    assert quote.review(event_id)["test_quote_reply"]["status"] == "submitted"
+    assert [command["type"] for command in quote.commands] == [11035, 11068, 11069]
 
 
 def test_wrong_group_or_machine_identity_cannot_submit_and_expired_window_fails(quote):

@@ -458,6 +458,12 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             if isinstance(self.service.backend, ScopedInventoryBackend):
                 readiness.update(recognizer="phone_catalog_purchase", worker_path="local_trade_runner",
                                  inventory_data_source="sample", inventory_dataset_id=self.service.backend.dataset_id)
+            if self.service.message_supplies.enabled:
+                readiness.update(recognizer="phone_catalog_trade", inventory_data_source="group_message",
+                                 inventory_dataset_id=self.store.scope)
+            if getattr(self.service.backend, "excel_inventory", None) is not None:
+                readiness.update(inventory_source="local-excel-group-supplies", inventory_data_source="sample",
+                                 inventory_dataset_id="local-excel-mock-v1", match_source="registered_group_supplies")
             if self.synthetic:
                 readiness.update(model_requests=self.source.evidence.count(), model_request_budget=self.source.evidence.maximum,
                                  text_model=self.service.settings.model_name, vision_model=self.service.settings.vision_model_name,

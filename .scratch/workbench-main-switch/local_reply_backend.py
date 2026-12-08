@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import re
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import main_backend
@@ -87,6 +88,11 @@ class LocalSampleQuotes(WeComTestPurchaseQuotes):
     @property
     def configured(self):
         settings = self.trade.settings
+        patrol = getattr(self.trade, "local_test_patrol", None)
+        patrol_compatible = (isinstance(patrol, dict)
+            and set(patrol) == {"enabled", "reminders_enabled", "route"}
+            and patrol["enabled"] is True and patrol["reminders_enabled"] is True
+            and settings.posting_compliance_enabled is True and patrol["route"] == self.trade.backend.route)
         try:
             credential = read_secret(self.configuration["quote_key_file"])
             if hashlib.sha256(credential.encode()).hexdigest() != self.key_digest:
@@ -95,7 +101,7 @@ class LocalSampleQuotes(WeComTestPurchaseQuotes):
             return False
         return bool(self.configuration["enabled"] is True and self.endpoint
             and settings.wecom_group_mode == "test" and not settings.send_enabled
-            and not settings.reply_planning_enabled and not settings.posting_reminders_enabled
+            and not settings.reply_planning_enabled and (not settings.posting_reminders_enabled or patrol_compatible)
             and self.trade.group_rules.backend is self.trade.backend
             and self.trade.group_rules.test_inventory.route == self.trade.backend.route
             and self.endpoint.url == self.configuration["quote_url"]
@@ -121,11 +127,37 @@ class FreshPurchaseRunner:
         previous = self.manager.action_allowed
 
         def allowed(action):
+            if action["kind"] in ("posting_check", "posting_reminder"):
+                return self.patrol_action_allowed(action) and previous(action)
             return (action["kind"] == "batch_work"
-                and self.eligible(self.service.store.get("batch", action["payload"]["batch_id"]))
-                and previous(action))
+                    and self.eligible(self.service.store.get("batch", action["payload"]["batch_id"]))
+                    and previous(action))
 
         self.service.store.action_guard = allowed
+
+    def patrol_action_allowed(self, action):
+        patrol = getattr(self.service, "local_test_patrol", None)
+        if (not patrol or patrol["enabled"] is not True or patrol["route"] != self.route
+                or action.get("group_id") != self.route["group_id"]):
+            return False
+        if action["kind"] == "posting_check":
+            if action["payload"].get("activation") != self.service.posting.activation:
+                return False
+            batch_id = action["payload"].get("batch_id", "")
+        elif action["kind"] == "posting_reminder":
+            from middle_platform.posting_compliance import PUBLICATION_VIOLATIONS
+
+            record = self.service.store.get("posting_record", action["subject"])
+            if (not record or record["activation"] != self.service.posting.activation
+                    or record["reason"] not in PUBLICATION_VIOLATIONS or record["state"] != "violation"
+                    or record.get("action_key") != action["action_key"]):
+                return False
+            batch_id = record["batch_id"]
+        else:
+            return False
+        batch = self.service.store.get("batch", batch_id)
+        return bool(self.eligible(batch)
+            and any(event["event_id"] == action["subject"] for event in batch["events"]))
 
     def eligible(self, batch):
         return bool(batch and batch["type"] == "wechat.message" and batch["created_at"] > self.started_at
@@ -138,6 +170,21 @@ class FreshPurchaseRunner:
                 for event in batch["events"]))
 
     def run(self, _context=None):
+        runtime = getattr(self.service, "local_test_patrol_runtime", None)
+        if runtime is not None:
+            runtime["last_started_at"] = self.service.clock()
+            runtime["last_error"] = ""
+        try:
+            return self._run(_context)
+        except Exception as error:
+            if runtime is not None:
+                runtime["last_error"] = type(error).__name__
+            raise
+        finally:
+            if runtime is not None:
+                runtime["last_finished_at"] = self.service.clock()
+
+    def _run(self, _context=None):
         processed = 0
         service, store = self.service, self.service.store
         with self.manager.lock:
@@ -166,6 +213,8 @@ class FreshPurchaseRunner:
                 else:
                     store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"])
                 processed += 1
+            if getattr(service, "local_test_patrol", None):
+                service.posting.run(maintenance=False, action_filter=self.patrol_action_allowed)
             service.group_rules.run()
             service.test_purchase_quotes.run()
         return {"outcome": "done" if processed else "nothing", "summary": f"已处理 {processed} 个新测试群批次；样本查货与引用回执见群规则"}
@@ -194,6 +243,19 @@ def create_app(filename, *, members_reader=None, recognizer=None, start_worker=T
                      timeout=service.settings.request_timeout_seconds), service.settings.model_name,
         PhoneCatalog.from_file(service.settings.phone_catalog_file),
         max_calls=service.settings.model_max_calls, max_tokens=service.settings.model_max_tokens)
+    if patrol := config["local_patrol"]:
+        service.settings = replace(service.settings, posting_compliance_enabled=True,
+                                   posting_reminders_enabled=patrol["reminders_enabled"])
+        service.local_test_patrol = {**patrol, "route": dict(patrol["route"])}
+        from local_posting_remediation import LocalPostingRemediation
+
+        service.posting.test_remediation = LocalPostingRemediation(service, reply, config["route"])
+        service.local_test_patrol_runtime = {
+            "scope": "publication_violations_only", "group_id": patrol["route"]["group_id"],
+            "started_at": service.posting.started_at, "last_started_at": None, "last_finished_at": None,
+            "last_error": "", "generic_reminders_effective": False,
+            "blocked_by": ["generic_sender_missing"],
+        }
     runner = FreshPurchaseRunner(application, reply)
     service.run = runner.run
     application.extensions.update(local_processing_hold={"active": False, "historical_processing_held": True,
@@ -206,7 +268,9 @@ def create_app(filename, *, members_reader=None, recognizer=None, start_worker=T
 
         if request.path == "/healthz" and response.status_code == 200 and response.is_json:
             response.set_data(application.json.dumps({**response.get_json(),
-                "local_sample_reply": application.extensions["local_sample_reply"]}))
+                "local_sample_reply": application.extensions["local_sample_reply"],
+                **({"local_patrol": service.posting.state()["runtime"]}
+                   if getattr(service, "local_test_patrol_runtime", None) else {})}))
         return response
 
     stop = threading.Event()

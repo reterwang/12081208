@@ -137,7 +137,7 @@ def test_schema_failure_still_uses_the_existing_model_call_budget(catalog):
     ("query_goods", {"filters": {}}),
     ("list_demands", {}),
     ("lookup_phone_models", {"query": "iPhone 13 Pro"}),
-    ("lookup_phone_models", {"query": "13 Pro", "brand": "苹果"}),
+    ("lookup_phone_models", {"query": "13 Pro", "brand": "小米"}),
 ])
 def test_model_cannot_query_inventory_or_invent_a_brand_to_narrow_catalog(catalog, name, arguments):
     final = {"intents": [{"intent": "buy", "brand_source": "unresolved", "model_name": "13 Pro"}]}
@@ -158,7 +158,7 @@ def test_cross_brand_candidates_cannot_be_forced_to_one_brand(catalog):
         response("finish", purchase(model="iPhone 13 Pro", brand="苹果", identifier="apple-13")),
         response("finish", unresolved),
     ])
-    result = agent(endpoint, catalog).recognize([{"text": "13 Pro 256谁有"}], {"merchant_id": "merchant"})
+    result = agent(endpoint, catalog).recognize([{"text": "求购13 Pro 256，苹果小米品牌还没选"}], {"merchant_id": "merchant"})
     assert "error" in json.loads(endpoint.requests[2]["messages"][-1]["content"])
     assert result == unresolved
 

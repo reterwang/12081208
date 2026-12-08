@@ -299,7 +299,8 @@ class LocalSampleRules(WeComGroupRules):
         text = "\n".join(lines)
         if len(text) > 2000:
             return None
-        return {**preview, "source": SOURCE, "data_source": "sample", "dataset_id": self.backend.dataset_id,
+        return {**{field: value for field, value in preview.items() if field != "mention_member_ids"},
+                "operation": "native_quote", "source": SOURCE, "data_source": "sample", "dataset_id": self.backend.dataset_id,
                 "product_ids": [match["product_id"] for match in matches], "text": text}
 
     def _snapshot(self):

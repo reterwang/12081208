@@ -1,4 +1,4 @@
-"""The loopback-only SCRM executor for automated test-group quotes."""
+"""The loopback-only SCRM executor for test-group quote-and-mention replies."""
 
 import hashlib
 import hmac
@@ -12,10 +12,11 @@ from http.client import HTTPConnection
 from pathlib import Path
 
 from scrm_middle_platform import (
-    ChannelExecutionError, MiddlePlatformBridge, MiddlePlatformExecutor, WECOM_CONTINUOUS, WECOM_EVENT_ID,
+    ChannelExecutionError, MiddlePlatformBridge, WECOM_CONTINUOUS, WECOM_EVENT_ID,
     WECOM_EVENT_PREFIX, WECOM_INGRESS_FLAG, WECOM_INGRESS_MODE, WECOM_POSTING_EVIDENCE, WECOM_POSTING_REMINDERS,
     _accepted_wecom_source, _identifier, _wecom_id, _wecom_positive_int, _wecom_precise_time,
 )
+from scrm_wecom_quote_mention import OPERATION, combined_result, initial_steps, quote_then_mention
 
 
 PATH = "/v1/channel/wecom-test-purchase-quote"
@@ -24,11 +25,24 @@ GROUP = "MIDDLE_PLATFORM_WECOM_TEST_QUOTE_GROUP"
 KEY_FILE = "MIDDLE_PLATFORM_WECOM_TEST_QUOTE_KEY_FILE"
 VENDOR_ENDPOINT = "http://127.0.0.1:8060/api/Client/ExecCommand"
 NOTICE = "【样本库存｜仅供演练，不代表真实可售库存，不可下单】"
+SUPPLY_NOTICE = "【群内商家自报货源｜请核对原帖与实时可售情况】"
 KEY_PREFIX = "wecom-purchase-quote:"
+CORRECTION_ENABLED = "MIDDLE_PLATFORM_WECOM_TEST_CORRECTION_ENABLED"
+CORRECTION_PURPOSE = "posting_publication_correction"
+CORRECTION_TEXT = "老板，这条商品帖不满足我们的要求，请重新发送。"
 MAX_INTAKE_DELAY = 30
 MAX_REQUEST_LIFETIME = 60
+ECHO_WAIT_SECONDS = 3
+ECHO_POLL_SECONDS = 0.1
 ROUTE_FIELDS = ("scope", "binding_id", "account_id", "conversation_id")
 SOURCE_FIELDS = ("source_event_id", "message_id", "sender_id")
+
+
+class WeComCommandResponseError(ValueError):
+    def __init__(self, reason, status, raw):
+        super().__init__(reason)
+        self.response_diagnostic = {"http_status": status, "response_bytes": len(raw),
+                                    "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 class WeComQuoteSession:
@@ -47,7 +61,7 @@ class WeComQuoteSession:
 
 
 def vendor_command(client, command, data, *, verify, lock):
-    if command not in (11035, 11068):
+    if command not in (11035, 11068, 11069):
         raise ValueError("unsupported_wecom_test_quote_command")
     payload = {"client": client, "type": command, "data": data}
     if command == 11035:
@@ -60,12 +74,18 @@ def vendor_command(client, command, data, *, verify, lock):
         with connection.getresponse() as response:
             raw = response.read(65537)
             if response.status != 200 or len(raw) > 65536:
-                raise ValueError("unverified_wecom_command_response")
-    return json.loads(raw)
+                raise WeComCommandResponseError("unverified_wecom_command_response", response.status, raw)
+            try:
+                decoded = json.loads(raw)
+                json.dumps(decoded, allow_nan=False)
+            except (ValueError, RecursionError):
+                raise WeComCommandResponseError("invalid_wecom_command_json", response.status, raw) from None
+    return decoded
 
 
 class WeComTestQuoteExecutor:
     fields = frozenset((*ROUTE_FIELDS, *SOURCE_FIELDS, "text", "expires_at"))
+    key_prefix = KEY_PREFIX
 
     def __init__(self, connect, config, *, lease_authorized, cutoff, command, clock=time.time, environ=None):
         self.connect, self.config, self.lease_authorized = connect, config, lease_authorized
@@ -125,18 +145,23 @@ class WeComTestQuoteExecutor:
         try:
             for field in (*ROUTE_FIELDS, *SOURCE_FIELDS):
                 _identifier(body[field], field)
-            text = body["text"]
             if (type(body["expires_at"]) is not int
-                    or not WECOM_EVENT_ID.fullmatch(body["source_event_id"]) or not isinstance(text, str)
-                    or len(text) > len(NOTICE) + 2000 or not text.startswith(NOTICE)
-                    or not text[len(NOTICE):].strip()
-                    or any(not char.isprintable() and char not in "\r\n\t" for char in text)):
+                    or not WECOM_EVENT_ID.fullmatch(body["source_event_id"])):
                 raise ValueError("invalid quote contents")
-            text.encode("utf-8")
+            self._validate_content(body)
         except ValueError:
             raise ChannelExecutionError("invalid_wecom_test_quote_body") from None
         if tuple(body[field] for field in ROUTE_FIELDS) != settings[0]:
             raise ChannelExecutionError("wecom_test_quote_route_mismatch", 403)
+
+    def _validate_content(self, body):
+        text = body["text"]
+        notice = next((prefix for prefix in (NOTICE, SUPPLY_NOTICE)
+                       if isinstance(text, str) and text.startswith(prefix)), "")
+        if (not notice or len(text) > len(notice) + 2000 or not text[len(notice):].strip()
+                or any(not char.isprintable() and char not in "\r\n\t" for char in text)):
+            raise ValueError("invalid quote contents")
+        text.encode("utf-8")
 
     def _verify_source(self, connection, body, client, start):
         account, group, message = (body[field] for field in ("account_id", "conversation_id", "message_id"))
@@ -213,19 +238,164 @@ class WeComTestQuoteExecutor:
                 "source_event_id": evidence["source_event_id"], "quoted_message_id": evidence["quoted_message_id"],
                 "state": "unknown" if interrupted else row["state"],
                 "reason": row["error_code"] or ("wecom_test_quote_submission_unknown" if interrupted else ""),
+                **{field: evidence[field] for field in ("operation", "mention_member_ids") if field in evidence},
+                **({"steps": {name: {field: step[field] for field in ("command", "state", "proof_level", "reason")}
+                               for name, step in evidence["steps"].items()}} if "steps" in evidence else {}),
+                 **({"purpose": evidence["purpose"]} if "purpose" in evidence else {}),
                 "receiver_visible": False}
 
+    @staticmethod
+    def _native_data(event, row, route, client, direction):
+        scope, binding, account, group = route
+        data = event["data"]
+        if (not isinstance(data, dict) or type(event["type"]) is not int or event["type"] != 11041
+                or _wecom_positive_int(event["client"], "client") != client
+                or data["conversation_id"] != group or data.get("direction") not in (None, direction)
+                or _wecom_id(data["sender"], "sender") != row["sender_id"]
+                or _wecom_id(data["receiver"], "receiver") != row["receiver_id"]
+                or _wecom_id(data["server_id"], "message_id") != row["message_id"]
+                or row["server_id"] != row["message_id"]
+                or _wecom_precise_time(data["send_time"]) // 1000 != row["send_time"]
+                or type(data["content_type"]) is not int or data["content_type"] not in (0, 2)
+                or not isinstance(data["content"], str)
+                or any(layer.get("channel") == "personal" or layer.get("direction") not in (None, direction)
+                       or "is_self" in layer and layer["is_self"] is not (direction == "out")
+                       or layer.get("source", "wecom_receive") != "wecom_receive"
+                       or any(layer.get(field, value) != value for field, value in
+                              (("scope", scope), ("binding_id", binding), ("account_id", account), ("group_id", group)))
+                       or layer.get("delivery_mode") == "recovery"
+                       or any(layer.get(field, False) not in (False, None, "0")
+                              for field in ("history", "is_history", "backfill", "is_offline", "is_replay"))
+                       for layer in (event, data))):
+            raise ValueError("unverified_native_quote_message")
+        return data
+
+    def _local_echo(self, connection, row, evidence):
+        if row["state"] not in {"unknown", "submitted", "sending"}:
+            return None
+        route = tuple(row[field] for field in ROUTE_FIELDS)
+        account, group = row["account_id"], row["conversation_id"]
+        try:
+            source = _accepted_wecom_source(connection, evidence["source_event_id"], scope=row["scope"],
+                                            binding=row["binding_id"], account=account, group=group, start_at=0)
+            if source is None or source["message_id"] != evidence["quoted_message_id"]:
+                return None
+            originals = connection.execute(
+                "SELECT * FROM messages WHERE conversation_id=? AND account_id=? "
+                "AND (message_id=? OR server_id=?) LIMIT 2",
+                (group, account, source["message_id"], source["message_id"]),
+            ).fetchall()
+            if len(originals) != 1:
+                return None
+            original = originals[0]
+            client = _wecom_positive_int(original["client_id"], "client")
+            original_data = self._native_data(json.loads(original["raw_json"]), original, route, client, "in")
+            if (original["sender_id"] != source["sender_id"] or original["receiver_id"] != account
+                    or original["direction"] != "in" or original["event_type"] != 11041
+                    or original["conversation_type"] != "group" or original["send_time"] != source["occurred_at"]
+                    or original_data["content"] != source["content"]["text"] or "quote" in original_data
+                    or source["content"].get("media") or source["content"].get("wecom_posting") != {"quote_status": "none"}
+                    or original_data.get("reply_conversation_id", group) != group
+                    or type(original["received_at"]) is not int
+                    or not 0 <= original["received_at"] - original["send_time"] <= MAX_INTAKE_DELAY
+                    or _wecom_positive_int(evidence["client_id"], "client") != client):
+                return None
+            started, cursor = evidence["submission_started_at"], evidence["submission_message_cursor"]
+            if (type(started) not in (int, float) or not 0 < row["created_at"] <= started <= self.clock()
+                    or original["received_at"] > started or type(cursor) is not int or cursor < original["id"]):
+                return None
+            text = row["text"]
+            name = original_data.get("sender_name")
+            wrapped = '"' + name + '：\n' + original_data["content"] + '"\n------\n' + text if isinstance(name, str) else text
+            candidates = connection.execute(
+                "SELECT * FROM messages WHERE conversation_id=? AND account_id=? AND client_id=? "
+                "AND sender_id=? AND direction='out' AND event_type=11041 AND conversation_type='group' "
+                "AND id>? AND send_time BETWEEN ? AND ? AND json_extract(CASE WHEN json_valid(raw_json) "
+                "THEN raw_json ELSE '{}' END,'$.data.quote.display_text') IN (?,?) LIMIT 2",
+                (group, account, client, account, cursor, int(started), started + MAX_REQUEST_LIFETIME, text, wrapped),
+            ).fetchall()
+            if len(candidates) != 1:
+                return None
+            echo = candidates[0]
+            message = echo["message_id"]
+            if not isinstance(message, str) or not message.isascii() or not message.isdecimal() or not 0 < int(message) <= 2**64 - 1:
+                return None
+            event = json.loads(echo["raw_json"])
+            data = self._native_data(event, echo, route, client, "out")
+            if (echo["receiver_id"] not in (account, group) or type(echo["received_at"]) is not int
+                    or not int(started) <= echo["received_at"] <= self.clock()
+                    or not 0 <= echo["received_at"] - echo["send_time"] <= MAX_INTAKE_DELAY
+                    or echo["received_at"] > started + MAX_REQUEST_LIFETIME + MAX_INTAKE_DELAY):
+                return None
+            payload = {**{field: row[field] for field in ROUTE_FIELDS}, "group_id": group,
+                       "message_id": echo["message_id"], "occurred_at": echo["send_time"]}
+            bridge = MiddlePlatformBridge(self.connect, lambda: {"MIDDLE_PLATFORM_WECOM_START_AT": max(1, source["occurred_at"] - 1)},
+                                          clock=self.clock, environ=self.environ)
+            quote = data.get("quote")
+            if (not isinstance(quote, dict)
+                    or bridge._wecom_quoted_message(connection, event, quote, payload) != source["message_id"]):
+                return None
+            direct = quote.get("display_text") == text and data["content"] == text
+            decoded = (isinstance(name, str) and quote.get("status") == "wire_decoded"
+                       and quote.get("display_text") == wrapped and data["content"] == "[引用消息] " + wrapped
+                       and data.get("summary") == data["content"] and data.get("real_content") == ""
+                       and data.get("text") == "" and data.get("segments") == [])
+            if not direct and not decoded:
+                return None
+            return {"status": "confirmed", "message_id": echo["message_id"], "observed_at": echo["received_at"],
+                    "client_id": client, "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            return None
+
+    def _confirm_quote(self, key, token, body, settings):
+        wait_seconds = max(0, ECHO_WAIT_SECONDS)
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            with closing(self.connect()) as connection:
+                connection.execute("PRAGMA busy_timeout=0")
+                connection.execute("PRAGMA query_only=ON")
+                row = connection.execute("SELECT * FROM middle_platform_outbound WHERE scope=? AND action_key=?",
+                                         (body["scope"], key)).fetchone()
+                if row is None or row["attempt_token"] != token or row["state"] != "unknown":
+                    return None
+                evidence = json.loads(row["evidence_json"])
+                if (tuple(row[field] for field in ROUTE_FIELDS) != settings[0]
+                        or evidence.get("source_event_id") != body["source_event_id"]
+                        or evidence.get("quoted_message_id") != body["message_id"]
+                        or evidence.get("steps", {}).get("quote", {}).get("state") != "unknown"):
+                    return None
+                echo = self._local_echo(connection, row, evidence)
+            if echo is not None:
+                return echo if wait_seconds == 0 or time.monotonic() <= deadline else None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(max(0.001, ECHO_POLL_SECONDS), remaining))
+            if time.monotonic() >= deadline:
+                return None
+
     def send(self, body, authorization):
+        executor = self
+        if isinstance(body, dict) and "purpose" in body:
+            executor = WeComTestPostingCorrectionExecutor(self.connect, self.config,
+                lease_authorized=self.lease_authorized, cutoff=self.cutoff, command=self.command,
+                clock=self.clock, environ=self.environ)
+        return executor._send(body, authorization)
+
+    def _send(self, body, authorization):
         self.authorize(authorization)
         settings = self._settings()
         self._validate(body, settings)
         route, client, start = settings
-        key = KEY_PREFIX + body["source_event_id"].removeprefix(WECOM_EVENT_PREFIX)
+        key = self.key_prefix + body["source_event_id"].removeprefix(WECOM_EVENT_PREFIX)
         scope = body["scope"]
         canonical = json.dumps({field: body[field] for field in self.fields - {"expires_at"}}, sort_keys=True)
         request_hash = hashlib.sha256(canonical.encode()).hexdigest()
         token, now = uuid.uuid4().hex, self.clock()
-        evidence = json.dumps({"source_event_id": body["source_event_id"], "quoted_message_id": body["message_id"]})
+        evidence = {"source_event_id": body["source_event_id"], "quoted_message_id": body["message_id"], "client_id": client,
+                    "operation": OPERATION, "mention_member_ids": [body["sender_id"]], "steps": initial_steps()}
+        if "purpose" in body:
+            evidence["purpose"] = body["purpose"]
         with closing(self.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             prior = connection.execute("SELECT * FROM middle_platform_outbound WHERE scope=? AND action_key=?",
@@ -238,7 +408,7 @@ class WeComTestQuoteExecutor:
             connection.execute("INSERT INTO middle_platform_outbound (scope,action_key,binding_id,account_id,conversation_id,"
                                "text,request_hash,state,attempt_token,evidence_json,created_at,updated_at) "
                                "VALUES (?,?,?,?,?,?,?,'sending',?,?,?,?)",
-                               (scope, key, *route[1:], body["text"], request_hash, token, evidence, now, now))
+                               (scope, key, *route[1:], body["text"], request_hash, token, json.dumps(evidence), now, now))
 
         def reverify():
             self.authorize(authorization)
@@ -247,22 +417,52 @@ class WeComTestQuoteExecutor:
             with closing(self.connect()) as connection:
                 self._verify_source(connection, body, client, start)
 
-        state, reason, proof = "unknown", "wecom_test_quote_submission_unknown", "none"
+        def save(steps):
+            evidence["steps"] = steps
+            state, reason, proof = combined_result(steps)
+            with closing(self.connect()) as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if steps["quote"]["state"] == "unknown" and "submission_started_at" not in evidence:
+                    evidence["submission_started_at"] = self.clock()
+                    evidence["submission_message_cursor"] = connection.execute(
+                        "SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]
+                updated = connection.execute(
+                    "UPDATE middle_platform_outbound SET state=?,error_code=?,proof_level=?,evidence_json=?,updated_at=? "
+                    "WHERE scope=? AND action_key=? AND attempt_token=?",
+                    (state, reason, proof, json.dumps(evidence), self.clock(), scope, key, token),
+                )
+                if updated.rowcount != 1:
+                    raise ChannelExecutionError("wecom_test_quote_attempt_lost", 409)
+
         try:
             profile = self.command(client, 11035, {}, verify=reverify)
             self._verify_profile(profile, body["account_id"], client)
-            response = self.command(client, 11068, {"conversation_id": body["conversation_id"], "text": body["text"],
-                                                    "message_id": body["message_id"]}, verify=reverify)
-            if (MiddlePlatformExecutor._wecom_submitted(response) and response.get("type", 11068) in (11068, "11068")
-                    and ("client" not in response or _wecom_positive_int(response["client"], "client") == client)):
-                state, reason, proof = "submitted", "", "submission"
         except ChannelExecutionError as exc:
-            state, reason = "blocked", exc.code
+            evidence["steps"]["quote"].update(state="blocked", reason=exc.code)
+            save(evidence["steps"])
         except (OSError, ValueError, http.client.HTTPException):
-            pass
-        with closing(self.connect()) as connection, connection:
-            connection.execute("UPDATE middle_platform_outbound SET state=?,error_code=?,proof_level=?,updated_at=? "
-                               "WHERE scope=? AND action_key=? AND attempt_token=?",
-                               (state, reason, proof, self.clock(), scope, key, token))
+            evidence["steps"]["quote"].update(state="blocked", reason="wecom_test_quote_profile_unverified")
+            save(evidence["steps"])
+        else:
+            quote_then_mention(self.command, client, conversation_id=body["conversation_id"],
+                               message_id=body["message_id"], sender_id=body["sender_id"], text=body["text"],
+                               verify=reverify, save=save,
+                               confirm_quote=lambda: self._confirm_quote(key, token, body, settings))
+        with closing(self.connect()) as connection:
             return self._receipt(connection.execute("SELECT * FROM middle_platform_outbound WHERE scope=? AND action_key=?",
                                                     (scope, key)).fetchone())
+
+
+class WeComTestPostingCorrectionExecutor(WeComTestQuoteExecutor):
+    fields = WeComTestQuoteExecutor.fields | {"purpose", "reason"}
+    key_prefix = "wecom-posting-correction:"
+
+    def authorize(self, authorization):
+        super().authorize(authorization)
+        if self.environ.get(CORRECTION_ENABLED) != "true":
+            raise ChannelExecutionError("wecom_test_correction_disabled", 403)
+
+    def _validate_content(self, body):
+        if (body["purpose"] != CORRECTION_PURPOSE or body["text"] != CORRECTION_TEXT
+                or body["reason"] not in ("publication_link_missing", "publication_unrelated_promotion")):
+            raise ValueError("invalid posting correction contents")

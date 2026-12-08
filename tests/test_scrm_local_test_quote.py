@@ -111,6 +111,8 @@ def test_local_quote_accepts_direct_profile_success_without_type_or_client(direc
         {"type": 11035, "data": {}, "client": CLIENT, "getData": True},
         {"type": 11068, "client": CLIENT, "data": {"conversation_id": GROUP,
             "message_id": quote_body["message_id"], "text": quote_body["text"]}},
+        {"type": 11069, "client": CLIENT, "data": {"conversation_id": GROUP,
+            "content": "请查看上面的回复。", "at_list": [quote_body["sender_id"]]}},
     ]
     quote.case.forbidden.assert_not_called()
 
@@ -165,11 +167,13 @@ def test_local_quote_requires_explicit_machine_mode_and_preserves_native_quote_c
         {"type": 11035, "data": {}, "client": CLIENT, "getData": True},
         {"type": 11068, "client": CLIENT, "data": {"conversation_id": GROUP, "message_id": "820001",
                                                    "text": reply["reply_preview"]["text"]}},
+        {"type": 11069, "client": CLIENT, "data": {"conversation_id": GROUP,
+            "content": "请查看上面的回复。", "at_list": ["fixture-buyer"]}},
     ]
     request, = quote.requests
     assert json.loads(send_local(quote, request)[1])["state"] == "submitted"
     assert send_local(quote, {**request, "text": request["text"] + "changed"})[0] == 409
-    assert len(quote.commands) == 2
+    assert len(quote.commands) == 3
     quote.case.forbidden.assert_not_called()
 
 

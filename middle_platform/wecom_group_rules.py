@@ -1,12 +1,11 @@
 """Scoped purchase decisions over accepted WeCom sources and injected read-only evidence."""
 from __future__ import annotations
 
-import math
 import re
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from .contracts import IntegrationUnavailable, exact_match, validate_filters
+from .contracts import IntegrationUnavailable, STRUCTURED_CONDITION_KEYS, match_conditions, validate_filters
 from .group_product_csv import PREVIEW_NOTICE, SOURCE as TEST_INVENTORY_SOURCE
 from .inbound import extract_source_links, native_reply_text_matches
 from .posting_compliance import valid_id, wecom_event_id
@@ -117,8 +116,9 @@ class WeComGroupRules:
             return {**row, **({"first_reply": reply} if reply else {}), **({"arrival_push": arrival} if arrival else {}),
                     **({"test_quote_reply": test_quote} if test_quote else {})}
         return {"rules": list(self.available_rules), "routes": [{"route": dict(route), "settings": self._settings(key),
-                 **({"inventory_source": TEST_INVENTORY_SOURCE, "test_quote_configured": self.trade.test_purchase_quotes.configured}
-                    if self.test_inventory else {}),
+                 **({"inventory_source": "group_message" if self.trade.message_supplies.enabled else TEST_INVENTORY_SOURCE,
+                     "test_quote_configured": bool(self.test_inventory and self.trade.test_purchase_quotes.configured)}
+                    if self.test_inventory or self.trade.message_supplies.enabled else {}),
                  "activation": self._activation(key), "new_seller_records": self.trade.new_seller.snapshot(route),
                  "records": [review(row) for row in reversed(records)
                      if _coordinates(row) == route][:50]} for key, route in self.routes.items()]}
@@ -313,7 +313,7 @@ class WeComGroupRules:
             filters = validate_filters(demand["filters"])
         except (KeyError, ValueError, TypeError):
             return None
-        return filters if filters.get("model") else None
+        return filters if filters.get("model") or filters.get("model_options") else None
 
     @staticmethod
     def _remaining(demand):
@@ -382,23 +382,19 @@ class WeComGroupRules:
     def _match(specs, filters, quantity):
         if not isinstance(specs, dict):
             return None
-        missing = False
-        for name, required in filters.items():
-            field = "price" if name.startswith("price_") else name
-            value = specs.get(field)
-            if (field == "price" and (type(value) not in (int, float) or not math.isfinite(value) or value < 0)
-                    or field != "price" and (not isinstance(value, str) or not value.strip())):
-                missing = True
-            elif not exact_match({field: value, "status": "available"}, {name: required}):
-                return False
+        matched = match_conditions(specs, filters)
+        if matched is False:
+            return False
         count = specs.get("quantity")
         if type(count) is not int or count < 0:
             return None
         if count < (quantity or 1):
             return False
-        return None if missing else specs.get("status") == "available"
+        return None if matched is None else specs.get("status") == "available"
 
     def _lookup(self, row, filters, quantity, *, links=None):
+        if self.trade.message_supplies.enabled:
+            return self.trade.message_supplies.lookup(row, filters, quantity, links=links)
         route = _coordinates(row)
         originals = self.trade.group_product_posts
         if (not (self.catalog or self.test_inventory)
@@ -459,6 +455,8 @@ class WeComGroupRules:
             matches = list(latest.values())[:3]
             if not matches and originals.has_unprocessed_originals():
                 return "unknown", "group_product_intake_pending", []
+        if uncertain and STRUCTURED_CONDITION_KEYS & filters.keys():
+            return "unknown", "group_post_coverage_incomplete", []
         if matches:
             return "matched", "confirmed_group_posts", matches
         return ("unknown", "group_post_coverage_incomplete", []) if uncertain else ("empty", "complete_group_post_check", [])
@@ -489,6 +487,35 @@ class WeComGroupRules:
         return demand, filters, None
 
     def _finish(self, row, state, reason, **facts):
+        if self.trade.message_supplies.enabled and state in {"matched", "empty"}:
+            demand = self.store.get("demand", row["demand_id"])
+            if demand and demand["condition_version"] == facts.get("condition_version"):
+                matches = facts.get("matches", [])
+                supplies = [self.store.get("publication", match["supply_id"]) for match in matches]
+                products = [{**supply["filters"], "id": supply["id"], "supply_id": supply["id"],
+                    "seller_id": supply["merchant_id"], "price": supply["quoted_price"], "status": "available",
+                    "quantity": match["quantity"]} for supply, match in zip(supplies, matches)]
+                quantity = sum(product["quantity"] for product in products)
+                origin = {"data_source": "group_message", "dataset_id": self.store.scope}
+                self.store.put("match_check", demand["id"], {**origin, "status": "checked", "permission_checked": True,
+                    "condition_version": demand["condition_version"], "checked_at": self.trade.clock(),
+                    "count": len(products), "quantity": quantity, "quantity_reliable": True, "products": products,
+                    "preferred_group_id": row["group_id"], "group_count": len(products), "group_quantity": quantity})
+                self.store.put("demand", demand["id"], {**demand, **origin, "match_status": "checked",
+                    "match_condition_version": demand["condition_version"], "match_count": len(products),
+                    "match_quantity": quantity, "quantity_reliable": True})
+        if state == "unknown" and (self.trade.message_supplies.enabled or STRUCTURED_CONDITION_KEYS & facts.get("filters", {}).keys()):
+            demand = self.store.get("demand", row["demand_id"])
+            if demand and demand["condition_version"] == facts.get("condition_version"):
+                origin = {"data_source": "group_message", "dataset_id": self.store.scope} if self.trade.message_supplies.enabled else {}
+                self.store.put("match_check", demand["id"], {**origin, "status": "unavailable",
+                    "condition_version": demand["condition_version"], "checked_at": self.trade.clock(),
+                    "reason": reason})
+                self.store.put("demand", demand["id"], {**demand, **origin, "match_status": "unavailable",
+                    "match_condition_version": demand["condition_version"], "match_count": None,
+                    "match_quantity": None, "quantity_reliable": False})
+                self.trade._issue("demand", demand["id"], "matching_unavailable",
+                    "求购条件或货源覆盖尚未核实，不能视为无货；请核对全部机型、电池、原机和任选条件。", demand)
         return self.store.put(self.decision_kind, row["event_id"], {**row, "state": state, "reason": reason,
             "decided_at": self.trade.clock(), **facts}, expected_version=row["_version"])
 
@@ -501,9 +528,15 @@ class WeComGroupRules:
         text = event["content"].get("text")
         if not isinstance(text, str) or not text.strip():
             return None
-        return {"source": TEST_INVENTORY_SOURCE, "sendable": False, "operation": "native_quote", "route": _coordinates(row),
+        if self.trade.message_supplies.enabled:
+            from .group_message_supplies import NOTICE, SOURCE
+            source, notice = SOURCE, NOTICE
+        else:
+            source, notice = TEST_INVENTORY_SOURCE, PREVIEW_NOTICE
+        return {"source": source, "sendable": False, "operation": "native_quote_then_mention", "route": _coordinates(row),
+                "mention_member_ids": [event["sender_id"]],
                 "quote": {**{field: event[field] for field in ("event_id", "message_id", "sender_id")}, "text": text},
-                "text": PREVIEW_NOTICE + self._settings(route_key(row))[state + "_text"]}
+                "text": notice + self._settings(route_key(row))[state + "_text"]}
 
     def run(self):
         if not self.routes:

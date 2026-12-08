@@ -239,8 +239,15 @@ function renderFirstReply(ctx, reply) {
 }
 
 function renderCsvReply(ctx, preview, reply) {
-  const label = ({submitted: "已提交 · 未验证送达", unknown: "结果待核实 · 不重试", not_sent: "未发送"})[reply?.status] ?? "未发送";
-  return `<strong>CSV 演练 · ${escape(ctx, label)}</strong>${reply ? `<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.updated_at)}</span>` : ""}<details><summary>引用求购原消息 ${escape(ctx, preview.quote?.message_id)}</summary>
+  const label = ({submitted: "已提交 · 未验证送达", partial: "引用已提交 · @ 未完成", unknown: "结果待核实 · 不重试", not_sent: "未发送"})[reply?.status] ?? "未发送";
+  const source = preview.source === "group_message" ? "群内商家自报货源" : "CSV 演练";
+  const steps = reply?.steps ? Object.entries({quote: "引用回复", mention: "单独 @ 原消息作者"}).map(([name, title]) => {
+    const step = reply.steps[name];
+    const state = ({submitted: "已提交 · 未验证送达", unknown: "结果待核实 · 不重试", blocked: "未发送", not_sent: "未发送"})[step?.state] ?? "待核实";
+    return `<div>${title}：${escape(ctx, state)}<span class="admin-cell-meta">${escape(ctx, step?.reason)}</span></div>`;
+  }).join("") : "";
+  const combined = preview.operation === "native_quote_then_mention" ? "引用回复后，单独 @ 原消息作者" : "引用求购原消息";
+  return `<strong>${source} · ${escape(ctx, label)}</strong>${reply ? `<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.updated_at)}</span>` : ""}${steps}<details><summary>${combined} ${escape(ctx, preview.quote?.message_id)}</summary>
     <pre class="source-quote">${escape(ctx, preview.quote?.text)}</pre><p>${escape(ctx, preview.text)}</p></details>`;
 }
 
@@ -289,8 +296,9 @@ function renderWecomRules(ctx) {
     ${store.error ? notice(ctx, store.error, "warning") : ""}
     ${store.snapshot && !entries.length ? notice(ctx, "没有已核实的企微规则授权路由。") : ""}
     ${entry?.inventory_source === "group-test-csv" ? notice(ctx, entry.test_quote_configured
-      ? "当前只查本群 CSV 样本库存。首查规则启用后，符合条件的新求购会在此测试群原生引用回复一次。"
+      ? "当前只查本群 CSV 样本库存。首查规则启用后，符合条件的新求购会在此测试群原生引用回复，再单独 @ 原消息作者。"
       : "当前只查本群 CSV 样本库存。结果引用求购原消息，只有工作台预览，不发送。") : ""}
+    ${entry?.inventory_source === "group_message" ? notice(ctx, "当前只匹配本群商品帖形成的商家自报货源，不查询其他库存；请核对原帖和实时可售情况。自动回复仍须满足现有启用设置及发送门禁。") : ""}
     ${entry ? `${select(ctx, "授权路由", "rule_route", options, store.route, `data-action="admin-input" data-draft="wecom-rules"${busy ? " disabled" : ""}`)}
       <form class="admin-wecom-rule-form">
         <div class="admin-field-grid">${Object.entries(WECOM_RULE_FIELDS).map(([name, label]) => field(ctx, label, name, store.draft[name], {type: name.startsWith("work_") ? "text" : "number", required: true, min: name.startsWith("work_") ? undefined : 1, disabled, draft: "wecom-rules"})).join("")}</div>
@@ -1083,7 +1091,7 @@ function renderSettings(ctx) {
   const worker = readiness.worker_path === "local_trade_runner" ? "本机业务处理" : orchestratorState(ctx);
   const modelFields = env.connected ? `${field(ctx, "文本模型", "text_model", readiness.text_model || "未提供", {readonly: true, hint: `视觉模型：${readiness.vision_model || "未提供"}`})}${field(ctx, "模型请求 / 预算", "model_budget", `${readiness.model_requests ?? "未提供"} / ${readiness.model_request_budget ?? "未提供"}`, {readonly: true})}${field(ctx, "业务 Worker", "orchestrator", worker, {readonly: true, hint: `Autoloop：${orchestratorState(ctx)}`})}` : "";
   const channels = `平台：${channelState(readiness.platform_mode, readiness.platform_configured)} / 消息：${channelState(readiness.messenger_mode, readiness.messenger_configured)}`;
-  const stock = readiness.inventory_data_source === "sample" ? field(ctx, "当前库存来源", "inventory_source", "样本库存", {readonly: true, hint: readiness.inventory_dataset_id}) : "";
+  const stock = ["sample", "group_message"].includes(readiness.inventory_data_source) ? field(ctx, "当前货源来源", "inventory_source", readiness.inventory_data_source === "group_message" ? "群内商家商品帖（结构化自报）" : "样本库存", {readonly: true, hint: readiness.inventory_dataset_id}) : "";
   const sending = `发送开关${enabledState(readiness.sending_enabled)} · 飞书${enabledState(readiness.feishu_enabled)} / ${configuration(readiness.feishu_configured)}`;
   const sessionHelp = session.remember_login_enabled ? "退出也会清除本浏览器的一键登录。" : "切换后按对应角色限制操作。";
   const switchRole = button(ctx, currentRole === "admin" ? "切换为运营身份" : "切换为管理员", "admin-role-switch", {className: "secondary admin-desktop-write", data: {role: currentRole === "admin" ? "operator" : "admin"}});

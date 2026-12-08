@@ -290,6 +290,7 @@ class GroupProductEvidence:
         recommendation, sale = self._states(original)
         self._put(self.recommendation_kind, original["event_id"], recommendation)
         self._put(self.sale_kind, original["event_id"], sale)
+        self.posts.trade.message_supplies._reconcile_claims(original["event_id"])
 
     def view(self, original):
         recommendation = self.store.get(self.recommendation_kind, original["event_id"])

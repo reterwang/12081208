@@ -59,7 +59,8 @@ def native_reply_text_matches(text, reply, original):
     if not all(isinstance(value, str) for value in (text, reply, original)):
         return False
     raw = text.replace("\r\n", "\n").strip()
-    return raw == reply.replace("\r\n", "\n").strip() or bool(
+    normalized_reply = reply.replace("\r\n", "\n").strip()
+    return raw in (normalized_reply, f"[引用消息] {normalized_reply}") or bool(
         original.strip() and raw == f"引用：{original}\n{reply}".replace("\r\n", "\n").strip())
 
 

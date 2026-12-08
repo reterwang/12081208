@@ -27,13 +27,14 @@ class ConfiguredPatrolHarness(PatrolHarness):
     def capabilities(self, route):
         return {"route": dict(ROUTE), "operations": list(OPERATIONS)}
 
-    def configure(self, *, quote_enabled=True, mention_enabled=True):
+    def configure(self, *, quote_enabled=True, mention_enabled=True, quote_text=QUOTE_TEXT, mention_text=MENTION_TEXT,
+                  variables=None):
         configuration = self.trade.reply_configuration
         snapshot = configuration.snapshot()
         group, = snapshot["routes"]
         configuration.save({"scenario": SCENARIO, "route": dict(ROUTE),
             "values": {"quote_enabled": quote_enabled, "mention_enabled": mention_enabled,
-                       "quote_text": QUOTE_TEXT, "mention_text": MENTION_TEXT},
+                       "quote_text": quote_text, "mention_text": mention_text}, "variables": variables or {},
             "modes": {field: "override" for field in FIELDS}, "expected_version": group["version"],
             "expected_global_version": snapshot["global"]["version"]}, "synthetic-reply-admin")
         plan = configuration.plan(dict(ROUTE))
@@ -51,8 +52,8 @@ def configured_patrol(tmp_path):
     return patrol
 
 
-def accepted_violation(patrol):
-    event = patrol.event()
+def accepted_violation(patrol, text=LINKLESS):
+    event = patrol.event(text)
     assert patrol.trade.ingest(event)["accepted"] is True
     assert patrol.trade.ingest(event)["duplicate"] is True
     patrol.run()
@@ -60,6 +61,39 @@ def accepted_violation(patrol):
     assert (record["event_id"], record["state"], record["reason"]) == (
         event["event_id"], "violation", "publication_link_missing")
     return event, record, patrol.store.action(record["action_key"])
+
+
+@pytest.mark.parametrize("template,original,reason", [
+    ("群：{群名称}", LINKLESS, "mention_text:variable_missing:群名称"),
+    ("{原消息内容}", LINKLESS + "\x00", "mention_text:invalid_rendered_characters:原消息内容"),
+    ("{原消息内容}", LINKLESS + "长" * 2000, "mention_text:rendered_text_too_long"),
+])
+def test_runtime_template_errors_block_both_ledger_submissions(configured_patrol, template, original, reason):
+    patrol = configured_patrol
+    patrol.configure(mention_text=template)
+    _, record, action = accepted_violation(patrol, original)
+    assert record["reply_plan"]["reason"] == reason
+    assert action["state"] == "blocked" and action["outcome"]["definitely_not_sent"]
+    assert action["outcome"]["reply_plan"] == record["reply_plan"]
+    assert {step["state"] for step in action["outcome"]["steps"].values()} == {"not_sent"}
+    assert not patrol.channel.calls and not patrol.store.list(WeComGroupOutbound.kind)
+    assert patrol.trade.posting.state()["violation_counts"][0]["count"] == 1
+    assert_no_business_fallback(patrol)
+
+
+def test_rendered_variable_snapshots_reach_the_native_ledger_with_closed_missing_segment(configured_patrol):
+    patrol = configured_patrol
+    patrol.configure(quote_enabled=False, quote_text="{群名称}", mention_text="{商户名称}：{要求} {原消息内容}",
+                     variables={"要求": {"mode": "override", "value": "@另一个人 {不递归}"}})
+    event, record, action = accepted_violation(patrol, LINKLESS + " {备注}")
+    expected = "同名：@另一个人 {不递归} " + event["content"]["text"]
+    native, = patrol.channel.calls
+    assert native["text"] == expected and native["mention_member_ids"] == [SELLER]
+    assert native["quote"]["message_id"] == event["message_id"]
+    row, = patrol.store.list(WeComGroupOutbound.kind)
+    assert row["id"] == record["action_key"] + ":mention" and row["status"] == "submitted"
+    assert action["outcome"]["reply_plan"]["mention_text"] == expected
+    assert action["outcome"]["steps"]["quote"]["reason"] == "configured_disabled"
 
 
 def assert_no_business_fallback(patrol):

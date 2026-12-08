@@ -547,7 +547,7 @@ class WeComTestPostingCorrectionExecutor(WeComTestQuoteExecutor):
                 text = body["text"] if name == "quote" else body["mention_text"]
                 if (not isinstance(text, str) or len(text) > 2000
                         or any(not char.isprintable() and char not in "\r\n\t" for char in text)
-                        or body[name + "_enabled"] and (not text.strip() or "{" in text or "}" in text)):
+                        or body[name + "_enabled"] and not text.strip()):
                     raise ValueError("invalid configured correction contents")
                 text.encode("utf-8")
         elif body["text"] != CORRECTION_TEXT or body.get("mention_author", True) is not True:

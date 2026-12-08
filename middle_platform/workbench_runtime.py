@@ -408,7 +408,7 @@ class WorkbenchRuntime:
 
     def preview_wecom_reply_configuration(self, payload, operator):
         require_reply_configuration_actor(operator)
-        return self.service.reply_configuration.preview(payload)
+        return self.service.reply_configuration.preview(payload, allow_event=operator["role"] != "reply_admin")
 
     def save_wecom_reply_configuration(self, payload, operator):
         actor = require_reply_configuration_actor(operator, editing=True)

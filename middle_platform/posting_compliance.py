@@ -106,16 +106,37 @@ class GroupPostingCompliance:
         except Exception:
             return False
 
+    def reply_context(self, route, event, fields, *, roster_version=None):
+        if (any(event.get(field) != route[field] for field in ROUTE_FIELDS) or not self._in_scope(event)):
+            return {}
+        values = {}
+        if "群名称" in fields:
+            values["群名称"] = {"value": next((row["name"] for row in self.trade.group_whitelist.snapshot()["routes"]
+                                               if row["route"] == route and row["name"] not in route.values()), None),
+                              "source": "trusted_group_catalog"}
+        if "商户名称" in fields:
+            version = self.roster.version(route["group_id"]) if roster_version is None else roster_version
+            values["商户名称"] = {"value": self.roster.merchant_name(route, event["sender_id"], version=version,
+                                                                  occurred_at=event["occurred_at"]),
+                               "source": "verified_member_profile"}
+        if "原消息内容" in fields:
+            values["原消息内容"] = {"value": event["content"].get("text"), "source": "quoted_source_event"}
+        if "违规类型" in fields:
+            values["违规类型"] = {"value": "商品帖缺少合规链接", "source": "posting_scenario"}
+        return values
+
     def stage(self, event, batch_id):
         if (not self.settings.posting_compliance_enabled or not self._in_scope(event)
                 or not self.started_at < event["occurred_at"] <= self.clock() + 5):
             return
         event_id = event["event_id"]
+        roster_version = self.roster.version(event["group_id"]) if self.roster.configured else 0
         configuration = getattr(self.trade, "reply_configuration", None)
         reply_plan = None
         if configuration is not None:
             try:
-                reply_plan = configuration.plan({field: event[field] for field in ROUTE_FIELDS})
+                reply_plan = configuration.plan({field: event[field] for field in ROUTE_FIELDS}, event=event,
+                                                roster_version=roster_version)
             except (AttributeError, KeyError, PermissionError, TypeError, ValueError):
                 reply_plan = {"scenario": "publication_link_missing", "valid": False,
                     "reason": "reply_configuration_unavailable", "errors": [],
@@ -127,7 +148,7 @@ class GroupPostingCompliance:
             "reminders_at_intake": self._send_enabled() and self.trade.wecom_source_current(event, sending=True),
             **({"publication_reminders_at_intake": self._send_enabled() and self._test_publication_source_current(event)}
                if self.test_remediation is not None else {}),
-            **({"roster_version": self.roster.version(event["group_id"])} if self.roster.configured else {}),
+            **({"roster_version": roster_version} if self.roster.configured else {}),
         }, group_id=event["group_id"])
 
     def _classification(self, text):

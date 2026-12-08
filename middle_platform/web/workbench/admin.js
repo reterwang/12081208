@@ -226,7 +226,7 @@ function ruleState(ctx) {
   return store.wecomRules;
 }
 
-const REPLY_SCENARIOS = {publication_link_missing: "商品帖缺合规链接", publication_unrelated_promotion: "商品帖夹带无关引流", independent_advertisement: "独立广告或引流", purchase_first_matched: "求购首查有货", purchase_first_empty: "求购首查无货"};
+const REPLY_SCENARIOS = {publication_link_missing: "商品帖缺合规链接", publication_unrelated_promotion: "商品帖夹带无关引流", independent_advertisement: "独立广告或引流", purchase_first_matched: "求购首查有货", purchase_first_empty: "求购首查无货", new_seller_exposure: "新卖家曝光"};
 
 function replyConfigurationState(ctx) {
   const identity = JSON.stringify([ctx.session?.operator, ctx.session?.role]);
@@ -514,12 +514,13 @@ const FIRST_REPLY_STATES = {not_sent: "未发", submitted: "已提交（离线�
 
 function renderFirstReplyPlan(ctx, plan, steps) {
   if (!plan) return "";
+  const seller = plan.scenario === "new_seller_exposure";
   const sources = {legacy_global: "原全局设置", legacy_group: "原本群设置", global_default: "通用", group_override: "本群"};
   return `<details><summary>查看冻结的引用与艾特计划</summary><p>通用 v${escape(ctx, plan.config_versions?.global)} · 本群 v${escape(ctx, plan.config_versions?.group)}</p>
-    ${plan.valid ? "" : `<p class="form-error">整组未发：${escape(ctx, replyConfigurationProblem(plan))}。查货结果仍保留。</p>`}
+    ${plan.valid ? "" : `<p class="form-error">整组未发：${escape(ctx, replyConfigurationProblem(plan))}。${seller ? "资格判定仍保留" : "查货结果仍保留"}。</p>`}
     ${Object.entries({quote: "引用", mention: "艾特"}).map(([name, title]) => {
       const step = steps?.[name];
-      const label = !plan[`${name}_enabled`] ? "配置关闭" : step ? FIRST_REPLY_STATES[step.state] || step.state : "无回执";
+      const label = !plan[`${name}_enabled`] ? "配置关闭" : step?.confirmation === "local_outbound_echo" ? "本机回传已核对" : seller && step?.state === "submitted" ? "已提交（未验证送达）" : step ? FIRST_REPLY_STATES[step.state] || step.state : "无回执";
       const target = name === "quote" ? plan.quote_target?.message_id : plan.mention_target;
       return `<div><strong>${title} · ${escape(ctx, label)}</strong><span class="admin-cell-meta">${escape(ctx, target)} · ${escape(ctx, sources[plan.sources?.[`${name}_text`]])} · ${escape(ctx, step?.reason)}</span><pre class="source-quote">${escape(ctx, plan[`${name}_text`])}</pre></div>`;
     }).join("")}</details>`;
@@ -589,9 +590,11 @@ function renderWecomRules(ctx) {
     `${escape(ctx, record.trigger.message_id)} · ${time(ctx, record.trigger.occurred_at)}`,
     `${record.window ? `${escape(ctx, record.day ?? "—")} / ${escape(ctx, record.window.first_day)}–${escape(ctx, record.window.last_day)} 日` : "—"}
      ${record.work_window ? `<span class="admin-cell-meta">原帖工作窗 ${escape(ctx, record.work_window.work_start)}–${escape(ctx, record.work_window.work_end)}</span>` : ""}`,
-    `${escape(ctx, FIRST_REPLY_STATES[record.status] ?? "待复核")}<span class="admin-cell-meta">${escape(ctx, record.reason ?? "")}</span>`,
+    `${escape(ctx, ({submitted: "已提交（未验证送达）", partial: "部分提交", blocked: "通道拒绝"})[record.status] ?? FIRST_REPLY_STATES[record.status] ?? "待复核")}<span class="admin-cell-meta">${escape(ctx, record.reason ?? "")}</span>
+      ${record.qualified === true ? '<span class="admin-cell-meta">满足业务资格</span>' : ""}
+      ${record.opportunity ? `<span class="admin-cell-meta">机会：${escape(ctx, ({available: "未占用", reserved: "占位，不重试", consumed: "已使用"})[record.opportunity])}</span>` : ""}`,
     `${escape(ctx, list(record.gaps).join(" · ") || record.first_sale?.evidence?.kind || "—")}
-      <span class="admin-cell-meta">${escape(ctx, record.receipt?.receipt_id ?? "")}</span>`,
+      <span class="admin-cell-meta">${escape(ctx, record.receipt?.receipt_id ?? "")}</span>${renderFirstReplyPlan(ctx, record.reply_plan, record.steps)}`,
   ]);
   return `<section class="card admin-policy-card admin-wecom-rule-card" aria-labelledby="wecom-group-rules-title">
     <div class="admin-card-heading"><div><h2 id="wecom-group-rules-title">企微授权群规则</h2><p class="muted">默认停用；保存参数不启用规则。工作时间只约束自动外发；已提交不是已送达。</p></div>

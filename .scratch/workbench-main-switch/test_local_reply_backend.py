@@ -28,6 +28,7 @@ from middle_platform.workbench_bridge import PREFIX
 
 FILTERS = {"brand": "苹果", "model": "iPhone 15 Pro", "memory": "8G", "capacity": "256G", "condition": "靓机"}
 BUY_TEXT = "求购苹果 iPhone 15 Pro，8G 256G，靓机，要一台"
+ENDPOINT_REQUEST = JsonEndpoint.request
 
 
 class Clock:
@@ -132,9 +133,9 @@ class ReplyHarness:
         assert route == self.route
         return {"route": deepcopy(route), "members": deepcopy(self.members)}
 
-    def start(self):
+    def start(self, **options):
         self.application = local_reply_backend.create_app(self.deployment["file"],
-            members_reader=self.read_members, recognizer=self.recognizer, start_worker=False)
+            members_reader=self.read_members, recognizer=self.recognizer, start_worker=False, **options)
         self.application.config.update(TESTING=True)
         self.client = self.application.test_client()
         self.service = self.application.extensions["trade_service"]
@@ -226,7 +227,7 @@ def save_configured_purchase(harness, branch, quote_enabled, mention_enabled, *,
     return path, headers, {**draft, "expected_version": response.json["routes"][0]["version"]}
 
 
-def install_synthetic_native_quote(harness, directory):
+def install_synthetic_native_quote(harness, directory, *, seller=False):
     source = Path(__file__).resolve().parents[2] / "integrations" / "scrm106"
     harness.patch.syspath_prepend(str(source))
     from scrm_middle_platform import ensure_middle_platform_schema
@@ -248,7 +249,10 @@ def install_synthetic_native_quote(harness, directory):
     client_file = write_json(directory / "synthetic-scrm-client.json", {"binding_id": binding, "weling_user_id": account,
         "online": True, "client_id": client, "updated_at": start})
     key_file = directory / "synthetic-scrm-quote.key"
-    key_file.write_text("synthetic-executor-quote-key-" * 3, encoding="ascii")
+    if seller:
+        key_file = Path(harness.deployment["config"]["local_reply"]["quote_key_file"])
+    else:
+        key_file.write_text("synthetic-executor-quote-key-" * 3, encoding="ascii")
     settings = {"messaging_channel": "wecom", "binding_id": binding, "MIDDLE_PLATFORM_SCOPE": route["scope"],
         "MIDDLE_PLATFORM_WECOM_INGRESS_ENABLED": True, "MIDDLE_PLATFORM_WECOM_INGRESS_MODE": "continuous",
         "MIDDLE_PLATFORM_WECOM_POSTING_EVIDENCE_ENABLED": True, "MIDDLE_PLATFORM_WECOM_START_AT": start,
@@ -256,6 +260,8 @@ def install_synthetic_native_quote(harness, directory):
     environment = {"SCRM_WELING_USER_ID": account, "SCRM_BINDING_ID": binding, "SCRM_CLIENT_STATE_FILE": client_file,
         "MIDDLE_PLATFORM_WECOM_TEST_QUOTE_ENABLED": "true", "MIDDLE_PLATFORM_WECOM_TEST_QUOTE_GROUP": group,
         "MIDDLE_PLATFORM_WECOM_TEST_QUOTE_KEY_FILE": str(key_file)}
+    if seller:
+        environment["MIDDLE_PLATFORM_WECOM_TEST_NEW_SELLER_ENABLED"] = "true"
     calls = []
 
     def vendor(client_id, kind, data, *, verify):
@@ -268,13 +274,14 @@ def install_synthetic_native_quote(harness, directory):
                                     command=vendor, clock=harness.clock, environ=environment)
     credential = "Bearer " + key_file.read_text(encoding="ascii")
 
-    def request(method, path, body):
+    def request(method, path, body, token=None):
         assert method == "POST"
+        authorization = "Bearer " + token if token is not None else credential
         if path == INSPECT_PATH:
-            return executor.inspect(body, credential)
+            return executor.inspect(body, authorization)
         assert path == PATH
         harness.requests.append(deepcopy(body))
-        return executor.send(body, credential)
+        return executor.send(body, authorization)
 
     def seed(event):
         message, sender, at = (event[field] for field in ("message_id", "sender_id", "occurred_at"))
@@ -290,8 +297,163 @@ def install_synthetic_native_quote(harness, directory):
                 "VALUES (?,?,?,?,?,?,'in',?,'accepted','accepted',?,?,?,?)", (event["event_id"], route["scope"],
                 account, binding, group, message, json.dumps(event), at, at, at, at))
 
-    harness.patch.setattr(harness.service.test_purchase_quotes.endpoint, "request", request)
+    endpoint = harness.service.test_purchase_quotes.endpoint
+    if seller:
+        harness.patch.setattr(endpoint, "request", ENDPOINT_REQUEST.__get__(endpoint, JsonEndpoint))
+        harness.patch.setattr(endpoint, "transport", request)
+    else:
+        harness.patch.setattr(endpoint, "request", request)
     return calls, seed
+
+
+@pytest.mark.parametrize("quote,mention,guard", [(True, True, None), (True, False, None), (False, True, None),
+    (False, False, None), (True, True, "key"), (True, True, "membership"), (True, True, "pause"),
+    (True, True, "stale_coverage"), (True, True, "late_claim"), (True, True, "confirmed_first_sale"),
+    (True, True, "off_shelf"), (True, True, "evidence_error")])
+def test_fresh_runner_exposure_with_real_seller_recognizer_and_scrm(reply, tmp_path, quote, mention, guard):
+    from middle_platform.phone_catalog import PhoneCatalog
+    from middle_platform.recognition import CatalogTradeRecognizer
+    from middle_platform.wecom_reply_configuration import NEW_SELLER_SCENARIO
+    from tests.test_catalog_purchase_trade import ScriptedModel, tool_call
+
+    assert reply.service.new_seller.reader is reply.service.group_product_posts.evidence.reader is None
+    assert "new_seller" not in reply.service.group_rules.available_rules
+    history = []
+    final_guards = {"stale_coverage", "late_claim", "confirmed_first_sale", "off_shelf", "evidence_error"}
+    preparing = False
+    joined = reply.clock() - 60
+    model = []
+    link = "https://short.example/phone"
+    text = "iPhone 15 Pro 256G " + link
+    events = [reply.event(str(830000 + index), text=text, occurred_at=reply.clock() + index * 3 * 86400 + 2)
+              for index in range(2)]
+    for event in events:
+        model.extend((tool_call("finish", {"intents": []}), tool_call("lookup_phone_models", {"query": "iPhone 15 Pro"}),
+            tool_call("finish", {"intents": [{"intent": "sell", "brand_source": "catalog", "model_name": "iPhone 15 Pro",
+                "catalog_model_id": "iphone-15-pro", "filters": {"brand": "苹果", "model": "iPhone 15 Pro", "capacity": "256G"},
+                "condition_notes": [], "source_message_ids": [event["event_id"]], "source_links": [link]}]})))
+    catalog = PhoneCatalog.from_file(reply.service.settings.phone_catalog_file)
+    reply.recognizer = CatalogTradeRecognizer(ScriptedModel(*model), "synthetic-seller-model", catalog,
+                                              max_calls=6, max_tokens=4096)
+
+    def membership(key):
+        nonlocal preparing
+        worker = reply.service.new_seller
+        for row in reply.store.list(worker.kind):
+            if guard in final_guards and row["trigger"]["event_id"] == events[-1]["event_id"] and row["status"] == "planned":
+                assert row["qualified"] is True
+                assert reply.store.get(worker.outbound.kind, row["id"])["opportunity"] == "reserved"
+                preparing = True
+                reply.clock.advance(1)
+                if guard == "evidence_error":
+                    raise ValueError("synthetic membership reader error")
+        return {"key": deepcopy(key), "source": "synthetic-complete-membership", "joined_at": joined,
+                "complete_from": joined, "complete_through": reply.clock(), "event_ids": list(history),
+                "first_event_id": history[0]}
+
+    def evidence(key):
+        is_trigger = key["event_id"] == events[-1]["event_id"]
+        if guard == "late_claim" and is_trigger and preparing:
+            claim = reply.event("830003", sender="second-merchant", text="1")
+            claim["content"]["wecom_posting"] = {"quote_status": "linked", "reply_text": "1", "quoted_message_id": "830000"}
+            assert reply.service.ingest(claim)["accepted"] is True
+        orders = ([{"order_id": "synthetic-first-order", "product_id": key["event_id"], "status": "shipped",
+                    "occurred_at": events[0]["occurred_at"]}]
+                  if guard == "confirmed_first_sale" and preparing and not is_trigger else [])
+        availability = "off_shelf" if guard == "off_shelf" and preparing and is_trigger else "sellable"
+        return {"key": key, "product_id": key["event_id"], "source": "synthetic-complete-evidence", "availability": availability,
+                "original_status": "active", "observed_at": reply.clock() - (1 if guard == "stale_coverage" and preparing else 0),
+                "claims_complete": True, "orders_complete": True, "orders": orders}
+
+    reply.start(new_seller_exposure_enabled=True, new_seller_reader=membership, group_product_reader=evidence)
+    settings = reply.deployment["settings"]
+    login = reply.client.post("/api/session", json={"username": settings.operator_id,
+        "password": Path(settings.operator_key_file).read_text(encoding="utf-8")})
+    assert login.status_code == 200
+    headers = {"X-CSRF-Token": login.json["csrf"]}
+    config_path, rule_path = PREFIX + "/wecom-reply-configuration", PREFIX + "/wecom-group-rules"
+    activation = {"route": reply.route, "rule": "new_seller", "enabled": True}
+    assert reply.client.put(rule_path + "/activation", headers=headers, json=activation).status_code == 200
+    reply.service.group_rules.save({"route": reply.route, "settings": {**SETTINGS, "work_end": "12:02"}}, "synthetic-admin")
+    effective = reply.client.get(config_path).json["scenarios"][NEW_SELLER_SCENARIO]
+    group, = effective["routes"]
+    assert (group["effective"]["quote_enabled"], group["effective"]["mention_enabled"]) == (True, False)
+    draft = {"scenario": NEW_SELLER_SCENARIO, "route": reply.route, "expected_version": group["version"],
+             "expected_global_version": effective["global"]["version"], "modes": dict.fromkeys(group["values"], "override"),
+             "values": {"quote_enabled": quote, "mention_enabled": mention, "quote_text": "推荐 {短句}",
+                        "mention_text": "请看 {原消息内容}"}, "variables": {"短句": {"mode": "override", "value": "{原样} @普通文字"}}}
+    response = reply.client.put(config_path, headers=headers, json=draft)
+    assert response.status_code == 200, response.json
+    assert reply.client.put(config_path, headers=headers, json=draft).status_code == 409
+    version = response.json["routes"][0]["version"]
+    calls, seed = install_synthetic_native_quote(reply, tmp_path, seller=True)
+    for event in events:
+        reply.clock.now = event["occurred_at"]
+        history.append(event["event_id"])
+        seed(event)
+        intake = reply.ingest(event)
+        if event is events[-1]:
+            if guard == "key":
+                Path(reply.service.test_purchase_quotes.endpoint.key_file).write_text("rotated-synthetic-key-" * 3, encoding="ascii")
+            elif guard == "pause":
+                reply.pause(True)
+            elif guard == "membership":
+                for member in reply.members:
+                    if member["member_id"] == event["sender_id"]:
+                        member["membership_id"] = "changed-join"
+        reply.run(60)
+        if event is events[-1] and guard in ("pause", "membership"):
+            assert not calls and not reply.requests
+            return
+        batch = reply.store.get("batch", intake["batch_id"])
+        assert reply.service.group_product_posts.get(event["event_id"]), json.dumps(batch.get("recognition"), ensure_ascii=False)
+    first, trigger = events
+    login = reply.client.post("/api/session", json={"username": settings.operator_id,
+        "password": Path(settings.operator_key_file).read_text(encoding="utf-8")})
+    assert login.status_code == 200
+    response = reply.client.get(rule_path)
+    assert response.status_code == 200, response.json
+    records = response.json["routes"][0]["new_seller_records"]
+    row = next(item for item in records if item["trigger"]["event_id"] == trigger["event_id"])
+    if guard:
+        assert not calls and not reply.requests
+        assert row["reason"] == {"key": "local_new_seller_channel_not_authorized", "stale_coverage": "first_sale_unverified",
+            "late_claim": "first_sale_unverified", "confirmed_first_sale": "first_sale_confirmed",
+            "off_shelf": "trigger_not_recommendable", "evidence_error": "preflight_evidence_unavailable"}[guard], row
+        assert row["qualified"] is False and row["opportunity"] == "available"
+        if guard in final_guards:
+            assert preparing
+            assert reply.client.get(PREFIX + "/state").json["new_seller_records"] == [{"route": reply.route, "records": records}]
+        if guard == "confirmed_first_sale":
+            assert row["first_sale"]["evidence"]["order_id"] == "synthetic-first-order"
+        expected_gap = {"stale_coverage": "sale_coverage_stale", "late_claim": "accepted_claim_pending",
+                        "off_shelf": "off_shelf", "evidence_error": "evidence_reader_unavailable"}.get(guard)
+        if expected_gap:
+            assert expected_gap in row["gaps"]
+        return
+    assert row["qualified"] is True and row["day"] == 4 and row["first_post"]["event_id"] == first["event_id"], row
+    assert row["reply_plan"]["config_versions"]["group"] == version
+    assert row["reply_plan"]["variables"].get("原消息内容", {}).get("value") is None
+    assert row["opportunity"] == ("consumed" if quote or mention else "available")
+    assert [kind for kind, _ in calls] == ([11035] if quote or mention else []) + [
+        command for enabled, command in ((quote, 11068), (mention, 11069)) if enabled]
+    if quote:
+        assert calls[1][1]["message_id"] == trigger["message_id"] and calls[1][1]["text"] == "推荐 {原样} @普通文字"
+    if mention:
+        assert calls[-1][1]["at_list"] == [trigger["sender_id"]] and calls[-1][1]["content"] == "请看 " + text
+    if calls:
+        request, = reply.requests
+        window_end = datetime(2026, 12, 7, 4, 2, tzinfo=timezone.utc).timestamp()
+        assert request["purpose"] == NEW_SELLER_SCENARIO and request["expires_at"] == window_end < reply.clock() + 60
+        assert row["receipt"]["expires_at"] == request["expires_at"]
+    assert row["receiver_visible"] is row["recipient_read"] is False
+    assert reply.client.get(PREFIX + "/state").json["new_seller_records"] == [{"route": reply.route, "records": records}]
+    preview = reply.client.post(config_path + "/preview", headers={"X-CSRF-Token": login.json["csrf"]},
+        json={**draft, "expected_version": version, "preview_event_id": trigger["event_id"]})
+    assert preview.status_code == 200, preview.json
+    assert preview.json["preview_target"] == {"message_id": trigger["message_id"], "sender_id": trigger["sender_id"]}
+    assert preview.json["quote_text"] == row["reply_plan"]["quote_text"]
+    assert preview.json["mention_text"] == row["reply_plan"]["mention_text"]
 
 
 def verify_configured_purchase(harness, event, branch, quote_enabled, mention_enabled, calls):

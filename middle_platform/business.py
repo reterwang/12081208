@@ -244,6 +244,10 @@ class TradeService:
             self.store.reschedule(work_key, batch["quiet_at"])
             result = {"accepted": True, "event_id": event["event_id"], "batch_id": batch["id"], "quiet_at": batch["quiet_at"], **group_grant}
             self.store.finish_event(event["event_id"], event, result)
+            if gate:
+                self.new_seller.freeze_gate(event, gate)
+                batch["new_seller_intake"][event["event_id"]] = gate
+                self.store.put("batch", batch["id"], batch, expected_version=batch["_version"])
             self.store.audit("event:" + event["event_id"], "message_received" if event["type"] == "wechat.message" else event["type"],
                              batch["group_id"], batch["id"], "channel", {"event_id": event["event_id"]})
             self.posting.stage(event, batch["id"])
@@ -1880,8 +1884,12 @@ class TradeService:
             item = daily.setdefault((entry["group_id"], day), {"group_id": entry["group_id"], "date": day, "counts": {}, "sources": {}})
             item["counts"][entry["name"]] = item["counts"].get(entry["name"], 0) + 1
             item["sources"].setdefault(entry["source"], []).append(entry["event_key"])
+        with self.store.transaction():
+            seller_records = [{"route": route, "records": records} for route in self.group_rules.routes.values()
+                              if (records := self.new_seller.snapshot(route))]
         return {"scope": self.store.scope, "demands": self.store.list("demand"), "publications": self.store.list("publication"),
                 "group_product_posts": self.group_product_posts.list(),
+                **({"new_seller_records": seller_records} if seller_records else {}),
                 "batches": self.store.list("batch"), "issues": self.store.list("issue"),
                 "actions": [self.posting.action_view(action) for action in self.store.actions()],
                 "posting_compliance": self.posting.state(),

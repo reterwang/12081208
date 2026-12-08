@@ -85,6 +85,7 @@ def vendor_command(client, command, data, *, verify, lock):
 
 
 class WeComTestQuoteExecutor:
+    configuration_fields = frozenset({"quote_enabled", "mention_enabled", "mention_text"})
     fields = frozenset((*ROUTE_FIELDS, *SOURCE_FIELDS, "text", "expires_at"))
     inspect_fields = frozenset((*ROUTE_FIELDS, "source_event_id", "action_key", "quoted_message_id"))
     key_prefix = KEY_PREFIX
@@ -161,21 +162,30 @@ class WeComTestQuoteExecutor:
             raise ChannelExecutionError("wecom_test_quote_route_mismatch", 403)
 
     def _valid_shape(self, body):
+        if isinstance(body, dict) and body.keys() == self.fields | self.configuration_fields:
+            return type(body["quote_enabled"]) is bool and type(body["mention_enabled"]) is bool
         return (isinstance(body, dict) and body.keys() in (self.fields, self.fields | {"mention_author"})
                 and ("mention_author" not in body or type(body["mention_author"]) is bool))
 
-    @staticmethod
-    def _reply_options(body):
+    def _reply_options(self, body):
+        if self.configuration_fields <= body.keys():
+            return {"quote_enabled": body["quote_enabled"], "mention_author": body["mention_enabled"],
+                    "mention_text": body["mention_text"], "retain_disabled": True}
         return {"mention_author": body.get("mention_author", True)}
 
     def _validate_content(self, body):
-        text = body["text"]
-        notice = next((prefix for prefix in (NOTICE, SUPPLY_NOTICE)
-                       if isinstance(text, str) and text.startswith(prefix)), "")
-        if (not notice or len(text) > len(notice) + 2000 or not text[len(notice):].strip()
-                or any(not char.isprintable() and char not in "\r\n\t" for char in text)):
-            raise ValueError("invalid quote contents")
-        text.encode("utf-8")
+        configured = self.configuration_fields <= body.keys()
+        segments = [(body["text"], body.get("quote_enabled", True))]
+        if configured:
+            segments.append((body["mention_text"], body["mention_enabled"]))
+        for text, enabled in segments:
+            notice = next((prefix for prefix in (NOTICE, SUPPLY_NOTICE)
+                           if isinstance(text, str) and text.startswith(prefix)), "")
+            if (not isinstance(text, str) or len(text) > (2000 if configured else len(notice) + 2000)
+                    or (enabled and (not notice or not text[len(notice):].strip()))
+                    or any(not char.isprintable() and char not in "\r\n\t" for char in text)):
+                raise ValueError("invalid quote contents")
+            text.encode("utf-8")
 
     def _verify_source(self, connection, body, client, start):
         account, group, message = (body[field] for field in ("account_id", "conversation_id", "message_id"))
@@ -426,7 +436,8 @@ class WeComTestQuoteExecutor:
             echo = self._local_echo(connection, row, evidence)
             if echo:
                 receipt["local_echo"] = echo
-                if receipt.get("operation") != OPERATION:
+                if (receipt.get("operation") != OPERATION or "purpose" not in evidence
+                        and receipt["steps"].get("mention", {}).get("reason") == "configured_disabled"):
                     receipt.update(state="local_echo_confirmed", proof_level="local_echo_confirmed",
                                    reason="wecom_test_quote_local_echo_not_delivery")
                 elif receipt["steps"]["quote"]["state"] == "unknown":
@@ -462,6 +473,8 @@ class WeComTestQuoteExecutor:
             evidence["mention_member_ids"] = [body["sender_id"]] if mention_author else []
         if "purpose" in body:
             evidence["purpose"] = body["purpose"]
+        if "purpose" not in body and self.configuration_fields <= body.keys():
+            evidence["mention_text"] = body["mention_text"]
         with closing(self.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             prior = connection.execute("SELECT * FROM middle_platform_outbound WHERE scope=? AND action_key=?",

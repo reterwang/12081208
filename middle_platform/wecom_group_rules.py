@@ -11,8 +11,10 @@ from .inbound import extract_source_links, native_reply_text_matches
 from .posting_compliance import valid_id, wecom_event_id
 from .store import TradeConflict
 from .wecom_group_whitelist import ROUTE_FIELDS, route_key
-from .wecom_inventory_reply import (DEFAULT_REPLY_TEMPLATES, render_reply_text, resolve_reply_text,
+from .wecom_inventory_reply import (DEFAULT_REPLY_TEMPLATES, resolve_reply_text,
                                      validate_reply_text)
+from .wecom_reply_configuration import PURCHASE_SCENARIOS
+from .wecom_reply_template import MAX_TEXT_LENGTH, printable
 
 
 RULES = ("purchase_lookup", "purchase_followup", "new_seller")
@@ -578,7 +580,12 @@ class WeComGroupRules:
         return self.store.put(self.decision_kind, row["event_id"], {**row, "state": state, "reason": reason,
             "decided_at": self.trade.clock(), **facts}, expected_version=row["_version"])
 
-    def _test_reply_preview(self, row, state, *, verified_result=None):
+    def _purchase_preview(self, row, state, *, draft=None):
+        if not self.test_inventory:
+            return self._purchase_reply(row, state, draft=draft)
+        return self._test_reply_preview(row, state) if draft is None else self._test_reply_preview(row, state, draft=draft)
+
+    def _purchase_reply(self, row, state, *, draft=None, verified_result=None, source=None, notice="", compose=None):
         if state not in ("matched", "empty"):
             return None
         accepted = self.store.event_record(row["event_id"])
@@ -589,24 +596,47 @@ class WeComGroupRules:
         text = event["content"].get("text")
         if not isinstance(text, str) or not text.strip():
             return None
+        route = _coordinates(row)
+        try:
+            plan = self.trade.reply_configuration.plan(route, PURCHASE_SCENARIOS[state], event=event,
+                verified_result=verified_result or SETTINGS[state + "_text"].removesuffix("。"), draft=draft)
+        except (AttributeError, KeyError, PermissionError, TypeError, ValueError):
+            plan = {"scenario": PURCHASE_SCENARIOS[state], "valid": False, "reason": "reply_configuration_invalid",
+                    "quote_enabled": False, "mention_enabled": False, "quote_text": "", "mention_text": ""}
+        legacy = draft is None and all(version <= 0 for version in plan.get("config_versions", {}).values())
+        for name in ("quote", "mention"):
+            enabled, field = plan[name + "_enabled"], name + "_text"
+            if not plan["valid"] or not enabled:
+                continue
+            rendered = plan[field]
+            if compose is not None and name == "quote":
+                rendered = compose(rendered, plan["sources"][field])
+            if notice and (name == "quote" or not legacy):
+                rendered = notice + rendered
+            if not rendered.strip() or len(rendered) > MAX_TEXT_LENGTH or not printable(rendered):
+                reason = ("enabled_text_empty" if not rendered.strip() else "rendered_text_too_long"
+                          if len(rendered) > MAX_TEXT_LENGTH else "invalid_rendered_characters")
+                plan.update(valid=False, reason=f"{field}:{reason}", errors=[{"field": field, "reason": reason}])
+            else:
+                plan[field] = rendered
+        quote, mention = plan["quote_enabled"], plan["mention_enabled"]
+        plan["quote_target"] = {field: event[field] for field in ("event_id", "message_id", "sender_id")}
+        plan["mention_target"] = event["sender_id"]
+        return {"source": source, "sendable": False,
+                "operation": "native_quote" if legacy and quote and not mention else "native_quote_then_mention",
+                "route": route, "legacy_contract": legacy,
+                "mention_member_ids": [event["sender_id"]] if mention else [],
+                "quote": {**plan["quote_target"], "text": text},
+                "text": plan["quote_text"], "reply_plan": plan, "reply_text": self.effective_reply_text(route, state)}
+
+    def _test_reply_preview(self, row, state, *, draft=None, verified_result=None):
         if self.trade.message_supplies.enabled:
             from .group_message_supplies import NOTICE, SOURCE
             source, notice = SOURCE, NOTICE
         else:
             source, notice = TEST_INVENTORY_SOURCE, PREVIEW_NOTICE
-        route = _coordinates(row)
-        effective = self.effective_reply_text(route, state)
-        verified_result = verified_result or SETTINGS[state + "_text"]
-        try:
-            rendered = render_reply_text(effective, verified_group_result=verified_result)
-        except ValueError:
-            return None
-        mention = self._settings(route_key(row))["purchase_reply_mention"] is True
-        return {"source": source, "sendable": False,
-                "operation": "native_quote_then_mention" if mention else "native_quote", "route": route,
-                "mention_member_ids": [event["sender_id"]] if mention else [],
-                "quote": {**{field: event[field] for field in ("event_id", "message_id", "sender_id")}, "text": text},
-                "text": notice + rendered, "reply_text": effective}
+        return self._purchase_reply(row, state, source=source, notice=notice, draft=draft,
+                                    verified_result=verified_result or SETTINGS.get(state + "_text"))
 
     def run(self):
         if not self.routes:
@@ -635,21 +665,18 @@ class WeComGroupRules:
                 else:
                     state, reason, matches = self._lookup(row, filters, facts["quantity"])
                     if self.test_inventory and state in ("matched", "empty"):
-                        if preview := self._test_reply_preview(row, state):
+                        if preview := self._purchase_preview(row, state):
                             facts["reply_preview"] = preview
                             if self.trade.test_purchase_quotes.configured:
                                 facts["test_quote_gate"] = self.trade.test_purchase_quotes.decision_gate(row, due)
                         else:
                             state, reason, matches = "unknown", "purchase_source_unverified", []
                     elif "activation_id" in row and state in ("matched", "empty"):
-                        effective = self.effective_reply_text(_coordinates(row), state)
-                        try:
-                            text = render_reply_text(effective, verified_group_result=SETTINGS[state + "_text"].removesuffix("。"))
-                        except ValueError:
-                            text = None
-                        if text is not None:
+                        preview = self._purchase_preview(row, state)
+                        if preview is not None:
                             facts["first_reply_gate"] = {**self.trade.group_replies.decision_gate(row),
-                                "text": text, "reply_text": effective}
+                                "text": preview["text"], "reply_text": preview["reply_text"],
+                                "reply_plan": preview["reply_plan"]}
                     self._finish(row, state, reason, matches=matches, **facts)
         return pending
 

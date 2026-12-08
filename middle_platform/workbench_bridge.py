@@ -21,7 +21,7 @@ from .sandbox_state import MERCHANTS
 from .scoped_inventory import ScopedInventoryBackend
 from .store import TradeConflict, TradeStore, encode
 from .workbench_group_send import UNAVAILABLE
-from .wecom_reply_configuration import require_reply_configuration_actor
+from .wecom_reply_configuration import UnverifiedInventoryClaim, require_reply_configuration_actor
 from .workbench_runtime import DEFAULT_POLICIES, WorkbenchBackend, WorkbenchRuntime, WorkbenchTradeService, require_object, require_operator, require_reason
 from .workbench_simulation import DEFAULT_PRODUCTS, DIRECTORY, SCENARIOS
 
@@ -426,7 +426,8 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             require_operator(operator)
             state = self.service.state()
             for collection in ("demands", "publications", "issues", "batches", "actions"):
-                state[collection] = [{**item, "synthetic": self.synthetic, "account_id": self._account(item.get("group_id", "")),
+                state[collection] = [{**item, **(self._wecom_reply_preview(item) if collection == "demands" and item.get("group_rule_source") else {}),
+                    "synthetic": self.synthetic, "account_id": self._account(item.get("group_id", "")),
                     "blocked_by": self._blocked(item.get("group_id", "")), "effective_paused": bool(item.get("human_paused") or self._blocked(item.get("group_id", "")))}
                     for item in state[collection]]
             messages = [{"id": event["event_id"], "text": event.get("content", {}).get("text", ""), "media": event.get("content", {}).get("media", []),
@@ -598,7 +599,10 @@ def register_workbench_bridge(application, service, settings, require, body, run
         payload = body()
         operator = reply_configuration_actor(payload)
         with run_lock:
-            return jsonify(manager.save_wecom_reply_configuration(payload, operator))
+            try:
+                return jsonify(manager.save_wecom_reply_configuration(payload, operator))
+            except UnverifiedInventoryClaim as error:
+                return jsonify(error.response()), 400
 
     @application.post(PREFIX + "/directory/<kind>/<identifier>")
     @require("operator")

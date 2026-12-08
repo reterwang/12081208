@@ -2,6 +2,7 @@
 
 from .wecom_group_outbound import WeComGroupOutbound, outbound_key
 from .wecom_group_rules import _coordinates, route_key
+from .inbound import is_wecom_recovery
 
 
 class WeComGroupReplies:
@@ -48,9 +49,19 @@ class WeComGroupReplies:
         if len(actions) < len(plan["action_keys"]):
             statuses.add("not_sent")
             reasons.add("plan_not_completed")
+        frozen = plan.get("reply_plan")
+        steps = {}
+        if frozen:
+            by_key = {action["id"]: action for action in actions}
+            for name in ("quote", "mention"):
+                action = by_key.get(plan.get("segment_keys", {}).get(name))
+                steps[name] = {"state": action["status"] if action else "not_sent",
+                               "reason": action["reason"] if action else "configured_disabled"
+                               if frozen["valid"] and not frozen[name + "_enabled"] else plan["reason"]}
         return {"status": next(iter(statuses)) if len(statuses) == 1 else "mixed" if statuses else "not_sent",
                 "reason": next(iter(reasons)) if len(reasons) == 1 else "see_action_results" if reasons else plan["reason"],
-                "at": plan["created_at"], "actions": actions}
+                "at": plan["created_at"], "actions": actions,
+                **({"reply_plan": frozen, "steps": steps} if frozen else {})}
 
     def run(self):
         if not self.rules.routes:
@@ -71,25 +82,27 @@ class WeComGroupReplies:
             if self.rules.routes.get(route_key(route)) != route:
                 return
             gate = row["first_reply_gate"]
-            reason = self._decision_reason(gate)
-            destinations = {}
+            plan = gate.get("reply_plan")
+            reason = self._decision_reason(gate) or ("first_reply_snapshot_unavailable" if not plan else
+                plan["reason"] if not plan["valid"] else "configured_disabled"
+                if not (plan["quote_enabled"] or plan["mention_enabled"]) else None)
+            actions = {}
             if not reason:
-                if row["state"] == "empty":
-                    destinations[None] = event_id
-                else:
-                    ordered = sorted(row["matches"], key=lambda post: (post["occurred_at"], post["event_id"]), reverse=True)
-                    for post in ordered:
-                        destinations.setdefault(post["product_id"], post["event_id"])
-                        if len(destinations) == 3:
-                            break
-            actions = [(outbound_key(self.kind, route_key(route), event_id, product_id, target), product_id, target)
-                       for product_id, target in destinations.items()]
+                for name in ("quote", "mention"):
+                    if plan[name + "_enabled"]:
+                        actions[name] = outbound_key(self.kind, route_key(route), event_id,
+                                                     None if name == "quote" else name, event_id)
             self.store.put(self.kind, event_id, {"route": route, "decision": row["state"],
-                "action_keys": [key for key, _, _ in actions], "reason": reason or "native_target_unverified"},
+                "action_keys": list(actions.values()), "segment_keys": actions, "reply_plan": plan,
+                "reason": reason or "plan_not_completed"},
                 expected_version=0)
-        for key, product_id, target in actions:
-            self.outbound.attempt(key, {"route": route, "purchase_event_id": event_id,
-                "target_event_id": target, "product_id": product_id}, lambda: self._prepare(row, key, product_id, target))
+        quote_submitted = None
+        for name, key in actions.items():
+            result = self.outbound.attempt(key, {"route": route, "purchase_event_id": event_id,
+                "target_event_id": event_id, "segment": name}, lambda: (None, "quote_not_submitted")
+                if quote_submitted is False else self._prepare(row, key, name))
+            if name == "quote":
+                quote_submitted = result["status"] == "submitted"
 
     @staticmethod
     def _decision_reason(gate):
@@ -117,31 +130,35 @@ class WeComGroupReplies:
             return "decision_changed"
         if self.trade.settings.send_enabled is not True or not self._workbench_allowed(expected):
             return "automatic_paused_or_disabled"
-        if expected["first_reply_gate"].get("reply_text") != self.rules.effective_reply_text(_coordinates(expected), expected["state"]):
+        preview = self.rules._purchase_preview(expected, expected["state"])
+        if not preview or expected["first_reply_gate"].get("reply_plan") != preview["reply_plan"]:
             return "first_reply_text_changed"
         return None
 
-    def _prepare(self, row, key, product_id, target):
+    def _prepare(self, row, key, segment):
         if reason := self._gate(row):
             return None, reason
         route = _coordinates(row)
         verdict, _, matches = self.rules._lookup(row, row["filters"], row["quantity"])
-        if verdict != row["state"]:
+        def evidence(posts):
+            return [(post["event_id"], post["message_id"], post["product_id"], post["text"]) for post in posts]
+
+        if verdict != row["state"] or evidence(matches) != evidence(row["matches"]):
             return None, "lookup_result_changed"
-        accepted = self.store.event_record(target)
+        for match in matches:
+            record = self.store.event_record(match["event_id"])
+            if record and is_wecom_recovery(record["payload"]):
+                return None, "wecom_recovery_no_send"
+        accepted = self.store.event_record(row["event_id"])
         source = accepted["payload"] if accepted else None
         if not source or _coordinates(source) != route or not self.rules._accepted(source):
             return None, "native_quote_unverified"
         text = source["content"].get("text")
-        if product_id is not None:
-            match = next((post for post in matches if post["product_id"] == product_id and post["event_id"] == target), None)
-            if not match or match["message_id"] != source["message_id"] or match["text"] != text:
-                return None, "product_original_no_longer_recommendable"
-        elif source["message_id"] != row["message_id"] or source["sender_id"] != row["sender_id"]:
+        if source["message_id"] != row["message_id"] or source["sender_id"] != row["sender_id"]:
             return None, "native_quote_unverified"
         action, reason = self.outbound.native_action(key=key, route=route, quote={**source, "text": text},
-            text=row["first_reply_gate"]["text"], merchant=row["merchant_id"], sender=row["sender_id"],
-            mention=product_id is not None)
+            text=row["first_reply_gate"]["reply_plan"][segment + "_text"], merchant=row["merchant_id"],
+            sender=row["sender_id"], mention=segment == "mention", mention_only=segment == "mention")
         if action is None:
             return None, reason
         if reason := self._gate(row):

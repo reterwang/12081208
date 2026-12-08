@@ -441,16 +441,25 @@ class WorkbenchRuntime:
         return group_inventory_finding(check)
 
     def _wecom_reply_preview(self, demand):
-        if not self.synthetic and getattr(self.service.backend, "data_source", None) != "sample":
-            return {}
         if source := demand.get("group_rule_source"):
             rules = self.service.group_rules
             row = self.store.get(rules.decision_kind, source)
-            if not row or row.get("demand_id") != demand["id"] or not row.get("reply_preview"):
+            if not row or row.get("demand_id") != demand["id"]:
                 return {}
-            preview = row["reply_preview"]
-            return {"wecom_reply_preview": {**preview, "status": "preview", "data_domain": "sample",
+            preview = row.get("reply_preview")
+            if preview:
+                receipt = self.service.test_purchase_quotes.snapshot(row)
+            else:
+                receipt = self.service.group_replies.snapshot(row)
+                plan = row.get("first_reply_gate", {}).get("reply_plan")
+                if not plan:
+                    return {}
+                preview = {"reply_plan": plan, "quote": plan.get("quote_target"), "sendable": False}
+            return {"wecom_reply_preview": {**preview, "status": "preview", "receipt": receipt,
+                    "data_domain": "sample" if rules.test_inventory else "formal",
                     "template": row["state"], "reason": "group_rule_recorded_preview"}}
+        if not self.synthetic and getattr(self.service.backend, "data_source", None) != "sample":
+            return {}
         quote_target = resolve_purchase_quote(self.store, demand, synthetic=self.synthetic)
         finding = self._sample_finding(demand)
         settings = self.wecom_reply_templates()

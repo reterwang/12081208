@@ -1,5 +1,7 @@
 """Configuration API and connected forwarding acceptance with in-memory transports."""
 from copy import deepcopy
+from io import BytesIO
+from urllib.error import HTTPError
 
 import pytest
 
@@ -39,6 +41,70 @@ def application(case, tmp_path, monkeypatch, request):
 
         monkeypatch.setattr(runtime, "_exchange", request_in_memory)
     return create_app(tmp_path / "configuration-ui", users=USERS, mode="connected", runtime=runtime)
+
+
+@pytest.mark.parametrize("scenario", ["purchase_first_matched", "purchase_first_empty"])
+def test_purchase_copy_sources_restore_backup_and_check_both_versions(application, case, scenario):
+    admin = application.test_client()
+    headers = login(admin, "reply_admin")
+    operator = application.test_client()
+    operator_headers = login(operator, "operator")
+    initial = admin.get(PATH).json["scenarios"][scenario]
+    group = next(item for item in initial["routes"] if item["route"] == case.route)
+    global_draft = {"route": None, "scenario": scenario, "modes": {}, "expected_version": initial["global"]["version"],
+        "expected_global_version": initial["global"]["version"], "variables": {"片段": "全局值"},
+        "values": {"quote_enabled": True, "mention_enabled": False, "quote_text": "{片段}", "mention_text": "备用艾特"}}
+    assert operator.put(PATH, headers=operator_headers, json=global_draft).status_code == 403
+    assert admin.put(PATH, json=global_draft).status_code == 403
+    saved = admin.put(PATH, headers=headers, json=global_draft)
+    assert saved.status_code == 200, saved.json
+    group = next(item for item in saved.json["routes"] if item["route"] == case.route)
+    modes = {field: "inherit" for field in group["values"]}
+    draft = {"route": case.route, "scenario": scenario, "modes": modes, "expected_version": group["version"],
+        "expected_global_version": initial["global"]["version"], "values": {**group["values"], "quote_text": "本群备用 {片段}"},
+        "variables": {"片段": {"mode": "inherit", "value": "本群备用值"}}}
+    assert admin.put(PATH, headers=headers, json=draft).status_code == 409
+    draft["expected_global_version"] = saved.json["global"]["version"]
+    first = admin.put(PATH, headers=headers, json=draft)
+    assert first.status_code == 200, first.json
+    read = next(item for item in first.json["routes"] if item["route"] == case.route)
+    assert read["effective"]["quote_text"] == "全局值" and read["effective"]["sources"]["quote_text"] == "global_default"
+    assert read["values"]["quote_text"] == "本群备用 {片段}"
+    assert admin.put(PATH, headers=headers, json=draft).status_code == 409
+    draft.update(expected_version=read["version"], modes={**modes, "quote_text": "override"},
+                 variables={"片段": {**read["variables"]["片段"], "mode": "override"}})
+    restored = admin.put(PATH, headers=headers, json=draft)
+    assert restored.status_code == 200, restored.json
+    effective = next(item["effective"] for item in restored.json["routes"] if item["route"] == case.route)
+    assert effective["quote_text"] == "本群备用 本群备用值" and effective["sources"]["quote_text"] == "group_override"
+    assert effective["variables"]["片段"]["source"] == "group_override"
+
+
+def test_connected_save_returns_only_the_structured_purchase_validation_error(case, tmp_path, monkeypatch):
+    runtime = WorkbenchRemoteRuntime(base_url="http://127.0.0.1:1", username="offline",
+                                    password_file=str(tmp_path / "never-read.key"))
+    runtime._csrf = case.csrf["X-CSRF-Token"]
+
+    def reject_in_memory(request, *, timeout):
+        assert request.get_method() == "PUT" and request.selector == BRIDGE_PATH
+        upstream = case.client.put(BRIDGE_PATH, headers=case.csrf, data=request.data, content_type="application/json")
+        assert upstream.status_code == 400
+        raise HTTPError(request.full_url, 400, "Bad Request", upstream.headers, BytesIO(upstream.data))
+
+    monkeypatch.setattr(runtime._opener, "open", reject_in_memory)
+    application = create_app(tmp_path / "connected-stock-claim", users=USERS, mode="connected", runtime=runtime)
+    client = application.test_client()
+    headers = login(client, "reply_admin")
+    scenario = "purchase_first_empty"
+    version = case.service.reply_configuration.snapshot(scenario)["global"]["version"]
+    draft = {"scenario": scenario, "route": None, "modes": {}, "expected_version": version,
+             "expected_global_version": version, "values": {"quote_enabled": True, "mention_enabled": False,
+             "quote_text": "保证有货，现有99台，可直接下单", "mention_text": ""}}
+    response = client.put(PATH, headers=headers, json=draft)
+    assert response.status_code == 400
+    assert response.json == {"scenario": scenario, "field": "quote_text", "reason": "unverified_inventory_claim",
+                             "error": scenario + " quote_text：首查正文不能添加未经核实的数字、链接或可售承诺"}
+    assert case.service.reply_configuration.snapshot(scenario)["global"]["version"] == version
 
 
 @pytest.mark.parametrize("role", ["admin", "reply_admin"])

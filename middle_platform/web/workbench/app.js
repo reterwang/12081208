@@ -677,7 +677,8 @@ function postingCorrectionSteps(action) {
 function postingReplyProblem(plan) {
   const segments = {quote_text: '引用正文', mention_text: '艾特正文'};
   const reasons = {variable_missing: '变量缺值', rendered_text_too_long: '渲染正文超过 2000 字', invalid_rendered_characters: '含不可用字符',
-    unknown_variable: '未知变量', invalid_placeholder: '占位符语法无效', enabled_text_empty: '启用段正文为空'};
+    unknown_variable: '未知变量', invalid_placeholder: '占位符语法无效', enabled_text_empty: '启用段正文为空',
+    unverified_inventory_claim: '首查正文不能添加未经核实的数字、链接或可售承诺'};
   return (plan?.errors || []).map(error => `${segments[error.field] || error.field}：${reasons[error.reason] || error.reason}${error.variable ? ` ${error.variable}` : ''}`).join('；')
     || (plan?.reason === 'reply_configuration_unavailable' ? '无法读取群回复配置' : plan?.reason) || '请核对群回复配置';
 }
@@ -768,6 +769,14 @@ function wecomReplyPreview(entity) {
   }[preview.reason] || '仅供工作台查看，不外发。';
   const template = { matched: '有匹配', empty: '无匹配' }[preview.template];
   const copy = preview.reply_text;
+  const plan = preview.receipt?.reply_plan || preview.reply_plan;
+  const steps = preview.receipt?.steps;
+  const source = {global_default: '通用', group_override: '本群', legacy_global: '原全局配置', legacy_group: '原本群设置'};
+  const segments = plan ? Object.entries({quote: '引用', mention: '艾特'}).map(([name, label]) => {
+    const step = steps?.[name];
+    const status = !plan[`${name}_enabled`] ? '配置关闭' : ({submitted: '已提交，未验证送达', unknown: '待核实', blocked: '未发送', not_sent: '未发送', failed: '提交失败'})[step?.state] || '尚无回执';
+    return `<div><h3>${label}正文 · ${status}</h3><p class="caption muted">${escape(source[plan.sources?.[`${name}_text`]])} ${name === 'mention' && plan.mention_target ? `· 原生对象 ID：${escape(plan.mention_target)}` : ''}</p><pre class="source-quote">${escape(plan[`${name}_text`])}</pre>${step?.reason ? `<p class="caption muted">${escape(step.reason)}</p>` : ''}</div>`;
+  }).join('') : '';
   const version = copy?.source === 'group_override' ? `分群覆盖 v${copy.group_version}`
     : copy ? `全局默认 v${copy.global_version}` : preview.template_version !== undefined ? `v${preview.template_version}` : '';
   return `<section class="detail-block" aria-labelledby="wecom-reply-preview">
@@ -775,7 +784,7 @@ function wecomReplyPreview(entity) {
     ${preview.data_domain === 'sample' ? '<p class="caption muted">库存来源：演练样本，不可作为真实可售或下单依据。</p>' : ''}
     <p class="muted">${reason}</p>
     ${quote ? `<div><h3>拟引用的求购原消息</h3>${originalText ? `<p class="source-quote">${escape(originalText)}</p>` : '<p class="muted">详情中未找到此 ID 对应的原文。</p>'}<p class="caption muted source-quote">${messageIdLabel}：${escape(quote.message_id)} · 发送人 ID：${escape(quote.sender_id)} · 会话 ID：${escape(quote.conversation_id ?? preview.route?.group_id)}</p></div>` : ''}
-    ${preview.text ? `<div><h3>回复正文${template ? ` · ${template} ${escape(version)}` : ' · 核实提示'}</h3><p class="source-quote">${escape(preview.text)}</p></div>` : ''}
+    ${plan ? `<p class="caption muted">配置版本：通用 v${escape(plan.config_versions?.global)} · 本群 v${escape(plan.config_versions?.group)}</p>${!plan.valid ? `<p class="caption muted">整组未发：${escape(postingReplyProblem(plan))}。查货结果仍保留。</p>` : ''}${segments}` : preview.text ? `<div><h3>回复正文${template ? ` · ${template} ${escape(version)}` : ' · 核实提示'}</h3><p class="source-quote">${escape(preview.text)}</p></div>` : ''}
   </section>`;
 }
 

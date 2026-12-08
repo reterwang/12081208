@@ -18,7 +18,7 @@ from middle_platform.inbound import is_wecom_recovery
 from middle_platform.posting_compliance import wecom_event_id
 from middle_platform.posting_publication import UNPARSED_REFERENCE, _link_candidates
 from middle_platform.store import encode
-from middle_platform.wecom_group_rules import EVIDENCE_ERRORS, SOURCE_FIELDS, _coordinates
+from middle_platform.wecom_group_rules import EVIDENCE_ERRORS, _coordinates
 from sample_inventory import LocalSampleRules
 
 
@@ -287,17 +287,14 @@ class ExcelSupplyRules(LocalSampleRules):
         except EVIDENCE_ERRORS:
             return "unknown", "excel_supply_read_unverified", []
 
-    def _test_reply_preview(self, row, state):
+    def _test_reply_preview(self, row, state, *, draft=None):
         demand, filters, reason = self._current(row)
-        accepted = self.store.event_record(row["event_id"])
-        event = accepted["payload"] if accepted else None
-        if (reason or not event or not self._accepted(event) or any(event[field] != row[field] for field in SOURCE_FIELDS)
-                or accepted["result"].get("event_id") != row["event_id"] or state not in {"matched", "empty"}):
+        if reason or state not in {"matched", "empty"}:
             return None
         current, _, matches = self._lookup(row, filters, self._remaining(demand))
         if current != state:
             return None
-        lines = [PREVIEW_NOTICE]
+        lines = []
         if state == "empty":
             lines.append("查过本群已登记的测试货源，目前没有符合这些条件的可推荐商品。")
         else:
@@ -308,15 +305,15 @@ class ExcelSupplyRules(LocalSampleRules):
                 details.extend((format(specs["price"], ".2f").rstrip("0").rstrip(".") + "元一台", str(specs["quantity"]) + "台可推荐"))
                 lines.extend((str(index) + ". " + "，".join(details), match["short_link"]))
             lines.append("上面是模拟商品链接，只用于本次测试，不下单。")
-        text = "\n".join(lines)
-        if len(text) > 2000:
+        verified = "\n" + "\n".join(lines)
+        preview = self._purchase_reply(row, state, source=EXCEL_SOURCE, notice=PREVIEW_NOTICE, draft=draft,
+                                       verified_result=verified, compose=lambda text, source:
+                                           "\n" + text + verified if source == "legacy_group" else text)
+        if preview is None:
             return None
-        return {"source": EXCEL_SOURCE, "data_source": "sample", "dataset_id": USER_CONFIG["dataset_id"],
-            "sendable": False, "operation": "native_quote", "route": _coordinates(row),
-            "quote": {**{field: event[field] for field in ("event_id", "message_id", "sender_id")}, "text": event["content"]["text"]},
+        return {**preview, "data_source": "sample", "dataset_id": USER_CONFIG["dataset_id"],
             "product_ids": [match["product_id"] for match in matches],
-            "inventory_versions": [{field: match[field] for field in ("sku", "excel_version", "excel_sha256")} for match in matches],
-            "text": text}
+            "inventory_versions": [{field: match[field] for field in ("sku", "excel_version", "excel_sha256")} for match in matches]}
 
 
 def main(argv=None):

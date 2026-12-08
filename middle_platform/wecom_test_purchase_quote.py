@@ -80,7 +80,7 @@ class WeComTestPurchaseQuotes:
         if receipt and receipt["route"] == _coordinates(row):
             return {**{field: receipt[field] for field in (
                 "status", "reason", "action_key", "quoted_message_id", "updated_at", "submission", "local_echo",
-                "operation", "mention_member_ids", "steps") if field in receipt},
+                "operation", "mention_member_ids", "steps", "reply_plan") if field in receipt},
                 "receiver_visible": False, "recipient_read": False}
         return None
 
@@ -116,7 +116,7 @@ class WeComTestPurchaseQuotes:
                 continue
             updated = dict(entry)
             expected = {**body, "message_id": row["message_id"], "sender_id": row["sender_id"],
-                        "text": row.get("reply_preview", {}).get("text")}
+                        "text": entry.get("reply_plan", {}).get("quote_text", row.get("reply_preview", {}).get("text"))}
             if not self._apply_receipt(receipt, expected, key, updated) or updated == entry:
                 continue
             with self.store.transaction():
@@ -131,17 +131,26 @@ class WeComTestPurchaseQuotes:
                 return
             gate = row["test_quote_gate"]
             reason = gate["reason"] if gate["session"] == self.session else "test_quote_from_previous_start"
-            operation = row.get("reply_preview", {}).get("operation", "native_quote")
+            preview = row.get("reply_preview", {})
+            plan = preview.get("reply_plan")
+            operation = preview.get("operation", "native_quote")
+            configured = preview.get("legacy_contract") is False and plan is not None
+            enabled = {"quote": plan["quote_enabled"] if plan else True,
+                       "mention": plan["mention_enabled"] if plan else operation == OPERATION}
+            if plan and not reason:
+                reason = (plan["reason"] if not plan["valid"] else "configured_disabled" if not any(enabled.values()) else None)
             if operation not in ("native_quote", OPERATION):
                 reason = "test_quote_operation_unsupported"
             commands = {"quote": 11068} if operation != OPERATION else COMMANDS
+            first = next((name for name in commands if enabled[name]), None)
             entry = self.store.put(self.kind, event_id, {"route": route, "action_key": key,
                 "quoted_message_id": row["message_id"], "status": "not_sent" if reason else "unknown",
                 "operation": operation,
-                **({"mention_member_ids": [row["sender_id"]]} if operation == OPERATION else {}),
-                "steps": {name: {"command": command, "state": "unknown" if name == "quote" and not reason else "not_sent",
-                                 "proof_level": "none", "reason": reason or ("native_quote_submission_unknown"
-                                     if name == "quote" else "quote_not_submitted")}
+                **({"mention_member_ids": [row["sender_id"]] if enabled["mention"] else []} if operation == OPERATION else {}),
+                **({"reply_plan": plan, "configured_segments": configured} if plan else {}),
+                "steps": {name: {"command": command, "state": "unknown" if name == first and not reason else "not_sent",
+                                 "proof_level": "none", "reason": "configured_disabled" if not enabled[name] and plan and plan["valid"]
+                                 else reason or (f"native_{name}_submission_unknown" if name == first else "quote_not_submitted")}
                           for name, command in commands.items()},
                 "reason": reason or "test_quote_submission_unknown"}, expected_version=0)
             if reason:
@@ -154,7 +163,8 @@ class WeComTestPurchaseQuotes:
             if body is None:
                 entry.update(status="not_sent", reason=reason)
                 for step in entry["steps"].values():
-                    step.update(state="not_sent", reason=reason)
+                    if step["reason"] != "configured_disabled":
+                        step.update(state="not_sent", reason=reason)
             else:
                 self._submit(body, key, entry)
             self.store.put(self.kind, event_id, entry, expected_version=entry["_version"])
@@ -179,10 +189,14 @@ class WeComTestPurchaseQuotes:
             return None, "test_quote_operation_unsupported"
         if reason := self._block(row, due):
             return None, reason
+        options = {"mention_author": preview["operation"] == OPERATION}
+        if preview.get("legacy_contract") is False:
+            plan = preview["reply_plan"]
+            options = {field: plan[field] for field in ("quote_enabled", "mention_enabled", "mention_text")}
         return {"scope": row["scope"], "binding_id": row["binding_id"], "account_id": row["account_id"],
                 "conversation_id": row["group_id"], "source_event_id": row["event_id"],
                 "message_id": row["message_id"], "sender_id": row["sender_id"], "text": preview["text"],
-                "expires_at": int(self._expires(row, due)), "mention_author": preview["operation"] == OPERATION}, None
+                "expires_at": int(self._expires(row, due)), **options}, None
 
     def _submit(self, body, key, entry):
         try:
@@ -245,7 +259,10 @@ class WeComTestPurchaseQuotes:
         if submission is None:
             submission = {"state": receipt.get("state"), "reason": receipt.get("reason", ""),
                           "proof_level": receipt.get("proof_level")}
-        if (receipt.get("operation") != OPERATION or receipt.get("mention_member_ids") != [body["sender_id"]]
+        plan = entry.get("reply_plan") if entry.get("configured_segments") else None
+        enabled = {name: plan[name + "_enabled"] if plan else True for name in COMMANDS}
+        if (receipt.get("operation") != OPERATION
+                or receipt.get("mention_member_ids") != ([body["sender_id"]] if enabled["mention"] else [])
                 or not isinstance(steps, dict) or steps.keys() != COMMANDS.keys()
                 or not isinstance(submission, dict) or not isinstance(submission.get("reason"), str)
                 or len(submission["reason"]) > 128):
@@ -257,9 +274,15 @@ class WeComTestPurchaseQuotes:
                     or step.get("proof_level") != ("submission" if step["state"] == "submitted" else "none")
                     or not isinstance(step.get("reason"), str) or len(step["reason"]) > 128):
                 return False
+            disabled = step["reason"] == "configured_disabled" and step["state"] == "not_sent"
+            if disabled == enabled[name]:
+                return False
         quote, mention = steps["quote"], steps["mention"]
-        if quote["state"] == "submitted":
-            state, proof = ("submitted" if mention["state"] == "submitted" else "partial"), "submission"
+        if not enabled["quote"]:
+            state = {"not_sent": "blocked"}.get(mention["state"], mention["state"])
+            proof = "submission" if state == "submitted" else "none"
+        elif quote["state"] == "submitted":
+            state, proof = ("submitted" if not enabled["mention"] or mention["state"] == "submitted" else "partial"), "submission"
         else:
             if mention["state"] != "not_sent":
                 return False
@@ -270,7 +293,9 @@ class WeComTestPurchaseQuotes:
         if echo is not None:
             if quote["state"] not in ("submitted", "unknown") or not self._valid_echo(echo, body):
                 return False
-            if quote["state"] == "unknown":
+            if not enabled["mention"]:
+                state, proof = "local_echo_confirmed", "local_echo_confirmed"
+            elif quote["state"] == "unknown":
                 state, proof = "partial", "local_echo_confirmed"
         if (receipt.get("state"), receipt.get("proof_level")) != (state, proof):
             return False
@@ -280,6 +305,10 @@ class WeComTestPurchaseQuotes:
             reason = ("native_quote_local_echo_mention_not_sent" if quote["state"] == "unknown" else
                       "native_quote_submitted_mention_unknown" if mention["state"] == "unknown" else
                       "native_quote_submitted_mention_not_sent")
+        if state == "submitted" and not all(enabled.values()):
+            reason = "native_quote_submitted_not_delivered" if enabled["quote"] else "native_mention_submitted_not_delivered"
+        if state == "local_echo_confirmed":
+            reason = "native_quote_local_echo_not_delivered"
         entry.update(status="not_sent" if state == "blocked" else state, reason=reason, submission=submission,
                      steps={name: {field: step[field] for field in ("command", "state", "proof_level", "reason")}
                             for name, step in steps.items()})

@@ -526,6 +526,7 @@ function renderPostingCompliance() {
     const action = postingReminder(record);
     const [reminder, reminderTone, reminderReason] = action ? messageSendStatus(action) : [record.action_key ? '未读到回执' : '未生成提醒', 'neutral'];
     const correctionSteps = postingCorrectionSteps(action);
+    const planProblem = !action && record.reply_plan?.valid === false ? postingReplyProblem(record.reply_plan) : '';
     const resolution = POSTING_DECISIONS[record.resolution]?.[1];
     const source = record.event_id && state.messages.some(message => message.id === record.event_id) ?
       `<button class="text-button" data-action="record-detail" data-kind="message" data-id="${escape(record.event_id)}">查看原消息</button>` :
@@ -534,7 +535,7 @@ function renderPostingCompliance() {
       `<button class="text-button" data-action="record-detail" data-kind="message" data-id="${escape(record.quoted_event_id)}">查看被引消息</button>` : '';
     const issue = record.issue_id ? `<button class="text-button" data-action="matter" data-kind="issue" data-id="${escape(record.issue_id)}">查看待办</button>` : '';
     const excerpt = record.excerpt ? `<small class="source-quote">${escape(record.excerpt)}</small>` : '';
-    return `<tr><td class="caption muted number">${formatTime(record.occurred_at, true)}</td><td><div class="primary-cell"><strong>${escape(groupName(record.group_id))}</strong><small>${escape(record.sender_id || '未记录发言人')}</small></div></td><td>${badge(resolution ? `原判定：${label}` : label, tone)}${resolution ? `<p class="caption muted">${escape(resolution)}</p>` : ''}</td><td><div class="primary-cell">${escape(postingComplianceReason(record))}${excerpt}</div></td><td>${badge(reminder, reminderTone)}${reminderReason ? `<p class="caption muted">${escape(reminderReason)}</p>` : ''}${correctionSteps ? `<p class="caption muted">${escape(correctionSteps)}</p>` : ''}</td><td>${source}${original}${issue}</td></tr>`;
+    return `<tr><td class="caption muted number">${formatTime(record.occurred_at, true)}</td><td><div class="primary-cell"><strong>${escape(groupName(record.group_id))}</strong><small>${escape(record.sender_id || '未记录发言人')}</small></div></td><td>${badge(resolution ? `原判定：${label}` : label, tone)}${resolution ? `<p class="caption muted">${escape(resolution)}</p>` : ''}</td><td><div class="primary-cell">${escape(postingComplianceReason(record))}${excerpt}</div></td><td>${badge(reminder, reminderTone)}${reminderReason || planProblem ? `<p class="caption muted">${escape(reminderReason || planProblem)}</p>` : ''}${correctionSteps ? `<p class="caption muted">${escape(correctionSteps)}</p>` : ''}</td><td>${source}${original}${issue}</td></tr>`;
   });
   return `<section class="notice"><div>${badge(mode, remindersBlocked ? 'warning' : compliance.enabled ? 'brand' : 'neutral')} <strong>${escape(group ? groupName(group) : '未配置群')}</strong>${group && groupName(group) !== group ? ` <span class="caption muted">${escape(group)}</span>` : ''}</div><p>仅显示授权群的巡检记录。提醒配置不代表已发送；接收方可见须核实。处罚仅记录人工决定。</p>${publicationReminders ? '<p>商品帖整改先引用原帖，确认提交后再单独 @ 原作者；两步分别保留回执。</p>' : ''}${execution ? `<p class="caption muted">${escape(execution)}</p>` : ''}${blockers.length ? `<p class="caption">${escape(blockers.join('；'))}。</p>` : ''}${runtime.last_error ? `<p class="caption">最近执行异常：${escape(runtime.last_error)}</p>` : ''}</section>
     <div class="filters">${fields.map(([name, label, , choices]) => selectFilter(name, label, choices)).join('')}</div>
@@ -673,10 +674,18 @@ function postingCorrectionSteps(action) {
   return `引用：${label('quote')}；单独 @：${label('mention')}${configuration}`;
 }
 
+function postingReplyProblem(plan) {
+  const segments = {quote_text: '引用正文', mention_text: '艾特正文'};
+  const reasons = {variable_missing: '变量缺值', rendered_text_too_long: '渲染正文超过 2000 字', invalid_rendered_characters: '含不可用字符',
+    unknown_variable: '未知变量', invalid_placeholder: '占位符语法无效', enabled_text_empty: '启用段正文为空'};
+  return (plan?.errors || []).map(error => `${segments[error.field] || error.field}：${reasons[error.reason] || error.reason}${error.variable ? ` ${error.variable}` : ''}`).join('；')
+    || (plan?.reason === 'reply_configuration_unavailable' ? '无法读取群回复配置' : plan?.reason) || '请核对群回复配置';
+}
+
 function messageSendStatus(action) {
   const proof = action.outcome || {};
   if (action.kind === 'posting_reminder' && proof.reason === 'configured_disabled') return ['群回复已关闭', 'neutral', '本次两段均关闭；违规事实、次数及后台登记仍保留。'];
-  if (action.kind === 'posting_reminder' && proof.reason === 'reply_configuration_invalid') return ['配置缺项、未发送', 'warning', `本次整组未发送：${proof.reply_plan?.reason || '请核对群回复配置'}。后台登记仍保留。`];
+  if (action.kind === 'posting_reminder' && proof.reason === 'reply_configuration_invalid') return ['配置缺项、未发送', 'warning', `本次整组未发送：${postingReplyProblem(proof.reply_plan || action.payload?.reply_plan)}。后台登记仍保留。`];
   if (action.kind === 'posting_reminder' && proof.remediation_status === 'partial') return ['整改部分完成', 'warning', '引用已提交，单独 @ 尚未完成；请核对分步回执，不自动重发。'];
   if (action.state === 'cancelled') return ['已取消', 'neutral', proof.reason === 'queued_message_reassessment' ? '发送前按最新条件重新核对，此版本拟发文案已取消。' : '这条发送指令已取消。'];
   if (action.state === 'queued') return isPaused(action) ? ['范围已暂停', 'warning', '当前暂停提交此通知。'] : ['待提交', 'neutral', '等待工作台按现有规则处理。'];
@@ -717,16 +726,20 @@ function renderMessageReceipt(action) {
   const proof = action.outcome || {};
   const plan = proof.reply_plan || action.payload?.reply_plan;
   const configured = action.kind === 'posting_reminder' && plan?.scenario === 'publication_link_missing';
+  const variableSources = {global_default: '通用配置', group_override: '本群设置', trusted_group_catalog: '可信群目录',
+    verified_member_profile: '已核验成员档案', quoted_source_event: '原消息', posting_scenario: '违规场景', missing: '未提供'};
+  const variables = Object.entries(plan?.variables || {}).map(([name, item]) =>
+    `${name}：${variableSources[item.source] || '未提供'}${item.value?.trim() ? '' : '（缺值）'}`).join('；');
   const copy = configured ? `<div class="key-value"><span class="caption muted">引用目标（原消息 ID）</span><p class="source-quote">${escape(plan.quote_enabled ? proof.quoted_message_id || '未提供' : '配置关闭')}</p></div>
     <div class="key-value"><span class="caption muted">艾特对象（成员 ID）</span><p class="source-quote">${escape(plan.mention_enabled ? proof.mention_member_ids?.join('、') || '未提供' : '配置关闭')}</p></div>
-    ${[['quote', '引用'], ['mention', '艾特']].map(([name, title]) => `<div class="key-value"><span class="caption muted">${title}${plan[name + '_enabled'] ? '正文' : '备用正文（配置关闭）'}</span><p class="source-quote">${escape(plan[name + '_text'] || '未填写')}</p></div>`).join('')}`
+    ${[['quote', '引用'], ['mention', '艾特']].map(([name, title]) => `<div class="key-value"><span class="caption muted">${title}${plan[name + '_enabled'] ? (plan.errors || []).some(error => error.field === name + '_text') ? '模板（未生成最终正文）' : '正文' : '备用正文（配置关闭）'}</span><p class="source-quote">${escape(plan[name + '_text'] || '未填写')}</p></div>`).join('')}`
     : `<div class="key-value"><span class="caption muted">拟发文案</span><p class="source-quote">${escape(action.payload?.text || '未提供')}</p></div>`;
   const scrmRecorded = proof.synthetic !== true && proof.binding_id && proof.account_id && action.scope && action.action_key && proof.scope === action.scope &&
     proof.action_key === action.action_key && action.payload?.conversation_id && proof.conversation_id === action.payload.conversation_id;
   return `<div class="drawer-status">${badge(label, tone)}<span class="caption muted">${formatTime(action.updated_at)}</span></div>
     <p class="muted">${escape(reason)}</p>${postingCorrectionSteps(action) ? `<p class="caption muted">${escape(postingCorrectionSteps(action))}</p>` : ''}${scrmRecorded ? '<p class="caption muted">SCRM 已登记发送指令，登记不等于发出。</p>' : ''}
     <div class="key-value"><span class="caption muted">${targetLabel}</span><p class="source-quote">${escape(target)}</p></div>
-    ${copy}`;
+    ${copy}${configured && variables ? `<p class="caption muted">冻结变量来源：${escape(variables)}</p>` : ''}`;
 }
 
 function renderDemandReceipts(demand) {

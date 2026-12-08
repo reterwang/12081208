@@ -261,8 +261,7 @@ def test_configured_correction_obeys_four_combinations_and_replays_only_its_rece
 
 @pytest.mark.parametrize("field,value", [
     ("quote_enabled", 1), ("mention_enabled", "false"), ("mention_text", None),
-    ("text", ""), ("mention_text", " \n\t"), ("mention_text", "{sender_name}"),
-    ("text", "未支持的 {rule}"), ("text", "坏\x00正文"), ("mention_text", "长" * 2001),
+    ("text", ""), ("mention_text", " \n\t"), ("text", "坏\x00正文"), ("mention_text", "长" * 2001),
     ("reason", "publication_unrelated_promotion"),
 ])
 def test_configured_correction_rejects_invalid_segments_and_other_scenarios(correction, field, value):
@@ -271,6 +270,17 @@ def test_configured_correction_rejects_invalid_segments_and_other_scenarios(corr
     status, receipt = submit(transport, body)
     assert status == 400 and receipt == {"error": "invalid_wecom_test_quote_body"}
     assert not transport.commands
+
+
+def test_configured_channel_sends_rendered_braces_and_plain_at_without_reinterpreting(correction):
+    transport, original = correction
+    body = {**configured_body(original), "text": "原消息含 {原样} 和 }", "mention_text": "@别人 {只作文字}"}
+    status, receipt = submit(transport, body)
+    assert status == 200 and receipt["state"] == "submitted"
+    quote, mention = transport.commands[-2:]
+    assert quote["data"] == {"conversation_id": GROUP, "message_id": original["message_id"], "text": body["text"]}
+    assert mention["data"] == {"conversation_id": GROUP, "content": body["mention_text"], "at_list": [SELLER]}
+    assert submit(transport, body) == (200, receipt) and len(transport.commands) == 3
 
 
 @pytest.mark.parametrize("missing", ["quote_enabled", "mention_enabled", "mention_text"])

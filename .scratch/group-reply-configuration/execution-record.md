@@ -7,7 +7,7 @@
 正式工单：[工单与依赖总览](ticket-plan.md)
 调度与验收：[Orca 分配计划](orca-plan.md)
 
-## 最新执行记录：2026-12-08 21:41 +08:00
+## 最新执行记录：2026-12-08 22:33 +08:00
 
 本节覆盖下文发布前的 PR／CI／04+ 未派快照，保留原阶段历史。唯一受管 Sol caller 为 `orca_session_id:6d208fd2-07a4-4023-af74-a78e6241c7e5`，本机 Run 为 `run_d892ced028a8`，原 Desktop 主控此后只读。接棒身份、两机自身后台预检及原始回执关键值见[持续执行安排](continuation-plan.md)。
 
@@ -15,9 +15,9 @@
 | --- | --- | --- |
 | 01–03／唯一 PR | accepted-offline；PR <https://github.com/reterwang/12081208/pull/13> | 准确起点 `b732b04d94b4e56e8e2f8200a9d6d83496c604f2`；沿用已验收跨平台8 checks全success证据，接棒当次远端分支再次核实一致 |
 | 两机开工预检 | passed | 各自后台 Git可读取／获取准确对象，干净登记目录、固定Python 3.12.13／Node 24.22.3及requirements-dev匹配，pip check与默认Codex实际调用均通过；Worker自身上下文仍复核 |
-| 04／laptop32 | in-progress，尚未签收 | Task `task_2945215c173b`／Dispatch `ctx_df422e0f2a6d`；ready、turnStart observed，独占共享写锁，setup skip，默认Codex不改model／effort |
+| 04／laptop32 | accepted-offline，集成CI待核 | 交付 `374f87abe471bf1adae864f7b39e1514f1e82171`；远端、祖先、17文件和实际双消费者核对通过，三轴无P1/P2；新集成head的CI门槛前仍保留整单写锁 |
 | 05–14 | not-started | 用户确认顺序及硬依赖不变；逐单独立验收、接回同一PR、重核精确head和必要CI后继续 |
-| 本轮测试／交付 | 04尚无测试或交付结论 | 开工回执不等于worker_done，worker_done不等于Sol签收；不把01–03旧CI算成本轮新改动覆盖 |
+| 本轮测试／交付 | Sol独立100 passed；338 passed／1 failed；34 passed | 既有50ms时序失败、准确旧基线及受控时钟诊断均如实记录于04 Comments；未放宽生产或测试。交付SHA的完整CI run `48078391309` 四片全success，不替代待核的新集成head CI |
 | 合并／部署／重启／真群／历史补发 | 禁止，未执行 | 本轮只离线开发与验收，不触碰原脏工作区或运行数据 |
 
 ## 1. 用户授权与既有默认规则的例外

@@ -19,6 +19,13 @@ MENTION_TEXT = "老板，请按本群发布要求补上链接。"
 
 
 class ConfigurablePatrolHarness(PatrolHarness):
+    def read_members(self, route):
+        proof = super().read_members(route)
+        for member in proof["members"]:
+            if member["member_id"] == "sender-original":
+                member["nickname"] = "合成商户甲"
+        return proof
+
     def submit_correction(self, method, path, body):
         assert (method, path) == ("POST", PATH)
         assert body["purpose"] == PURPOSE
@@ -93,11 +100,60 @@ def configuration_payload(case, *, group=False, values=None, modes=None):
             "expected_global_version": snapshot["global"]["version"]}
 
 
-def save_configuration(case, *, group=False, values=None, modes=None):
+def save_configuration(case, *, group=False, values=None, modes=None, variables=None):
     payload = configuration_payload(case, group=group, values=values, modes=modes)
+    if variables is not None:
+        payload["variables"] = variables
     response = case.client.put(CONFIGURATION_PATH, headers=case.configuration_headers, json=payload)
     assert response.status_code == 200, response.json
     return response.json
+
+
+def test_api_preview_and_new_ingress_freeze_verified_values_and_native_targets(configuration_flow):
+    case = configuration_flow
+    variables = {"发布要求": "请补{群名称} @另一个人"}
+    values = {"quote_text": "{群名称}｜{违规类型}｜{原消息内容}", "mention_text": "{商户名称}，{发布要求}"}
+    save_configuration(case, values=values, variables=variables)
+    no_event = case.client.post(CONFIGURATION_PATH + "/preview", headers=case.configuration_headers,
+                                json=configuration_payload(case, group=True))
+    assert no_event.status_code == 200 and no_event.json["valid"]
+    assert {item["variable"] for item in no_event.json["pending"]} == {"群名称", "违规类型", "原消息内容", "商户名称"}
+    original = LINKLESS + " {型号备注}"
+    old = case.event("template-previous", text=original, sender_name="不可采用的回调名")
+    assert case.ingest(old)["accepted"]
+    case.correction_problem = "quote_unknown"
+    case.run(30)
+    _, old_record, old_action = correction_readback(case, old)
+    assert old_action["state"] == "unknown" and old_action["outcome"]["steps"]["mention"]["state"] == "not_sent"
+    group_name, = [row["name"] for row in case.service.group_whitelist.snapshot()["routes"] if row["route"] == case.route]
+    old_copy = (f"{group_name}｜商品帖缺少合规链接｜{original}", "合成商户甲，请补{群名称} @另一个人")
+    assert (case.corrections[0]["text"], case.corrections[0]["mention_text"]) == old_copy
+    assert old_record["reply_plan"]["variables"]["商户名称"] == {"value": "合成商户甲", "source": "verified_member_profile"}
+    assert old_record["reply_plan"]["variables"]["原消息内容"]["value"] == original
+
+    payload = {**configuration_payload(case, group=True), "preview_event_id": old["event_id"]}
+    preview = case.client.post(CONFIGURATION_PATH + "/preview", headers=case.configuration_headers, json=payload)
+    assert preview.status_code == 200 and preview.json["valid"] and not preview.json["pending"]
+    assert (preview.json["quote_text"], preview.json["mention_text"]) == old_copy
+    assert preview.json["preview_target"] == {"message_id": old["message_id"], "sender_id": old["sender_id"]}
+
+    save_configuration(case, variables={"发布要求": "后续请核对链接"})
+    case.correction_problem = None
+    current = case.event("template-current", text=original)
+    assert case.ingest(current)["accepted"]
+    assert case.ingest(old)["duplicate"] is True
+    case.run(30)
+    snapshot, current_record, current_action = correction_readback(case, current)
+    assert [(body["message_id"], body["sender_id"], body["text"], body["mention_text"]) for body in case.corrections] == [
+        (old["message_id"], old["sender_id"], *old_copy),
+        (current["message_id"], current["sender_id"], old_copy[0], "合成商户甲，后续请核对链接")]
+    assert current_record["reply_plan"]["config_versions"]["global"] > old_record["reply_plan"]["config_versions"]["global"]
+    assert current_action["outcome"]["mention_member_ids"] == [current["sender_id"]]
+    detail = case.client.get(PREFIX + "/matters/action/" + current_action["action_key"])
+    assert detail.status_code == 200 and detail.json["payload"]["reply_plan"] == current_record["reply_plan"]
+    assert detail.json["outcome"]["steps"] == current_action["outcome"]["steps"]
+    assert correction_readback(case, old)[2] == old_action
+    assert snapshot["posting_compliance"]["violation_counts"][0]["count"] == 2
 
 
 def workbench_snapshot(case):
@@ -199,13 +255,14 @@ def test_each_item_scope_and_saved_override_reaches_the_next_actual_request(conf
 @pytest.mark.parametrize("freeze_point", ["intake", "queued_reminder"])
 def test_saved_updates_do_not_rewrite_staged_or_queued_reply_plans(configuration_flow, freeze_point):
     case = configuration_flow
-    save_configuration(case, values={"quote_text": QUOTE_TEXT, "mention_text": MENTION_TEXT})
+    save_configuration(case, values={"quote_text": "{重发要求}", "mention_text": "{提醒要求}"},
+                       variables={"重发要求": QUOTE_TEXT, "提醒要求": MENTION_TEXT})
     old_event, _ = case.violation("snapshot-before-copy-change")
     if freeze_point == "queued_reminder":
         case.service.posting.check_for_intake(old_event)
     stage = deepcopy(case.store.action("posting-check:" + old_event["event_id"]))
     updated = {"quote_text": "新引用正文只用于新触发", "mention_text": "新艾特正文只用于新触发"}
-    save_configuration(case, values=updated)
+    save_configuration(case, variables={"重发要求": updated["quote_text"], "提醒要求": updated["mention_text"]})
     assert case.store.action(stage["action_key"]) == stage and not case.corrections
     case.run(30)
     _, record, _ = correction_readback(case, old_event)

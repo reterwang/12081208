@@ -16,6 +16,7 @@ const WECOM_REPLY_LIMIT = 500;
 const WECOM_REPLY_RESULTS = ["{group_result}", "{other_result}"];
 const REPLY_CONFIGURATION_PATH = "/api/workbench/wecom-reply-configuration";
 const REPLY_CONFIGURATION_FIELDS = {quote_enabled: "引用开关", mention_enabled: "艾特开关", quote_text: "引用正文", mention_text: "艾特正文"};
+const REPLY_VARIABLE_MODES = [{value: "inherit", label: "沿用全局"}, {value: "override", label: "本群单独设置"}];
 const GROUP_SEND_PATH = "/api/workbench/group-sends";
 const GROUP_SEND_ADDRESS = ["scope", "account_id", "binding_id", "group_id"];
 const GROUP_SEND_KINDS = {group_notice: "群通知（不 @）", targeted_group_message: "定向群消息（原生 @ 一名商户）"};
@@ -244,14 +245,15 @@ function replyConfigurationEntry(store) {
 function replyConfigurationDraft(store) {
   const entry = replyConfigurationEntry(store);
   if (!entry) return null;
-  if (!store.drafts.has(store.route)) store.drafts.set(store.route, {values: {...entry.values}, modes: {...entry.modes},
+  if (!store.drafts.has(store.route)) store.drafts.set(store.route, {values: {...entry.values}, modes: {...entry.modes}, variables: {...entry.variables},
     expectedVersion: entry.version, expectedGlobalVersion: store.snapshot.global.version});
   return store.drafts.get(store.route);
 }
 
 function replyConfigurationDraftDirty(store, key, draft) {
   const entry = key ? list(store.snapshot?.routes).find(item => groupSendKey(item.route) === key) : store.snapshot?.global;
-  return entry && (JSON.stringify(draft.values) !== JSON.stringify(entry.values) || JSON.stringify(draft.modes) !== JSON.stringify(entry.modes));
+  return entry && (JSON.stringify(draft.values) !== JSON.stringify(entry.values) || JSON.stringify(draft.modes) !== JSON.stringify(entry.modes)
+    || JSON.stringify(draft.variables) !== JSON.stringify(entry.variables || {}));
 }
 
 function replyConfigurationDirty(store) {
@@ -282,6 +284,8 @@ async function readReplyConfiguration(ctx, store, confirmed = false) {
     if (store.route && !snapshot.routes.some(entry => groupSendKey(entry.route) === store.route)) store.route = "";
     store.drafts = new Map();
     store.preview = null;
+    store.previewEvent = "";
+    store.newVariable = "";
     store.conflicted = false;
     store.feedback = "";
   } catch (error) {
@@ -294,22 +298,75 @@ async function readReplyConfiguration(ctx, store, confirmed = false) {
 
 function replyConfigurationPayload(store) {
   const entry = replyConfigurationEntry(store), draft = replyConfigurationDraft(store);
-  return {scenario: store.snapshot.scenario, route: entry.route || null, values: {...draft.values}, modes: {...draft.modes},
+  return {scenario: store.snapshot.scenario, route: entry.route || null, values: {...draft.values}, modes: {...draft.modes}, variables: {...draft.variables},
     expected_version: draft.expectedVersion, expected_global_version: draft.expectedGlobalVersion};
 }
 
 function replyConfigurationProblem(plan) {
-  return list(plan.errors).map(error => `${REPLY_CONFIGURATION_FIELDS[error.field] || error.field}：${error.reason === "enabled_text_empty"
-    ? "开启后正文不能为空" : error.reason === "placeholder_not_available" ? "本期固定文案尚不支持占位符" : error.reason}`).join("；") || plan.reason;
+  const labels = {enabled_text_empty: "开启后正文不能为空", invalid_placeholder: "占位符语法无效", unknown_variable: "未知变量",
+    variable_missing: "变量缺值", invalid_rendered_characters: "含不可用字符", rendered_text_too_long: "渲染正文超过 2000 字"};
+  return list(plan.errors).map(error => `${error.route ? `${error.route.group_id} · ` : ""}${REPLY_CONFIGURATION_FIELDS[error.field] || error.field}：${labels[error.reason] || error.reason}${error.variable ? ` ${error.variable}` : ""}`).join("；") || plan.reason;
 }
 
-async function useReplyConfiguration(ctx, action) {
+function replyVariableNames(store, draft) {
+  return [...new Set([...Object.keys(store.route ? store.snapshot.global.variables || {} : {}), ...Object.keys(draft.variables)])].sort();
+}
+
+function editReplyVariable(ctx, store, action, element) {
+  if (!canEditReplyTemplates(ctx) || mobile()) return;
+  const draft = replyConfigurationDraft(store);
+  if (!draft) return;
+  const names = replyVariableNames(store, draft);
+  if (action === "admin-reply-configuration-add-variable") {
+    const name = (store.newVariable || "").trim();
+    if (!/^[\p{L}_][\p{L}\p{N}_]{0,31}$/u.test(name) || list(store.snapshot.system_fields).includes(name) || names.includes(name)) {
+      store.error = "变量名称须以字母、汉字或下划线开头，最多 32 字，不得重复或与系统字段同名。";
+      ctx.render();
+      return;
+    }
+    draft.variables = {...draft.variables, [name]: store.route ? {mode: "override", value: ""} : ""};
+    store.newVariable = "";
+  } else {
+    const {segment, variable} = element.dataset;
+    if (!["quote_text", "mention_text"].includes(segment) || (store.route && draft.modes[segment] !== "override")
+      || ![...list(store.snapshot.system_fields), ...names].includes(variable)) return;
+    const id = `reply-configuration-${segment}`;
+    const control = globalThis.document?.getElementById(id);
+    const text = draft.values[segment], token = `{${variable}}`;
+    const start = control?.selectionStart ?? text.length, end = control?.selectionEnd ?? start;
+    const inserted = text.slice(0, start) + token + text.slice(end);
+    if ([...inserted].length > store.snapshot.text_limit) {
+      store.error = "插入后超过正文长度上限。";
+      ctx.render();
+      return;
+    }
+    draft.values[segment] = inserted;
+    store.preview = null;
+    store.error = "";
+    store.feedback = "";
+    ctx.render();
+    const updated = globalThis.document?.getElementById(id);
+    updated?.focus({preventScroll: true});
+    updated?.setSelectionRange(start + token.length, start + token.length);
+    return;
+  }
+  store.preview = null;
+  store.error = "";
+  store.feedback = "";
+  ctx.render();
+}
+
+async function useReplyConfiguration(ctx, action, element) {
   const store = replyConfigurationState(ctx);
   if (action === "admin-reply-configuration-read") return readReplyConfiguration(ctx, store);
   if (!store.snapshot || store.busy || store.conflicted) return;
+  if (["admin-reply-configuration-add-variable", "admin-reply-configuration-insert"].includes(action)) {
+    return editReplyVariable(ctx, store, action, element);
+  }
   const saving = action === "admin-reply-configuration-save";
   if (saving && (!canEditReplyTemplates(ctx) || mobile())) return;
   const payload = replyConfigurationPayload(store);
+  if (!saving && store.route && ctx.session?.role !== "reply_admin" && store.previewEvent?.trim()) payload.preview_event_id = store.previewEvent.trim();
   store.busy = true;
   store.error = "";
   store.feedback = "";
@@ -348,6 +405,11 @@ function renderReplyConfiguration(ctx) {
   const store = replyConfigurationState(ctx), entry = replyConfigurationEntry(store), draft = replyConfigurationDraft(store);
   const readonly = !canEditReplyTemplates(ctx) || mobile(), disabled = readonly || store.busy;
   const global = store.snapshot?.global;
+  const names = draft ? replyVariableNames(store, draft) : [];
+  const draftAttrs = `data-action="admin-input" data-draft="reply-configuration"`;
+  const previewEvents = entry?.route && ctx.session?.role !== "reply_admin" ? list(ctx.state?.posting_compliance?.records)
+    .filter(record => record.reason === store.snapshot.scenario && record.event_id
+      && ["group_id", "account_id", "binding_id"].every(field => record[field] === entry.route[field])) : [];
   const options = [{value: "", label: "通用配置"}, ...list(store.snapshot?.routes).map(item => ({value: groupSendKey(item.route),
     label: `${item.route.group_id} · ${item.route.account_id} / ${item.route.binding_id}`}))];
   const fields = draft ? Object.entries(REPLY_CONFIGURATION_FIELDS).map(([name, label]) => {
@@ -356,21 +418,41 @@ function renderReplyConfiguration(ctx) {
     const valueControl = name.endsWith("_enabled")
       ? `<label class="admin-toggle-label"><input id="reply-configuration-${name}" type="checkbox" name="${name}" data-action="admin-input" data-draft="reply-configuration"${draft.values[name] ? " checked" : ""}${disabled || inherited ? " disabled" : ""}><span>${draft.values[name] ? "开启" : "关闭"}</span></label>`
       : `<textarea id="reply-configuration-${name}" name="${name}" rows="3" maxlength="${store.snapshot.text_limit}" data-action="admin-input" data-draft="reply-configuration"${disabled || inherited ? " disabled" : ""}>${escape(ctx, draft.values[name])}</textarea>`;
-    const source = store.route ? select(ctx, `${label}生效来源`, `mode_${name}`, [{value: "inherit", label: "沿用全局"}, {value: "override", label: "本群单独设置"}], draft.modes[name],
+    const source = store.route ? select(ctx, `${label}生效来源`, `mode_${name}`, REPLY_VARIABLE_MODES, draft.modes[name],
       `data-action="admin-input" data-draft="reply-configuration"${disabled ? " disabled" : ""}`) : '<p class="muted">来源：通用配置</p>';
+    const insert = name.endsWith("_text") && !readonly ? [...list(store.snapshot.system_fields), ...names].map(variable =>
+      button(ctx, `{${variable}}`, "admin-reply-configuration-insert", {className: "secondary", disabled: disabled || inherited || store.conflicted,
+        disabledReason: "此正文当前不可编辑", data: {segment: name, variable}})).join("") : "";
     return `<section class="detail-block"><h3>${label}</h3>${source}<label class="field admin-field"><span>${store.route ? "本群备用值" : "通用值"}</span>${valueControl}</label>
+      ${insert ? `<div class="actions" aria-label="插入${label}变量">${insert}</div>` : ""}
       <div class="admin-field-hint">当前生效：${inherited ? "沿用全局" : store.route ? "本群单独设置" : "通用配置"} · ${name.endsWith("_enabled") ? value ? "开启" : "关闭" : `<pre class="source-quote">${escape(ctx, value)}</pre>`}</div></section>`;
   }).join("") : "";
+  const variables = names.map(name => {
+    const variable = Object.hasOwn(draft.variables, name) ? draft.variables[name] : null;
+    const own = variable?.value ?? "", mode = variable?.mode || "inherit";
+    const inherited = store.route && mode === "inherit";
+    const value = store.route ? inherited ? (Object.hasOwn(global.variables || {}, name) ? global.variables[name] : "") : own : variable;
+    return `<section class="detail-block"><h4>${escape(ctx, `{${name}}`)}</h4>
+      ${store.route ? select(ctx, "生效来源", `variable_mode_${escape(ctx, name)}`, REPLY_VARIABLE_MODES, mode, `${draftAttrs}${disabled ? " disabled" : ""}`) : ""}
+      <label class="field admin-field"><span>${store.route ? "本群备用值" : "通用值"}</span><textarea id="reply-variable-${escape(ctx, name)}" name="variable_value_${escape(ctx, name)}" rows="2" maxlength="${store.snapshot.text_limit}" ${draftAttrs}${disabled || inherited ? " disabled" : ""}>${escape(ctx, store.route ? own : variable)}</textarea></label>
+      <div class="admin-field-hint">当前生效：${inherited ? "沿用全局" : store.route ? "本群单独设置" : "通用配置"}<pre class="source-quote">${escape(ctx, value?.trim() ? value : "未填写")}</pre></div></section>`;
+  }).join("");
+  const variableEditor = draft ? `<section class="detail-block"><h3>自定义文字变量</h3><p class="muted">变量值仅替换一次，其中的花括号保留为普通文字。</p>
+    ${!readonly ? `<label class="field admin-field"><span>新变量名</span><input id="reply-new-variable" name="new_variable" value="${escape(ctx, store.newVariable || "")}" maxlength="32" ${draftAttrs}${disabled ? " disabled" : ""}></label>${button(ctx, "添加文字变量", "admin-reply-configuration-add-variable", {disabled: disabled || store.conflicted})}` : ""}
+    <div class="admin-field-grid">${variables}</div></section>` : "";
   const preview = store.preview;
-  const previewContent = preview ? `<section class="detail-block"><h3>草稿预览</h3><p class="muted">引用目标：本次违规商品原帖；原生艾特对象：原发帖商户。当前预览不会发送消息。</p>
+  const target = preview?.preview_target;
+  const previewContent = preview ? `<section class="detail-block"><h3>草稿预览</h3><p class="muted">引用目标：${target ? escape(ctx, target.message_id) : "本次违规商品原帖"}；原生艾特对象：${target ? escape(ctx, target.sender_id) : "原发帖商户"}。当前预览不会发送消息。</p>
     ${preview.valid ? "" : `<p class="form-error">${escape(ctx, replyConfigurationProblem(preview))}</p>`}
+    ${list(preview.pending).length ? `<p class="muted">下列系统字段待事件：${escape(ctx, list(preview.pending).map(item => `${REPLY_CONFIGURATION_FIELDS[item.field]} {${item.variable}}`).join("、"))}。此处不是最终正文。</p>` : ""}
     <strong>引用段 · ${preview.quote_enabled ? "开启" : "关闭"}</strong><pre class="source-quote">${escape(ctx, preview.quote_text)}</pre>
     <strong>艾特段 · ${preview.mention_enabled ? "开启" : "关闭"}</strong><pre class="source-quote">${escape(ctx, preview.mention_text)}</pre></section>` : "";
   return `<section class="card admin-policy-card admin-reply-card" aria-labelledby="group-reply-configuration-title"><div class="admin-card-heading"><div><h2 id="group-reply-configuration-title">群回复配置</h2>
     <p class="muted">按场景分别控制引用和原生艾特。当前场景：商品帖缺合规链接。</p></div>${button(ctx, store.snapshot ? "载入最新群回复配置" : "读取群回复配置", "admin-reply-configuration-read", {disabled: store.busy})}</div>
     ${store.snapshot ? `${select(ctx, "生效范围", "reply_configuration_route", options, store.route, `data-action="admin-input" data-draft="reply-configuration"${store.busy ? " disabled" : ""}`)}
       <p class="admin-help">通用版本 v${global.version} · 本群版本 v${entry?.version ?? 0}。沿用全局时保留本群备用值。关闭消息段仍保留正文和后台巡检。</p><div class="admin-field-grid">${fields}</div>
-      <p class="admin-help">本期先配置固定文字，支持数字、网址与换行；模板占位符后续接入。两段均开启时先引用再单独艾特。业务规则、群授权和外发门禁仍需满足。</p>${previewContent}` : ""}
+      <p class="admin-help">可以直接填写固定文字，或插入字段。两段均开启时先引用再单独艾特。业务规则、群授权和外发门禁仍需满足。</p>${variableEditor}
+      ${store.route && ctx.session?.role !== "reply_admin" ? `<label class="field admin-field"><span>预览用违规事件 ID（可留空）</span><input id="reply-preview-event" name="preview_event" list="reply-preview-events" maxlength="128" value="${escape(ctx, store.previewEvent || "")}" ${draftAttrs}${store.busy ? " disabled" : ""}></label><datalist id="reply-preview-events">${previewEvents.map(record => `<option value="${escape(ctx, record.event_id)}"></option>`).join("")}</datalist>` : ""}${previewContent}` : ""}
     ${store.busy ? '<p role="status">正在处理群回复配置…</p>' : ""}${store.feedback ? `<p role="status">${escape(ctx, store.feedback)}</p>` : ""}
     ${store.conflicted ? '<p class="form-error" role="alert">配置已有更新，本次未保存。草稿已保留；请核对后载入最新配置。</p>' : ""}${store.error ? `<p class="form-error" role="alert">${escape(ctx, store.error)}</p>` : ""}
     <footer class="admin-card-footer"><span class="muted">保存不启用业务规则、不发送消息、不补发历史。</span><div class="actions">${draft ? button(ctx, "预览草稿", "admin-reply-configuration-preview", {disabled: store.busy || store.conflicted}) : ""}
@@ -1632,14 +1714,35 @@ function updateDraft(ctx, element) {
       if (value && !list(store.snapshot?.routes).some(entry => groupSendKey(entry.route) === value)) return;
       store.route = value;
       store.preview = null;
+      store.previewEvent = "";
+      store.newVariable = "";
       store.feedback = "";
+      ctx.render();
+      return;
+    }
+    if (element.name === "preview_event" && store.route && ctx.session?.role !== "reply_admin") {
+      store.previewEvent = value;
+      store.preview = null;
       ctx.render();
       return;
     }
     if (!canEditReplyTemplates(ctx) || mobile() || store.conflicted) return;
     const draft = replyConfigurationDraft(store);
     if (!draft) return;
-    if (element.name.startsWith("mode_") && store.route) {
+    if (element.name === "new_variable") {
+      store.newVariable = value;
+      return;
+    }
+    if (element.name.startsWith("variable_mode_") && store.route) {
+      const name = element.name.slice("variable_mode_".length);
+      if (!replyVariableNames(store, draft).includes(name) || !["inherit", "override"].includes(value)) return;
+      const previous = Object.hasOwn(draft.variables, name) ? draft.variables[name].value : "";
+      draft.variables = {...draft.variables, [name]: {mode: value, value: previous}};
+    } else if (element.name.startsWith("variable_value_")) {
+      const name = element.name.slice("variable_value_".length);
+      if (!Object.hasOwn(draft.variables, name) || (store.route && draft.variables[name].mode !== "override")) return;
+      draft.variables = {...draft.variables, [name]: store.route ? {mode: "override", value} : value};
+    } else if (element.name.startsWith("mode_") && store.route) {
       const field = element.name.slice(5);
       if (!Object.hasOwn(REPLY_CONFIGURATION_FIELDS, field) || !["inherit", "override"].includes(value)) return;
       draft.modes[field] = value;
@@ -1749,7 +1852,7 @@ export async function handleAdminAction(action, element, ctx) {
   if (ctx.event && ctx.event.type !== "click") return true;
   ctx.event?.preventDefault();
   if (action.startsWith("admin-reply-configuration-")) {
-    await useReplyConfiguration(ctx, action);
+    await useReplyConfiguration(ctx, action, element);
     return true;
   }
   if (action.startsWith("admin-group-whitelist-")) {

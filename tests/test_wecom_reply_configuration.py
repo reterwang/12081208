@@ -98,15 +98,53 @@ def test_invalid_value_shapes_are_rejected_without_mutations(configuration, case
     assert (case.store.list(configuration.kind), case.store.evidence()) == before
 
 
-@pytest.mark.parametrize("text,reason", [(" ", "enabled_text_empty"), ("请{商户名称}补链接", "placeholder_not_available")])
-def test_enabled_invalid_text_is_identified_but_closed_backup_is_kept(configuration, text, reason):
+@pytest.mark.parametrize("text,error", [(" ", {"reason": "enabled_text_empty"}),
+    ("请{未定义}补链接", {"reason": "unknown_variable", "variable": "未定义"}),
+    ("请{a.b}补链接", {"reason": "invalid_placeholder", "variable": "{a.b}"})])
+def test_enabled_invalid_text_is_identified_but_closed_backup_is_kept(configuration, text, error):
     payload = edit(configuration, values={"quote_text": text})
     preview = configuration.preview(payload)
-    assert not preview["valid"] and preview["errors"] == [{"field": "quote_text", "reason": reason}]
+    assert not preview["valid"] and preview["errors"] == [{"field": "quote_text", **error}]
     with pytest.raises(ValueError, match="quote_text"):
         configuration.save(payload, "editor")
     payload["values"]["quote_enabled"] = False
     assert configuration.save(payload, "editor")["global"]["values"]["quote_text"] == text
+
+
+def test_variables_follow_per_group_inheritance_and_restore_backup(configuration, case):
+    configuration.save({**edit(configuration, values={"quote_text": "请按{发布要求}修正"}),
+                        "variables": {"发布要求": "全局规则"}}, "editor")
+    override = {"发布要求": {"mode": "override", "value": "本群{群名称}@普通文字"}}
+    configuration.save({**edit(configuration, case.route), "variables": override}, "editor")
+    configuration.save({**edit(configuration), "variables": {"发布要求": "新全局规则"}}, "editor")
+    plan = configuration.plan(case.route)
+    assert plan["quote_text"] == "请按本群{群名称}@普通文字修正"
+    assert plan["variables"]["发布要求"]["source"] == "group_override"
+    assert configuration.plan(case.other)["quote_text"] == "请按新全局规则修正"
+    inherited = {"发布要求": {**override["发布要求"], "mode": "inherit"}}
+    snapshot = configuration.save({**edit(configuration, case.route), "variables": inherited}, "editor")
+    selected = next(row for row in snapshot["routes"] if row["route"] == case.route)
+    assert selected["variables"] == inherited
+    assert selected["effective_variables"]["发布要求"] == {"value": "新全局规则", "source": "global_default"}
+    configuration.save({**edit(configuration, case.route), "variables": override}, "editor")
+    assert configuration.plan(case.route)["quote_text"] == plan["quote_text"]
+
+
+def test_save_leaves_system_pending_but_rejects_enabled_known_missing_values(configuration):
+    payload = {**edit(configuration, values={"quote_text": "{群名称}：{规则}", "mention_text": "{空值}", "mention_enabled": False}),
+               "variables": {"规则": "请补链接", "空值": " "}}
+    preview = configuration.preview(payload)
+    assert preview["valid"] and preview["quote_text"] == "{群名称}：请补链接"
+    assert preview["pending"] == [{"field": "quote_text", "variable": "群名称", "reason": "system_field_pending_event"}]
+    configuration.save(payload, "editor")
+    with pytest.raises(ValueError, match="S03.*mention_text.*空值"):
+        configuration.save(edit(configuration, values={"mention_enabled": True}), "editor")
+
+
+@pytest.mark.parametrize("name", ["群名称", "违规类型", "9开始", "空 格", "x.y", "x" * 33])
+def test_invalid_custom_variable_names_are_rejected(configuration, name):
+    with pytest.raises(ValueError, match="名称无效"):
+        configuration.save({**edit(configuration), "variables": {name: "文字"}}, "editor")
 
 
 def test_global_change_checks_groups_that_enable_a_globally_closed_segment(configuration, case):

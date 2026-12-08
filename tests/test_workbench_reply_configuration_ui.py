@@ -17,13 +17,14 @@ const plan = (groupValues = values, groupModes = modes) => ({scenario: 'publicat
   ...Object.fromEntries(fields.map(field => [field, groupModes[field] === 'override' ? groupValues[field] : values[field]])),
   sources: Object.fromEntries(fields.map(field => [field, groupModes[field] === 'override' ? 'group_override' : 'global_default'])),
   config_versions: {global: 1, group: 2}, valid: true, reason: '', errors: []});
-let snapshot = {scenario: 'publication_link_missing', text_limit: 2000,
-  global: {values, modes: {}, version: 1, effective: plan()},
+let snapshot = {scenario: 'publication_link_missing', text_limit: 2000, system_fields: ['群名称', '商户名称', '原消息内容', '违规类型'],
+  global: {values, variables: {'全局要求': '请补链接'}, modes: {}, version: 1, effective: plan()},
   routes: [{route: first, values: {...values, quote_text: '本群备用引用'}, modes, version: 2, effective: plan()},
            {route: second, values, modes, version: 0, effective: plan()}]};
 const calls = [];
 let rejectSave = false;
 let invalidPreview = false;
+let previewResponse;
 let modal;
 let delay;
 const session = {role: 'reply_admin', operator: 'copy', authenticated: true, mode: 'connected', can_edit_wecom_reply_templates: true};
@@ -35,14 +36,14 @@ const ctx = {session, ui: {}, state: {reply_configuration_only: true}, icon: () 
     calls.push({url, options});
     if (delay) return delay;
     if (!options) return snapshot;
-    if (options.method === 'POST') return invalidPreview ? {...plan(options.body.values, options.body.modes), valid: false,
+    if (options.method === 'POST') return previewResponse || (invalidPreview ? {...plan(options.body.values, options.body.modes), valid: false,
       reason: 'quote_text:enabled_text_empty', errors: [{field: 'quote_text', reason: 'enabled_text_empty'}]}
-      : plan(options.body.values, options.body.modes);
+      : plan(options.body.values, options.body.modes));
     assert.equal(options.method, 'PUT');
     if (rejectSave) throw Object.assign(new Error('配置已有更新'), {status: 409});
     const body = options.body;
     snapshot = {...snapshot, routes: snapshot.routes.map(entry => JSON.stringify(entry.route) === JSON.stringify(body.route)
-      ? {...entry, values: body.values, modes: body.modes, version: entry.version + 1, effective: plan(body.values, body.modes)} : entry)};
+      ? {...entry, values: body.values, modes: body.modes, variables: body.variables, version: entry.version + 1, effective: plan(body.values, body.modes)} : entry)};
     return snapshot;
   }};
 const render = () => renderAdminPage('policies', ctx);
@@ -122,14 +123,47 @@ await action('admin-reply-configuration-save');
 assert.equal(calls.length, beforeWrite);
 await action('admin-reply-configuration-preview');
 assert.equal(calls.at(-1).options.method, 'POST');
+await input('reply_configuration_route', firstKey);
+await input('preview_event', 'scrm:wecom:previous-event');
+await action('admin-reply-configuration-preview');
+assert.equal(calls.at(-1).options.body.preview_event_id, 'scrm:wecom:previous-event');
 
 ctx.session = session;
 await action('admin-reply-configuration-read');
+await input('reply_configuration_route', firstKey);
+assert.doesNotMatch(render(), /预览用违规事件 ID/);
+await input('new_variable', '群名称');
+await action('admin-reply-configuration-add-variable');
+assert.match(render(), /不得重复或与系统字段同名/);
+await input('new_variable', '本群要求');
+await action('admin-reply-configuration-add-variable');
+await input('variable_value_本群要求', '<保留{花括号}>');
+await input('variable_mode_本群要求', 'inherit');
+assert.match(render(), /&lt;保留\{花括号\}&gt;/);
+await input('variable_mode_本群要求', 'override');
+await input('mode_quote_text', 'override');
+await input('quote_text', '甲乙');
+let selection;
+globalThis.document = {getElementById: () => ({selectionStart: 1, selectionEnd: 1, focus() {}, setSelectionRange(...values) {selection = values;}})};
+await action('admin-reply-configuration-insert', {dataset: {segment: 'quote_text', variable: '群名称'}});
+assert.deepEqual(selection, [6, 6]);
+delete globalThis.document;
+await action('admin-reply-configuration-insert', {dataset: {segment: 'quote_text', variable: '本群要求'}});
+previewResponse = {...plan(), quote_text: '甲{群名称}乙<保留{花括号}>', pending: [{field: 'quote_text', variable: '群名称'}]};
+await action('admin-reply-configuration-preview');
+assert.equal(calls.at(-1).options.body.values.quote_text, '甲{群名称}乙{本群要求}');
+assert.deepEqual(calls.at(-1).options.body.variables['本群要求'], {mode: 'override', value: '<保留{花括号}>'});
+assert.match(render(), /系统字段待事件：引用正文 \{群名称\}/);
+assert.match(render(), /甲\{群名称\}乙&lt;保留\{花括号\}&gt;/);
+previewResponse = null;
 globalThis.window = {matchMedia: () => ({matches: true})};
 assert.doesNotMatch(render(), /data-action="admin-reply-configuration-save"/);
 delete globalThis.window;
 
 let finish;
+await input('reply_configuration_route', '');
+await action('admin-reply-configuration-read');
+await modal.onSubmit();
 delay = new Promise(resolve => {finish = resolve;});
 const pending = action('admin-reply-configuration-read');
 ctx.session = {...session, operator: 'another-copy'};

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from .store import TradeConflict
 from .wecom_group_whitelist import ROUTE_FIELDS, _route_valid, route_key
+from .wecom_reply_template import MAX_TEXT_LENGTH, printable, render_segments, system_fields, valid_variable_name
 
 
 SCENARIO = "publication_link_missing"
@@ -16,8 +17,11 @@ DEFAULT_VALUES = {
     "quote_text": "老板，这条商品帖不满足我们的要求，请重新发送。",
     "mention_text": "请查看上面的回复。",
 }
-MAX_TEXT_LENGTH = 2000
+VARIABLE_LIMIT = 64
 SAVE_FIELDS = frozenset({"scenario", "route", "values", "modes", "expected_version", "expected_global_version"})
+ERROR_LABELS = {"enabled_text_empty": "已开启段正文不能为空", "invalid_placeholder": "占位符语法无效",
+                "unknown_variable": "未知变量", "variable_missing": "变量缺值",
+                "invalid_rendered_characters": "含不可用字符", "rendered_text_too_long": "渲染正文超过 2000 字"}
 
 
 def require_reply_configuration_actor(operator, *, editing=False):
@@ -51,23 +55,35 @@ def _values(values):
             raise ValueError(f"S03 {field} 必须是开关")
     for field in FIELDS[2:]:
         text = values[field]
-        if (not isinstance(text, str) or len(text) > MAX_TEXT_LENGTH
-                or any(not character.isprintable() and character not in "\r\n\t" for character in text)):
+        if not isinstance(text, str) or len(text) > MAX_TEXT_LENGTH or not printable(text):
             raise ValueError(f"S03 {field} 正文需要不超过 {MAX_TEXT_LENGTH} 字的可显示文字")
     return dict(values)
 
 
-def _errors(values):
-    errors = []
-    for name in ("quote", "mention"):
-        if not values[name + "_enabled"]:
-            continue
-        field, text = name + "_text", values[name + "_text"]
-        if not text.strip():
-            errors.append({"field": field, "reason": "enabled_text_empty"})
-        elif "{" in text or "}" in text:
-            errors.append({"field": field, "reason": "placeholder_not_available"})
-    return errors
+def _variables(variables, *, group):
+    if not isinstance(variables, dict) or len(variables) > VARIABLE_LIMIT:
+        raise ValueError(f"S03 文字变量最多 {VARIABLE_LIMIT} 项")
+    result = {}
+    for name, item in variables.items():
+        if not valid_variable_name(name):
+            raise ValueError(f"S03 文字变量名称无效或与系统字段冲突：{name!r}")
+        if group and (not isinstance(item, dict) or item.keys() != {"mode", "value"}
+                      or item["mode"] not in ("inherit", "override")):
+            raise ValueError(f"S03 文字变量 {name} 需要本群来源和备用值")
+        value = item["value"] if group else item
+        if not isinstance(value, str) or len(value) > MAX_TEXT_LENGTH or not printable(value):
+            raise ValueError(f"S03 文字变量 {name} 需要不超过 {MAX_TEXT_LENGTH} 字的可显示文字")
+        result[name] = dict(item) if group else item
+    return result
+
+
+def _effective_variables(global_settings, group):
+    defaults = _variables(global_settings.get("variables", {}), group=False)
+    overrides = _variables(group.get("variables", {}) if group else {}, group=True)
+    return {name: ({"value": overrides[name]["value"], "source": "group_override"}
+                   if name in overrides and overrides[name]["mode"] == "override"
+                   else {"value": defaults.get(name), "source": "global_default" if name in defaults else "missing"})
+            for name in sorted(defaults.keys() | overrides.keys())}
 
 
 class WeComReplyConfiguration:
@@ -103,16 +119,18 @@ class WeComReplyConfiguration:
 
     def _global(self):
         row = self.store.get(self.kind, self._key(None))
-        return {"values": dict(row["values"] if row else DEFAULT_VALUES), "version": row["_version"] if row else 0}
+        return {"values": dict(row["values"] if row else DEFAULT_VALUES),
+                "variables": row.get("variables", {}) if row else {}, "version": row["_version"] if row else 0}
 
     def _group(self, route, global_settings):
         row = self.store.get(self.kind, self._key(route))
         return {"route": dict(route), "values": dict(row["values"] if row else global_settings["values"]),
                 "modes": dict(row["modes"] if row else {field: "inherit" for field in FIELDS}),
+                "variables": row.get("variables", {}) if row else {},
                 "version": row["_version"] if row else 0}
 
     @staticmethod
-    def _resolve(global_settings, group=None):
+    def _resolve(global_settings, group=None, *, context_reader=None):
         values = global_settings["values"]
         sources = {field: "global_default" for field in FIELDS}
         if group is not None:
@@ -120,18 +138,22 @@ class WeComReplyConfiguration:
                        for field in FIELDS}
             values = {field: group["values"][field] if sources[field] == "group_override" else values[field]
                       for field in FIELDS}
-        errors = _errors(_values(values))
-        return {"scenario": SCENARIO, **values, "valid": not errors,
-                "reason": "" if not errors else errors[0]["field"] + ":" + errors[0]["reason"], "errors": errors,
+        variables = _effective_variables(global_settings, group)
+        rendered, errors, pending, used = render_segments(SCENARIO, _values(values), variables, context_reader)
+        return {"scenario": SCENARIO, **rendered, "valid": not errors, "pending": pending, "variables": used,
+                "reason": "" if not errors else ":".join(errors[0][key] for key in ("field", "reason", "variable")
+                                                       if key in errors[0]), "errors": errors,
                 "config_versions": {"global": global_settings["version"], "group": group["version"] if group else 0},
                 "sources": sources}
 
-    def plan(self, route, scenario=SCENARIO):
+    def plan(self, route, scenario=SCENARIO, *, event=None, roster_version=None):
         self._scenario(scenario)
         with self.store.transaction():
             self._authorize(route)
             global_settings = self._global()
-            return self._resolve(global_settings, self._group(route, global_settings))
+            context_reader = None if event is None else lambda fields: self.service.posting.reply_context(
+                route, event, fields, roster_version=roster_version)
+            return self._resolve(global_settings, self._group(route, global_settings), context_reader=context_reader)
 
     def snapshot(self):
         with self.store.transaction():
@@ -140,13 +162,15 @@ class WeComReplyConfiguration:
             for route in self.routes.values():
                 self._authorize(route)
                 group = self._group(route, global_settings)
-                routes.append({**group, "effective": self._resolve(global_settings, group)})
-            return {"scenario": SCENARIO, "text_limit": MAX_TEXT_LENGTH,
-                    "global": {**global_settings, "modes": {}, "effective": self._resolve(global_settings)},
+                routes.append({**group, "effective": self._resolve(global_settings, group),
+                               "effective_variables": _effective_variables(global_settings, group)})
+            return {"scenario": SCENARIO, "text_limit": MAX_TEXT_LENGTH, "system_fields": system_fields(SCENARIO),
+                    "global": {**global_settings, "modes": {}, "effective": self._resolve(global_settings),
+                               "effective_variables": _effective_variables(global_settings, None)},
                     "routes": routes}
 
     def _draft(self, payload):
-        if not isinstance(payload, dict) or set(payload) != SAVE_FIELDS:
+        if not isinstance(payload, dict) or set(payload) - {"variables"} != SAVE_FIELDS:
             raise ValueError("群回复配置需要完整的场景、范围、配置及版本")
         self._scenario(payload["scenario"])
         route, values, modes = payload["route"], _values(payload["values"]), payload["modes"]
@@ -162,7 +186,8 @@ class WeComReplyConfiguration:
                 or type(payload["expected_global_version"]) is not int
                 or payload["expected_global_version"] != global_settings["version"]):
             raise TradeConflict("群回复配置或通用文案已更新，本次草稿未保存，请载入最新配置")
-        candidate = {"values": values, "version": current["version"], "modes": dict(modes)}
+        variables = _variables(payload.get("variables", current["variables"]), group=route is not None)
+        candidate = {"values": values, "version": current["version"], "modes": dict(modes), "variables": variables}
         if route is not None:
             candidate["route"] = dict(route)
             effective = self._resolve(global_settings, candidate)
@@ -179,9 +204,29 @@ class WeComReplyConfiguration:
                                             for error in resolved["errors"])]}
         return current, candidate, effective
 
-    def preview(self, payload):
+    def preview(self, payload, *, allow_event=False):
         with self.store.transaction():
-            return self._draft(payload)[2]
+            if not isinstance(payload, dict) or "preview_event_id" not in payload:
+                return self._draft(payload)[2]
+            if not allow_event:
+                raise PermissionError("当前角色无权读取原消息进行预览")
+            event_id = payload["preview_event_id"]
+            draft = {key: value for key, value in payload.items() if key != "preview_event_id"}
+            _before, candidate, effective = self._draft(draft)
+            route = draft["route"]
+            if route is None or not isinstance(event_id, str) or not event_id or len(event_id) > 128:
+                raise ValueError("S03 原消息预览需要选择一个群并填写有效事件 ID")
+            record = self.store.get("posting_record", event_id)
+            source = self.store.event_record(event_id)
+            event = source["payload"] if source and source["result"].get("accepted") is True else None
+            if (not record or record["reason"] != SCENARIO or not event
+                    or any(event.get(field) != route[field] for field in ROUTE_FIELDS)
+                    or not self.service.wecom_source_current(event)):
+                raise ValueError("S03 在所选群内未找到可预览的违规原消息")
+            if effective["valid"]:
+                effective = self._resolve(self._global(), candidate,
+                    context_reader=lambda fields: self.service.posting.reply_context(route, event, fields))
+            return {**effective, "preview_target": {"message_id": event["message_id"], "sender_id": event["sender_id"]}}
 
     def save(self, payload, actor):
         with self.store.transaction():
@@ -189,14 +234,18 @@ class WeComReplyConfiguration:
             if not effective["valid"]:
                 error = effective["errors"][0]
                 group = error.get("route", {}).get("group_id", "当前范围")
-                detail = "已开启段正文不能为空" if error["reason"] == "enabled_text_empty" else "当前固定文案尚不支持占位符"
+                detail = ERROR_LABELS[error["reason"]]
+                if "variable" in error:
+                    detail += f"：{error['variable']}"
                 raise ValueError(f"S03 {group} {error['field']}：{detail}")
             route = payload["route"]
-            changed = before["values"] != candidate["values"] or before.get("modes", {}) != candidate["modes"]
+            changed = (before["values"] != candidate["values"] or before.get("modes", {}) != candidate["modes"]
+                       or before["variables"] != candidate["variables"])
             if changed:
                 key = self._key(route)
                 saved = self.store.put(self.kind, key, {"scenario": SCENARIO, "route": route,
-                    "values": candidate["values"], "modes": candidate["modes"], "operator": actor},
+                    "values": candidate["values"], "modes": candidate["modes"],
+                    "variables": candidate["variables"], "operator": actor},
                     expected_version=before["version"])
                 self.store.audit("reply-configuration:" + uuid4().hex, "wecom_reply_configuration_changed",
                     route["group_id"] if route is not None else "", key, "authenticated_operator",

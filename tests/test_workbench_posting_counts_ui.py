@@ -110,6 +110,7 @@ const correction = actions.find(action => action.action_key === 'unknown');
 correction.payload = {conversation_id: group, text: '备用引用正文<script>bad()</script>'};
 const plan = {scenario: 'publication_link_missing', quote_enabled: true, mention_enabled: true,
   quote_text: correction.payload.text, mention_text: '本次实际艾特正文<商户>',
+  variables: {'发布要求': {value: '@另一个人 {普通文字}', source: 'group_override'}},
   config_versions: {global: 3, group: 2}, sources: {quote_text: 'global_default', mention_text: 'group_override'}};
 Object.assign(correction.outcome, {quoted_message_id: '840001', mention_member_ids: [sender], reply_plan: plan});
 const open = {dataset: {action: 'matter', kind: 'action', id: 'unknown'}, matches: () => false,
@@ -119,12 +120,20 @@ const receipt = () => drawer.innerHTML.split('<h2>通知发送详情</h2>')[1].s
 assert.match(receipt(), /引用目标（原消息 ID）.*840001.*艾特对象（成员 ID）.*stable-sender-01/s);
 assert.match(receipt(), /引用正文.*备用引用正文&lt;script&gt;bad\(\)&lt;\/script&gt;.*艾特正文.*本次实际艾特正文&lt;商户&gt;/s);
 assert.match(receipt(), /全局 v3 \/ 本群 v2.*@ 正文来源：本群/s);
+assert.match(receipt(), /冻结变量来源：发布要求：本群设置/);
 plan.quote_enabled = false;
 correction.outcome.steps.quote = {state: 'not_sent', reason: 'configured_disabled'};
 await handlers.click({type: 'click', target: open, preventDefault() {}});
 assert.match(receipt(), /引用：配置关闭.*引用目标（原消息 ID）.*配置关闭.*引用备用正文（配置关闭）/s);
 assert.match(receipt(), /艾特正文.*本次实际艾特正文&lt;商户&gt;/s);
 assert.doesNotMatch(receipt(), /拟发文案|<script>|<商户>/);
+correction.state = 'blocked';
+Object.assign(correction.outcome, {reason: 'reply_configuration_invalid', remediation_status: 'not_sent'});
+Object.assign(plan, {valid: false, mention_text: '{商户名称}',
+  errors: [{field: 'mention_text', reason: 'variable_missing', variable: '商户名称'}]});
+await handlers.click({type: 'click', target: open, preventDefault() {}});
+assert.match(receipt(), /本次整组未发送：艾特正文：变量缺值 商户名称。后台登记仍保留/);
+assert.match(receipt(), /艾特模板（未生成最终正文）.*\{商户名称\}/s);
 """
     result = run_command(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
                          cwd=Path(__file__).resolve().parents[1], timeout=15)

@@ -73,7 +73,7 @@
 
 `execution-record.md`、`orca-plan.md`、`ticket-plan.md`、`reply-plan-contract.md` 和 spec 尾部仍保留发布前事实；本文件已经明确其时点。实际开始后由唯一新主控回写当前授权、机器分配、PR／准确 head／CI和每单 Execution status，保留历史 Comments，不把历史“本轮不派”当现行禁令。不改已确认产品需求或重复开发 01–03。
 
-当前真实状态：01–03 已验收／CI通过；04–14 未开始。没有本批 Run／Task／Dispatch，不填虚构 ID。受管主控接收和 Worker 真正开工后再更新。
+发布前历史快照：01–03 已验收／CI通过；04–14 未开始。当时没有本批 Run／Task／Dispatch，不填虚构 ID。受管主控接收和 Worker 真正开工后的更新如下。
 
 ## 2026-12-08 21:31 +08:00：受管 Sol 接棒记录
 
@@ -98,3 +98,11 @@
 - 执行机为指定 laptop32 environment，Orca 创建独立顶层工作树 `C:/Users/admin/orca/workspaces/automated-group-operations/moonjelly`；Worker terminal 为 `term_6a2a01b5-a64d-4747-a7ad-1b30b88f4b3f`，只作为回执记录，后续只按 Dispatch 发信／读回，不操作其终端。
 - `setup=skip` 生效；Agent 为 codex，requested/effective model／effort 均 null，沿用默认值。完整固定起点仍为 `b732b04d94b4e56e8e2f8200a9d6d83496c604f2`；04 独占整单共享写锁，05–14 均未开工。回执仅证明开工，未证明交付、测试通过或 Sol 签收。
 - 按 Orca 指引等待其唤醒，不后台轮询／消费 check。接到回执后在原 Dispatch 独立审查／返工，签收差量、接回唯一 PR #13 并核实精确 head／CI后自动继续05及已确认顺序，不再次询问是否开始。合 main、部署、重启、真群外发和历史补发仍禁止。
+
+### 22:33 +08:00：04 离线签收，正在接回唯一 PR
+
+- `worker_done` 属于原 Task／Dispatch；Sol自行获取远端 `codex/system-fields-variables-s03`，完整交付为 `374f87abe471bf1adae864f7b39e1514f1e82171`，批准起点是其祖先，只有1个交付提交，17文件（新增1、修改16，+561/-75），路径均在04授权范围内。没有接入移动main。
+- 本机由Orca创建准确快照验收工作树，setup skip、无业务服务；Python 3.12.13及独立临时venv、Node24。配置／流程100 passed，UI／local_patrol 34 passed；协议／巡检338 passed、1 failed、0 skipped、0 cancelled。失败为既有echo租约变化用例的50ms真实单调时钟期限，未涉04改动的子类校验；普通复跑仍失败。只读探针记录交付提交61.096ms，准确旧起点也有53.029ms并同样失败；旧起点普通单项另有1 passed。临时进程受控时钟诊断1 passed，明确不当成未修改测试的正式复跑。没有放宽生产期限、unknown保护或修改该旧测试，完整失败事实见04 Comments。
+- Sol另外核对两消费者、零版本兼容、可信名称与稳定目标、继承／备用值和旧快照；三轴只读复核无可证实P1/P2。真实SCRM普通花括号契约有独立回归；双JS及交付diff静态检查通过。交付SHA的完整CI run `48078391309` 为completed/success，Ubuntu／Windows × workbench／core四片全success，测试根与工作流未缩减。
+- 04按其功能范围记为`accepted-offline`，但05仍未释放。控制工作树原六项协调改动与自足派单已按精确路径先保存为 `3dca9f2efdad2547d7de5e7d2ab452a5092a6a21`；随后保留原交付提交历史进行整合，唯一文档冲突为04 Comments，保留主控历史及Worker交付说明双方内容，不覆盖原修改。新集成完整head、远端可取性和必要CI尚待读回。
+- 当前PR仍open、未merged；与已移动main的可合并性为dirty，不能据此换基线或合入main。04源分支CI成功不冒充待核的新集成head CI。05只读准备发现通用非test引用商品帖、Excel固定单引用两处既存差量，均须纳入05实际入口验收，而不是只验另一个样本入口。合main、部署、重启和真实／历史外发均未执行。

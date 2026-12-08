@@ -104,6 +104,18 @@ def test_reply_editor_uses_an_empty_configuration_shell_and_cannot_change_busine
                       json={"route": case.route, "rule": "purchase_lookup", "enabled": True}).status_code == 403
     assert client.put("/api/workbench/wecom-patrol-members", headers=headers, json={}).status_code == 403
     assert client.get("/api/workbench/wecom-group-rules").status_code == 403
+    draft = edit(case.service.reply_configuration, case.route)
+    assert client.post(PATH + "/preview", headers=headers, json={**draft, "preview_event_id": "historical"}).status_code == 403
+
+
+def test_preview_event_id_cannot_replace_exact_route_or_appear_in_a_save(application, case):
+    client = application.test_client()
+    headers = login(client, "admin")
+    draft = {**edit(case.service.reply_configuration, case.route), "preview_event_id": "unavailable-event"}
+    assert client.post(PATH + "/preview", headers=headers, json=draft).status_code == 400
+    wrong_route = {**draft, "route": {**case.route, "binding_id": "not-authorized"}}
+    assert client.post(PATH + "/preview", headers=headers, json=wrong_route).status_code == 403
+    assert client.put(PATH, headers=headers, json=draft).status_code == 400
 
 
 @pytest.mark.parametrize("mode,expected", [("simulation", True), ("connected", None)])

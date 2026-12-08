@@ -36,3 +36,5 @@ Blocked by: 03（共享配置和两段提醒接缝验收通过）
 ## Comments
 
 - 2026-12-08：拆分已批准，正式发布；未启动。机器占用仍为上一轮快照，后续按实际预检和已验收 PR 准确 head 接棒。
+- 2026-12-09：Terra 在 `asus16`（`ZZ-20241028SWYS\Administrator`）按基线 `b4fbeba2218ccf6a829ebb5c5d90dde732ba54ce` 执行；Worker Run `run_e9a05746c0a5`，Task `task_1903b6814367`，Dispatch `ctx_baef831e8733`。交付分支 `codex/group-reply-06-promotion`，准确交付 SHA 与远端核对见同一 Dispatch 的完成回执；Sol 独立审阅、PR #13 集成和准确 head CI 待验。
+- 使用固定 Python 3.12.13、Node 24.22.3 按派单原样运行配置／工作台组 129 passed，巡检／SCRM 协议组 316 passed，两 scratch 测试目录组 324 passed（各组均 0 failed、0 skipped、0 cancelled）；`admin.js`、`app.js` 的 `node --check` 和 `git diff --check` 通过。合成资料贯通工作台配置 API、原生入站、Local 装配、真实 SCRM 执行器、SQLite、state／详情及 Node UI，原生命令替身禁网；普通原生分段账本独立回归。未操作运行实例、真实数据或真群，未验证接收端可见，不含 07／08／13 或部署。

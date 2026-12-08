@@ -1,6 +1,8 @@
 """Exercise patrol filters and receipt labels through the workbench UI offline."""
 from pathlib import Path
+import json
 from subprocess import run as run_command
+from tempfile import TemporaryFile
 
 
 def test_workbench_filters_patrol_counts_and_distinguishes_reminder_receipts():
@@ -138,3 +140,55 @@ assert.match(receipt(), /艾特模板（未生成最终正文）.*\{商户名称
     result = run_command(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
                          cwd=Path(__file__).resolve().parents[1], timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+def assert_merged_posting_ui(snapshot, detail, *, unknown_quote):
+    script = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const {snapshot, detail, unknownQuote} = JSON.parse(readFileSync(0, 'utf8'));
+const page = {dataset: {}, innerHTML: ''};
+const drawer = {innerHTML: '', replaceChildren() {}, querySelector: () => ({focus() {}})};
+const nodes = {'#application': {setAttribute() {}, querySelector() { throw new Error(this.innerHTML); }}, '#drawer-root': drawer,
+  '#modal': {addEventListener() {}, open: false}, '#page-content': page};
+const handlers = {};
+globalThis.document = {body: {style: {}}, querySelector: selector => nodes[selector], querySelectorAll: () => [],
+  addEventListener(type, handler) { handlers[type] = handler; }};
+globalThis.window = {scrollY: 0, scrollTo() {}, addEventListener() {}, matchMedia: () => ({matches: false})};
+globalThis.location = {hash: '#records'};
+const calls = [];
+const detailPath = `/api/matters/action/${encodeURIComponent(detail.action_key)}`;
+globalThis.fetch = async (path, options) => {
+  assert.equal(options.method, undefined);
+  calls.push(path);
+  const responses = {'/api/session': {authenticated: true, mode: 'connected', role: 'operator'},
+    '/api/workbench/state': snapshot, [detailPath]: detail};
+  assert.ok(Object.hasOwn(responses, path), path);
+  return {ok: true, json: async () => responses[path]};
+};
+globalThis.setInterval = () => {};
+await import('./middle_platform/web/workbench/app.js');
+const click = async dataset => {
+  const target = {dataset, matches: () => false, closest: selector => selector === '[data-action]' ? target : null};
+  await handlers.click({type: 'click', target, preventDefault() {}});
+};
+await click({action: 'record-tab', tab: 'posting-compliance'});
+assert.match(page.innerHTML, />1 次</);
+assert.match(page.innerHTML, /未附合规的小程序商品链接；商品帖夹带无关引流.*领优惠券/s);
+assert.match(page.innerHTML, /查看提醒回执/);
+await click({action: 'matter', kind: 'action', id: detail.action_key});
+assert.match(drawer.innerHTML, /合并顺序：未附合规的小程序商品链接.*全局 v1.*→ 商品帖夹带无关引流.*全局 v1/s);
+assert.match(drawer.innerHTML, /引用目标（原消息 ID）.*870099.*艾特对象（成员 ID）.*sender-original/s);
+assert.match(drawer.innerHTML, /链接 商品帖缺少合规链接\n引流 商品帖夹带无关引流/);
+assert.match(drawer.innerHTML, /补链 @纯文字 \{保留\}\n引流 @纯文字 \{保留\}/);
+assert.match(drawer.innerHTML, unknownQuote ? /引用：结果待核；单独 @：未发送/ : /引用：已提交；单独 @：已提交/);
+assert.doesNotMatch(drawer.innerHTML, /接收方可见已核实|下次生效/);
+assert.deepEqual(calls, ['/api/session', '/api/workbench/state', detailPath]);
+"""
+    with TemporaryFile() as source, TemporaryFile() as diagnostics:
+        source.write(json.dumps({"snapshot": snapshot, "detail": detail, "unknownQuote": unknown_quote}).encode("utf-8"))
+        source.seek(0)
+        result = run_command(["node", "--input-type=module", "-e", script], cwd=Path(__file__).resolve().parents[1],
+                             stdin=source, stderr=diagnostics, timeout=15)
+        diagnostics.seek(0)
+        assert result.returncode == 0, diagnostics.read().decode("utf-8")

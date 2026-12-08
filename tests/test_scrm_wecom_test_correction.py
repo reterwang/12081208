@@ -85,8 +85,11 @@ def test_posting_correction_rejects_other_purposes_reasons_or_text(correction, f
 
 def test_posting_correction_accepts_the_other_confirmed_publication_reason(correction):
     transport, body = correction
-    status, receipt = submit(transport, {**body, "reason": "publication_unrelated_promotion"})
+    body = {**body, "reason": "publication_unrelated_promotion"}
+    status, receipt = submit(transport, body)
     assert status == 200 and receipt["state"] == "submitted"
+    assert submit(transport, body) == (200, receipt)
+    assert submit(transport, configured_body(body))[0] == 409
     assert [command["type"] for command in transport.commands] == [11035, 11068, 11069]
 
 
@@ -262,7 +265,7 @@ def test_configured_correction_obeys_four_combinations_and_replays_only_its_rece
 @pytest.mark.parametrize("field,value", [
     ("quote_enabled", 1), ("mention_enabled", "false"), ("mention_text", None),
     ("text", ""), ("mention_text", " \n\t"), ("text", "坏\x00正文"), ("mention_text", "长" * 2001),
-    ("reason", "publication_unrelated_promotion"),
+    ("reason", "unknown_publication_reason"),
 ])
 def test_configured_correction_rejects_invalid_segments_and_other_scenarios(correction, field, value):
     transport, body = correction
@@ -272,9 +275,10 @@ def test_configured_correction_rejects_invalid_segments_and_other_scenarios(corr
     assert not transport.commands
 
 
-def test_configured_channel_sends_rendered_braces_and_plain_at_without_reinterpreting(correction):
+@pytest.mark.parametrize("reason", ["publication_link_missing", "publication_unrelated_promotion"])
+def test_configured_channel_sends_rendered_braces_and_plain_at_without_reinterpreting(correction, reason):
     transport, original = correction
-    body = {**configured_body(original), "text": "原消息含 {原样} 和 }", "mention_text": "@别人 {只作文字}"}
+    body = {**configured_body(original), "reason": reason, "text": "原消息含 {原样} 和 }", "mention_text": "@别人 {只作文字}"}
     status, receipt = submit(transport, body)
     assert status == 200 and receipt["state"] == "submitted"
     quote, mention = transport.commands[-2:]

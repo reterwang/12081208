@@ -11,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 from .contracts import GROUP_POSTING_REMINDER_CLASS, IntegrationUnavailable
 from .store import TradeConflict
 from .wecom_group_whitelist import ROUTE_FIELDS
+from .wecom_reply_configuration import PROMOTION_SCENARIO, PUBLICATION_SCENARIOS, SCENARIO, SCENARIO_LABELS
+from .wecom_reply_template import MAX_TEXT_LENGTH, printable
 
 
 LOGGER = logging.getLogger(__name__)
@@ -18,7 +20,7 @@ ISSUE_REASON = "group_posting_violation"
 REMINDER_KIND = "posting_reminder"
 REMINDER_TEXT = "【群规提醒】本群仅限发布求购、商品信息，或买家引用本群商品原帖单独回复「1」。请勿发送其他内容。"
 PUBLICATION_REMINDER_TEXT = "老板，这条商品帖不满足我们的要求，请重新发送。"
-PUBLICATION_VIOLATIONS = frozenset({"publication_link_missing", "publication_unrelated_promotion"})
+PUBLICATION_VIOLATIONS = frozenset(PUBLICATION_SCENARIOS)
 BEIJING = timezone(timedelta(hours=8))
 CLAIM_TEXT = frozenset({"1", "１", "一"})
 CATEGORIES = frozenset({"purchase", "publication", "publication_promotion", "non_trade", "uncertain"})
@@ -42,6 +44,31 @@ def valid_id(value):
 def wecom_event_id(binding, account, group, message):
     source = json.dumps([binding, account, group, message], separators=(",", ":"))
     return "scrm:wecom:" + hashlib.sha256(source.encode("utf-8")).hexdigest()
+
+
+def configured_publication_plan(plan):
+    return plan is not None and ("merge_order" in plan or any(plan["config_versions"].values()))
+
+
+def merge_publication_plans(plans):
+    primary = next(iter(plans.values()))
+    errors = []
+    for scenario, plan in plans.items():
+        if not plan["valid"]:
+            errors.extend({"scenario": scenario, **error} for error in
+                          (plan["errors"] or [{"field": "configuration", "reason": plan["reason"]}]))
+    merged = {**primary, "merge_order": list(plans), "scenario_plans": plans}
+    for name in ("quote", "mention"):
+        enabled, field = name + "_enabled", name + "_text"
+        components = {scenario: plan[field] for scenario, plan in plans.items() if plan[enabled]}
+        text = "\n".join(part for part in components.values() if part.strip())
+        merged.update({enabled: bool(components), field: text})
+        if len(text) > MAX_TEXT_LENGTH or not printable(text):
+            errors.append({"scenarios": list(components), "field": field,
+                           "reason": "rendered_text_too_long" if len(text) > MAX_TEXT_LENGTH else "invalid_rendered_characters"})
+    return {**merged, "valid": not errors, "errors": errors,
+            "reason": "" if not errors else ":".join(errors[0][key] for key in ("field", "reason", "variable")
+                                                      if key in errors[0])}
 
 
 class PostingTextClassifier:
@@ -106,7 +133,7 @@ class GroupPostingCompliance:
         except Exception:
             return False
 
-    def reply_context(self, route, event, fields, *, roster_version=None):
+    def reply_context(self, route, event, fields, *, roster_version=None, scenario=SCENARIO):
         if (any(event.get(field) != route[field] for field in ROUTE_FIELDS) or not self._in_scope(event)):
             return {}
         values = {}
@@ -122,7 +149,8 @@ class GroupPostingCompliance:
         if "原消息内容" in fields:
             values["原消息内容"] = {"value": event["content"].get("text"), "source": "quoted_source_event"}
         if "违规类型" in fields:
-            values["违规类型"] = {"value": "商品帖缺少合规链接", "source": "posting_scenario"}
+            values["违规类型"] = {"value": "商品帖缺少合规链接" if scenario == SCENARIO else SCENARIO_LABELS[scenario],
+                                "source": "posting_scenario"}
         return values
 
     def stage(self, event, batch_id):
@@ -132,19 +160,20 @@ class GroupPostingCompliance:
         event_id = event["event_id"]
         roster_version = self.roster.version(event["group_id"]) if self.roster.configured else 0
         configuration = getattr(self.trade, "reply_configuration", None)
-        reply_plan = None
+        plans = {}
         if configuration is not None:
-            try:
-                reply_plan = configuration.plan({field: event[field] for field in ROUTE_FIELDS}, event=event,
-                                                roster_version=roster_version)
-            except (AttributeError, KeyError, PermissionError, TypeError, ValueError):
-                reply_plan = {"scenario": "publication_link_missing", "valid": False,
-                    "reason": "reply_configuration_unavailable", "errors": [],
-                    "quote_enabled": False, "mention_enabled": False, "quote_text": "", "mention_text": "",
-                    "config_versions": {}, "sources": {}}
+            route = {field: event[field] for field in ROUTE_FIELDS}
+            for scenario in PUBLICATION_SCENARIOS:
+                try:
+                    plans[scenario] = configuration.plan(route, scenario, event=event, roster_version=roster_version)
+                except (AttributeError, KeyError, PermissionError, TypeError, ValueError):
+                    plans[scenario] = {"scenario": scenario, "valid": False,
+                        "reason": "reply_configuration_unavailable", "errors": [],
+                        "quote_enabled": False, "mention_enabled": False, "quote_text": "", "mention_text": "",
+                        "config_versions": {}, "sources": {}}
         self.store.queue("posting-check:" + event_id, "posting_check", event_id, {
             "batch_id": batch_id, "activation": self.activation,
-            **({"reply_plan": reply_plan} if reply_plan is not None else {}),
+            **({"reply_plan": plans[SCENARIO], "promotion_reply_plan": plans[PROMOTION_SCENARIO]} if plans else {}),
             "reminders_at_intake": self._send_enabled() and self.trade.wecom_source_current(event, sending=True),
             **({"publication_reminders_at_intake": self._send_enabled() and self._test_publication_source_current(event)}
                if self.test_remediation is not None else {}),
@@ -218,13 +247,21 @@ class GroupPostingCompliance:
         category, excerpt = self._classification(text)
         if category == "uncertain":
             return "review", "classification_uncertain", category, {}
-        if category == "publication_promotion":
-            if roster_version is not None and status == "none":
-                return "violation", "publication_unrelated_promotion", "publication", {"excerpt": excerpt}
-            category = "non_trade"
-        if category == "publication" and roster_version is not None and status == "none":
+        if category in {"publication", "publication_promotion"} and roster_version is not None and status == "none":
             state, reason = self.publication.check(event, text)
-            return state, reason, category, {"excerpt": excerpt}
+            link_check = {"state": state, "reason": reason}
+            violations = []
+            if state == "violation" and reason == SCENARIO:
+                violations.append({"reason": SCENARIO, "evidence": {**link_check, "excerpt": excerpt}
+                                   if category == "publication" else link_check})
+            if category == "publication_promotion":
+                violations.append({"reason": PROMOTION_SCENARIO, "evidence": {"excerpt": excerpt}})
+                state, reason = "violation", PROMOTION_SCENARIO
+            return state, reason, "publication", {"excerpt": excerpt, "link_check": link_check,
+                **({"violations": violations, "reply_target": {field: event[field] for field in ("message_id", "sender_id")}}
+                   if violations else {})}
+        if category == "publication_promotion":
+            category = "non_trade"
         state, reason = ("violation", "non_trade_message") if category == "non_trade" else ("allowed", category)
         return state, reason, category, {"excerpt": excerpt}
 
@@ -247,10 +284,12 @@ class GroupPostingCompliance:
         return ("merchant", merchant) if merchant else ("skip", "")
 
     @staticmethod
-    def _payload(event, targeted=False, plan=None):
+    def _payload(event, targeted=False, plan=None, violations=None):
         return {"conversation_id": event["conversation_id"], "group_id": event["group_id"],
                 "text": plan["quote_text"] if plan is not None else PUBLICATION_REMINDER_TEXT if targeted else REMINDER_TEXT,
                 **({"reply_plan": plan} if plan is not None else {}),
+                **({"violations": violations, "reply_target": {field: event[field] for field in ("message_id", "sender_id")}}
+                   if violations else {}),
                 "message_class": GROUP_POSTING_REMINDER_CLASS, "source_event_id": event["event_id"]}
 
     def _check(self, action):
@@ -286,13 +325,19 @@ class GroupPostingCompliance:
                     "group_id": event["group_id"], "merchant_id": merchant, "state": "open", "pause_scope": "none",
                     "evidence_ids": [identifier]})
                 record["issue_id"] = issue_id
-                plan = payload.get("reply_plan") if reason == "publication_link_missing" else None
+                if "promotion_reply_plan" in payload and targeted:
+                    snapshots = {SCENARIO: payload["reply_plan"], PROMOTION_SCENARIO: payload["promotion_reply_plan"]}
+                    plans = {hit["reason"]: snapshots[hit["reason"]] for hit in record["violations"]}
+                    plan = merge_publication_plans(plans) if len(plans) > 1 else plans[reason]
+                else:
+                    plan = payload.get("reply_plan") if reason == SCENARIO else None
                 if plan is not None:
                     record["reply_plan"] = plan
                 if self._send_enabled() and (payload["reminders_at_intake"]
                         or targeted and payload.get("publication_reminders_at_intake") is True):
                     key = "posting-reminder:" + identifier
-                    self.store.queue(key, REMINDER_KIND, identifier, self._payload(event, targeted, plan), group_id=event["group_id"], merchant_id=merchant)
+                    self.store.queue(key, REMINDER_KIND, identifier,
+                        self._payload(event, targeted, plan, record.get("violations")), group_id=event["group_id"], merchant_id=merchant)
                     record["action_key"] = key
             self.store.put("posting_record", identifier, record)
             self.store.audit("posting-check:" + identifier, "group_posting_" + state, event["group_id"], identifier,
@@ -356,7 +401,7 @@ class GroupPostingCompliance:
                 or record.get("action_key") != action["action_key"] or record["sender_id"] != event["sender_id"]
                 or not self._in_scope(event) or action["group_id"] != event["group_id"]
                 or not source_current
-                or action["payload"] != self._payload(event, targeted, record.get("reply_plan"))):
+                or action["payload"] != self._payload(event, targeted, record.get("reply_plan"), record.get("violations"))):
             return None
         roster_version = record.get("roster_version")
         if (self.roster.configured or targeted or roster_version is not None) and (
@@ -375,7 +420,7 @@ class GroupPostingCompliance:
 
     def _native_reminder(self, action, event):
         plan = action["payload"].get("reply_plan")
-        if plan is not None and any(plan["config_versions"].values()):
+        if configured_publication_plan(plan):
             return self._configured_native_reminder(action, event, plan)
         key = action["action_key"]
         route = {field: event[field] for field in ROUTE_FIELDS}
@@ -447,7 +492,7 @@ class GroupPostingCompliance:
         if action["kind"] != REMINDER_KIND or action["state"] not in {"executing", "unknown"}:
             return action
         plan = action["payload"].get("reply_plan")
-        if plan is None or not plan["valid"] or not any(plan["config_versions"].values()):
+        if not configured_publication_plan(plan) or not plan["valid"] or not (plan["quote_enabled"] or plan["mention_enabled"]):
             return action
         source = self.store.event_record(action["subject"])
         if source is None:

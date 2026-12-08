@@ -1,16 +1,21 @@
 """Offline S03 configuration flows through the local adapter and substitute receipts."""
 
 from copy import deepcopy
+import json
 from pathlib import Path
 
 import pytest
 
 from local_posting_remediation import COMMANDS, KEY_PREFIX, OPERATION, PATH, PURPOSE
+from middle_platform.contracts import JsonEndpoint
 from middle_platform.posting_compliance import PUBLICATION_REMINDER_TEXT
 from middle_platform.wecom_reply_configuration import DEFAULT_VALUES, FIELDS, SCENARIO, WeComReplyConfiguration
 from middle_platform.workbench_bridge import PREFIX
 from test_local_patrol import LINKLESS, PatrolHarness
 from test_main_backend import deployment
+from tests.test_wecom_test_purchase_quote import QuoteHarness
+from tests.test_wecom_workbench_ingress import CLIENT, callback, wecom_workbench
+from tests.test_workbench_posting_counts_ui import assert_merged_posting_ui
 
 
 CONFIGURATION_PATH = PREFIX + "/wecom-reply-configuration"
@@ -91,17 +96,17 @@ def configuration_snapshot(case):
     return response.json
 
 
-def configuration_payload(case, *, group=False, values=None, modes=None):
-    snapshot = configuration_snapshot(case)
+def configuration_payload(case, *, group=False, values=None, modes=None, scenario=SCENARIO):
+    snapshot = configuration_snapshot(case)["scenarios"][scenario]
     route = case.route if group else None
     current = next(item for item in snapshot["routes"] if item["route"] == route) if group else snapshot["global"]
-    return {"scenario": SCENARIO, "route": route, "values": {**current["values"], **(values or {})},
+    return {"scenario": scenario, "route": route, "values": {**current["values"], **(values or {})},
             "modes": {**current["modes"], **(modes or {})}, "expected_version": current["version"],
             "expected_global_version": snapshot["global"]["version"]}
 
 
-def save_configuration(case, *, group=False, values=None, modes=None, variables=None):
-    payload = configuration_payload(case, group=group, values=values, modes=modes)
+def save_configuration(case, *, group=False, values=None, modes=None, variables=None, scenario=SCENARIO):
+    payload = configuration_payload(case, group=group, values=values, modes=modes, scenario=scenario)
     if variables is not None:
         payload["variables"] = variables
     response = case.client.put(CONFIGURATION_PATH, headers=case.configuration_headers, json=payload)
@@ -457,9 +462,120 @@ def test_s03_configuration_does_not_disable_or_rewrite_s04_product_promotion(con
     case.run(30)
     _, record, action = correction_readback(case, event)
     body, = case.corrections
-    assert record["reason"] == "publication_unrelated_promotion" and "reply_plan" not in record
-    assert "reply_plan" not in action["payload"]
+    assert record["reason"] == "publication_unrelated_promotion"
+    assert record["reply_plan"] == action["payload"]["reply_plan"]
+    assert record["reply_plan"]["config_versions"] == {"global": 0, "group": 0}
+    assert set(record["reply_plan"]["sources"].values()) == {"legacy_global"}
     assert body["text"] == PUBLICATION_REMINDER_TEXT and "quote_enabled" not in body and "mention_enabled" not in body
     assert "mention_text" not in body
     assert action["state"] == "submitted" and action["outcome"]["mention_member_ids"] == [event["sender_id"]]
     assert all(step["state"] == "submitted" for step in action["outcome"]["steps"].values())
+
+
+@pytest.mark.parametrize("quote_enabled,mention_enabled", [(True, True), (True, False), (False, True), (False, False)])
+def test_s04_independent_api_save_preview_and_restore_inheritance(configuration_flow, quote_enabled, mention_enabled):
+    case = configuration_flow
+    scenario = "publication_unrelated_promotion"
+    original = configuration_snapshot(case)["scenarios"][SCENARIO]
+    global_values = {"quote_enabled": quote_enabled, "mention_enabled": mention_enabled,
+                     "quote_text": "引流引用：{要求}", "mention_text": "引流艾特：{要求}"}
+    global_saved = save_configuration(case, scenario=scenario, values=global_values, variables={"要求": "规则 {字面}"})
+    stale = configuration_payload(case, group=True, scenario=scenario)
+    group = save_configuration(case, group=True, scenario=scenario, modes={"quote_text": "override"},
+        values={"quote_text": "群引用：{要求}"}, variables={"要求": {"mode": "override", "value": "@仅文字"}})
+    path = CONFIGURATION_PATH
+    assert case.client.put(path, json=stale).status_code == 403
+    assert case.client.put(path, headers=case.configuration_headers, json=stale).status_code == 409
+    planned = group["routes"][0]["effective"]
+    assert (planned["quote_enabled"], planned["mention_enabled"]) == (quote_enabled, mention_enabled)
+    assert planned["config_versions"] == {"global": global_saved["global"]["version"], "group": group["routes"][0]["version"]}
+    assert planned["quote_text"] == ("群引用：@仅文字" if quote_enabled else "群引用：{要求}")
+    restored = save_configuration(case, group=True, scenario=scenario, modes={"quote_text": "inherit"},
+        variables={"要求": {"mode": "inherit", "value": "@仅文字"}})
+    assert restored["routes"][0]["values"]["quote_text"] == "群引用：{要求}"
+    assert restored["scenarios"][SCENARIO] == original
+    preview = case.client.post(path + "/preview", headers=case.configuration_headers,
+                               json=configuration_payload(case, group=True, scenario=scenario))
+    assert preview.status_code == 200 and preview.json == restored["routes"][0]["effective"]
+    assert preview.json["quote_text"] == ("引流引用：规则 {字面}" if quote_enabled else global_values["quote_text"])
+    assert not case.corrections
+
+
+@pytest.mark.parametrize("unknown_quote", [False, True])
+def test_local_api_to_real_scrm_and_persistent_merged_readback(deployment, wecom_workbench, tmp_path, monkeypatch, unknown_quote):
+    ingress, patch = wecom_workbench
+    transport = QuoteHarness(ingress, patch, tmp_path)
+    real_request = JsonEndpoint.request
+    local = ConfigurablePatrolHarness(deployment, monkeypatch)
+    local.configuration_headers = login(local)
+    route = local.route
+    scenario = "publication_unrelated_promotion"
+    ingress.trade.application = local.application
+    ingress.trade.settings = local.service.settings
+    scrm = ingress.scrm
+    endpoint = local.service.posting.test_remediation.endpoint
+    key_file = endpoint.key_file
+    for name, value in {"SCRM_BINDING_ID": route["binding_id"], "SCRM_WELING_USER_ID": route["account_id"],
+        "MIDDLE_PLATFORM_API_KEY": Path(deployment["settings"].api_key_file).read_text(encoding="utf-8"),
+        "MIDDLE_PLATFORM_WECOM_TEST_QUOTE_GROUP": route["group_id"], "MIDDLE_PLATFORM_WECOM_TEST_QUOTE_KEY_FILE": key_file,
+        "MIDDLE_PLATFORM_WECOM_TEST_CORRECTION_ENABLED": "true"}.items():
+        patch.setenv(name, value)
+    scrm.CONFIG.update(binding_id=route["binding_id"], MIDDLE_PLATFORM_SCOPE=route["scope"],
+                       MIDDLE_PLATFORM_WECOM_GROUP=route["group_id"], MIDDLE_PLATFORM_WECOM_START_AT=local.clock() - 5)
+    transport.profile_account = route["account_id"]
+    transport.update_client(binding_id=route["binding_id"], weling_user_id=route["account_id"], updated_at=local.clock() - 2)
+    scrm.WECOM_QUOTE_SESSION.clock = local.clock
+    scrm.WECOM_QUOTE_SESSION.live_since = local.clock() - 2
+    patch.setattr(scrm, "now_ts", local.clock)
+    local.service.posting.classifier = lambda text: {"category": "publication_promotion", "evidence": "领优惠券"}
+    patch.setattr(endpoint, "request", real_request.__get__(endpoint, JsonEndpoint))
+    if unknown_quote:
+        transport.quote_response = {"type": 11068, "code": 500, "client": CLIENT}
+
+    for name, quote, mention in ((SCENARIO, "链接 {违规类型}", "补链 {要求}"),
+                                 (scenario, "引流 {违规类型}", "引流 {要求}")):
+        save_configuration(local, scenario=name, values={"quote_text": quote, "mention_text": mention},
+                           variables={"要求": "@纯文字 {保留}"})
+    original = LINKLESS + " 领优惠券"
+    raw = callback("870099", local.clock(), conversation=route["group_id"], sender="sender-original", text=original)
+    raw["data"]["receiver"] = route["account_id"]
+    identifier = transport.publish(raw)
+    event = local.store.event_record(identifier)["payload"]
+    save_configuration(local, scenario=scenario, values={"mention_text": "下次生效"})
+    local.run(30)
+    snapshot, record, action = correction_readback(local, event)
+    assert [item["reason"] for item in record["violations"]] == [SCENARIO, scenario]
+    assert record["reply_plan"]["merge_order"] == [SCENARIO, scenario]
+    assert snapshot["posting_compliance"]["violation_counts"][0]["count"] == 1
+    assert not local.recognizer.requests and not local.requests and not local.corrections
+    body, = transport.requests
+    quote = "链接 商品帖缺少合规链接\n引流 商品帖夹带无关引流"
+    mention = "补链 @纯文字 {保留}\n引流 @纯文字 {保留}"
+    assert (body["text"], body["mention_text"], body["reason"]) == (quote, mention, scenario)
+    assert transport.commands, action["outcome"]
+    assert transport.commands[1]["data"] == {"conversation_id": route["group_id"], "message_id": "870099", "text": quote}
+    assert [command["type"] for command in transport.commands] == ([11035, 11068] if unknown_quote else [11035, 11068, 11069])
+    if not unknown_quote:
+        assert transport.commands[2]["data"] == {"conversation_id": route["group_id"], "content": mention,
+                                                  "at_list": ["sender-original"]}
+    assert action["state"] == ("unknown" if unknown_quote else "submitted")
+    assert action["outcome"]["steps"]["mention"]["state"] == ("not_sent" if unknown_quote else "submitted")
+    assert action["outcome"]["receiver_visible"] is action["outcome"]["recipient_read"] is False
+    persisted, = ingress.rows("middle_platform_outbound")
+    assert persisted["text"] == quote and json.loads(persisted["evidence_json"])["mention_text"] == mention
+    assert persisted["state"] == action["state"]
+    commands = deepcopy(transport.commands)
+    for name in (SCENARIO, scenario):
+        preview = local.client.post(CONFIGURATION_PATH + "/preview", headers=local.configuration_headers, json={
+            **configuration_payload(local, group=True, scenario=name), "preview_event_id": identifier})
+        assert preview.status_code == 200 and preview.json["preview_target"]["message_id"] == "870099"
+    detail = local.client.get(PREFIX + "/matters/action/" + record["action_key"])
+    assert detail.status_code == 200 and detail.json["payload"] == action["payload"]
+    assert detail.json["outcome"]["steps"] == action["outcome"]["steps"]
+    assert_merged_posting_ui(snapshot, detail.json, unknown_quote=unknown_quote)
+    local.start()
+    local.configuration_headers = login(local)
+    assert local.ingest(event)["duplicate"]
+    local.run(1)
+    assert correction_readback(local, event)[2] == action and transport.commands == commands
+    assert not local.corrections and not local.requests

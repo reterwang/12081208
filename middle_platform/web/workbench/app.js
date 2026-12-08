@@ -474,7 +474,12 @@ function isPostingComplianceIssue(issue) {
 }
 
 function postingComplianceReason(record) {
+  if (record.violations?.length) return record.violations.map(hit => POSTING_REASONS[hit.reason] || hit.reason).join('；');
   return POSTING_REASONS[record.reason] || record.reason || '未提供判定依据';
+}
+
+function postingViolationEvidence(violations) {
+  return (violations || []).map(hit => `<small class="source-quote">${escape(POSTING_REASONS[hit.reason] || hit.reason)}${hit.evidence?.excerpt ? `：${escape(hit.evidence.excerpt)}` : ''}</small>`).join('');
 }
 
 function postingReminder(record) {
@@ -534,8 +539,10 @@ function renderPostingCompliance() {
     const original = record.quoted_event_id && state.messages.some(message => message.id === record.quoted_event_id) ?
       `<button class="text-button" data-action="record-detail" data-kind="message" data-id="${escape(record.quoted_event_id)}">查看被引消息</button>` : '';
     const issue = record.issue_id ? `<button class="text-button" data-action="matter" data-kind="issue" data-id="${escape(record.issue_id)}">查看待办</button>` : '';
-    const excerpt = record.excerpt ? `<small class="source-quote">${escape(record.excerpt)}</small>` : '';
-    return `<tr><td class="caption muted number">${formatTime(record.occurred_at, true)}</td><td><div class="primary-cell"><strong>${escape(groupName(record.group_id))}</strong><small>${escape(record.sender_id || '未记录发言人')}</small></div></td><td>${badge(resolution ? `原判定：${label}` : label, tone)}${resolution ? `<p class="caption muted">${escape(resolution)}</p>` : ''}</td><td><div class="primary-cell">${escape(postingComplianceReason(record))}${excerpt}</div></td><td>${badge(reminder, reminderTone)}${reminderReason || planProblem ? `<p class="caption muted">${escape(reminderReason || planProblem)}</p>` : ''}${correctionSteps ? `<p class="caption muted">${escape(correctionSteps)}</p>` : ''}</td><td>${source}${original}${issue}</td></tr>`;
+    const receipt = action ? `<button class="text-button" data-action="matter" data-kind="action" data-id="${escape(action.action_key)}">查看提醒回执</button>` : '';
+    const excerpt = postingViolationEvidence(record.violations) || (record.excerpt ? `<small class="source-quote">${escape(record.excerpt)}</small>` : '');
+    const unresolvedLink = record.violations?.length && record.link_check?.state === 'review' ? `<small class="source-quote">${escape(postingComplianceReason(record.link_check))}（未计为缺链接）</small>` : '';
+    return `<tr><td class="caption muted number">${formatTime(record.occurred_at, true)}</td><td><div class="primary-cell"><strong>${escape(groupName(record.group_id))}</strong><small>${escape(record.sender_id || '未记录发言人')}</small></div></td><td>${badge(resolution ? `原判定：${label}` : label, tone)}${resolution ? `<p class="caption muted">${escape(resolution)}</p>` : ''}</td><td><div class="primary-cell">${escape(postingComplianceReason(record))}${excerpt}${unresolvedLink}</div></td><td>${badge(reminder, reminderTone)}${reminderReason || planProblem ? `<p class="caption muted">${escape(reminderReason || planProblem)}</p>` : ''}${correctionSteps ? `<p class="caption muted">${escape(correctionSteps)}</p>` : ''}</td><td>${source}${original}${issue}${receipt}</td></tr>`;
   });
   return `<section class="notice"><div>${badge(mode, remindersBlocked ? 'warning' : compliance.enabled ? 'brand' : 'neutral')} <strong>${escape(group ? groupName(group) : '未配置群')}</strong>${group && groupName(group) !== group ? ` <span class="caption muted">${escape(group)}</span>` : ''}</div><p>仅显示授权群的巡检记录。提醒配置不代表已发送；接收方可见须核实。处罚仅记录人工决定。</p>${publicationReminders ? '<p>商品帖整改先引用原帖，确认提交后再单独 @ 原作者；两步分别保留回执。</p>' : ''}${execution ? `<p class="caption muted">${escape(execution)}</p>` : ''}${blockers.length ? `<p class="caption">${escape(blockers.join('；'))}。</p>` : ''}${runtime.last_error ? `<p class="caption">最近执行异常：${escape(runtime.last_error)}</p>` : ''}</section>
     <div class="filters">${fields.map(([name, label, , choices]) => selectFilter(name, label, choices)).join('')}</div>
@@ -668,18 +675,32 @@ function postingCorrectionSteps(action) {
   const proof = action?.outcome;
   if (proof?.purpose !== 'posting_publication_correction' || !proof.steps) return '';
   const labels = {submitted: '已提交', unknown: '结果待核', blocked: '未发出', not_sent: '未发送'};
-  const label = name => proof.steps[name]?.reason === 'configured_disabled' ? '配置关闭' : labels[proof.steps[name]?.state] || '未提供';
+  const label = name => proof.steps[name]?.reason === 'configured_disabled' ? '配置关闭' :
+    proof.steps[name]?.confirmation === 'local_outbound_echo' ? '已核对本机回传，未核实送达' : labels[proof.steps[name]?.state] || '未提供';
   const plan = proof.reply_plan || action.payload?.reply_plan;
-  const configuration = plan ? `；配置：全局 v${plan.config_versions.global} / 本群 v${plan.config_versions.group}；引用正文来源：${plan.sources.quote_text === 'group_override' ? '本群' : '通用'}；@ 正文来源：${plan.sources.mention_text === 'group_override' ? '本群' : '通用'}` : '';
+  const configuration = plan ? `；${postingConfigurationSummary(plan)}` : '';
   return `引用：${label('quote')}；单独 @：${label('mention')}${configuration}`;
+}
+
+function postingConfigurationSummary(plan) {
+  const sources = {global_default: '通用', group_override: '本群', legacy_global: '兼容原配置'};
+  const describe = item => `配置：全局 v${item.config_versions.global ?? '未提供'} / 本群 v${item.config_versions.group ?? '未提供'}；引用正文来源：${sources[item.sources.quote_text] || '未提供'}；@ 正文来源：${sources[item.sources.mention_text] || '未提供'}`;
+  return plan.merge_order ? `合并顺序：${plan.merge_order.map(scenario => {
+    const item = plan.scenario_plans[scenario];
+    return `${POSTING_REASONS[scenario]}（${describe(item)}；引用开关：${sources[item.sources.quote_enabled] || '未提供'} · ${item.quote_enabled ? '开启' : '关闭'}；艾特开关：${sources[item.sources.mention_enabled] || '未提供'} · ${item.mention_enabled ? '开启' : '关闭'}）`;
+  }).join(' → ')}` : describe(plan);
 }
 
 function postingReplyProblem(plan) {
   const segments = {quote_text: '引用正文', mention_text: '艾特正文'};
   const reasons = {variable_missing: '变量缺值', rendered_text_too_long: '渲染正文超过 2000 字', invalid_rendered_characters: '含不可用字符',
     unknown_variable: '未知变量', invalid_placeholder: '占位符语法无效', enabled_text_empty: '启用段正文为空',
+    reply_configuration_unavailable: '无法读取群回复配置',
     unverified_inventory_claim: '首查正文不能添加未经核实的数字、链接或可售承诺'};
-  return (plan?.errors || []).map(error => `${segments[error.field] || error.field}：${reasons[error.reason] || error.reason}${error.variable ? ` ${error.variable}` : ''}`).join('；')
+  return (plan?.errors || []).map(error => {
+    const scenarios = (error.scenarios || (error.scenario ? [error.scenario] : [])).map(name => POSTING_REASONS[name] || name);
+    return `${scenarios.length ? scenarios.join(' + ') + ' · ' : ''}${segments[error.field] || error.field}：${reasons[error.reason] || error.reason}${error.variable ? ` ${error.variable}` : ''}`;
+  }).join('；')
     || (plan?.reason === 'reply_configuration_unavailable' ? '无法读取群回复配置' : plan?.reason) || '请核对群回复配置';
 }
 
@@ -726,13 +747,15 @@ function renderMessageReceipt(action) {
   const [targetLabel, target] = messageTarget(action);
   const proof = action.outcome || {};
   const plan = proof.reply_plan || action.payload?.reply_plan;
-  const configured = action.kind === 'posting_reminder' && plan?.scenario === 'publication_link_missing';
+  const configured = action.kind === 'posting_reminder' && ['publication_link_missing', 'publication_unrelated_promotion'].includes(plan?.scenario);
+  const frozenTarget = action.payload?.reply_target;
   const variableSources = {global_default: '通用配置', group_override: '本群设置', trusted_group_catalog: '可信群目录',
     verified_member_profile: '已核验成员档案', quoted_source_event: '原消息', posting_scenario: '违规场景', missing: '未提供'};
-  const variables = Object.entries(plan?.variables || {}).map(([name, item]) =>
-    `${name}：${variableSources[item.source] || '未提供'}${item.value?.trim() ? '' : '（缺值）'}`).join('；');
-  const copy = configured ? `<div class="key-value"><span class="caption muted">引用目标（原消息 ID）</span><p class="source-quote">${escape(plan.quote_enabled ? proof.quoted_message_id || '未提供' : '配置关闭')}</p></div>
-    <div class="key-value"><span class="caption muted">艾特对象（成员 ID）</span><p class="source-quote">${escape(plan.mention_enabled ? proof.mention_member_ids?.join('、') || '未提供' : '配置关闭')}</p></div>
+  const variables = (plan?.merge_order?.map(scenario => plan.scenario_plans[scenario]) || [plan]).flatMap(item =>
+    Object.entries(item?.variables || {}).map(([name, variable]) =>
+      `${plan?.merge_order ? POSTING_REASONS[item.scenario] + ' · ' : ''}${name}：${variableSources[variable.source] || '未提供'}${variable.value?.trim() ? '' : '（缺值）'}`)).join('；');
+  const copy = configured ? `<div class="key-value"><span class="caption muted">引用目标（原消息 ID）</span><p class="source-quote">${escape(frozenTarget?.message_id || (plan.quote_enabled ? proof.quoted_message_id || '未提供' : '配置关闭'))}</p></div>
+    <div class="key-value"><span class="caption muted">艾特对象（成员 ID）</span><p class="source-quote">${escape(frozenTarget?.sender_id || (plan.mention_enabled ? proof.mention_member_ids?.join('、') || '未提供' : '配置关闭'))}</p></div>
     ${[['quote', '引用'], ['mention', '艾特']].map(([name, title]) => `<div class="key-value"><span class="caption muted">${title}${plan[name + '_enabled'] ? (plan.errors || []).some(error => error.field === name + '_text') ? '模板（未生成最终正文）' : '正文' : '备用正文（配置关闭）'}</span><p class="source-quote">${escape(plan[name + '_text'] || '未填写')}</p></div>`).join('')}`
     : `<div class="key-value"><span class="caption muted">拟发文案</span><p class="source-quote">${escape(action.payload?.text || '未提供')}</p></div>`;
   const scrmRecorded = proof.synthetic !== true && proof.binding_id && proof.account_id && action.scope && action.action_key && proof.scope === action.scope &&
@@ -740,7 +763,7 @@ function renderMessageReceipt(action) {
   return `<div class="drawer-status">${badge(label, tone)}<span class="caption muted">${formatTime(action.updated_at)}</span></div>
     <p class="muted">${escape(reason)}</p>${postingCorrectionSteps(action) ? `<p class="caption muted">${escape(postingCorrectionSteps(action))}</p>` : ''}${scrmRecorded ? '<p class="caption muted">SCRM 已登记发送指令，登记不等于发出。</p>' : ''}
     <div class="key-value"><span class="caption muted">${targetLabel}</span><p class="source-quote">${escape(target)}</p></div>
-    ${copy}${configured && variables ? `<p class="caption muted">冻结变量来源：${escape(variables)}</p>` : ''}`;
+    ${postingViolationEvidence(action.payload?.violations)}${copy}${configured && variables ? `<p class="caption muted">冻结变量来源：${escape(variables)}</p>` : ''}`;
 }
 
 function renderDemandReceipts(demand) {

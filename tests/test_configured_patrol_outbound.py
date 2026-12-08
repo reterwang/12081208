@@ -28,16 +28,16 @@ class ConfiguredPatrolHarness(PatrolHarness):
         return {"route": dict(ROUTE), "operations": list(OPERATIONS)}
 
     def configure(self, *, quote_enabled=True, mention_enabled=True, quote_text=QUOTE_TEXT, mention_text=MENTION_TEXT,
-                  variables=None):
+                  variables=None, scenario=SCENARIO):
         configuration = self.trade.reply_configuration
-        snapshot = configuration.snapshot()
+        snapshot = configuration.snapshot(scenario)
         group, = snapshot["routes"]
-        configuration.save({"scenario": SCENARIO, "route": dict(ROUTE),
+        configuration.save({"scenario": scenario, "route": dict(ROUTE),
             "values": {"quote_enabled": quote_enabled, "mention_enabled": mention_enabled,
                        "quote_text": quote_text, "mention_text": mention_text}, "variables": variables or {},
             "modes": {field: "override" for field in FIELDS}, "expected_version": group["version"],
             "expected_global_version": snapshot["global"]["version"]}, "synthetic-reply-admin")
-        plan = configuration.plan(dict(ROUTE))
+        plan = configuration.plan(dict(ROUTE), scenario)
         assert plan["valid"] and plan["config_versions"]["group"] > 0
         return plan
 
@@ -101,6 +101,85 @@ def assert_no_business_fallback(patrol):
     assert state["group_product_posts"] == state["publications"] == state["demands"] == []
     assert not [action for action in state["actions"] if action["kind"] == "message"]
     assert not patrol.recognizer.calls and not patrol.messenger.sends and not patrol.backend.executions
+
+
+PROMOTION = "publication_unrelated_promotion"
+MIXED_POST = LINKLESS + " 私加微信领优惠券"
+
+
+@pytest.mark.parametrize("mode", ["mixed", "invalid", "too_long", "off", "zero_versions", "unknown_quote"])
+def test_patrol_combines_confirmed_violations_once_from_frozen_plans(configured_patrol, mode):
+    patrol = configured_patrol
+    if mode != "zero_versions":
+        patrol.configure(quote_enabled=mode != "off", mention_enabled=False,
+                         quote_text="长" * 1000 if mode == "too_long" else "请核对：{违规类型}",
+                         mention_text="{未知关闭变量}")
+        patrol.configure(scenario=PROMOTION, quote_enabled=mode in ("too_long", "unknown_quote"),
+                         mention_enabled=mode not in ("off", "too_long"), quote_text="长" * 1000,
+                         mention_text="{群名称}" if mode == "invalid" else "请整改：{违规类型}")
+    if mode == "unknown_quote":
+        patrol.channel.respond = lambda action: {"action": action, "status": "unknown", "receipt_id": "offline:unknown"}
+    event = patrol.event(MIXED_POST)
+    assert patrol.trade.ingest(event)["accepted"]
+    assert patrol.trade.ingest(event)["duplicate"]
+    if mode == "mixed":
+        patrol.configure(scenario=PROMOTION, quote_enabled=True, mention_enabled=False)
+    patrol.run()
+    record, = patrol.trade.posting.state()["records"]
+    action = patrol.store.action(record["action_key"])
+    assert [hit["reason"] for hit in record["violations"]] == [SCENARIO, PROMOTION]
+    assert record["violations"][1]["evidence"]["excerpt"] == "领优惠券"
+    plan = record["reply_plan"]
+    assert plan["merge_order"] == [SCENARIO, PROMOTION]
+    assert action["payload"]["reply_plan"] == action["outcome"]["reply_plan"] == plan
+    assert action["payload"]["reply_target"] == {"message_id": event["message_id"], "sender_id": SELLER}
+    if mode == "mixed":
+        assert [call["text"] for call in patrol.channel.calls] == ["请核对：商品帖缺少合规链接", "请整改：商品帖夹带无关引流"]
+    elif mode == "zero_versions":
+        assert not any(plan["config_versions"].values())
+        assert [call["operation"] for call in patrol.channel.calls] == ["native_quote", "native_mention"]
+        assert all(call["text"].count("\n") == 1 for call in patrol.channel.calls)
+    elif mode == "unknown_quote":
+        assert action["outcome"]["steps"]["quote"]["state"] == "unknown"
+        assert action["outcome"]["steps"]["mention"]["state"] == "not_sent"
+        assert [call["operation"] for call in patrol.channel.calls] == ["native_quote"]
+    else:
+        assert not patrol.channel.calls and action["state"] == "blocked"
+        if mode == "invalid":
+            assert plan["errors"][0] == {"scenario": PROMOTION, "field": "mention_text", "reason": "variable_missing", "variable": "群名称"}
+        elif mode == "too_long":
+            assert plan["errors"][0]["reason"] == "rendered_text_too_long"
+        else:
+            assert action["outcome"]["reason"] == "configured_disabled"
+    assert patrol.trade.posting.state()["violation_counts"][0]["count"] == 1
+    restart_without_replay(patrol, event, record)
+
+
+def test_unknown_link_on_promotion_is_not_a_confirmed_missing_link(configured_patrol):
+    patrol = configured_patrol
+    event = patrol.event(MIXED_POST + " https://example.test/unknown")
+    assert patrol.trade.ingest(event)["accepted"]
+    patrol.run()
+    record, = patrol.trade.posting.state()["records"]
+    assert [hit["reason"] for hit in record["violations"]] == [PROMOTION]
+    assert record["link_check"] == {"state": "review", "reason": "publication_link_unverified"}
+    assert_no_business_fallback(patrol)
+
+
+@pytest.mark.parametrize("quote_enabled,mention_enabled", [(True, True), (True, False), (False, True), (False, False)])
+def test_s04_confirmed_without_missing_link_consumes_only_its_selected_segments(configured_patrol, quote_enabled, mention_enabled):
+    patrol = configured_patrol
+    patrol.configure(quote_enabled=False, mention_enabled=False)
+    plan = patrol.configure(scenario=PROMOTION, quote_enabled=quote_enabled, mention_enabled=mention_enabled)
+    event = patrol.offer(status="verified_product_link", promotion=True)
+    assert patrol.trade.ingest(event)["accepted"]
+    patrol.run()
+    record, = patrol.trade.posting.state()["records"]
+    assert record["reply_plan"] == plan and record["link_check"]["state"] == "allowed"
+    assert [hit["reason"] for hit in record["violations"]] == [PROMOTION]
+    assert [call["text"] for call in patrol.channel.calls] == ([QUOTE_TEXT] if quote_enabled else []) + ([MENTION_TEXT] if mention_enabled else [])
+    assert all(call["quote"]["message_id"] == event["message_id"] for call in patrol.channel.calls)
+    assert_no_business_fallback(patrol)
 
 
 def restart_without_replay(patrol, event, record):

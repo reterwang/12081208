@@ -226,7 +226,7 @@ function ruleState(ctx) {
   return store.wecomRules;
 }
 
-const REPLY_SCENARIOS = {publication_link_missing: "商品帖缺合规链接", purchase_first_matched: "求购首查有货", purchase_first_empty: "求购首查无货"};
+const REPLY_SCENARIOS = {publication_link_missing: "商品帖缺合规链接", publication_unrelated_promotion: "商品帖夹带无关引流", purchase_first_matched: "求购首查有货", purchase_first_empty: "求购首查无货"};
 
 function replyConfigurationState(ctx) {
   const identity = JSON.stringify([ctx.session?.operator, ctx.session?.role]);
@@ -417,7 +417,7 @@ function renderReplyConfiguration(ctx) {
   const names = draft ? replyVariableNames(store, draft) : [];
   const draftAttrs = `data-action="admin-input" data-draft="reply-configuration"`;
   const previewEvents = entry?.route && ctx.session?.role !== "reply_admin" ? list(ctx.state?.posting_compliance?.records)
-    .filter(record => record.reason === store.snapshot.scenario && record.event_id
+    .filter(record => (record.reason === store.snapshot.scenario || record.violations?.some(hit => hit.reason === store.snapshot.scenario)) && record.event_id
       && ["group_id", "account_id", "binding_id"].every(field => record[field] === entry.route[field])) : [];
   const options = [{value: "", label: "通用配置"}, ...list(store.snapshot?.routes).map(item => ({value: groupSendKey(item.route),
     label: `${item.route.group_id} · ${item.route.account_id} / ${item.route.binding_id}`}))];

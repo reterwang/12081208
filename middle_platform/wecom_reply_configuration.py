@@ -11,8 +11,11 @@ from .wecom_reply_template import MAX_TEXT_LENGTH, printable, render_segments, s
 
 
 SCENARIO = "publication_link_missing"
+PROMOTION_SCENARIO = "publication_unrelated_promotion"
+PUBLICATION_SCENARIOS = (SCENARIO, PROMOTION_SCENARIO)
 PURCHASE_SCENARIOS = {"matched": "purchase_first_matched", "empty": "purchase_first_empty"}
-SCENARIO_LABELS = {SCENARIO: "商品帖缺合规链接", PURCHASE_SCENARIOS["matched"]: "求购首查有货",
+SCENARIO_LABELS = {SCENARIO: "商品帖缺合规链接", PROMOTION_SCENARIO: "商品帖夹带无关引流",
+                   PURCHASE_SCENARIOS["matched"]: "求购首查有货",
                    PURCHASE_SCENARIOS["empty"]: "求购首查无货"}
 PURCHASE_BRANCHES = {scenario: branch for branch, scenario in PURCHASE_SCENARIOS.items()}
 LEGACY_RESULT_FIELDS = ("group_result", "other_result")
@@ -157,7 +160,7 @@ class WeComReplyConfiguration:
             "mention_text": DEFAULT_VALUES["mention_text"]}
         return {"values": dict(values), "variables": row.get("variables", {}) if row else {},
                 "version": row["_version"] if row else -legacy["_version"] if legacy else 0,
-                **({"legacy": True} if legacy else {})}
+                **({"legacy": True} if legacy or scenario == PROMOTION_SCENARIO and not row else {})}
 
     def _group(self, route, global_settings, scenario=SCENARIO):
         row = self.store.get(self.kind, self._key(route, scenario))
@@ -218,8 +221,9 @@ class WeComReplyConfiguration:
                                  scenario=scenario, context_reader=context_reader)
 
     def _context(self, scenario, route, event, fields, *, roster_version=None, verified_result=None):
-        if scenario == SCENARIO:
-            return self.service.posting.reply_context(route, event, fields, roster_version=roster_version)
+        if scenario in PUBLICATION_SCENARIOS:
+            return self.service.posting.reply_context(route, event, fields, roster_version=roster_version,
+                                                      scenario=scenario)
         rules = self.service.group_rules
         if not rules._accepted(event):
             return {}
@@ -299,12 +303,13 @@ class WeComReplyConfiguration:
             route = draft["route"]
             scenario = draft["scenario"]
             if route is None or not isinstance(event_id, str) or not event_id or len(event_id) > 128:
-                raise ValueError("S03 原消息预览需要选择一个群并填写有效事件 ID")
-            record = self.store.get("posting_record" if scenario == SCENARIO else self.service.group_rules.decision_kind, event_id)
+                raise ValueError("原消息预览需要选择一个群并填写有效事件 ID")
+            publication = scenario in PUBLICATION_SCENARIOS
+            record = self.store.get("posting_record" if publication else self.service.group_rules.decision_kind, event_id)
             source = self.store.event_record(event_id)
             event = source["payload"] if source and source["result"].get("accepted") is True else None
-            if (not record or (record["reason"] != SCENARIO if scenario == SCENARIO
-                              else record["state"] != PURCHASE_BRANCHES[scenario]) or not event
+            if (not record or (scenario not in ({record["reason"]} | {hit["reason"] for hit in record.get("violations", ())})
+                               if publication else record["state"] != PURCHASE_BRANCHES[scenario]) or not event
                     or any(event.get(field) != route[field] for field in ROUTE_FIELDS)
                     or not self.service.wecom_source_current(event)):
                 raise ValueError("在所选群内未找到符合场景的可预览原消息")
@@ -316,7 +321,7 @@ class WeComReplyConfiguration:
                         raise ValueError("首查原消息或查货结果已不可核实")
                     effective = effective["reply_plan"]
                 else:
-                    effective = self._resolve(self._global(), candidate, scenario=scenario,
+                    effective = self._resolve(self._global(scenario), candidate, scenario=scenario,
                         context_reader=lambda fields: self._context(scenario, route, event, fields))
             return {**effective, "preview_target": {"message_id": event["message_id"], "sender_id": event["sender_id"]}}
 

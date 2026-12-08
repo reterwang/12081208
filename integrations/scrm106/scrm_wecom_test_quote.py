@@ -273,6 +273,8 @@ class WeComTestQuoteExecutor:
                 **({"steps": {name: {field: step[field] for field in ("command", "state", "proof_level", "reason")}
                                for name, step in evidence["steps"].items()}} if "steps" in evidence else {}),
                  **({"purpose": evidence["purpose"]} if "purpose" in evidence else {}),
+                **({"quote_local_echo_confirmed": True} if evidence.get("configured_promotion") is True
+                   and evidence["steps"]["quote"].get("confirmation") == "local_outbound_echo" else {}),
                 "receiver_visible": False, "recipient_read": False}
 
     @staticmethod
@@ -475,6 +477,8 @@ class WeComTestQuoteExecutor:
             evidence["purpose"] = body["purpose"]
         if "purpose" not in body and self.configuration_fields <= body.keys():
             evidence["mention_text"] = body["mention_text"]
+        if body.get("reason") == "publication_unrelated_promotion" and self.configuration_fields <= body.keys():
+            evidence.update(configured_promotion=True, mention_text=body["mention_text"])
         with closing(self.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             prior = connection.execute("SELECT * FROM middle_platform_outbound WHERE scope=? AND action_key=?",
@@ -554,8 +558,6 @@ class WeComTestPostingCorrectionExecutor(WeComTestQuoteExecutor):
                 or body["reason"] not in ("publication_link_missing", "publication_unrelated_promotion")):
             raise ValueError("invalid posting correction contents")
         if self.configuration_fields <= body.keys():
-            if body["reason"] != "publication_link_missing":
-                raise ValueError("reply configuration is limited to missing-link corrections")
             for name in ("quote", "mention"):
                 text = body["text"] if name == "quote" else body["mention_text"]
                 if (not isinstance(text, str) or len(text) > 2000

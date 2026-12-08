@@ -183,6 +183,10 @@ function policyContext(event) {
 function route() {
   const [page, tab] = location.hash.slice(1).split('/');
   currentPage = navigation.some(item => item[0] === page) ? page : 'overview';
+  if (session?.role === 'reply_admin' && !['policies', 'settings'].includes(currentPage)) {
+    currentPage = 'policies';
+    history.replaceState(null, '', '#policies');
+  }
   if (state && currentPage === 'simulation' && !environment().simulationAllowed) {
     currentPage = 'settings';
     history.replaceState(null, '', '#settings');
@@ -205,7 +209,8 @@ function groupArrivalsContext() {
 }
 
 function shellNavigation(items) {
-  return items.filter(([page]) => page !== 'simulation' || environment().simulationAllowed).map(([page, label, symbol]) => `<button class="nav-item ${currentPage === page ? 'active' : ''}" data-action="navigate" data-page="${page}" ${currentPage === page ? 'aria-current="page"' : ''}>${icon(symbol)}<span>${label}</span>${page === 'pending' ? `<span class="nav-count">${state.issues.filter(issue => issue.state === 'open').length || ''}</span>` : ''}</button>`).join('');
+  return items.filter(([page]) => (session?.role !== 'reply_admin' || ['policies', 'settings'].includes(page))
+    && (page !== 'simulation' || environment().simulationAllowed)).map(([page, label, symbol]) => `<button class="nav-item ${currentPage === page ? 'active' : ''}" data-action="navigate" data-page="${page}" ${currentPage === page ? 'aria-current="page"' : ''}>${icon(symbol)}<span>${label}</span>${page === 'pending' ? `<span class="nav-count">${state.issues.filter(issue => issue.state === 'open').length || ''}</span>` : ''}</button>`).join('');
 }
 
 function renderShell() {
@@ -214,6 +219,8 @@ function renderShell() {
   const pending = state.issues.filter(issue => issue.state === 'open').length;
   const [roleLabel, roleMark] = session.role === 'admin' ? ['管理员', '管']
     : session.role === 'reply_admin' ? ['文案配置员', '文'] : ['运营', '运'];
+  const mobileNavigation = session.role === 'reply_admin' ? [['policies', '配置', 'sliders'], ['settings', '我的', 'users']]
+    : [['overview', '总览', 'grid'], ['business', '业务', 'briefcase'], ['pending', '待办', 'check'], ['settings', '我的', 'users']];
   application.innerHTML = `<aside class="sidebar" aria-label="主要导航">
     <div class="brand-lockup"><span class="brand-mark" aria-hidden="true">商</span><div><div class="brand-name">${WORKBENCH_NAME}</div><div class="brand-subtitle">BUSINESS OPERATIONS</div></div></div>
     <nav class="nav-list">${shellNavigation(navigation.slice(0, 7))}</nav>
@@ -223,7 +230,7 @@ function renderShell() {
     <header class="mobile-header"><div class="mobile-brand"><span class="brand-mark" aria-hidden="true">商</span><span>${WORKBENCH_NAME}</span><span class="environment-chip">${escape(currentEnvironment.chip)}</span></div><div class="mobile-page-title"><h1>${title}</h1><button class="text-button" data-action="notifications" aria-label="站内通知">${icon('bell')}</button></div></header>
     <div id="connection-status" class="notice warning connection-status" role="status" hidden></div>
     <main id="page-content" class="page-content" tabindex="-1"></main>
-    <nav class="mobile-bottom-nav" aria-label="移动导航">${[['overview', '总览', 'grid'], ['business', '业务', 'briefcase'], ['pending', '待办', 'check'], ['settings', '我的', 'users']].map(([page, label, symbol]) => `<button data-action="navigate" data-page="${page}" class="${currentPage === page ? 'active' : ''}" ${currentPage === page ? 'aria-current="page"' : ''}>${icon(symbol)}<span>${label}</span></button>`).join('')}</nav>
+    <nav class="mobile-bottom-nav" aria-label="移动导航">${mobileNavigation.map(([page, label, symbol]) => `<button data-action="navigate" data-page="${page}" class="${currentPage === page ? 'active' : ''}" ${currentPage === page ? 'aria-current="page"' : ''}>${icon(symbol)}<span>${label}</span></button>`).join('')}</nav>
   </div>`;
   application.setAttribute('aria-busy', 'false');
   updateConnectionStatus();
@@ -660,11 +667,16 @@ function postingCorrectionSteps(action) {
   const proof = action?.outcome;
   if (proof?.purpose !== 'posting_publication_correction' || !proof.steps) return '';
   const labels = {submitted: '已提交', unknown: '结果待核', blocked: '未发出', not_sent: '未发送'};
-  return `引用：${labels[proof.steps.quote?.state] || '未提供'}；单独 @：${labels[proof.steps.mention?.state] || '未提供'}`;
+  const label = name => proof.steps[name]?.reason === 'configured_disabled' ? '配置关闭' : labels[proof.steps[name]?.state] || '未提供';
+  const plan = proof.reply_plan || action.payload?.reply_plan;
+  const configuration = plan ? `；配置：全局 v${plan.config_versions.global} / 本群 v${plan.config_versions.group}；引用正文来源：${plan.sources.quote_text === 'group_override' ? '本群' : '通用'}；@ 正文来源：${plan.sources.mention_text === 'group_override' ? '本群' : '通用'}` : '';
+  return `引用：${label('quote')}；单独 @：${label('mention')}${configuration}`;
 }
 
 function messageSendStatus(action) {
   const proof = action.outcome || {};
+  if (action.kind === 'posting_reminder' && proof.reason === 'configured_disabled') return ['群回复已关闭', 'neutral', '本次两段均关闭；违规事实、次数及后台登记仍保留。'];
+  if (action.kind === 'posting_reminder' && proof.reason === 'reply_configuration_invalid') return ['配置缺项、未发送', 'warning', `本次整组未发送：${proof.reply_plan?.reason || '请核对群回复配置'}。后台登记仍保留。`];
   if (action.kind === 'posting_reminder' && proof.remediation_status === 'partial') return ['整改部分完成', 'warning', '引用已提交，单独 @ 尚未完成；请核对分步回执，不自动重发。'];
   if (action.state === 'cancelled') return ['已取消', 'neutral', proof.reason === 'queued_message_reassessment' ? '发送前按最新条件重新核对，此版本拟发文案已取消。' : '这条发送指令已取消。'];
   if (action.state === 'queued') return isPaused(action) ? ['范围已暂停', 'warning', '当前暂停提交此通知。'] : ['待提交', 'neutral', '等待工作台按现有规则处理。'];
@@ -703,12 +715,18 @@ function renderMessageReceipt(action) {
   const [label, tone, reason] = messageSendStatus(action);
   const [targetLabel, target] = messageTarget(action);
   const proof = action.outcome || {};
+  const plan = proof.reply_plan || action.payload?.reply_plan;
+  const configured = action.kind === 'posting_reminder' && plan?.scenario === 'publication_link_missing';
+  const copy = configured ? `<div class="key-value"><span class="caption muted">引用目标（原消息 ID）</span><p class="source-quote">${escape(plan.quote_enabled ? proof.quoted_message_id || '未提供' : '配置关闭')}</p></div>
+    <div class="key-value"><span class="caption muted">艾特对象（成员 ID）</span><p class="source-quote">${escape(plan.mention_enabled ? proof.mention_member_ids?.join('、') || '未提供' : '配置关闭')}</p></div>
+    ${[['quote', '引用'], ['mention', '艾特']].map(([name, title]) => `<div class="key-value"><span class="caption muted">${title}${plan[name + '_enabled'] ? '正文' : '备用正文（配置关闭）'}</span><p class="source-quote">${escape(plan[name + '_text'] || '未填写')}</p></div>`).join('')}`
+    : `<div class="key-value"><span class="caption muted">拟发文案</span><p class="source-quote">${escape(action.payload?.text || '未提供')}</p></div>`;
   const scrmRecorded = proof.synthetic !== true && proof.binding_id && proof.account_id && action.scope && action.action_key && proof.scope === action.scope &&
     proof.action_key === action.action_key && action.payload?.conversation_id && proof.conversation_id === action.payload.conversation_id;
   return `<div class="drawer-status">${badge(label, tone)}<span class="caption muted">${formatTime(action.updated_at)}</span></div>
     <p class="muted">${escape(reason)}</p>${postingCorrectionSteps(action) ? `<p class="caption muted">${escape(postingCorrectionSteps(action))}</p>` : ''}${scrmRecorded ? '<p class="caption muted">SCRM 已登记发送指令，登记不等于发出。</p>' : ''}
     <div class="key-value"><span class="caption muted">${targetLabel}</span><p class="source-quote">${escape(target)}</p></div>
-    <div class="key-value"><span class="caption muted">拟发文案</span><p class="source-quote">${escape(action.payload?.text || '未提供')}</p></div>`;
+    ${copy}`;
 }
 
 function renderDemandReceipts(demand) {
@@ -727,20 +745,24 @@ function wecomReplyPreview(entity) {
   if (!preview) return '';
   const { quote } = preview;
   const event = quote?.event_id ? sourceEvents(entity).find(item => item.event_id === quote.event_id) : null;
-  const originalText = event?.content?.text || event?.text;
+  const originalText = event?.content?.text || event?.text || quote?.text;
   const messageIdLabel = entity.synthetic === true ? '模拟原消息 ID' : entity.synthetic === false ? '企微原消息 ID' : '原消息 ID';
   const reason = {
     native_quote_unverified: '原消息已定位；企微原生引用发送尚未验收，当前不会外发。',
     quote_source_unverified: '无法核实这条求购的原消息；不会用其他消息替代，不外发。',
     inventory_unverified: '本次查数暂未核实；不会按“无匹配”回复，不外发。',
+    group_rule_recorded_preview: '此处显示首查判定时保存的正文；提交结果见授权群规则。',
   }[preview.reason] || '仅供工作台查看，不外发。';
   const template = { matched: '有匹配', empty: '无匹配' }[preview.template];
+  const copy = preview.reply_text;
+  const version = copy?.source === 'group_override' ? `分群覆盖 v${copy.group_version}`
+    : copy ? `全局默认 v${copy.global_version}` : preview.template_version !== undefined ? `v${preview.template_version}` : '';
   return `<section class="detail-block" aria-labelledby="wecom-reply-preview">
-    <div class="card-header"><h2 id="wecom-reply-preview">企微引用回复预览</h2>${badge(preview.status === 'preview' ? '仅预览，未发送' : '不外发', preview.status === 'preview' ? 'neutral' : 'warning')}</div>
+    <div class="card-header"><h2 id="wecom-reply-preview">企微引用回复预览</h2>${badge(preview.reason === 'group_rule_recorded_preview' ? '判定正文留档' : preview.status === 'preview' ? '仅预览，未发送' : '不外发', preview.status === 'preview' ? 'neutral' : 'warning')}</div>
     ${preview.data_domain === 'sample' ? '<p class="caption muted">库存来源：演练样本，不可作为真实可售或下单依据。</p>' : ''}
     <p class="muted">${reason}</p>
-    ${quote ? `<div><h3>拟引用的求购原消息</h3>${originalText ? `<p class="source-quote">${escape(originalText)}</p>` : '<p class="muted">详情中未找到此 ID 对应的原文。</p>'}<p class="caption muted source-quote">${messageIdLabel}：${escape(quote.message_id)} · 发送人 ID：${escape(quote.sender_id)} · 会话 ID：${escape(quote.conversation_id)}</p></div>` : ''}
-    ${preview.text ? `<div><h3>回复正文${template ? ` · ${template} v${escape(preview.template_version)}` : ' · 核实提示'}</h3><p class="source-quote">${escape(preview.text)}</p></div>` : ''}
+    ${quote ? `<div><h3>拟引用的求购原消息</h3>${originalText ? `<p class="source-quote">${escape(originalText)}</p>` : '<p class="muted">详情中未找到此 ID 对应的原文。</p>'}<p class="caption muted source-quote">${messageIdLabel}：${escape(quote.message_id)} · 发送人 ID：${escape(quote.sender_id)} · 会话 ID：${escape(quote.conversation_id ?? preview.route?.group_id)}</p></div>` : ''}
+    ${preview.text ? `<div><h3>回复正文${template ? ` · ${template} ${escape(version)}` : ' · 核实提示'}</h3><p class="source-quote">${escape(preview.text)}</p></div>` : ''}
   </section>`;
 }
 

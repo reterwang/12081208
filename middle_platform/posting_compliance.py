@@ -111,8 +111,19 @@ class GroupPostingCompliance:
                 or not self.started_at < event["occurred_at"] <= self.clock() + 5):
             return
         event_id = event["event_id"]
+        configuration = getattr(self.trade, "reply_configuration", None)
+        reply_plan = None
+        if configuration is not None:
+            try:
+                reply_plan = configuration.plan({field: event[field] for field in ROUTE_FIELDS})
+            except (AttributeError, KeyError, PermissionError, TypeError, ValueError):
+                reply_plan = {"scenario": "publication_link_missing", "valid": False,
+                    "reason": "reply_configuration_unavailable", "errors": [],
+                    "quote_enabled": False, "mention_enabled": False, "quote_text": "", "mention_text": "",
+                    "config_versions": {}, "sources": {}}
         self.store.queue("posting-check:" + event_id, "posting_check", event_id, {
             "batch_id": batch_id, "activation": self.activation,
+            **({"reply_plan": reply_plan} if reply_plan is not None else {}),
             "reminders_at_intake": self._send_enabled() and self.trade.wecom_source_current(event, sending=True),
             **({"publication_reminders_at_intake": self._send_enabled() and self._test_publication_source_current(event)}
                if self.test_remediation is not None else {}),
@@ -215,9 +226,10 @@ class GroupPostingCompliance:
         return ("merchant", merchant) if merchant else ("skip", "")
 
     @staticmethod
-    def _payload(event, targeted=False):
+    def _payload(event, targeted=False, plan=None):
         return {"conversation_id": event["conversation_id"], "group_id": event["group_id"],
-                "text": PUBLICATION_REMINDER_TEXT if targeted else REMINDER_TEXT,
+                "text": plan["quote_text"] if plan is not None else PUBLICATION_REMINDER_TEXT if targeted else REMINDER_TEXT,
+                **({"reply_plan": plan} if plan is not None else {}),
                 "message_class": GROUP_POSTING_REMINDER_CLASS, "source_event_id": event["event_id"]}
 
     def _check(self, action):
@@ -253,10 +265,13 @@ class GroupPostingCompliance:
                     "group_id": event["group_id"], "merchant_id": merchant, "state": "open", "pause_scope": "none",
                     "evidence_ids": [identifier]})
                 record["issue_id"] = issue_id
+                plan = payload.get("reply_plan") if reason == "publication_link_missing" else None
+                if plan is not None:
+                    record["reply_plan"] = plan
                 if self._send_enabled() and (payload["reminders_at_intake"]
                         or targeted and payload.get("publication_reminders_at_intake") is True):
                     key = "posting-reminder:" + identifier
-                    self.store.queue(key, REMINDER_KIND, identifier, self._payload(event, targeted), group_id=event["group_id"], merchant_id=merchant)
+                    self.store.queue(key, REMINDER_KIND, identifier, self._payload(event, targeted, plan), group_id=event["group_id"], merchant_id=merchant)
                     record["action_key"] = key
             self.store.put("posting_record", identifier, record)
             self.store.audit("posting-check:" + identifier, "group_posting_" + state, event["group_id"], identifier,
@@ -320,7 +335,7 @@ class GroupPostingCompliance:
                 or record.get("action_key") != action["action_key"] or record["sender_id"] != event["sender_id"]
                 or not self._in_scope(event) or action["group_id"] != event["group_id"]
                 or not source_current
-                or action["payload"] != self._payload(event, targeted)):
+                or action["payload"] != self._payload(event, targeted, record.get("reply_plan"))):
             return None
         roster_version = record.get("roster_version")
         if (self.roster.configured or targeted or roster_version is not None) and (
@@ -338,6 +353,9 @@ class GroupPostingCompliance:
         return self.test_remediation.send(action, event, record["reason"], eligible)
 
     def _native_reminder(self, action, event):
+        plan = action["payload"].get("reply_plan")
+        if plan is not None and any(plan["config_versions"].values()):
+            return self._configured_native_reminder(action, event, plan)
         key = action["action_key"]
         route = {field: event[field] for field in ROUTE_FIELDS}
 
@@ -361,6 +379,77 @@ class GroupPostingCompliance:
                 "receiver_visible": False, "recipient_read": False,
                 "proof_level": "submission" if state == "submitted" else "none"}
 
+    def _configured_native_reminder(self, action, event, plan):
+        route = {field: event[field] for field in ROUTE_FIELDS}
+        steps = {name: {"command": command, "state": "not_sent", "proof_level": "none",
+                         "reason": "not_attempted" if plan[name + "_enabled"] else "configured_disabled"}
+                 for name, command in (("quote", 11068), ("mention", 11069))}
+        for name in steps:
+            if not plan[name + "_enabled"]:
+                continue
+            key = action["action_key"] + ":" + name
+
+            def prepare():
+                live = self.store.action(action["action_key"])
+                if (not live or live["state"] != "executing" or live["lease_token"] != action["lease_token"]
+                        or not self._group_allowed(event["group_id"]) or self._reminder_source(live) != (event, True)):
+                    return None, "reminder_no_longer_eligible"
+                quote = {field: event[field] for field in ("event_id", "message_id", "sender_id")}
+                quote["text"] = event["content"]["text"]
+                return self.outbound.native_action(key=key, route=route, quote=quote, text=plan[name + "_text"],
+                    sender=event["sender_id"], mention=name == "mention", member_only=name == "mention",
+                    mention_only=name == "mention")
+
+            attempt = self.outbound.attempt(key, {"route": route, "source_event_id": event["event_id"],
+                "source": "posting_publication_correction"}, prepare)
+            state = {"not_sent": "blocked", "submitted": "submitted", "failed": "unknown"}.get(attempt["status"], "unknown")
+            steps[name].update(state=state, reason=attempt["reason"], proof_level="submission" if state == "submitted" else "none")
+            if state != "submitted":
+                break
+        return self._configured_outcome(event, plan, steps)
+
+    @staticmethod
+    def _configured_outcome(event, plan, steps):
+        active = [steps[name] for name in steps if plan[name + "_enabled"]]
+        complete = all(step["state"] == "submitted" for step in active)
+        partial = not complete and any(step["state"] == "submitted" for step in active)
+        blocked = not partial and active[0]["state"] == "blocked"
+        return {"state": "submitted" if complete else "blocked" if blocked else "unknown", "steps": steps,
+            "remediation_status": "submitted" if complete else "partial" if partial else "not_sent" if blocked else "unknown",
+            "purpose": "posting_publication_correction", "operation": "native_quote_then_mention",
+            "quoted_message_id": event["message_id"], "mention_member_ids": [event["sender_id"]] if plan["mention_enabled"] else [],
+            "reason": "" if complete else next(step["reason"] for step in active if step["state"] != "submitted"),
+            "synthetic": True, "definitely_not_sent": blocked, "receiver_visible": False, "recipient_read": False,
+            "proof_level": "submission" if complete or partial else "none"}
+
+    def action_view(self, action):
+        if action["kind"] != REMINDER_KIND or action["state"] not in {"executing", "unknown"}:
+            return action
+        plan = action["payload"].get("reply_plan")
+        if plan is None or not plan["valid"] or not any(plan["config_versions"].values()):
+            return action
+        source = self.store.event_record(action["subject"])
+        if source is None:
+            return action
+        event = source["payload"]
+        steps, found = {}, False
+        route = {field: event[field] for field in ROUTE_FIELDS}
+        for name, command in (("quote", 11068), ("mention", 11069)):
+            enabled = plan[name + "_enabled"]
+            step = {"command": command, "state": "not_sent", "proof_level": "none",
+                    "reason": "not_attempted" if enabled else "configured_disabled"}
+            attempt = self.store.get(self.outbound.kind, action["action_key"] + ":" + name) if enabled else None
+            if (attempt is not None and attempt.get("route") == route
+                    and attempt.get("source_event_id") == action["subject"]):
+                found = True
+                state = {"not_sent": "blocked", "submitted": "submitted"}.get(attempt["status"], "unknown")
+                step.update(state=state, reason=attempt["reason"], proof_level="submission" if state == "submitted" else "none")
+            steps[name] = step
+        if not found:
+            return action
+        outcome = self._configured_outcome(event, plan, steps)
+        return {**action, "outcome": {**action["outcome"], **outcome, "reply_plan": plan}}
+
     def _dispatch(self, action):
         key = action["action_key"]
         with self.store.transaction():
@@ -376,7 +465,16 @@ class GroupPostingCompliance:
         if not claimed:
             return
         try:
-            if targeted:
+            plan = claimed["payload"].get("reply_plan")
+            if plan is not None and (not plan["valid"] or not (plan["quote_enabled"] or plan["mention_enabled"])):
+                reason = "reply_configuration_invalid" if not plan["valid"] else "configured_disabled"
+                outcome = {"state": "blocked", "remediation_status": "not_sent", "reason": reason,
+                    "reply_plan": plan, "purpose": "posting_publication_correction", "definitely_not_sent": True,
+                    "receiver_visible": False, "recipient_read": False, "proof_level": "none",
+                    "steps": {name: {"command": command, "state": "not_sent", "proof_level": "none",
+                                     "reason": reason if plan[name + "_enabled"] else "configured_disabled"}
+                              for name, command in (("quote", 11068), ("mention", 11069))}}
+            elif targeted:
                 outcome = (self._test_reminder(claimed, event)
                            if self.test_remediation is not None and self.trade.group_whitelist.mode == "test"
                            else self._native_reminder(claimed, event))
@@ -385,6 +483,8 @@ class GroupPostingCompliance:
                     self.store.settle(key, "cancelled", {"reason": "reminder_no_longer_eligible"}, token=claimed["lease_token"])
                     return
                 outcome = self._receipt(action, event, self.trade.messenger.send(action["payload"], key))
+            if plan is not None:
+                outcome["reply_plan"] = plan
         except Exception:
             outcome = self._receipt(action, event, None)
         with self.store.transaction():

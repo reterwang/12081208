@@ -61,6 +61,7 @@ from scrm_trade_inbox import (
 from scrm_weling_clients import WelingDirectoryError, probe_client
 from scrm_wecom_test_quote import (ENABLED as WECOM_TEST_QUOTE_ENABLED, GROUP as WECOM_TEST_QUOTE_GROUP,
                                    KEY_FILE as WECOM_TEST_QUOTE_KEY_FILE, PATH as WECOM_TEST_QUOTE_PATH,
+                                   INSPECT_PATH as WECOM_TEST_QUOTE_INSPECT_PATH,
                                    VENDOR_ENDPOINT as WECOM_TEST_QUOTE_ENDPOINT,
                                    WeComQuoteSession, WeComTestQuoteExecutor, vendor_command as wecom_test_quote_command)
 from scrm_personal_directory import (
@@ -24032,7 +24033,7 @@ class CallbackHandler(BaseHTTPRequestHandler):
         path = parsed.path
         cookie_header = self.headers.get("Cookie")
 
-        local_quote = trade_inbox_local_test_quote() and self.path == WECOM_TEST_QUOTE_PATH
+        local_quote = trade_inbox_local_test_quote() and self.path in {WECOM_TEST_QUOTE_PATH, WECOM_TEST_QUOTE_INSPECT_PATH}
         if trade_inbox_local_read_only() and (
             (self.path != "/wecom" and not local_quote) or not self.trade_inbox_local_origin() or self.headers.get_all("Origin")
             or self.headers.get_all("Referer") or any(name.lower().startswith("sec-fetch-") for name in self.headers)
@@ -24053,13 +24054,13 @@ class CallbackHandler(BaseHTTPRequestHandler):
                 else:
                     self.trade_inbox_post(path)
                 return
-            if path not in {"/wecom", "/v1/channel/send", "/v1/channel/inspect", WECOM_TEST_QUOTE_PATH,
+            if path not in {"/wecom", "/v1/channel/send", "/v1/channel/inspect", WECOM_TEST_QUOTE_PATH, WECOM_TEST_QUOTE_INSPECT_PATH,
                             "/api/auth/apply", "/api/auth/login", "/api/auth/continue", "/api/auth/logout",
                             "/api/auth/renew", "/api/update/install"}:
                 self.write_json({"error": "not_found"}, status=404)
                 return
 
-        if path == WECOM_TEST_QUOTE_PATH:
+        if path in {WECOM_TEST_QUOTE_PATH, WECOM_TEST_QUOTE_INSPECT_PATH}:
             if self.client_address[0] not in {"127.0.0.1", "::1"}:
                 self.write_json({"error": "wecom_test_quote_requires_loopback"}, status=403)
                 return
@@ -24072,7 +24073,8 @@ class CallbackHandler(BaseHTTPRequestHandler):
                     self.write_json({"error": "invalid_wecom_test_quote_body_size"}, status=413)
                     return
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
-                self.write_json(executor.send(payload, authorization))
+                self.write_json(executor.inspect(payload, authorization) if path == WECOM_TEST_QUOTE_INSPECT_PATH
+                                else executor.send(payload, authorization))
             except ChannelExecutionError as exc:
                 self.write_json({"error": exc.code}, status=exc.status)
             except (ValueError, TypeError, RecursionError):

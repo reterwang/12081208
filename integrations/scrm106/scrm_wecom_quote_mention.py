@@ -14,19 +14,25 @@ MENTION_TEXT = "请查看上面的回复。"
 COMMANDS = {"quote": 11068, "mention": 11069}
 
 
-def initial_steps():
+def initial_steps(mention_author=True, *, quote_enabled=True, retain_disabled=False):
+    enabled = {"quote": quote_enabled, "mention": mention_author}
     return {name: {"command": command, "state": "not_sent", "proof_level": "none",
-                   "reason": "not_attempted" if name == "quote" else "quote_not_submitted"}
-            for name, command in COMMANDS.items()}
+                   "reason": ("configured_disabled" if not enabled[name] else "not_attempted" if name == "quote"
+                              else "quote_not_submitted" if quote_enabled else "mention_not_attempted")}
+            for name, command in COMMANDS.items() if enabled[name] or retain_disabled}
 
 
 def combined_result(steps):
-    quote, mention = steps["quote"], steps["mention"]
-    if quote["state"] == "submitted":
-        if mention["state"] == "submitted":
-            return "submitted", "", "submission"
-        return "partial", mention["reason"], "submission"
-    return ("blocked" if quote["state"] in ("blocked", "not_sent") else "unknown"), quote["reason"], "none"
+    enabled = [step for step in steps.values()
+               if not (step["state"] == "not_sent" and step["reason"] == "configured_disabled")]
+    if not enabled:
+        return "blocked", "configured_disabled", "none"
+    incomplete = next((step for step in enabled if step["state"] != "submitted"), None)
+    if incomplete is None:
+        return "submitted", "", "submission"
+    if any(step["state"] == "submitted" for step in enabled):
+        return "partial", incomplete["reason"], "submission"
+    return ("blocked" if incomplete["state"] in ("blocked", "not_sent") else "unknown"), incomplete["reason"], "none"
 
 
 def _submitted(response, command, client):
@@ -82,12 +88,15 @@ def _exception_diagnostic(exception):
 
 
 def quote_then_mention(command, client, *, conversation_id, message_id, sender_id, text, verify, save,
-                       confirm_quote=None):
-    steps = initial_steps()
+                       confirm_quote=None, mention_author=True, quote_enabled=True, mention_text=MENTION_TEXT,
+                       retain_disabled=False):
+    steps = initial_steps(mention_author, quote_enabled=quote_enabled, retain_disabled=retain_disabled)
     payloads = {"quote": {"conversation_id": conversation_id, "message_id": message_id, "text": text},
-                "mention": {"conversation_id": conversation_id, "content": MENTION_TEXT, "at_list": [sender_id]}}
-    for name, operation in COMMANDS.items():
-        step = steps[name]
+                "mention": {"conversation_id": conversation_id, "content": mention_text, "at_list": [sender_id]}}
+    for name, step in steps.items():
+        if step["reason"] == "configured_disabled":
+            continue
+        operation = COMMANDS[name]
         step.update(state="unknown", reason=f"native_{name}_submission_unknown")
         save(deepcopy(steps))
         try:
@@ -113,7 +122,7 @@ def quote_then_mention(command, client, *, conversation_id, message_id, sender_i
                                 confirmation="local_outbound_echo", local_echo=echo)
             except (ChannelExecutionError, OSError, ValueError, sqlite3.Error, http.client.HTTPException) as exc:
                 step["confirmation_diagnostic"] = _exception_diagnostic(exc)
-        if name == "quote" and step["state"] == "submitted":
+        if name == "quote" and step["state"] == "submitted" and mention_author:
             steps["mention"]["reason"] = "mention_not_attempted"
         save(deepcopy(steps))
         if step["state"] != "submitted":

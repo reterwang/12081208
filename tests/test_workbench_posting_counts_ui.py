@@ -35,7 +35,8 @@ const actions = [
 ].map(action => ({...action, group_id: group, kind: 'posting_reminder'}));
 
 const element = {dataset: {}, innerHTML: ''};
-const nodes = {'#application': {setAttribute() {}}, '#drawer-root': {replaceChildren() {}},
+const drawer = {innerHTML: '', replaceChildren() {}, querySelector: () => ({focus() {}})};
+const nodes = {'#application': {setAttribute() {}}, '#drawer-root': drawer,
   '#modal': {addEventListener() {}, open: false}, '#page-content': element};
 const handlers = {};
 globalThis.document = {body: {style: {}}, querySelector: selector => nodes[selector], querySelectorAll: () => [],
@@ -44,10 +45,11 @@ globalThis.window = {scrollY: 0, scrollTo() {}, addEventListener() {}, matchMedi
 globalThis.location = {hash: '#records'};
 const journal = [];
 globalThis.fetch = async (path, options) => {
-  assert.ok(path === '/api/session' || path === '/api/workbench/state');
+  assert.ok(path === '/api/session' || path === '/api/workbench/state' || path === '/api/matters/action/unknown');
   assert.equal(options.method, undefined);
   journal.push(path);
-  const payload = path === '/api/session' ? {authenticated: true, mode: 'connected', role: 'operator'} : {
+  const payload = path === '/api/matters/action/unknown' ? actions.find(action => action.action_key === 'unknown') :
+    path === '/api/session' ? {authenticated: true, mode: 'connected', role: 'operator'} : {
     synthetic: false, now: later, actions, posting_compliance: posting, directory: {accounts: [],
       groups: [{id: group, name: '授权群甲'}, {id: otherGroup, name: '授权群乙'}],
       merchants: [{id: sender, name: '同名商户'}, {id: otherSender, name: '同名商户'}]},
@@ -104,6 +106,25 @@ assert.match(row('不明样本'), /整改部分完成.*不自动重发.*引用�
 assert.match(row('待核样本'), /待核实/);
 assert.doesNotMatch(details(), /接收方可见已核实/);
 assert.deepEqual(journal, ['/api/session', '/api/workbench/state']);
+const correction = actions.find(action => action.action_key === 'unknown');
+correction.payload = {conversation_id: group, text: '备用引用正文<script>bad()</script>'};
+const plan = {scenario: 'publication_link_missing', quote_enabled: true, mention_enabled: true,
+  quote_text: correction.payload.text, mention_text: '本次实际艾特正文<商户>',
+  config_versions: {global: 3, group: 2}, sources: {quote_text: 'global_default', mention_text: 'group_override'}};
+Object.assign(correction.outcome, {quoted_message_id: '840001', mention_member_ids: [sender], reply_plan: plan});
+const open = {dataset: {action: 'matter', kind: 'action', id: 'unknown'}, matches: () => false,
+  closest: selector => selector === '[data-action]' ? open : null};
+await handlers.click({type: 'click', target: open, preventDefault() {}});
+const receipt = () => drawer.innerHTML.split('<h2>通知发送详情</h2>')[1].split('</section>')[0];
+assert.match(receipt(), /引用目标（原消息 ID）.*840001.*艾特对象（成员 ID）.*stable-sender-01/s);
+assert.match(receipt(), /引用正文.*备用引用正文&lt;script&gt;bad\(\)&lt;\/script&gt;.*艾特正文.*本次实际艾特正文&lt;商户&gt;/s);
+assert.match(receipt(), /全局 v3 \/ 本群 v2.*@ 正文来源：本群/s);
+plan.quote_enabled = false;
+correction.outcome.steps.quote = {state: 'not_sent', reason: 'configured_disabled'};
+await handlers.click({type: 'click', target: open, preventDefault() {}});
+assert.match(receipt(), /引用：配置关闭.*引用目标（原消息 ID）.*配置关闭.*引用备用正文（配置关闭）/s);
+assert.match(receipt(), /艾特正文.*本次实际艾特正文&lt;商户&gt;/s);
+assert.doesNotMatch(receipt(), /拟发文案|<script>|<商户>/);
 """
     result = run_command(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
                          cwd=Path(__file__).resolve().parents[1], timeout=15)

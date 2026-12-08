@@ -12,6 +12,7 @@ from .wecom_group_rules import ROUTE_FIELDS
 
 NATIVE_QUOTE = "native_quote"
 NATIVE_MENTION_AND_QUOTE = "native_mention_and_quote"
+NATIVE_MENTION = "native_mention"
 
 
 def outbound_key(*parts):
@@ -43,12 +44,14 @@ class WeComGroupOutbound:
         self.store, self.clock, self.channel = store, clock, channel
         self.source_current = source_current
 
-    def native_action(self, *, key, route, quote, text, merchant=None, sender=None, mention=False, member_only=False):
+    def native_action(self, *, key, route, quote, text, merchant=None, sender=None, mention=False, member_only=False,
+                      mention_only=False):
         """Validate native capability and (when targeted) the exact current group member."""
         channel = self.channel
         if channel is None:
             return None, "offline_channel_unavailable"
-        if (type(member_only) is not bool or member_only and (
+        if (type(mention_only) is not bool or mention_only and mention is not True
+                or type(member_only) is not bool or member_only and (
                 not isinstance(route, dict) or not isinstance(quote, dict) or not valid_id(key)
                 or mention is not True or merchant is not None or sender != quote.get("sender_id"))):
             return None, "native_action_unverified"
@@ -59,7 +62,7 @@ class WeComGroupOutbound:
                 or quote.get("event_id") != wecom_event_id(route["binding_id"], route["account_id"],
                                                           route["group_id"], quote["message_id"])):
             return None, "native_action_unverified"
-        operation = NATIVE_MENTION_AND_QUOTE if mention else NATIVE_QUOTE
+        operation = NATIVE_MENTION if mention_only else NATIVE_MENTION_AND_QUOTE if mention else NATIVE_QUOTE
         proof = channel.capabilities(dict(route))
         if (not isinstance(proof, dict) or proof.get("route") != route
                 or not isinstance(proof.get("operations"), (list, tuple)) or operation not in proof["operations"]):

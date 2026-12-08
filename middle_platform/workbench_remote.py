@@ -14,6 +14,7 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 
 from .contracts import IntegrationUnavailable
+from .wecom_reply_configuration import require_reply_configuration_actor
 from .posting_roster import unavailable_roster
 from .store import TradeConflict
 from .wecom_group_whitelist import unavailable_whitelist
@@ -84,6 +85,13 @@ def _payload(value, operator=None):
     elif "_operator" in result:
         raise ValueError("operator identity must come from the local session")
     return result
+
+
+def _reply_payload(value, operator):
+    if not isinstance(value, Mapping) or "_operator" in value:
+        raise ValueError("operator identity must come from the local session")
+    require_reply_configuration_actor(operator)
+    return {**value, "_operator": {"id": operator["id"], "role": operator["role"]}}
 
 
 def _invalid_constant(value):
@@ -207,6 +215,10 @@ class WorkbenchRemoteRuntime:
                 self._bridge_ready = True
             return result
 
+    def _reply_request(self, method, path, payload=None):
+        with self.lock:
+            return self._authenticated(method, path, payload)
+
     def snapshot(self, operator):
         _operator(operator)
         result = self._request("GET", "/state")
@@ -236,10 +248,22 @@ class WorkbenchRemoteRuntime:
         return self._request("POST", "/policies", _payload(payload, operator))
 
     def wecom_reply_templates(self):
-        return self._request("GET", "/settings/wecom-reply-templates")
+        return self._reply_request("GET", "/settings/wecom-reply-templates")
 
     def save_wecom_reply_templates(self, payload, operator):
-        return self._request("PUT", "/settings/wecom-reply-templates", _payload(payload, operator))
+        require_reply_configuration_actor(operator, editing=True)
+        return self._reply_request("PUT", "/settings/wecom-reply-templates", _reply_payload(payload, operator))
+
+    def wecom_reply_configuration(self, operator):
+        require_reply_configuration_actor(operator)
+        return self._reply_request("GET", "/wecom-reply-configuration")
+
+    def preview_wecom_reply_configuration(self, payload, operator):
+        return self._reply_request("POST", "/wecom-reply-configuration/preview", _reply_payload(payload, operator))
+
+    def save_wecom_reply_configuration(self, payload, operator):
+        require_reply_configuration_actor(operator, editing=True)
+        return self._reply_request("PUT", "/wecom-reply-configuration", _reply_payload(payload, operator))
 
     def wecom_group_arrivals(self, operator):
         _operator(operator)

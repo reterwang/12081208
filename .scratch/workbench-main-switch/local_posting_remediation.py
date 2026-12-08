@@ -78,17 +78,37 @@ class LocalPostingRemediation:
 
     def send(self, action, event, reason, eligible):
         outcome = self._outcome(action, event)
+        plan = action["payload"].get("reply_plan")
+        quote_enabled = plan["quote_enabled"] if plan is not None else True
+        mention_enabled = plan["mention_enabled"] if plan is not None else True
+        for name, enabled in (("quote", quote_enabled), ("mention", mention_enabled)):
+            if not enabled:
+                outcome["steps"][name].update(state="not_sent", reason="configured_disabled")
+        if not mention_enabled:
+            outcome["mention_member_ids"] = []
+        if plan is not None and (not plan["valid"] or not (quote_enabled or mention_enabled)):
+            outcome.update(state="blocked", remediation_status="not_sent", definitely_not_sent=True,
+                           reason="configured_disabled" if plan["valid"] else "reply_configuration_invalid")
+            for name, enabled in (("quote", quote_enabled), ("mention", mention_enabled)):
+                if enabled:
+                    outcome["steps"][name].update(state="not_sent", reason=outcome["reason"])
+            return outcome
         if reason not in PUBLICATION_VIOLATIONS or not self.source_current(event) or not eligible():
             outcome.update(state="blocked", remediation_status="not_sent", reason="posting_correction_no_longer_eligible",
                            definitely_not_sent=True)
-            for step in outcome["steps"].values():
-                step.update(state="not_sent", reason=outcome["reason"])
+            for name, enabled in (("quote", quote_enabled), ("mention", mention_enabled)):
+                if enabled:
+                    outcome["steps"][name].update(state="not_sent", reason=outcome["reason"])
             return outcome
         body = {**{field: self.route[field] for field in ROUTE_FIELDS if field != "group_id"},
             "conversation_id": self.route["group_id"], "source_event_id": event["event_id"],
             "message_id": event["message_id"], "sender_id": event["sender_id"],
-            "text": PUBLICATION_REMINDER_TEXT, "expires_at": int(self.trade.clock()) + USER_CONFIG["submission_ttl_seconds"],
+            "text": plan["quote_text"] if plan is not None else PUBLICATION_REMINDER_TEXT,
+            "expires_at": int(self.trade.clock()) + USER_CONFIG["submission_ttl_seconds"],
             "purpose": PURPOSE, "reason": reason}
+        if plan is not None:
+            body.update(quote_enabled=quote_enabled, mention_enabled=mention_enabled,
+                        mention_text=plan["mention_text"])
         key = KEY_PREFIX + event["event_id"].removeprefix("scrm:wecom:")
         outcome["transport_action_key"] = key
         try:
@@ -97,7 +117,7 @@ class LocalPostingRemediation:
             return outcome
         expected = {field: body[field] for field in ("scope", "binding_id", "account_id", "conversation_id", "source_event_id")}
         expected.update(action_key=key, purpose=PURPOSE, operation=OPERATION, quoted_message_id=event["message_id"],
-                        mention_member_ids=[event["sender_id"]], receiver_visible=False)
+                        mention_member_ids=[event["sender_id"]] if mention_enabled else [], receiver_visible=False)
         if not isinstance(receipt, dict) or any(receipt.get(field) != value for field, value in expected.items()):
             return outcome
         steps = receipt.get("steps")
@@ -110,9 +130,22 @@ class LocalPostingRemediation:
                     or step.get("proof_level") != ("submission" if step["state"] == "submitted" else "none")
                     or not isinstance(step.get("reason"), str) or len(step["reason"]) > 128):
                 return outcome
+            if plan is not None and not plan[name + "_enabled"] and (
+                    step["state"] != "not_sent" or step["reason"] != "configured_disabled"):
+                return outcome
         quote, mention = steps["quote"], steps["mention"]
-        if quote["state"] == "submitted":
-            complete = mention["state"] == "submitted"
+        if (quote_enabled and quote["state"] == "submitted") or not quote_enabled:
+            complete = (not mention_enabled or mention["state"] == "submitted")
+            if not quote_enabled and not complete:
+                blocked = mention["state"] in ("blocked", "not_sent")
+                if receipt.get("state") != ("blocked" if blocked else "unknown") or receipt.get("proof_level") != "none":
+                    return outcome
+                outcome.update(state="blocked" if blocked else "unknown", remediation_status="not_sent" if blocked else "unknown",
+                               definitely_not_sent=blocked, reason="posting_correction_rejected_by_channel" if blocked else
+                               "posting_correction_submission_unknown")
+                outcome["steps"] = {name: {field: step[field] for field in ("command", "state", "proof_level", "reason")}
+                                    for name, step in steps.items()}
+                return outcome
             if receipt.get("state") != ("submitted" if complete else "partial") or receipt.get("proof_level") != "submission":
                 return outcome
             outcome.update(state="submitted" if complete else "unknown", remediation_status="submitted" if complete else "partial",

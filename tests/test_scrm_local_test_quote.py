@@ -6,6 +6,7 @@ import pytest
 
 from tests.test_scrm_trade_inbox import LOCAL_FETCH, LOCAL_HOST, local_request
 from tests.test_wecom_test_purchase_quote import ORIGIN, OTHER, TOKEN, QuoteHarness
+from middle_platform.wecom_test_purchase_quote import INSPECT_PATH, PATH
 from tests.test_wecom_workbench_ingress import ACCOUNT, BINDING, CLIENT, GROUP, wecom_workbench
 
 
@@ -43,11 +44,12 @@ def local_quote(tmp_path, wecom_workbench):
     upstream = case.open_upstream
 
     def open_local(request, timeout=None):
-        if request.full_url != ORIGIN + scrm.WECOM_TEST_QUOTE_PATH:
+        if request.full_url not in (ORIGIN + PATH, ORIGIN + INSPECT_PATH):
             return upstream(request, timeout)
         body = json.loads(request.data)
-        quote.requests.append(body)
-        status, response, _ = local_request(scrm, scrm.WECOM_TEST_QUOTE_PATH, MACHINE_HEADERS,
+        path = INSPECT_PATH if request.full_url.endswith(INSPECT_PATH) else PATH
+        (quote.inspections if path == INSPECT_PATH else quote.requests).append(body)
+        status, response, _ = local_request(scrm, path, MACHINE_HEADERS,
                                            method="POST", payload=body)
         if status != 200:
             raise HTTPError(request.full_url, status, "fixture rejection", {}, io.BytesIO(response))
@@ -111,8 +113,6 @@ def test_local_quote_accepts_direct_profile_success_without_type_or_client(direc
         {"type": 11035, "data": {}, "client": CLIENT, "getData": True},
         {"type": 11068, "client": CLIENT, "data": {"conversation_id": GROUP,
             "message_id": quote_body["message_id"], "text": quote_body["text"]}},
-        {"type": 11069, "client": CLIENT, "data": {"conversation_id": GROUP,
-            "content": "请查看上面的回复。", "at_list": [quote_body["sender_id"]]}},
     ]
     quote.case.forbidden.assert_not_called()
 
@@ -167,13 +167,11 @@ def test_local_quote_requires_explicit_machine_mode_and_preserves_native_quote_c
         {"type": 11035, "data": {}, "client": CLIENT, "getData": True},
         {"type": 11068, "client": CLIENT, "data": {"conversation_id": GROUP, "message_id": "820001",
                                                    "text": reply["reply_preview"]["text"]}},
-        {"type": 11069, "client": CLIENT, "data": {"conversation_id": GROUP,
-            "content": "请查看上面的回复。", "at_list": ["fixture-buyer"]}},
     ]
     request, = quote.requests
     assert json.loads(send_local(quote, request)[1])["state"] == "submitted"
     assert send_local(quote, {**request, "text": request["text"] + "changed"})[0] == 409
-    assert len(quote.commands) == 3
+    assert len(quote.commands) == 2
     quote.case.forbidden.assert_not_called()
 
 

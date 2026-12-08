@@ -20,7 +20,8 @@ from .sandbox_runtime import SandboxClock
 from .sandbox_state import GROUPS, MERCHANTS, SandboxBackend, SandboxState
 from .store import TradeConflict, TradeStore
 from .wecom_inventory_reply import (DEFAULT_REPLY_TEMPLATES, InventoryFinding, group_inventory_finding,
-    render_wecom_inventory_reply, resolve_purchase_quote, validate_reply_templates)
+    read_reply_templates, render_wecom_inventory_reply, resolve_purchase_quote, resolve_reply_text, validate_reply_templates)
+from .wecom_reply_configuration import require_reply_configuration_actor
 from .workbench_simulation import DEFAULT_PRODUCTS, DIRECTORY, SCENARIOS, LimitedRecognizer
 
 
@@ -381,27 +382,37 @@ class WorkbenchRuntime:
         return self.service.posting.roster.confirm(payload, require_operator(operator, admin=True))
 
     def wecom_reply_templates(self):
-        stored = self.management.get("wecom_reply_templates", "current")
-        if stored is None:
-            return {**DEFAULT_REPLY_TEMPLATES, "_version": 0}
-        return {field: stored[field] for field in (*DEFAULT_REPLY_TEMPLATES, "_version")}
+        return read_reply_templates(self.management)
 
     def save_wecom_reply_templates(self, payload, operator):
-        actor = require_operator(operator, admin=True)
+        actor = require_reply_configuration_actor(operator, editing=True)
         fields = (*DEFAULT_REPLY_TEMPLATES, "expected_version")
         require_object(payload, fields)
-        templates = validate_reply_templates({field: payload.get(field) for field in DEFAULT_REPLY_TEMPLATES})
-        with self.management.transaction():
+        with self.lock, self.store.transaction(), self.management.transaction():
             before = self.wecom_reply_templates()
             expected_version = payload.get("expected_version")
             if type(expected_version) is not int or expected_version != before["_version"]:
                 raise TradeConflict("企微回复文案已更新，请刷新")
+            templates = validate_reply_templates({"matched": payload.get("matched"), "empty": payload.get("empty"),
+                                                  "new_seller": payload.get("new_seller", before["new_seller"])})
             if all(before[field] == value for field, value in templates.items()):
                 return before
             saved = self.management.put("wecom_reply_templates", "current", templates, expected_version=expected_version)
             after = {**templates, "_version": saved["_version"]}
             self._audit("wecom_reply_templates_changed", actor, {"before": before, "after": after}, management=True)
             return after
+
+    def wecom_reply_configuration(self, operator):
+        require_reply_configuration_actor(operator)
+        return self.service.reply_configuration.snapshot()
+
+    def preview_wecom_reply_configuration(self, payload, operator):
+        require_reply_configuration_actor(operator)
+        return self.service.reply_configuration.preview(payload)
+
+    def save_wecom_reply_configuration(self, payload, operator):
+        actor = require_reply_configuration_actor(operator, editing=True)
+        return self.service.reply_configuration.save(payload, actor)
 
     def _sample_finding(self, demand):
         unknown = InventoryFinding("unknown")
@@ -432,16 +443,24 @@ class WorkbenchRuntime:
     def _wecom_reply_preview(self, demand):
         if not self.synthetic and getattr(self.service.backend, "data_source", None) != "sample":
             return {}
+        if source := demand.get("group_rule_source"):
+            rules = self.service.group_rules
+            row = self.store.get(rules.decision_kind, source)
+            if not row or row.get("demand_id") != demand["id"] or not row.get("reply_preview"):
+                return {}
+            preview = row["reply_preview"]
+            return {"wecom_reply_preview": {**preview, "status": "preview", "data_domain": "sample",
+                    "template": row["state"], "reason": "group_rule_recorded_preview"}}
         quote_target = resolve_purchase_quote(self.store, demand, synthetic=self.synthetic)
         finding = self._sample_finding(demand)
         settings = self.wecom_reply_templates()
-        templates = {branch: settings[branch] for branch in DEFAULT_REPLY_TEMPLATES}
+        effective = resolve_reply_text(finding.state, settings)
         reason = ("quote_source_unverified" if quote_target is None else
                   "inventory_unverified" if finding.state == "unknown" else "native_quote_unverified")
         return {"wecom_reply_preview": {"status": "preview" if reason == "native_quote_unverified" else "blocked",
-                "reason": reason, "text": render_wecom_inventory_reply(data_domain="sample", current_group=finding, templates=templates),
+                "reason": reason, "text": render_wecom_inventory_reply(data_domain="sample", current_group=finding, effective=effective),
                 "template": finding.state if finding.state != "unknown" else None, "template_version": settings["_version"],
-                "data_domain": "sample", "quote": quote_target, "sendable": False}}
+                "reply_text": effective, "data_domain": "sample", "quote": quote_target, "sendable": False}}
 
     def _settings(self, directory, scope):
         values = {key: value for key, value in self.policy()["values"].items() if key != "automation_enabled"}

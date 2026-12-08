@@ -20,7 +20,8 @@ from middle_platform.group_product_csv import PREVIEW_NOTICE
 from middle_platform.posting_compliance import wecom_event_id
 from middle_platform.store import TradeStore
 from middle_platform.wecom_group_rules import SETTINGS, route_key
-from middle_platform.wecom_test_purchase_quote import KEY_PREFIX, PATH
+from middle_platform.wecom_test_purchase_quote import INSPECT_PATH, KEY_PREFIX, PATH
+from middle_platform.workbench_bridge import PREFIX
 
 
 FILTERS = {"brand": "苹果", "model": "iPhone 15 Pro", "memory": "8G", "capacity": "256G", "condition": "靓机"}
@@ -200,6 +201,81 @@ def reply(deployment, monkeypatch):
     case.ordinary_send.assert_not_called()
 
 
+@pytest.mark.parametrize("lookup_state", ["matched", "empty"])
+def test_configuration_changes_the_next_actual_quote_without_replaying_prior_work(reply, lookup_state):
+    credentials = reply.deployment["settings"]
+    login = reply.client.post("/api/session", json={"username": credentials.operator_id,
+        "password": Path(credentials.operator_key_file).read_text(encoding="utf-8")})
+    assert login.status_code == 200
+    csrf = {"X-CSRF-Token": login.json["csrf"]}
+    global_path = PREFIX + "/settings/wecom-reply-templates"
+    group_path = PREFIX + "/wecom-group-rules"
+    defaults = reply.client.get(global_path).json
+    saved = reply.client.put(global_path, headers=csrf, json={"expected_version": defaults["_version"],
+        "matched": "全局文案：{group_result}{other_result}。", "empty": "全局文案：{group_result}{other_result}。",
+        "new_seller": "全局卖家文案，请核对原帖。"})
+    assert saved.status_code == 200, saved.json
+    entry = reply.client.get(group_path).json["routes"][0]
+    assert entry["reply_text"][lookup_state]["source"] == "group_override"
+    group_settings = {**entry["settings"], lookup_state + "_text": "分群文案，请核对结果。"}
+    modes = {branch: "override" for branch in ("matched", "empty", "new_seller")}
+    payload = {"route": reply.route, "settings": group_settings, "reply_modes": modes,
+               "expected_version": entry["settings_version"], "expected_global_version": saved.json["_version"]}
+    result = reply.client.put(group_path + "/settings", json=payload, headers=csrf)
+    assert result.status_code == 200, result.json
+    assert reply.client.put(group_path + "/settings", json=payload, headers=csrf).status_code == 409
+    assert not reply.requests
+    filters = FILTERS if lookup_state == "matched" else {**FILTERS, "model": "iPhone 16 Pro"}
+    purchase, _ = reply.buy("new-overridden-purchase", filters=filters)
+    reply.run(60)
+    preview = reply.decision(purchase)["reply_preview"]
+    assert preview["source"] == "sample-miniapp-json" and preview["route"] == reply.route
+    assert preview["reply_text"]["source"] == "group_override" and preview["reply_text"]["branch"] == lookup_state
+    assert "分群文案" in preview["text"] and "全局文案" not in preview["text"]
+    assert reply.requests[0]["text"] == preview["text"]
+    assert reply.receipt(purchase)["status"] == "submitted"
+    modes[lookup_state] = "inherit"
+    payload["expected_version"] = result.json["settings_version"]
+    assert reply.client.put(group_path + "/settings", json=payload, headers=csrf).status_code == 200
+    assert len(reply.requests) == 1
+    reply.start()
+    reply.run(1)
+    assert len(reply.requests) == 1
+    purchase, _ = reply.buy("new-inherited-purchase", filters=filters)
+    reply.run(60)
+    preview = reply.decision(purchase)["reply_preview"]
+    assert preview["reply_text"]["source"] == "global_default" and preview["reply_text"]["global_version"] == saved.json["_version"]
+    assert "全局文案" in preview["text"] and "分群文案" not in preview["text"] and "{group_result}" not in preview["text"]
+    assert reply.requests[1]["text"] == preview["text"] and reply.requests[1]["message_id"] == purchase["message_id"]
+
+
+def test_copy_change_after_decision_preserves_action_key_without_submitting(reply, monkeypatch):
+    credentials = reply.deployment["settings"]
+    login = reply.client.post("/api/session", json={"username": credentials.operator_id,
+        "password": Path(credentials.operator_key_file).read_text(encoding="utf-8")})
+    csrf = {"X-CSRF-Token": login.json["csrf"]}
+    group_path = PREFIX + "/wecom-group-rules"
+    event, _ = reply.buy("purchase-decided-before-copy-change")
+    quotes = reply.service.test_purchase_quotes
+    dispatch = quotes.run
+    monkeypatch.setattr(quotes, "run", lambda: None)
+    reply.run(60)
+    assert reply.decision(event)["state"] == "matched" and reply.receipt(event) is None
+    entry = reply.client.get(group_path).json["routes"][0]
+    result = reply.client.put(group_path + "/settings", headers=csrf, json={"route": reply.route,
+        "settings": {**entry["settings"], "matched_text": "已更新正文。"},
+        "reply_modes": dict.fromkeys(entry["reply_text"], "override"), "expected_version": entry["settings_version"],
+        "expected_global_version": entry["global_reply_version"]})
+    assert result.status_code == 200, result.json
+    monkeypatch.setattr(quotes, "run", dispatch)
+    reply.run()
+    receipt = reply.receipt(event)
+    assert receipt["status"] == "not_sent" and receipt["reason"] == "test_quote_preview_changed"
+    assert receipt["action_key"] == KEY_PREFIX + event["event_id"].removeprefix("scrm:wecom:")
+    reply.run(1)
+    assert reply.receipt(event) == receipt and not reply.requests
+
+
 def test_preflight_is_read_only_and_sample_metadata_is_explicit(reply, monkeypatch):
     before = {name: rows(reply.deployment["directory"] / name)
         for name in ("trade.sqlite3", "workbench-management.sqlite3")}
@@ -284,7 +360,8 @@ def test_fresh_purchase_demand_sample_decision_and_exact_native_quote_once(reply
     assert reply.requests == [{"scope": reply.route["scope"], "binding_id": reply.route["binding_id"],
         "account_id": reply.route["account_id"], "conversation_id": reply.route["group_id"],
         "source_event_id": event["event_id"], "message_id": event["message_id"],
-        "sender_id": event["sender_id"], "text": preview["text"], "expires_at": event["occurred_at"] + 120}]
+        "sender_id": event["sender_id"], "text": preview["text"], "expires_at": event["occurred_at"] + 120,
+        "mention_author": False}]
     assert reply.receipt(event)["status"] == "submitted"
     assert reply.receipt(event)["reason"] == "native_quote_submitted_not_delivered"
     assert not reply.service.group_whitelist.permit(reply.route, sending=True)
@@ -309,6 +386,71 @@ def test_employee_unknown_and_self_are_processed_without_model_or_reply(reply, s
     assert reply.recognizer.requests == reply.requests == []
     assert reply.decision(event) is None and reply.receipt(event) is None
     assert not reply.store.list("demand")
+    reply.assert_history_unchanged()
+
+
+def test_local_sample_reconciles_previous_session_without_resending(reply):
+    submit = reply.submit
+
+    def unknown(method, path, body):
+        return {**submit(method, path, body), "state": "unknown", "proof_level": "none",
+                "reason": "wecom_test_quote_submission_unknown"}
+
+    reply.patch.setattr(reply.service.test_purchase_quotes.endpoint, "request", unknown)
+    event, _ = reply.buy()
+    reply.run(60)
+    assert reply.receipt(event)["status"] == "unknown"
+    original, = reply.requests
+    observed = reply.clock()
+    reply.start()
+    inspections = []
+
+    def inspect(method, path, body):
+        assert (method, path) == ("POST", INSPECT_PATH)
+        inspections.append(body)
+        return {**body, "state": "local_echo_confirmed", "proof_level": "local_echo_confirmed",
+                "reason": "wecom_test_quote_local_echo_not_delivery", "receiver_visible": False, "recipient_read": False,
+                "submission": {"state": "unknown", "proof_level": "none", "reason": "wecom_test_quote_submission_unknown"},
+                "local_echo": {"status": "confirmed", "message_id": "840002", "observed_at": observed,
+                               "text_sha256": hashlib.sha256(original["text"].encode("utf-8")).hexdigest()}}
+
+    reply.patch.setattr(reply.service.test_purchase_quotes.endpoint, "request", inspect)
+    reply.run(120)
+    result = reply.receipt(event)
+    assert result["status"] == "local_echo_confirmed"
+    assert result["submission"]["state"] == "unknown"
+    assert len(inspections) == len(reply.requests) == len(reply.recognizer.requests) == 1
+    reply.ordinary_send.assert_not_called()
+    reply.assert_history_unchanged()
+
+
+@pytest.mark.parametrize("matched", [True, False])
+def test_sample_runner_consumes_mention_setting_for_the_same_original_buyer(reply, matched):
+    rules = reply.service.group_rules
+    rules.save({"route": reply.route, "settings": {**rules._settings(route_key(reply.route)),
+        "purchase_reply_mention": True}}, "synthetic-admin")
+
+    def submit(method, path, body):
+        assert body["mention_author"] is True
+        receipt = reply.submit(method, path, body)
+        return {**receipt, "operation": "native_quote_then_mention", "mention_member_ids": [body["sender_id"]],
+                "submission": {"state": "submitted", "proof_level": "submission", "reason": ""},
+                "steps": {name: {"command": command, "state": "submitted", "proof_level": "submission", "reason": ""}
+                          for name, command in (("quote", 11068), ("mention", 11069))}}
+
+    reply.patch.setattr(reply.service.test_purchase_quotes.endpoint, "request", submit)
+    event, _ = reply.buy(filters=FILTERS if matched else {**FILTERS, "model": "iPhone 16 Pro"})
+    reply.run(60)
+    decision = reply.decision(event)
+    assert decision["state"] == ("matched" if matched else "empty")
+    assert decision["reply_preview"]["operation"] == "native_quote_then_mention"
+    assert decision["reply_preview"]["mention_member_ids"] == [event["sender_id"]]
+    result = reply.receipt(event)
+    assert result["status"] == "submitted" and result["steps"]["mention"]["state"] == "submitted"
+    reply.run(5)
+    reply.start()
+    reply.run(5)
+    assert len(reply.requests) == 1
     reply.assert_history_unchanged()
 
 

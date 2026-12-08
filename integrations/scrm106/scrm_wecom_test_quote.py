@@ -20,6 +20,7 @@ from scrm_wecom_quote_mention import OPERATION, combined_result, initial_steps, 
 
 
 PATH = "/v1/channel/wecom-test-purchase-quote"
+INSPECT_PATH = PATH + "/inspect"
 ENABLED = "MIDDLE_PLATFORM_WECOM_TEST_QUOTE_ENABLED"
 GROUP = "MIDDLE_PLATFORM_WECOM_TEST_QUOTE_GROUP"
 KEY_FILE = "MIDDLE_PLATFORM_WECOM_TEST_QUOTE_KEY_FILE"
@@ -85,6 +86,7 @@ def vendor_command(client, command, data, *, verify, lock):
 
 class WeComTestQuoteExecutor:
     fields = frozenset((*ROUTE_FIELDS, *SOURCE_FIELDS, "text", "expires_at"))
+    inspect_fields = frozenset((*ROUTE_FIELDS, "source_event_id", "action_key", "quoted_message_id"))
     key_prefix = KEY_PREFIX
 
     def __init__(self, connect, config, *, lease_authorized, cutoff, command, clock=time.time, environ=None):
@@ -112,35 +114,39 @@ class WeComTestQuoteExecutor:
                 or not hmac.compare_digest(authorization, "Bearer " + key)):
             raise ChannelExecutionError("wecom_test_quote_unauthorized", 401)
 
-    def _settings(self):
+    def _settings(self, *, inspecting=False):
         config = self.config()
         if (config.get("messaging_channel") != "wecom" or config.get(WECOM_INGRESS_FLAG) is not True
                 or config.get(WECOM_INGRESS_MODE) != WECOM_CONTINUOUS or config.get(WECOM_POSTING_EVIDENCE) is not True
                 or config.get(WECOM_POSTING_REMINDERS) is True or config.get("MIDDLE_PLATFORM_EXECUTOR_ENABLED") is True):
             raise ChannelExecutionError("wecom_test_quote_ingress_not_isolated", 403)
-        if not self.lease_authorized():
+        if not inspecting and not self.lease_authorized():
             raise ChannelExecutionError("lease_expired", 503)
         bridge = MiddlePlatformBridge(self.connect, lambda: config, clock=self.clock, environ=self.environ)
         try:
             settings = bridge.settings()
             account, binding = settings["wecom_source_account"], settings["binding_id"]
-            state = bridge._wecom_client_state(binding, account)
-            client = _wecom_positive_int(state.get("client_id"), "client")
-            updated_at = _wecom_positive_int(state.get("updated_at"), "client_updated_at")
-            cutoff = self.cutoff()
-            if cutoff is None or not 0 < updated_at <= self.clock() or cutoff > self.clock():
-                raise ValueError("current client session unverified")
+            if not inspecting:
+                state = bridge._wecom_client_state(binding, account)
+                client = _wecom_positive_int(state.get("client_id"), "client")
+                updated_at = _wecom_positive_int(state.get("updated_at"), "client_updated_at")
+                cutoff = self.cutoff()
+                if cutoff is None or not 0 < updated_at <= self.clock() or cutoff > self.clock():
+                    raise ValueError("current client session unverified")
         except (ValueError, KeyError, RecursionError):
             raise ChannelExecutionError("wecom_test_quote_client_unverified", 403) from None
         group, endpoint = settings["MIDDLE_PLATFORM_WECOM_GROUP"], config.get("wecom_api")
         if (group != self.environ.get(GROUP) or not isinstance(endpoint, str)
                 or endpoint.lower() != VENDOR_ENDPOINT.lower()):
             raise ChannelExecutionError("wecom_test_quote_route_unverified", 403)
+        route = (settings["MIDDLE_PLATFORM_SCOPE"], binding, account, group)
+        if inspecting:
+            return route
         start = max(cutoff, updated_at, settings["MIDDLE_PLATFORM_WECOM_START_AT"])
-        return (settings["MIDDLE_PLATFORM_SCOPE"], binding, account, group), client, start
+        return route, client, start
 
     def _validate(self, body, settings):
-        if not isinstance(body, dict) or body.keys() != self.fields:
+        if not self._valid_shape(body):
             raise ChannelExecutionError("invalid_wecom_test_quote_body")
         try:
             for field in (*ROUTE_FIELDS, *SOURCE_FIELDS):
@@ -153,6 +159,14 @@ class WeComTestQuoteExecutor:
             raise ChannelExecutionError("invalid_wecom_test_quote_body") from None
         if tuple(body[field] for field in ROUTE_FIELDS) != settings[0]:
             raise ChannelExecutionError("wecom_test_quote_route_mismatch", 403)
+
+    def _valid_shape(self, body):
+        return (isinstance(body, dict) and body.keys() in (self.fields, self.fields | {"mention_author"})
+                and ("mention_author" not in body or type(body["mention_author"]) is bool))
+
+    @staticmethod
+    def _reply_options(body):
+        return {"mention_author": body.get("mention_author", True)}
 
     def _validate_content(self, body):
         text = body["text"]
@@ -234,15 +248,22 @@ class WeComTestQuoteExecutor:
     def _receipt(row):
         evidence = json.loads(row["evidence_json"])
         interrupted = row["state"] == "sending"
-        return {**{field: row[field] for field in (*ROUTE_FIELDS, "action_key", "proof_level")},
+        submission = {"state": "unknown" if interrupted else row["state"], "proof_level": row["proof_level"],
+                      "reason": row["error_code"] or ("wecom_test_quote_submission_unknown" if interrupted else "")}
+        if interrupted and evidence.get("steps"):
+            steps = evidence["steps"]
+            state, reason, proof = combined_result(steps)
+            if (state != "blocked" or reason == "configured_disabled"
+                    or any(step["state"] != "not_sent" for step in steps.values())):
+                submission = {"state": state, "reason": reason, "proof_level": proof}
+        return {**{field: row[field] for field in (*ROUTE_FIELDS, "action_key")}, **submission,
+                "submission": submission,
                 "source_event_id": evidence["source_event_id"], "quoted_message_id": evidence["quoted_message_id"],
-                "state": "unknown" if interrupted else row["state"],
-                "reason": row["error_code"] or ("wecom_test_quote_submission_unknown" if interrupted else ""),
                 **{field: evidence[field] for field in ("operation", "mention_member_ids") if field in evidence},
                 **({"steps": {name: {field: step[field] for field in ("command", "state", "proof_level", "reason")}
                                for name, step in evidence["steps"].items()}} if "steps" in evidence else {}),
                  **({"purpose": evidence["purpose"]} if "purpose" in evidence else {}),
-                "receiver_visible": False}
+                "receiver_visible": False, "recipient_read": False}
 
     @staticmethod
     def _native_data(event, row, route, client, direction):
@@ -271,7 +292,8 @@ class WeComTestQuoteExecutor:
         return data
 
     def _local_echo(self, connection, row, evidence):
-        if row["state"] not in {"unknown", "submitted", "sending"}:
+        if (row["state"] not in {"unknown", "submitted", "sending", "partial"}
+                or evidence.get("steps", {}).get("quote", {}).get("reason") == "configured_disabled"):
             return None
         route = tuple(row[field] for field in ROUTE_FIELDS)
         account, group = row["account_id"], row["conversation_id"]
@@ -374,6 +396,44 @@ class WeComTestQuoteExecutor:
             if time.monotonic() >= deadline:
                 return None
 
+    def inspect(self, body, authorization):
+        self.authorize(authorization)
+        route = self._settings(inspecting=True)
+        if not isinstance(body, dict) or body.keys() != self.inspect_fields:
+            raise ChannelExecutionError("invalid_wecom_test_quote_inspect_body")
+        try:
+            for field in self.inspect_fields:
+                _identifier(body[field], field)
+            if (not WECOM_EVENT_ID.fullmatch(body["source_event_id"])
+                    or body["action_key"] != self.key_prefix + body["source_event_id"].removeprefix(WECOM_EVENT_PREFIX)):
+                raise ValueError("invalid quote identity")
+        except ValueError:
+            raise ChannelExecutionError("invalid_wecom_test_quote_inspect_body") from None
+        if tuple(body[field] for field in ROUTE_FIELDS) != route:
+            raise ChannelExecutionError("wecom_test_quote_route_mismatch", 403)
+        with closing(self.connect()) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            row = connection.execute("SELECT * FROM middle_platform_outbound WHERE scope=? AND action_key=?",
+                                     (body["scope"], body["action_key"])).fetchone()
+            if row is None:
+                raise ChannelExecutionError("wecom_test_quote_action_not_found", 404)
+            evidence = json.loads(row["evidence_json"])
+            if (tuple(row[field] for field in ROUTE_FIELDS) != route
+                    or any(evidence.get(field) != body[field] for field in ("source_event_id", "quoted_message_id"))):
+                raise ChannelExecutionError("wecom_test_quote_identity_mismatch", 403)
+            receipt = self._receipt(row)
+            echo = self._local_echo(connection, row, evidence)
+            if echo:
+                receipt["local_echo"] = echo
+                if receipt.get("operation") != OPERATION:
+                    receipt.update(state="local_echo_confirmed", proof_level="local_echo_confirmed",
+                                   reason="wecom_test_quote_local_echo_not_delivery")
+                elif receipt["steps"]["quote"]["state"] == "unknown":
+                    receipt.update(state="partial", proof_level="local_echo_confirmed",
+                                   reason="wecom_test_quote_echo_confirmed_mention_not_sent")
+            return receipt
+
     def send(self, body, authorization):
         executor = self
         if isinstance(body, dict) and "purpose" in body:
@@ -389,11 +449,17 @@ class WeComTestQuoteExecutor:
         route, client, start = settings
         key = self.key_prefix + body["source_event_id"].removeprefix(WECOM_EVENT_PREFIX)
         scope = body["scope"]
-        canonical = json.dumps({field: body[field] for field in self.fields - {"expires_at"}}, sort_keys=True)
+        canonical = json.dumps({field: value for field, value in body.items() if field != "expires_at"}, sort_keys=True)
         request_hash = hashlib.sha256(canonical.encode()).hexdigest()
         token, now = uuid.uuid4().hex, self.clock()
+        options = self._reply_options(body)
+        mention_author = options["mention_author"]
         evidence = {"source_event_id": body["source_event_id"], "quoted_message_id": body["message_id"], "client_id": client,
-                    "operation": OPERATION, "mention_member_ids": [body["sender_id"]], "steps": initial_steps()}
+                    "operation": OPERATION if mention_author or options.get("retain_disabled") else "native_quote",
+                    "steps": initial_steps(mention_author, quote_enabled=options.get("quote_enabled", True),
+                                           retain_disabled=options.get("retain_disabled", False))}
+        if mention_author or options.get("retain_disabled"):
+            evidence["mention_member_ids"] = [body["sender_id"]] if mention_author else []
         if "purpose" in body:
             evidence["purpose"] = body["purpose"]
         with closing(self.connect()) as connection, connection:
@@ -434,20 +500,27 @@ class WeComTestQuoteExecutor:
                 if updated.rowcount != 1:
                     raise ChannelExecutionError("wecom_test_quote_attempt_lost", 409)
 
+        enabled = [step for step in evidence["steps"].values() if step["reason"] != "configured_disabled"]
+        if not enabled:
+            save(evidence["steps"])
+            with closing(self.connect()) as connection:
+                return self._receipt(connection.execute(
+                    "SELECT * FROM middle_platform_outbound WHERE scope=? AND action_key=?", (scope, key)).fetchone())
         try:
             profile = self.command(client, 11035, {}, verify=reverify)
             self._verify_profile(profile, body["account_id"], client)
         except ChannelExecutionError as exc:
-            evidence["steps"]["quote"].update(state="blocked", reason=exc.code)
+            enabled[0].update(state="blocked", reason=exc.code)
             save(evidence["steps"])
         except (OSError, ValueError, http.client.HTTPException):
-            evidence["steps"]["quote"].update(state="blocked", reason="wecom_test_quote_profile_unverified")
+            enabled[0].update(state="blocked", reason="wecom_test_quote_profile_unverified")
             save(evidence["steps"])
         else:
             quote_then_mention(self.command, client, conversation_id=body["conversation_id"],
                                message_id=body["message_id"], sender_id=body["sender_id"], text=body["text"],
                                verify=reverify, save=save,
-                               confirm_quote=lambda: self._confirm_quote(key, token, body, settings))
+                               confirm_quote=lambda: self._confirm_quote(key, token, body, settings),
+                               **options)
         with closing(self.connect()) as connection:
             return self._receipt(connection.execute("SELECT * FROM middle_platform_outbound WHERE scope=? AND action_key=?",
                                                     (scope, key)).fetchone())
@@ -455,6 +528,7 @@ class WeComTestQuoteExecutor:
 
 class WeComTestPostingCorrectionExecutor(WeComTestQuoteExecutor):
     fields = WeComTestQuoteExecutor.fields | {"purpose", "reason"}
+    configuration_fields = frozenset({"quote_enabled", "mention_enabled", "mention_text"})
     key_prefix = "wecom-posting-correction:"
 
     def authorize(self, authorization):
@@ -463,6 +537,29 @@ class WeComTestPostingCorrectionExecutor(WeComTestQuoteExecutor):
             raise ChannelExecutionError("wecom_test_correction_disabled", 403)
 
     def _validate_content(self, body):
-        if (body["purpose"] != CORRECTION_PURPOSE or body["text"] != CORRECTION_TEXT
+        if (body["purpose"] != CORRECTION_PURPOSE
                 or body["reason"] not in ("publication_link_missing", "publication_unrelated_promotion")):
             raise ValueError("invalid posting correction contents")
+        if self.configuration_fields <= body.keys():
+            if body["reason"] != "publication_link_missing":
+                raise ValueError("reply configuration is limited to missing-link corrections")
+            for name in ("quote", "mention"):
+                text = body["text"] if name == "quote" else body["mention_text"]
+                if (not isinstance(text, str) or len(text) > 2000
+                        or any(not char.isprintable() and char not in "\r\n\t" for char in text)
+                        or body[name + "_enabled"] and (not text.strip() or "{" in text or "}" in text)):
+                    raise ValueError("invalid configured correction contents")
+                text.encode("utf-8")
+        elif body["text"] != CORRECTION_TEXT or body.get("mention_author", True) is not True:
+            raise ValueError("invalid posting correction contents")
+
+    def _valid_shape(self, body):
+        if isinstance(body, dict) and body.keys() == self.fields | self.configuration_fields:
+            return type(body["quote_enabled"]) is bool and type(body["mention_enabled"]) is bool
+        return super()._valid_shape(body)
+
+    def _reply_options(self, body):
+        if self.configuration_fields <= body.keys():
+            return {"quote_enabled": body["quote_enabled"], "mention_author": body["mention_enabled"],
+                    "mention_text": body["mention_text"], "retain_disabled": True}
+        return super()._reply_options(body)

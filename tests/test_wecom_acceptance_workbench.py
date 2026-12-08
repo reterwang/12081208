@@ -33,7 +33,7 @@ REPLY_ADMIN_PASSWORD = "reply-admin-fixture-key-" * 3
 MATE_QUERY = "华为 Mate X6 典藏版"
 BUY = f"朋友们，手里有 {MATE_QUERY} 16+512 吗？收 1 台。"
 BUY_EMPTY = f"求购 {MATE_QUERY} 16+512 白色 1 台。"
-REVIEW = f"想收 1 台 {MATE_QUERY} 16+512，电池得 95% 以上。"
+REVIEW = f"想收 1 台 {MATE_QUERY} 16+512，电池得 95% 以上或者弹窗电池也行。"
 CHAT = "大家今天盘点，不收货。"
 MATE_FILTERS = {"brand": "华为", "model": MATE_QUERY, "memory": "16G", "capacity": "512G"}
 
@@ -347,7 +347,7 @@ def mock_catalog_model(monkeypatch):
                   "memory": "16G", "quantity": 1,
                   "filters": {"brand": model["brand"], "model": model["model"], "capacity": "512G"}}
         if text == REVIEW:
-            intent["requirements"] = {"battery_min": 95}
+            intent.update({"needs_review": True, "reason": "电池得 95% 以上或者弹窗电池也行"})
         elif text == BUY_EMPTY:
             intent["filters"]["color"] = "白色"
         return purchase_tool_reply("finish", {"intents": [intent]})
@@ -527,6 +527,9 @@ def test_continuous_sample_inventory_uses_normal_workbench_and_reviews_condition
     assert issue["reason"] == "purchase_conditions_need_review"
     review_batch = next(batch for batch in initial["batches"] if batch["id"] == issue["subject_id"])
     assert review_batch["state"] == "blocked"
+    intake = review_batch["recognition"]["purchase_intake"]
+    assert intake["reason"] == "unsupported_conditions" and intake["intent"]["needs_review"] is True
+    assert intake["intent"]["reason"] in REVIEW
     path = f"/api/matters/issue/{issue['id']}/decisions"
     correction = {"decision": "correct", "expected_version": issue["_version"], "subject_expected_version": review_batch["_version"],
                   "reason": "已线下确认只保留机型和规格条件", "recognition": {"intents": [
@@ -686,7 +689,7 @@ def test_reply_admin_can_only_save_templates_and_preview_keeps_the_original_quot
     admin_csrf = {"X-CSRF-Token": admin_login.json["csrf"]}
     assert admin.put(REPLY_SETTINGS, json=payload).status_code == 403
     saved = admin.put(REPLY_SETTINGS, json=payload, headers=admin_csrf)
-    assert saved.status_code == 200 and saved.json == {**templates, "_version": 1}
+    assert saved.status_code == 200 and saved.json == {**templates, "new_seller": initial.json["new_seller"], "_version": 1}
     assert admin.put(REPLY_SETTINGS, json=payload, headers=admin_csrf).status_code == 409
     decision = {"decision": "pause", "expected_version": demands["matched"]["_version"], "reason": "文案管理员不能暂停事项"}
     assert admin.post(details["matched"] + "/decisions", json=decision, headers=admin_csrf).status_code == 403

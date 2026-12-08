@@ -1,5 +1,7 @@
-"""One quote-then-mention reply per fresh test purchase, independent of ordinary senders."""
+"""One optional quote-and-mention reply per fresh test purchase."""
 
+import hashlib
+import math
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -9,9 +11,11 @@ from .wecom_group_rules import BEIJING, _coordinates, _minutes, route_key
 
 
 PATH = "/v1/channel/wecom-test-purchase-quote"
+INSPECT_PATH = PATH + "/inspect"
 KEY_PREFIX = "wecom-purchase-quote:"
 MAX_INTAKE_DELAY = 30
 MAX_DECISION_DELAY = 60
+INSPECT_INTERVAL = 15
 OPERATION = "native_quote_then_mention"
 COMMANDS = {"quote": 11068, "mention": 11069}
 
@@ -24,6 +28,7 @@ class WeComTestPurchaseQuotes:
         settings = trade.settings
         self.started_at = trade.clock()
         self.session = uuid4().hex
+        self._next_inspections = {}
         self.endpoint = (JsonEndpoint(settings.wecom_test_quote_url, settings.wecom_test_quote_key_file, timeout=20)
                          if settings.wecom_test_quote_enabled else None)
 
@@ -73,16 +78,50 @@ class WeComTestPurchaseQuotes:
     def snapshot(self, row):
         receipt = self.store.get(self.kind, row["event_id"])
         if receipt and receipt["route"] == _coordinates(row):
-            return {field: receipt[field] for field in ("status", "reason", "action_key", "quoted_message_id", "updated_at",
-                                                       "operation", "mention_member_ids", "steps") if field in receipt}
+            return {**{field: receipt[field] for field in (
+                "status", "reason", "action_key", "quoted_message_id", "updated_at", "submission", "local_echo",
+                "operation", "mention_member_ids", "steps") if field in receipt},
+                "receiver_visible": False, "recipient_read": False}
         return None
 
     def run(self):
         if not self.configured:
             return
+        self.reconcile()
         for row in self.store.list(self.trade.group_rules.decision_kind):
             if row["state"] in ("matched", "empty") and "test_quote_gate" in row:
                 self._attempt(row)
+
+    def reconcile(self):
+        if not self.configured:
+            return
+        for entry in self.store.list(self.kind):
+            event_id = entry["id"]
+            if (entry["status"] not in ("unknown", "submitted", "partial")
+                    or entry["status"] == "submitted" and "local_echo" in entry
+                    or self._next_inspections.get(event_id, 0) > self.trade.clock()):
+                continue
+            row = self.store.get(self.trade.group_rules.decision_kind, event_id)
+            key = KEY_PREFIX + event_id.removeprefix("scrm:wecom:")
+            if (not row or entry["route"] != _coordinates(row) or entry["action_key"] != key
+                    or entry["quoted_message_id"] != row["message_id"]):
+                continue
+            self._next_inspections[event_id] = self.trade.clock() + INSPECT_INTERVAL
+            body = {**{field: row[field] for field in ("scope", "binding_id", "account_id")},
+                    "conversation_id": row["group_id"], "source_event_id": event_id,
+                    "action_key": key, "quoted_message_id": row["message_id"]}
+            try:
+                receipt = self.endpoint.request("POST", INSPECT_PATH, body)
+            except Exception:
+                continue
+            updated = dict(entry)
+            expected = {**body, "message_id": row["message_id"], "sender_id": row["sender_id"],
+                        "text": row.get("reply_preview", {}).get("text")}
+            if not self._apply_receipt(receipt, expected, key, updated) or updated == entry:
+                continue
+            with self.store.transaction():
+                if self.store.get(self.kind, event_id) == entry:
+                    self.store.put(self.kind, event_id, updated, expected_version=entry["_version"])
 
     def _attempt(self, row):
         event_id, route = row["event_id"], _coordinates(row)
@@ -92,14 +131,17 @@ class WeComTestPurchaseQuotes:
                 return
             gate = row["test_quote_gate"]
             reason = gate["reason"] if gate["session"] == self.session else "test_quote_from_previous_start"
-            operation = "native_quote" if row.get("reply_preview", {}).get("operation") == "native_quote" else OPERATION
-            commands = {"quote": 11068} if operation == "native_quote" else COMMANDS
+            operation = row.get("reply_preview", {}).get("operation", "native_quote")
+            if operation not in ("native_quote", OPERATION):
+                reason = "test_quote_operation_unsupported"
+            commands = {"quote": 11068} if operation != OPERATION else COMMANDS
             entry = self.store.put(self.kind, event_id, {"route": route, "action_key": key,
                 "quoted_message_id": row["message_id"], "status": "not_sent" if reason else "unknown",
                 "operation": operation,
                 **({"mention_member_ids": [row["sender_id"]]} if operation == OPERATION else {}),
-                "steps": {name: {"command": command, "state": "not_sent" if reason else "unknown",
-                                 "proof_level": "none", "reason": reason or "test_quote_submission_unknown"}
+                "steps": {name: {"command": command, "state": "unknown" if name == "quote" and not reason else "not_sent",
+                                 "proof_level": "none", "reason": reason or ("native_quote_submission_unknown"
+                                     if name == "quote" else "quote_not_submitted")}
                           for name, command in commands.items()},
                 "reason": reason or "test_quote_submission_unknown"}, expected_version=0)
             if reason:
@@ -133,69 +175,114 @@ class WeComTestPurchaseQuotes:
         preview = rules._test_reply_preview(row, state)
         if not preview or preview != row["reply_preview"]:
             return None, "test_quote_preview_changed"
+        if preview.get("operation") not in ("native_quote", OPERATION):
+            return None, "test_quote_operation_unsupported"
         if reason := self._block(row, due):
             return None, reason
         return {"scope": row["scope"], "binding_id": row["binding_id"], "account_id": row["account_id"],
                 "conversation_id": row["group_id"], "source_event_id": row["event_id"],
                 "message_id": row["message_id"], "sender_id": row["sender_id"], "text": preview["text"],
-                "expires_at": int(self._expires(row, due))}, None
+                "expires_at": int(self._expires(row, due)), "mention_author": preview["operation"] == OPERATION}, None
 
     def _submit(self, body, key, entry):
         try:
             receipt = self.endpoint.request("POST", PATH, body)
         except Exception:
             return
-        if (any(receipt.get(field) != body[field] for field in ("scope", "binding_id", "account_id", "conversation_id", "source_event_id"))
+        self._apply_receipt(receipt, body, key, entry)
+
+    def _apply_receipt(self, receipt, body, key, entry):
+        if (not isinstance(receipt, dict)
+                or any(receipt.get(field) != body[field] for field in (
+                    "scope", "binding_id", "account_id", "conversation_id", "source_event_id"))
                 or receipt.get("action_key") != key or receipt.get("quoted_message_id") != body["message_id"]
-                or receipt.get("receiver_visible") is not False):
-            return
-        if entry.get("operation") == "native_quote":
-            if receipt.get("operation") not in (None, "native_quote"):
-                return
-            if receipt.get("state") == "submitted" and receipt.get("proof_level") == "submission":
-                entry.update(status="submitted", reason="native_quote_submitted_not_delivered")
-                entry["steps"]["quote"].update(state="submitted", proof_level="submission", reason="")
-            elif receipt.get("state") == "blocked" and receipt.get("proof_level") == "none":
-                entry.update(status="not_sent", reason="native_quote_rejected_by_channel")
-                entry["steps"]["quote"].update(state="not_sent", reason=entry["reason"])
-            return
-        steps = receipt.get("steps")
-        if receipt.get("operation") != OPERATION:
-            if receipt.get("operation") not in (None, "native_quote"):
-                return
-            if receipt.get("state") == "submitted" and receipt.get("proof_level") == "submission":
-                entry.update(status="partial", reason="native_quote_submitted_mention_unverified")
-                entry["steps"]["quote"].update(state="submitted", proof_level="submission", reason="")
-            elif receipt.get("state") == "blocked" and receipt.get("proof_level") == "none":
-                entry.update(status="not_sent", reason="native_quote_rejected_by_channel")
-                for step in entry["steps"].values():
-                    step.update(state="not_sent", reason=entry["reason"])
-            return
-        if (receipt.get("mention_member_ids") != [body["sender_id"]] or not isinstance(steps, dict)
-                or set(steps) != set(COMMANDS)):
-            return
+                or receipt.get("receiver_visible") is not False or receipt.get("recipient_read", False) is not False):
+            return False
+        if entry.get("operation") == OPERATION:
+            return self._apply_mention_receipt(receipt, body, entry)
+        if entry.get("operation") not in (None, "native_quote") or receipt.get("operation") not in (None, "native_quote"):
+            return False
+        submission = receipt.get("submission")
+        if submission is None and receipt.get("state") in ("submitted", "blocked", "unknown"):
+            submission = {"state": receipt["state"], "reason": receipt.get("reason", ""),
+                          "proof_level": receipt.get("proof_level")}
+        if (not isinstance(submission, dict) or not isinstance(submission.get("reason"), str)
+                or len(submission["reason"]) > 128 or (submission.get("state"), submission.get("proof_level"))
+                not in (("submitted", "submission"), ("blocked", "none"), ("unknown", "none"))):
+            return False
+        echo = receipt.get("local_echo")
+        if receipt.get("state") == "local_echo_confirmed":
+            if (receipt.get("proof_level") != "local_echo_confirmed" or submission["state"] == "blocked"
+                    or not self._valid_echo(echo, body)):
+                return False
+            entry.update(status="local_echo_confirmed", reason="native_quote_local_echo_not_delivered",
+                         submission=submission, local_echo=echo)
+            return True
+        if (receipt.get("state"), receipt.get("proof_level")) != (submission["state"], submission["proof_level"]):
+            return False
+        status = {"submitted": "submitted", "blocked": "not_sent", "unknown": "unknown"}[submission["state"]]
+        reason = {"submitted": "native_quote_submitted_not_delivered", "blocked": "native_quote_rejected_by_channel",
+                  "unknown": "test_quote_submission_unknown"}[submission["state"]]
+        entry.update(status=status, reason=reason, submission=submission)
+        if "steps" in entry:
+            entry["steps"] = {"quote": {"command": 11068, "state": status,
+                                       "proof_level": submission["proof_level"],
+                                       "reason": "" if status == "submitted" else reason}}
+        return True
+
+    def _valid_echo(self, echo, body):
+        if not isinstance(echo, dict) or not isinstance(body.get("text"), str):
+            return False
+        message, observed = echo.get("message_id"), echo.get("observed_at")
+        return (echo.get("status") == "confirmed" and isinstance(message, str) and 0 < len(message) <= 20
+                and message.isascii() and message.isdecimal() and 0 < int(message) <= 2**64 - 1
+                and message != body["message_id"] and type(observed) in (int, float) and math.isfinite(observed)
+                and 0 < observed <= self.trade.clock()
+                and echo.get("text_sha256") == hashlib.sha256(body["text"].encode("utf-8")).hexdigest())
+
+    def _apply_mention_receipt(self, receipt, body, entry):
+        steps, submission = receipt.get("steps"), receipt.get("submission")
+        if submission is None:
+            submission = {"state": receipt.get("state"), "reason": receipt.get("reason", ""),
+                          "proof_level": receipt.get("proof_level")}
+        if (receipt.get("operation") != OPERATION or receipt.get("mention_member_ids") != [body["sender_id"]]
+                or not isinstance(steps, dict) or steps.keys() != COMMANDS.keys()
+                or not isinstance(submission, dict) or not isinstance(submission.get("reason"), str)
+                or len(submission["reason"]) > 128):
+            return False
         for name, command in COMMANDS.items():
             step = steps[name]
             if (not isinstance(step, dict) or type(step.get("command")) is not int or step["command"] != command
                     or step.get("state") not in ("submitted", "unknown", "blocked", "not_sent")
                     or step.get("proof_level") != ("submission" if step["state"] == "submitted" else "none")
                     or not isinstance(step.get("reason"), str) or len(step["reason"]) > 128):
-                return
+                return False
         quote, mention = steps["quote"], steps["mention"]
         if quote["state"] == "submitted":
-            complete = mention["state"] == "submitted"
-            if receipt.get("state") != ("submitted" if complete else "partial") or receipt.get("proof_level") != "submission":
-                return
-            status = "submitted" if complete else "partial"
-            reason = ("native_quote_and_mention_submitted_not_delivered" if complete else
+            state, proof = ("submitted" if mention["state"] == "submitted" else "partial"), "submission"
+        else:
+            if mention["state"] != "not_sent":
+                return False
+            state, proof = ("blocked" if quote["state"] in ("blocked", "not_sent") else "unknown"), "none"
+        if (submission.get("state"), submission.get("proof_level")) != (state, proof):
+            return False
+        echo = receipt.get("local_echo")
+        if echo is not None:
+            if quote["state"] not in ("submitted", "unknown") or not self._valid_echo(echo, body):
+                return False
+            if quote["state"] == "unknown":
+                state, proof = "partial", "local_echo_confirmed"
+        if (receipt.get("state"), receipt.get("proof_level")) != (state, proof):
+            return False
+        reason = {"submitted": "native_quote_and_mention_submitted_not_delivered",
+                  "blocked": "native_quote_rejected_by_channel", "unknown": "test_quote_submission_unknown"}.get(state)
+        if state == "partial":
+            reason = ("native_quote_local_echo_mention_not_sent" if quote["state"] == "unknown" else
                       "native_quote_submitted_mention_unknown" if mention["state"] == "unknown" else
                       "native_quote_submitted_mention_not_sent")
-        else:
-            blocked = quote["state"] in ("blocked", "not_sent")
-            if (mention["state"] != "not_sent" or receipt.get("state") != ("blocked" if blocked else "unknown")
-                    or receipt.get("proof_level") != "none"):
-                return
-            status, reason = ("not_sent", "native_quote_rejected_by_channel") if blocked else ("unknown", "test_quote_submission_unknown")
-        entry.update(status=status, reason=reason,
+        entry.update(status="not_sent" if state == "blocked" else state, reason=reason, submission=submission,
                      steps={name: {field: step[field] for field in ("command", "state", "proof_level", "reason")}
                             for name, step in steps.items()})
+        if echo is not None:
+            entry["local_echo"] = echo
+        return True

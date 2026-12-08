@@ -157,8 +157,13 @@ def test_wecom_reply_template_version_and_local_actor_cross_the_authenticated_br
     assert "X-Csrf-Token" not in read["headers"]
 
     changed = {**templates, "matched": "已核对：{group_result}{other_result}。"}
-    payload = {**changed, "expected_version": 7, "_operator": {"id": "forged", "role": "operator"}}
+    payload = {**changed, "expected_version": 7}
     before = copy.deepcopy(payload)
+    forged = {**payload, "_operator": {"id": "forged", "role": "operator"}}
+    forged_before = copy.deepcopy(forged)
+    with pytest.raises(ValueError, match="local session"):
+        runtime.save_wecom_reply_templates(forged, ADMIN)
+    assert len(bridge_requests(platform, path)) == 1 and forged == forged_before
     with pytest.raises(TradeConflict) as caught:
         runtime.save_wecom_reply_templates(payload, ADMIN)
     assert PASSWORD not in str(caught.value)

@@ -35,8 +35,8 @@ USER_CONFIG = {
     "max_batches_per_tick": 1,
     "dry_run": True,
 }
-RUNTIME_FILES = ("main_backend.py", "local_reply_backend.py", "sample_inventory.py", "wecom_members.py",
-                 "local_admin_ui.py", "start_workbench.py")
+RUNTIME_FILES = ("main_backend.py", "local_reply_backend.py", "local_posting_remediation.py",
+                 "sample_inventory.py", "wecom_members.py", "local_admin_ui.py", "start_workbench.py")
 
 
 def read(path):

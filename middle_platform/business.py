@@ -26,6 +26,7 @@ from .wecom_group_replies import WeComGroupReplies
 from .wecom_group_rules import WeComGroupRules, _coordinates
 from .wecom_group_whitelist import WeComGroupWhitelist, wecom_group_route_file_reader
 from .wecom_new_seller import WeComNewSeller
+from .wecom_reply_configuration import WeComReplyConfiguration
 from .wecom_test_purchase_quote import WeComTestPurchaseQuotes
 
 
@@ -80,6 +81,7 @@ class TradeService:
                                                      test_route=test_inventory.route if test_inventory else None)
         self.group_rules = WeComGroupRules(self, group_rule_routes, group_rule_catalog, group_rule_reply,
                                           test_inventory=test_inventory)
+        self.reply_configuration = WeComReplyConfiguration(self)
         self.group_replies = WeComGroupReplies(self, group_rule_outbound)
         self.test_purchase_quotes = WeComTestPurchaseQuotes(self)
         self.group_arrival_push = WeComGroupArrivalPush(self)
@@ -1838,6 +1840,8 @@ class TradeService:
         entity = self.store.action(identifier) if kind == "action" else self.store.get(kind, identifier)
         if entity is None:
             return None
+        if kind == "action":
+            entity = self.posting.action_view(entity)
         source = entity
         if kind == "issue":
             source = self.store.action(entity["subject_id"]) if entity["kind"] == "action" else self.store.get(entity["kind"], entity["subject_id"])
@@ -1866,7 +1870,8 @@ class TradeService:
             item["sources"].setdefault(entry["source"], []).append(entry["event_key"])
         return {"scope": self.store.scope, "demands": self.store.list("demand"), "publications": self.store.list("publication"),
                 "group_product_posts": self.group_product_posts.list(),
-                "batches": self.store.list("batch"), "issues": self.store.list("issue"), "actions": self.store.actions(),
+                "batches": self.store.list("batch"), "issues": self.store.list("issue"),
+                "actions": [self.posting.action_view(action) for action in self.store.actions()],
                 "posting_compliance": self.posting.state(),
                 "daily_metrics": list(daily.values()), "external_metrics": {"platform_orders": None, "registrations": None,
                 "daily_active_users": None, "shares": None}, "deferred_modules": ["admission_rules", "approved_daily_content",

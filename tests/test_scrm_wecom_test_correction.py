@@ -223,3 +223,143 @@ def test_posting_correction_and_purchase_replies_use_separate_durable_keys(corre
     assert submit(transport, body) == (200, corrected)
     assert submit(transport, purchase) == (200, purchased)
     assert [command["type"] for command in transport.commands] == [11035, 11068, 11069, 11035, 11068, 11069]
+
+
+def configured_body(body, quote_enabled=True, mention_enabled=True):
+    return {**body, "quote_enabled": quote_enabled, "mention_enabled": mention_enabled,
+            "text": "商品帖缺少合规链接，请补全后重发。\n说明 https://share.example/rules 123",
+            "mention_text": "老板，请按本群要求补上商品链接。"}
+
+
+@pytest.mark.parametrize("quote_enabled,mention_enabled", [(True, True), (True, False), (False, True), (False, False)])
+def test_configured_correction_obeys_four_combinations_and_replays_only_its_receipt(
+        correction, quote_enabled, mention_enabled):
+    transport, original = correction
+    body = configured_body(original, quote_enabled, mention_enabled)
+    status, receipt = submit(transport, body)
+    assert status == 200
+    assert receipt["operation"] == "native_quote_then_mention"
+    assert receipt["state"] == ("submitted" if quote_enabled or mention_enabled else "blocked")
+    assert receipt["mention_member_ids"] == ([SELLER] if mention_enabled else [])
+    expected = ([11035] if quote_enabled or mention_enabled else [])
+    expected += ([11068] if quote_enabled else []) + ([11069] if mention_enabled else [])
+    assert [command["type"] for command in transport.commands] == expected
+    for name, enabled in (("quote", quote_enabled), ("mention", mention_enabled)):
+        assert receipt["steps"][name] == {
+            "command": 11068 if name == "quote" else 11069, "state": "submitted" if enabled else "not_sent",
+            "proof_level": "submission" if enabled else "none", "reason": "" if enabled else "configured_disabled"}
+    for command in transport.commands:
+        if command["type"] == 11068:
+            assert command["data"] == {"conversation_id": GROUP, "message_id": body["message_id"], "text": body["text"]}
+        elif command["type"] == 11069:
+            assert command["data"] == {"conversation_id": GROUP, "content": body["mention_text"], "at_list": [SELLER]}
+    transport.clock.advance(61)
+    assert submit(transport, body) == (200, receipt)
+    assert [command["type"] for command in transport.commands] == expected
+    assert receipt["receiver_visible"] is receipt["recipient_read"] is False
+
+
+@pytest.mark.parametrize("field,value", [
+    ("quote_enabled", 1), ("mention_enabled", "false"), ("mention_text", None),
+    ("text", ""), ("mention_text", " \n\t"), ("mention_text", "{sender_name}"),
+    ("text", "未支持的 {rule}"), ("text", "坏\x00正文"), ("mention_text", "长" * 2001),
+    ("reason", "publication_unrelated_promotion"),
+])
+def test_configured_correction_rejects_invalid_segments_and_other_scenarios(correction, field, value):
+    transport, body = correction
+    body = {**configured_body(body), field: value}
+    status, receipt = submit(transport, body)
+    assert status == 400 and receipt == {"error": "invalid_wecom_test_quote_body"}
+    assert not transport.commands
+
+
+@pytest.mark.parametrize("missing", ["quote_enabled", "mention_enabled", "mention_text"])
+def test_configured_correction_requires_the_whole_configuration_contract(correction, missing):
+    transport, body = correction
+    body = configured_body(body)
+    body.pop(missing)
+    assert submit(transport, body) == (400, {"error": "invalid_wecom_test_quote_body"})
+    assert not transport.commands
+
+
+@pytest.mark.parametrize("disabled", ["quote", "mention"])
+def test_configured_correction_allows_an_empty_disabled_segment(correction, disabled):
+    transport, body = correction
+    body = configured_body(body, quote_enabled=disabled != "quote", mention_enabled=disabled != "mention")
+    body["text" if disabled == "quote" else "mention_text"] = ""
+    status, receipt = submit(transport, body)
+    assert status == 200 and receipt["state"] == "submitted"
+    assert receipt["steps"][disabled]["reason"] == "configured_disabled"
+    assert [command["type"] for command in transport.commands] == [11035, 11069 if disabled == "quote" else 11068]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("text", "另一份引用正文"), ("mention_text", "另一份艾特正文"),
+    ("quote_enabled", False), ("mention_enabled", False),
+])
+def test_configured_correction_freezes_both_texts_and_enabled_segments(correction, field, value):
+    transport, body = correction
+    body = configured_body(body)
+    assert submit(transport, body)[1]["state"] == "submitted"
+    commands = list(transport.commands)
+    assert submit(transport, {**body, field: value}) == (409, {"error": "wecom_test_quote_identity_conflict"})
+    assert transport.commands == commands
+
+
+@pytest.mark.parametrize("problem", ["profile", "timeout", "rejected"])
+def test_mention_only_keeps_its_disabled_quote_and_never_retries_unknown(correction, problem):
+    transport, body = correction
+    body = configured_body(body, quote_enabled=False)
+    if problem == "profile":
+        transport.profile_account = "another-account"
+    elif problem == "rejected":
+        transport.mention_response = {"type": 11069, "code": 500}
+    else:
+        def timeout(command):
+            if command["type"] == 11069:
+                raise TimeoutError("synthetic mention response lost")
+        transport.on_response = timeout
+    status, receipt = submit(transport, body)
+    assert status == 200 and receipt["state"] == ("blocked" if problem == "profile" else "unknown")
+    assert receipt["steps"]["quote"]["state"] == "not_sent"
+    assert receipt["steps"]["quote"]["reason"] == "configured_disabled"
+    assert receipt["steps"]["mention"]["state"] == ("blocked" if problem == "profile" else "unknown")
+    commands = list(transport.commands)
+    assert [command["type"] for command in commands] == ([11035] if problem == "profile" else [11035, 11069])
+    transport.clock.advance(61)
+    assert submit(transport, body) == (200, receipt)
+    assert transport.commands == commands
+
+
+@pytest.mark.parametrize("quote_enabled,mention_enabled", [(True, False), (False, True)])
+@pytest.mark.parametrize("field,value", [("conversation_id", "R:another-group"), ("sender_id", "another-member")])
+def test_configured_single_segments_keep_route_and_original_author_gates(
+        correction, quote_enabled, mention_enabled, field, value):
+    transport, body = correction
+    status, _ = submit(transport, {**configured_body(body, quote_enabled, mention_enabled), field: value})
+    assert status == 403
+    assert not transport.commands
+
+
+@pytest.mark.parametrize("quote_enabled,mention_enabled", [(True, True), (True, False), (False, True)])
+def test_configured_request_in_profile_verification_stays_unknown_for_concurrent_readers(
+        correction, quote_enabled, mention_enabled):
+    transport, body = correction
+    body = configured_body(body, quote_enabled, mention_enabled)
+    observed = []
+
+    def concurrent_reader(command):
+        if command["type"] != 11035:
+            return
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            receipts = list(workers.map(lambda _: submit(transport, body), range(2)))
+        assert all(status == 200 and receipt["state"] == "unknown" for status, receipt in receipts)
+        assert all(receipt["proof_level"] == "none" for _, receipt in receipts)
+        observed.extend(receipts)
+
+    transport.on_response = concurrent_reader
+    status, receipt = submit(transport, body)
+    assert status == 200 and receipt["state"] == "submitted"
+    assert len(observed) == 2
+    assert [command["type"] for command in transport.commands] == (
+        [11035] + ([11068] if quote_enabled else []) + ([11069] if mention_enabled else []))

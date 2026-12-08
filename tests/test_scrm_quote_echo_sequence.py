@@ -129,6 +129,39 @@ def test_posting_correction_uses_the_same_scoped_quote_echo_then_author_mention(
     assert [command["type"] for command in quote.commands] == [11035, 11068, 11069]
 
 
+@pytest.mark.parametrize("mention_enabled", [False, True])
+@pytest.mark.parametrize("exact", [False, True])
+def test_configured_correction_echo_requires_the_current_custom_quote_text(quote, mention_enabled, exact):
+    module = sys.modules["scrm_wecom_test_quote"]
+    quote.patch.setenv(module.CORRECTION_ENABLED, "true")
+    event = callback("830002", int(quote.clock()), sender=BUYER, text="出售 15 Pro 256G 原装 1台")
+    event["data"].update(clientMsgId="885533", sender_name="Synthetic buyer", source="wecom_receive", is_self=False)
+    source = quote.publish(event)
+    quote.clock.advance(1)
+    quote.patch.setenv("SCRM_TRADE_INBOX_ENABLED", "1")
+    body = {"scope": quote.settings.scope, "binding_id": quote.route["binding_id"], "account_id": ACCOUNT,
+            "conversation_id": GROUP, "source_event_id": source, "message_id": "830002", "sender_id": BUYER,
+            "text": "本群要求：请补上商品链接，再发帖。", "mention_text": "老板，请补全这条商品帖的链接。",
+            "quote_enabled": True, "mention_enabled": mention_enabled, "expires_at": int(quote.clock()) + 60,
+            "purpose": module.CORRECTION_PURPOSE, "reason": "publication_link_missing"}
+    quote.quote_response = {"type": 11068, "client": CLIENT, "data": {"status": "opaque-native-response"}}
+
+    def reply(command):
+        if command["type"] == 11068:
+            displayed = body if exact else {**body, "text": module.CORRECTION_TEXT}
+            persist_echo(quote, echo_event(quote, displayed))
+
+    quote.on_response = reply
+    receipt = quote.scrm.wecom_test_quote_executor().send(body, "Bearer " + TOKEN)
+    assert receipt["state"] == ("submitted" if exact else "unknown")
+    assert receipt["steps"]["quote"]["state"] == ("submitted" if exact else "unknown")
+    expected = [11035, 11068] + ([11069] if exact and mention_enabled else [])
+    assert [command["type"] for command in quote.commands] == expected
+    if exact and mention_enabled:
+        assert quote.commands[-1]["data"]["content"] == body["mention_text"]
+    assert receipt["receiver_visible"] is False
+
+
 def test_synchronous_submission_never_invokes_echo_confirmation(echo_quote):
     quote, body = echo_quote
     quote.quote_response = {"type": 11068, "code": 200, "client": CLIENT}

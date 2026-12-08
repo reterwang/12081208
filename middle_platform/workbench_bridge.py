@@ -21,6 +21,7 @@ from .sandbox_state import MERCHANTS
 from .scoped_inventory import ScopedInventoryBackend
 from .store import TradeConflict, TradeStore, encode
 from .workbench_group_send import UNAVAILABLE
+from .wecom_reply_configuration import require_reply_configuration_actor
 from .workbench_runtime import DEFAULT_POLICIES, WorkbenchBackend, WorkbenchRuntime, WorkbenchTradeService, require_object, require_operator, require_reason
 from .workbench_simulation import DEFAULT_PRODUCTS, DIRECTORY, SCENARIOS
 
@@ -507,6 +508,13 @@ def register_workbench_bridge(application, service, settings, require, body, run
             raise ValueError("操作员标识无效")
         return {"id": session["operator"] + "/" + forwarded["id"], "role": forwarded["role"]}
 
+    def reply_configuration_actor(payload=None):
+        forwarded = (payload or {}).pop("_operator", None)
+        if forwarded is None:
+            return {"id": session["operator"], "role": "admin"}
+        require_reply_configuration_actor(forwarded)
+        return {"id": session["operator"] + "/" + forwarded["id"], "role": forwarded["role"]}
+
     def mutate(function, *arguments):
         payload = body()
         operator = actor(payload)
@@ -566,9 +574,31 @@ def register_workbench_bridge(application, service, settings, require, body, run
     @require("operator")
     def bridge_save_wecom_reply_templates():
         payload = body()
-        operator = actor(payload)
+        operator = reply_configuration_actor(payload)
         with run_lock:
             return jsonify(manager.save_wecom_reply_templates(payload, operator))
+
+    @application.get(PREFIX + "/wecom-reply-configuration")
+    @require("operator")
+    def bridge_wecom_reply_configuration():
+        with run_lock:
+            return jsonify(manager.wecom_reply_configuration(reply_configuration_actor()))
+
+    @application.post(PREFIX + "/wecom-reply-configuration/preview")
+    @require("operator")
+    def bridge_preview_wecom_reply_configuration():
+        payload = body()
+        operator = reply_configuration_actor(payload)
+        with run_lock:
+            return jsonify(manager.preview_wecom_reply_configuration(payload, operator))
+
+    @application.put(PREFIX + "/wecom-reply-configuration")
+    @require("operator")
+    def bridge_save_wecom_reply_configuration():
+        payload = body()
+        operator = reply_configuration_actor(payload)
+        with run_lock:
+            return jsonify(manager.save_wecom_reply_configuration(payload, operator))
 
     @application.post(PREFIX + "/directory/<kind>/<identifier>")
     @require("operator")

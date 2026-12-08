@@ -108,13 +108,14 @@ def test_connected_save_returns_only_the_structured_purchase_validation_error(ca
 
 
 @pytest.mark.parametrize("role", ["admin", "reply_admin"])
-def test_authorized_editor_saves_and_reads_through_the_real_runtime_roles(application, case, role):
+@pytest.mark.parametrize("scenario", ["publication_link_missing", "independent_advertisement"])
+def test_authorized_editor_saves_and_reads_through_the_real_runtime_roles(application, case, role, scenario):
     client = application.test_client()
     headers = login(client, role)
     before = deepcopy(case.store.actions())
     assert client.get(PATH).status_code == 200
     payload = edit(case.service.reply_configuration, case.route, values={"mention_text": "请按群规第1条补链接。"},
-                   modes={"mention_text": "override"})
+                   modes={"mention_text": "override"}, scenario=scenario)
     assert client.put(PATH, json=payload).status_code == 403
     response = client.put(PATH, headers=headers, json=payload)
     assert response.status_code == 200, response.text
@@ -126,18 +127,19 @@ def test_authorized_editor_saves_and_reads_through_the_real_runtime_roles(applic
     assert audit["data"]["operator"].endswith(role)
 
 
-def test_operator_can_read_and_preview_but_cannot_save(application, case):
+@pytest.mark.parametrize("scenario", ["publication_link_missing", "independent_advertisement"])
+def test_operator_can_read_and_preview_but_cannot_save(application, case, scenario):
     client = application.test_client()
     assert client.get(PATH).status_code == 401
     headers = login(client, "operator")
     assert client.get(PATH).status_code == 200
-    payload = edit(case.service.reply_configuration, values={"quote_text": "未保存的第1条引用正文\nhttps://example.test"})
+    payload = edit(case.service.reply_configuration, values={"quote_text": "未保存的第1条引用正文\nhttps://example.test"}, scenario=scenario)
     before = deepcopy(case.store.actions()), deepcopy(case.store.evidence())
     preview = client.post(PATH + "/preview", headers=headers, json=payload)
     assert preview.status_code == 200, preview.text
     assert preview.json["quote_text"] == payload["values"]["quote_text"] and preview.json["valid"]
     assert client.put(PATH, headers=headers, json=payload).status_code == 403
-    assert case.service.reply_configuration.snapshot()["global"]["version"] == 0
+    assert case.service.reply_configuration.snapshot(scenario)["global"]["version"] == 0
     assert (case.store.actions(), case.store.evidence()) == before
 
 

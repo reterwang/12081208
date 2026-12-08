@@ -131,7 +131,8 @@ def test_posting_correction_uses_the_same_scoped_quote_echo_then_author_mention(
 
 @pytest.mark.parametrize("mention_enabled", [False, True])
 @pytest.mark.parametrize("exact", [False, True])
-def test_configured_correction_echo_requires_the_current_custom_quote_text(quote, mention_enabled, exact):
+@pytest.mark.parametrize("reason", ["publication_link_missing", "independent_advertisement"])
+def test_configured_correction_echo_requires_the_current_custom_quote_text(quote, mention_enabled, exact, reason):
     module = sys.modules["scrm_wecom_test_quote"]
     quote.patch.setenv(module.CORRECTION_ENABLED, "true")
     event = callback("830002", int(quote.clock()), sender=BUYER, text="出售 15 Pro 256G 原装 1台")
@@ -143,7 +144,7 @@ def test_configured_correction_echo_requires_the_current_custom_quote_text(quote
             "conversation_id": GROUP, "source_event_id": source, "message_id": "830002", "sender_id": BUYER,
             "text": "本群要求：请补上商品链接，再发帖。", "mention_text": "老板，请补全这条商品帖的链接。",
             "quote_enabled": True, "mention_enabled": mention_enabled, "expires_at": int(quote.clock()) + 60,
-            "purpose": module.CORRECTION_PURPOSE, "reason": "publication_link_missing"}
+            "purpose": module.CORRECTION_PURPOSE, "reason": reason}
     quote.quote_response = {"type": 11068, "client": CLIENT, "data": {"status": "opaque-native-response"}}
 
     def reply(command):
@@ -160,6 +161,9 @@ def test_configured_correction_echo_requires_the_current_custom_quote_text(quote
     if exact and mention_enabled:
         assert quote.commands[-1]["data"]["content"] == body["mention_text"]
     assert receipt["receiver_visible"] is False
+    if reason == "independent_advertisement":
+        assert receipt.get("quote_local_echo_confirmed", False) is exact
+        assert evidence(quote)["mention_text"] == body["mention_text"]
 
 
 def test_synchronous_submission_never_invokes_echo_confirmation(echo_quote):

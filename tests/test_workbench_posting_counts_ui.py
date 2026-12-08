@@ -142,11 +142,11 @@ assert.match(receipt(), /艾特模板（未生成最终正文）.*\{商户名称
     assert result.returncode == 0, result.stderr
 
 
-def assert_merged_posting_ui(snapshot, detail, *, unknown_quote):
+def assert_merged_posting_ui(snapshot, detail, *, unknown_quote, advertisement=False):
     script = r"""
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-const {snapshot, detail, unknownQuote} = JSON.parse(readFileSync(0, 'utf8'));
+const {snapshot, detail, unknownQuote, advertisement} = JSON.parse(readFileSync(0, 'utf8'));
 const page = {dataset: {}, innerHTML: ''};
 const drawer = {innerHTML: '', replaceChildren() {}, querySelector: () => ({focus() {}})};
 const nodes = {'#application': {setAttribute() {}, querySelector() { throw new Error(this.innerHTML); }}, '#drawer-root': drawer,
@@ -174,19 +174,28 @@ const click = async dataset => {
 };
 await click({action: 'record-tab', tab: 'posting-compliance'});
 assert.match(page.innerHTML, />1 次</);
-assert.match(page.innerHTML, /未附合规的小程序商品链接；商品帖夹带无关引流.*领优惠券/s);
+assert.match(page.innerHTML, advertisement ? /独立广告或引流.*进返利群领优惠券/s : /未附合规的小程序商品链接；商品帖夹带无关引流.*领优惠券/s);
 assert.match(page.innerHTML, /查看提醒回执/);
 await click({action: 'matter', kind: 'action', id: detail.action_key});
-assert.match(drawer.innerHTML, /合并顺序：未附合规的小程序商品链接.*全局 v1.*→ 商品帖夹带无关引流.*全局 v1/s);
-assert.match(drawer.innerHTML, /引用目标（原消息 ID）.*870099.*艾特对象（成员 ID）.*sender-original/s);
-assert.match(drawer.innerHTML, /链接 商品帖缺少合规链接\n引流 商品帖夹带无关引流/);
-assert.match(drawer.innerHTML, /补链 @纯文字 \{保留\}\n引流 @纯文字 \{保留\}/);
-assert.match(drawer.innerHTML, unknownQuote ? /引用：结果待核；单独 @：未发送/ : /引用：已提交；单独 @：已提交/);
-assert.doesNotMatch(drawer.innerHTML, /接收方可见已核实|下次生效/);
+if (advertisement) {
+  const plan = detail.payload.reply_plan;
+  assert.match(drawer.innerHTML, /全局 v\d+ \/ 本群 v\d+/);
+  assert.match(drawer.innerHTML, plan.quote_enabled ? /引用目标（原消息 ID）.*870100.*引用 独立广告或引流/s : /引用：配置关闭/);
+  assert.match(drawer.innerHTML, plan.mention_enabled ? /艾特对象（成员 ID）.*sender-original.*艾特 @纯文字 \{保留\}/s : /单独 @：配置关闭/);
+  if (unknownQuote) assert.match(drawer.innerHTML, /引用：结果待核；单独 @：未发送/);
+} else {
+  assert.match(drawer.innerHTML, /合并顺序：未附合规的小程序商品链接.*全局 v1.*→ 商品帖夹带无关引流.*全局 v1/s);
+  assert.match(drawer.innerHTML, /引用目标（原消息 ID）.*870099.*艾特对象（成员 ID）.*sender-original/s);
+  assert.match(drawer.innerHTML, /链接 商品帖缺少合规链接\n引流 商品帖夹带无关引流/);
+  assert.match(drawer.innerHTML, /补链 @纯文字 \{保留\}\n引流 @纯文字 \{保留\}/);
+  assert.match(drawer.innerHTML, unknownQuote ? /引用：结果待核；单独 @：未发送/ : /引用：已提交；单独 @：已提交/);
+}
+assert.doesNotMatch(drawer.innerHTML, /接收方可见已核实|下次生效|仅后续生效/);
 assert.deepEqual(calls, ['/api/session', '/api/workbench/state', detailPath]);
 """
     with TemporaryFile() as source, TemporaryFile() as diagnostics:
-        source.write(json.dumps({"snapshot": snapshot, "detail": detail, "unknownQuote": unknown_quote}).encode("utf-8"))
+        source.write(json.dumps({"snapshot": snapshot, "detail": detail, "unknownQuote": unknown_quote,
+                                 "advertisement": advertisement}).encode("utf-8"))
         source.seek(0)
         result = run_command(["node", "--input-type=module", "-e", script], cwd=Path(__file__).resolve().parents[1],
                              stdin=source, stderr=diagnostics, timeout=15)

@@ -30,6 +30,7 @@ SUPPLY_NOTICE = "【群内商家自报货源｜请核对原帖与实时可售情
 KEY_PREFIX = "wecom-purchase-quote:"
 CORRECTION_ENABLED = "MIDDLE_PLATFORM_WECOM_TEST_CORRECTION_ENABLED"
 CORRECTION_PURPOSE = "posting_publication_correction"
+ADVERTISEMENT_CORRECTION = "independent_advertisement"
 CORRECTION_TEXT = "老板，这条商品帖不满足我们的要求，请重新发送。"
 MAX_INTAKE_DELAY = 30
 MAX_REQUEST_LIFETIME = 60
@@ -273,7 +274,8 @@ class WeComTestQuoteExecutor:
                 **({"steps": {name: {field: step[field] for field in ("command", "state", "proof_level", "reason")}
                                for name, step in evidence["steps"].items()}} if "steps" in evidence else {}),
                  **({"purpose": evidence["purpose"]} if "purpose" in evidence else {}),
-                **({"quote_local_echo_confirmed": True} if evidence.get("configured_promotion") is True
+                **({"quote_local_echo_confirmed": True} if (evidence.get("configured_promotion") is True
+                   or evidence.get("configured_advertisement") is True)
                    and evidence["steps"]["quote"].get("confirmation") == "local_outbound_echo" else {}),
                 "receiver_visible": False, "recipient_read": False}
 
@@ -479,6 +481,8 @@ class WeComTestQuoteExecutor:
             evidence["mention_text"] = body["mention_text"]
         if body.get("reason") == "publication_unrelated_promotion" and self.configuration_fields <= body.keys():
             evidence.update(configured_promotion=True, mention_text=body["mention_text"])
+        if body.get("reason") == ADVERTISEMENT_CORRECTION:
+            evidence.update(configured_advertisement=True, mention_text=body["mention_text"])
         with closing(self.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             prior = connection.execute("SELECT * FROM middle_platform_outbound WHERE scope=? AND action_key=?",
@@ -555,7 +559,7 @@ class WeComTestPostingCorrectionExecutor(WeComTestQuoteExecutor):
 
     def _validate_content(self, body):
         if (body["purpose"] != CORRECTION_PURPOSE
-                or body["reason"] not in ("publication_link_missing", "publication_unrelated_promotion")):
+                or body["reason"] not in ("publication_link_missing", "publication_unrelated_promotion", ADVERTISEMENT_CORRECTION)):
             raise ValueError("invalid posting correction contents")
         if self.configuration_fields <= body.keys():
             for name in ("quote", "mention"):
@@ -565,7 +569,8 @@ class WeComTestPostingCorrectionExecutor(WeComTestQuoteExecutor):
                         or body[name + "_enabled"] and not text.strip()):
                     raise ValueError("invalid configured correction contents")
                 text.encode("utf-8")
-        elif body["text"] != CORRECTION_TEXT or body.get("mention_author", True) is not True:
+        elif (body["reason"] == ADVERTISEMENT_CORRECTION or body["text"] != CORRECTION_TEXT
+                or body.get("mention_author", True) is not True):
             raise ValueError("invalid posting correction contents")
 
     def _valid_shape(self, body):

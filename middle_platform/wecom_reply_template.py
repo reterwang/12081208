@@ -9,7 +9,7 @@ COMMON_FIELDS = ("群名称", "商户名称", "原消息内容")
 VIOLATION_FIELD = "违规类型"
 SYSTEM_NAMES = frozenset((*COMMON_FIELDS, VIOLATION_FIELD))
 VIOLATION_SCENARIOS = frozenset({"S03", "S04", "S05", "S06", "publication_link_missing",
-                                 "publication_unrelated_promotion", "uncited_claim"})
+                                 "publication_unrelated_promotion", "uncited_claim", "independent_advertisement"})
 TOKEN = re.compile(r"\{([^{}]*)\}|[{}]|[^{}]+")
 
 

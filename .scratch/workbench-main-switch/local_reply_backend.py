@@ -146,11 +146,11 @@ class FreshPurchaseRunner:
                 return False
             batch_id = action["payload"].get("batch_id", "")
         elif action["kind"] == "posting_reminder":
-            from middle_platform.posting_compliance import PUBLICATION_VIOLATIONS
+            from middle_platform.posting_compliance import CORRECTION_VIOLATIONS
 
             record = self.service.store.get("posting_record", action["subject"])
             if (not record or record["activation"] != self.service.posting.activation
-                    or record["reason"] not in PUBLICATION_VIOLATIONS or record["state"] != "violation"
+                    or record["reason"] not in CORRECTION_VIOLATIONS or record["state"] != "violation"
                     or record.get("action_key") != action["action_key"]):
                 return False
             batch_id = record["batch_id"]

@@ -1,6 +1,10 @@
 # 群回复配置：Orca 分配、前置和验收边界
 
 Status: ready-for-agent
+最新授权与确定分配已由用户确认：laptop32 04→05；asus16 06→07→08→10；laptop32 09→11→12→13；本机 14。按整单写锁逐单签收，继续接回 PR #13。准确 head、主控接棒、刷新预检与执行边界见 [持续执行安排](continuation-plan.md)；下列候选分配和发布前状态仅保留历史时点。
+
+当前执行（2026-12-08 21:41 +08:00）：唯一新主控 caller `orca_session_id:6d208fd2-07a4-4023-af74-a78e6241c7e5` 已创建并绑定本机 Run `run_d892ced028a8`，两机自身后台预检通过。04 已按准确 head `b732b04d94b4e56e8e2f8200a9d6d83496c604f2` 在 laptop32 独立工作树开工，Task `task_2945215c173b`、Dispatch `ctx_df422e0f2a6d`，ready／turnStart observed；共享文件整单写锁归04，05–14未开工，asus16未获本批写入任务。旧主控只读，不合main、不部署、不重启、不真实外发或补发；按Orca唤醒验收后自动接力。
+
 更新日期：2026-12-08；机器及 Orca 事实仍为 15:47–15:55 +08:00 的上一轮只读预检，非本次新现场。
 对应：[14 张正式工单](ticket-plan.md)、[正式规格](spec.md)、[实施执行记录](execution-record.md)。
 

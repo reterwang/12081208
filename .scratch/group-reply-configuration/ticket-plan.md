@@ -2,6 +2,10 @@
 
 Status: ready-for-agent
 更新日期：2026-12-08
+最新执行授权与固定机器分配见 [持续执行安排](continuation-plan.md)。01–03 已通过 PR #13 准确 head `b732b04d94b4e56e8e2f8200a9d6d83496c604f2` 的跨平台 CI；用户已确认继续 04–13、最后本机 14。下列末尾“当前首批”段为发布前快照，执行状态以最新接棒记录和真实回执为准，不把确认排程当成已开工。
+
+当前执行（2026-12-08 21:41 +08:00）：受管Sol已接棒并绑定本机Run `run_d892ced028a8`；04已在laptop32实际开工，Task `task_2945215c173b`／Dispatch `ctx_df422e0f2a6d`，尚未交付或验收，整单共享写锁未释放。05–14保持not-started；前置／分配／唯一PR和逐单验收后持续执行不变。实际状态见[实施执行记录](execution-record.md)，不以后文历史候选表改变已确认顺序。
+
 依据：[正式规格](spec.md)、[实现盘点](implementation-status.md)、[Orca 分配及验收计划](orca-plan.md)、[实施执行记录](execution-record.md)。
 
 用户已批准拆分并明确：“先在本机执行1、2、3，验收后提pr，然后后续工单以pr为基线接棒”。14 张工单正式发布到 `issues`，均为 `ready-for-agent`；该标签表示范围已清楚，实际开工仍由各单的 `Execution status`、业务依赖和接棒门槛决定。父规格需求与状态不变，不再保留草稿目录。

@@ -1,9 +1,24 @@
 # 群回复配置：实施执行记录
 
 更新日期：2026-12-08
+最新确认：用户已确认两机执行 04–13、最后本机 14；唯一 PR #13 的已验收 head 为 `b732b04d94b4e56e8e2f8200a9d6d83496c604f2`，PR／push 两组跨平台 CI 全成功。当前分配、受管主控接棒、现场预检和首单自足派单见 [持续执行安排](continuation-plan.md)。下文保留首批发布前的历史快照，不能将其中“未建 PR／CI未运行／本轮不派”当成最新状态。
+
 记录阶段：本机离线签收、发布 PR 前的快照；发布后的 PR、准确 head、远端 ref 与 CI 以 PR 正文交付回执为准。
 正式工单：[工单与依赖总览](ticket-plan.md)
 调度与验收：[Orca 分配计划](orca-plan.md)
+
+## 最新执行记录：2026-12-08 21:41 +08:00
+
+本节覆盖下文发布前的 PR／CI／04+ 未派快照，保留原阶段历史。唯一受管 Sol caller 为 `orca_session_id:6d208fd2-07a4-4023-af74-a78e6241c7e5`，本机 Run 为 `run_d892ced028a8`，原 Desktop 主控此后只读。接棒身份、两机自身后台预检及原始回执关键值见[持续执行安排](continuation-plan.md)。
+
+| 项目 | 当前记录 | 验收边界 |
+| --- | --- | --- |
+| 01–03／唯一 PR | accepted-offline；PR <https://github.com/reterwang/12081208/pull/13> | 准确起点 `b732b04d94b4e56e8e2f8200a9d6d83496c604f2`；沿用已验收跨平台8 checks全success证据，接棒当次远端分支再次核实一致 |
+| 两机开工预检 | passed | 各自后台 Git可读取／获取准确对象，干净登记目录、固定Python 3.12.13／Node 24.22.3及requirements-dev匹配，pip check与默认Codex实际调用均通过；Worker自身上下文仍复核 |
+| 04／laptop32 | in-progress，尚未签收 | Task `task_2945215c173b`／Dispatch `ctx_df422e0f2a6d`；ready、turnStart observed，独占共享写锁，setup skip，默认Codex不改model／effort |
+| 05–14 | not-started | 用户确认顺序及硬依赖不变；逐单独立验收、接回同一PR、重核精确head和必要CI后继续 |
+| 本轮测试／交付 | 04尚无测试或交付结论 | 开工回执不等于worker_done，worker_done不等于Sol签收；不把01–03旧CI算成本轮新改动覆盖 |
+| 合并／部署／重启／真群／历史补发 | 禁止，未执行 | 本轮只离线开发与验收，不触碰原脏工作区或运行数据 |
 
 ## 1. 用户授权与既有默认规则的例外
 

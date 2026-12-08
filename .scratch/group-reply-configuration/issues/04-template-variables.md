@@ -1,10 +1,10 @@
 # 04：系统字段与自定义文字变量贯通编辑和发送
 
 Status: ready-for-agent
-Execution status: not-started
+Execution status: in-progress
 Type: task
 Blocked by: 03（共享有效配置／渲染接缝验收通过）
-建议承担：候选 asus16 公共配置执行线，实际派工前重查环境，取得 UI／解析器写锁后执行。
+确认承担：laptop32；用户已确认本轮两机分配，实际派工前核对环境和准确基线，取得整单 UI／解析器写锁后执行。自足派单见 [04 派单](../dispatches/04-template-variables.md)。
 规模／难度：中／中。
 
 **What to build:** 运营人员在 S03 两段正文中点击插入系统字段或新增的文字变量，分别管理全局和本群值，预览实际文本；运行时从相同解析器替换。变量缺值时整次不发，后台继续且可看到原因。其他场景复用同一能力，最终由 14 验证组合。
@@ -37,3 +37,5 @@ Blocked by: 03（共享有效配置／渲染接缝验收通过）
 ## Comments
 
 - 2026-12-08：拆分已批准，正式发布；本单 `not-started`，本轮不派 04+。最终完整 head、PR 链接、远端 ref 及 CI 结果以 PR 正文交付回执为准；Worker 开工再核实身份可取。
+- 2026-12-08 后续确认：用户已授权 laptop32 执行本单，唯一 PR #13 准确基线 `b732b04d94b4e56e8e2f8200a9d6d83496c604f2` 已通过完整跨平台 CI；旧 Comments 为历史。实际 Worker 未创建前仍保持 `not-started`，不虚构 Run／Dispatch。SCRM 最终正文的普通花括号校验纳入最小允许范围，避免变量已渲染却被旧通道校验误拒。
+- 2026-12-08 21:41 +08:00：唯一受管 Sol 已以自身合法 caller 接棒，laptop32 后台 Git／精确对象／Python 3.12.13／Node 24.22.3／固定依赖及默认 Codex 实际调用均通过预检。已从上述完整 SHA 启动 Orca 独立顶层工作树，setup skip；Run `run_d892ced028a8`、Task `task_2945215c173b`、Dispatch `ctx_df422e0f2a6d`，回执 ready、turnStart observed，worker-show 复核 ready。本单独占共享文件整单写锁，尚未交付或签收；完整身份及证据见[接棒记录](../continuation-plan.md)。只读辅助审查已确认15个测试文件齐备，实际双消费者分支须分别验收，不能互相代证。

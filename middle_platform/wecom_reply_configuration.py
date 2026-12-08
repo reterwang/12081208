@@ -10,6 +10,11 @@ from .wecom_reply_template import MAX_TEXT_LENGTH, printable, render_segments, s
 
 
 SCENARIO = "publication_link_missing"
+PURCHASE_SCENARIOS = {"matched": "purchase_first_matched", "empty": "purchase_first_empty"}
+SCENARIO_LABELS = {SCENARIO: "商品帖缺合规链接", PURCHASE_SCENARIOS["matched"]: "求购首查有货",
+                   PURCHASE_SCENARIOS["empty"]: "求购首查无货"}
+PURCHASE_BRANCHES = {scenario: branch for branch, scenario in PURCHASE_SCENARIOS.items()}
+LEGACY_RESULT_FIELDS = ("group_result", "other_result")
 FIELDS = ("quote_enabled", "mention_enabled", "quote_text", "mention_text")
 DEFAULT_VALUES = {
     "quote_enabled": True,
@@ -86,6 +91,11 @@ def _effective_variables(global_settings, group):
             for name in sorted(defaults.keys() | overrides.keys())}
 
 
+def _changed(before, candidate):
+    return (before["values"] != candidate["values"] or before.get("modes", {}) != candidate["modes"]
+            or before["variables"] != candidate["variables"])
+
+
 class WeComReplyConfiguration:
     kind = "wecom_reply_configuration"
 
@@ -105,8 +115,8 @@ class WeComReplyConfiguration:
 
     @staticmethod
     def _scenario(scenario):
-        if scenario != SCENARIO:
-            raise ValueError("当前仅支持 S03 商品帖缺合规链接的回复配置")
+        if not isinstance(scenario, str) or scenario not in SCENARIO_LABELS:
+            raise ValueError("未知群回复场景")
 
     def _authorize(self, route):
         if not _route_valid(route, self.store.scope) or self.routes.get(route_key(route)) != route:
@@ -114,23 +124,45 @@ class WeComReplyConfiguration:
         return route_key(route)
 
     @staticmethod
-    def _key(route):
-        return SCENARIO + ":" + (route_key(route) if route is not None else "global")
+    def _key(route, scenario=SCENARIO):
+        return scenario + ":" + (route_key(route) if route is not None else "global")
 
-    def _global(self):
-        row = self.store.get(self.kind, self._key(None))
-        return {"values": dict(row["values"] if row else DEFAULT_VALUES),
-                "variables": row.get("variables", {}) if row else {}, "version": row["_version"] if row else 0}
+    def _global(self, scenario=SCENARIO):
+        row = self.store.get(self.kind, self._key(None, scenario))
+        branch = PURCHASE_BRANCHES.get(scenario)
+        legacy = self.service.group_rules._reply_defaults() if branch and not row else None
+        values = row["values"] if row else DEFAULT_VALUES if not branch else {
+            "quote_enabled": True, "mention_enabled": False, "quote_text": legacy[branch],
+            "mention_text": DEFAULT_VALUES["mention_text"]}
+        return {"values": dict(values), "variables": row.get("variables", {}) if row else {},
+                "version": row["_version"] if row else -legacy["_version"] if legacy else 0,
+                **({"legacy": True} if legacy else {})}
 
-    def _group(self, route, global_settings):
-        row = self.store.get(self.kind, self._key(route))
+    def _group(self, route, global_settings, scenario=SCENARIO):
+        row = self.store.get(self.kind, self._key(route, scenario))
+        if not row and scenario in PURCHASE_BRANCHES:
+            rules = self.service.group_rules
+            if rules.routes.get(route_key(route)) == route:
+                branch = PURCHASE_BRANCHES[scenario]
+                legacy = rules.effective_reply_text(route, branch)
+                settings = self.store.get(rules.settings_kind, route_key(route)) or {}
+                legacy_mention = settings.get("settings", {}).get("purchase_reply_mention")
+                overrides = {"mention_enabled": legacy_mention} if type(legacy_mention) is bool else {}
+                if legacy["mode"] == "override":
+                    overrides["quote_text"] = legacy["text"]
+                values = {**global_settings["values"], **overrides}
+                if legacy["saved_text"] is not None:
+                    values["quote_text"] = legacy["saved_text"]
+                return {"route": dict(route), "values": values, "variables": {},
+                        "modes": {field: "override" if field in overrides else "inherit" for field in FIELDS},
+                        "legacy_fields": list(overrides), "version": -legacy["group_version"]}
         return {"route": dict(route), "values": dict(row["values"] if row else global_settings["values"]),
                 "modes": dict(row["modes"] if row else {field: "inherit" for field in FIELDS}),
                 "variables": row.get("variables", {}) if row else {},
                 "version": row["_version"] if row else 0}
 
     @staticmethod
-    def _resolve(global_settings, group=None, *, context_reader=None):
+    def _resolve(global_settings, group=None, *, scenario=SCENARIO, context_reader=None):
         values = global_settings["values"]
         sources = {field: "global_default" for field in FIELDS}
         if group is not None:
@@ -138,41 +170,67 @@ class WeComReplyConfiguration:
                        for field in FIELDS}
             values = {field: group["values"][field] if sources[field] == "group_override" else values[field]
                       for field in FIELDS}
+        if global_settings.get("legacy"):
+            sources = {field: "legacy_global" if source == "global_default" else source for field, source in sources.items()}
+        if group:
+            for field in group.get("legacy_fields", []):
+                sources[field] = "legacy_group"
         variables = _effective_variables(global_settings, group)
-        rendered, errors, pending, used = render_segments(SCENARIO, _values(values), variables, context_reader)
-        return {"scenario": SCENARIO, **rendered, "valid": not errors, "pending": pending, "variables": used,
+        compatibility = LEGACY_RESULT_FIELDS if scenario in PURCHASE_BRANCHES else ()
+        rendered, errors, pending, used = render_segments(scenario, _values(values), variables, context_reader,
+                                                          compatibility_fields=compatibility)
+        return {"scenario": scenario, **rendered, "valid": not errors, "pending": pending, "variables": used,
                 "reason": "" if not errors else ":".join(errors[0][key] for key in ("field", "reason", "variable")
                                                        if key in errors[0]), "errors": errors,
                 "config_versions": {"global": global_settings["version"], "group": group["version"] if group else 0},
                 "sources": sources}
 
-    def plan(self, route, scenario=SCENARIO, *, event=None, roster_version=None):
+    def plan(self, route, scenario=SCENARIO, *, event=None, roster_version=None, verified_result=None, draft=None):
         self._scenario(scenario)
         with self.store.transaction():
             self._authorize(route)
-            global_settings = self._global()
-            context_reader = None if event is None else lambda fields: self.service.posting.reply_context(
-                route, event, fields, roster_version=roster_version)
-            return self._resolve(global_settings, self._group(route, global_settings), context_reader=context_reader)
+            global_settings = self._global(scenario)
+            context_reader = None if event is None else lambda fields: self._context(
+                scenario, route, event, fields, roster_version=roster_version, verified_result=verified_result)
+            return self._resolve(global_settings, draft or self._group(route, global_settings, scenario),
+                                 scenario=scenario, context_reader=context_reader)
 
-    def snapshot(self):
+    def _context(self, scenario, route, event, fields, *, roster_version=None, verified_result=None):
+        if scenario == SCENARIO:
+            return self.service.posting.reply_context(route, event, fields, roster_version=roster_version)
+        rules = self.service.group_rules
+        if not rules._accepted(event):
+            return {}
+        values = self.service.posting.reply_context(route, event, fields)
+        if "原消息内容" in fields:
+            values["原消息内容"] = {"value": event["content"].get("text"), "source": "quoted_source_event"}
+        if verified_result is not None:
+            values.update(group_result={"value": verified_result, "source": "verified_inventory_result"},
+                          other_result={"value": "", "source": "no_cross_group_lookup"})
+        return values
+
+    def _snapshot(self, scenario):
+        global_settings = self._global(scenario)
+        routes = []
+        for route in self.routes.values():
+            self._authorize(route)
+            group = self._group(route, global_settings, scenario)
+            routes.append({**group, "effective": self._resolve(global_settings, group, scenario=scenario),
+                           "effective_variables": _effective_variables(global_settings, group)})
+        return {"scenario": scenario, "text_limit": MAX_TEXT_LENGTH, "system_fields": system_fields(scenario),
+                "global": {**global_settings, "modes": {}, "effective": self._resolve(global_settings, scenario=scenario),
+                           "effective_variables": _effective_variables(global_settings, None)}, "routes": routes}
+
+    def snapshot(self, scenario=SCENARIO):
         with self.store.transaction():
-            global_settings = self._global()
-            routes = []
-            for route in self.routes.values():
-                self._authorize(route)
-                group = self._group(route, global_settings)
-                routes.append({**group, "effective": self._resolve(global_settings, group),
-                               "effective_variables": _effective_variables(global_settings, group)})
-            return {"scenario": SCENARIO, "text_limit": MAX_TEXT_LENGTH, "system_fields": system_fields(SCENARIO),
-                    "global": {**global_settings, "modes": {}, "effective": self._resolve(global_settings),
-                               "effective_variables": _effective_variables(global_settings, None)},
-                    "routes": routes}
+            scenarios = {name: self._snapshot(name) for name in SCENARIO_LABELS}
+            return {**scenarios[scenario], "scenarios": scenarios}
 
     def _draft(self, payload):
         if not isinstance(payload, dict) or set(payload) - {"variables"} != SAVE_FIELDS:
             raise ValueError("群回复配置需要完整的场景、范围、配置及版本")
-        self._scenario(payload["scenario"])
+        scenario = payload["scenario"]
+        self._scenario(scenario)
         route, values, modes = payload["route"], _values(payload["values"]), payload["modes"]
         if route is not None:
             self._authorize(route)
@@ -180,24 +238,28 @@ class WeComReplyConfiguration:
                 or route is not None and (set(modes) != set(FIELDS)
                     or any(mode not in ("inherit", "override") for mode in modes.values()))):
             raise ValueError("请逐项选择沿用全局或本群单独设置")
-        global_settings = self._global()
-        current = self._group(route, global_settings) if route is not None else global_settings
+        global_settings = self._global(scenario)
+        current = self._group(route, global_settings, scenario) if route is not None else global_settings
         if (type(payload["expected_version"]) is not int or payload["expected_version"] != current["version"]
                 or type(payload["expected_global_version"]) is not int
                 or payload["expected_global_version"] != global_settings["version"]):
             raise TradeConflict("群回复配置或通用文案已更新，本次草稿未保存，请载入最新配置")
         variables = _variables(payload.get("variables", current["variables"]), group=route is not None)
+        if scenario in PURCHASE_BRANCHES and variables.keys() & set(LEGACY_RESULT_FIELDS):
+            raise ValueError("文字变量名称与兼容库存结果字段冲突")
         candidate = {"values": values, "version": current["version"], "modes": dict(modes), "variables": variables}
+        if not _changed(current, candidate):
+            candidate.update({field: current[field] for field in ("legacy", "legacy_fields") if field in current})
         if route is not None:
             candidate["route"] = dict(route)
-            effective = self._resolve(global_settings, candidate)
+            effective = self._resolve(global_settings, candidate, scenario=scenario)
         else:
-            effective = self._resolve(candidate)
+            effective = self._resolve(candidate, scenario=scenario)
             for group_route in self.routes.values():
                 if not effective["valid"]:
                     break
-                group = self._group(group_route, global_settings)
-                resolved = self._resolve(candidate, group)
+                group = self._group(group_route, candidate, scenario)
+                resolved = self._resolve(candidate, group, scenario=scenario)
                 if not resolved["valid"]:
                     effective = {**effective, "valid": False, "reason": resolved["reason"],
                                  "errors": [*effective["errors"], *({**error, "route": dict(group_route)}
@@ -212,42 +274,50 @@ class WeComReplyConfiguration:
                 raise PermissionError("当前角色无权读取原消息进行预览")
             event_id = payload["preview_event_id"]
             draft = {key: value for key, value in payload.items() if key != "preview_event_id"}
-            _before, candidate, effective = self._draft(draft)
+            before, candidate, effective = self._draft(draft)
             route = draft["route"]
+            scenario = draft["scenario"]
             if route is None or not isinstance(event_id, str) or not event_id or len(event_id) > 128:
                 raise ValueError("S03 原消息预览需要选择一个群并填写有效事件 ID")
-            record = self.store.get("posting_record", event_id)
+            record = self.store.get("posting_record" if scenario == SCENARIO else self.service.group_rules.decision_kind, event_id)
             source = self.store.event_record(event_id)
             event = source["payload"] if source and source["result"].get("accepted") is True else None
-            if (not record or record["reason"] != SCENARIO or not event
+            if (not record or (record["reason"] != SCENARIO if scenario == SCENARIO
+                              else record["state"] != PURCHASE_BRANCHES[scenario]) or not event
                     or any(event.get(field) != route[field] for field in ROUTE_FIELDS)
                     or not self.service.wecom_source_current(event)):
-                raise ValueError("S03 在所选群内未找到可预览的违规原消息")
+                raise ValueError("在所选群内未找到符合场景的可预览原消息")
             if effective["valid"]:
-                effective = self._resolve(self._global(), candidate,
-                    context_reader=lambda fields: self.service.posting.reply_context(route, event, fields))
+                if scenario in PURCHASE_BRANCHES:
+                    effective = self.service.group_rules._purchase_preview(record, record["state"],
+                        draft=candidate if _changed(before, candidate) else None)
+                    if not effective:
+                        raise ValueError("首查原消息或查货结果已不可核实")
+                    effective = effective["reply_plan"]
+                else:
+                    effective = self._resolve(self._global(), candidate, scenario=scenario,
+                        context_reader=lambda fields: self._context(scenario, route, event, fields))
             return {**effective, "preview_target": {"message_id": event["message_id"], "sender_id": event["sender_id"]}}
 
     def save(self, payload, actor):
         with self.store.transaction():
             before, candidate, effective = self._draft(payload)
+            scenario = payload["scenario"]
             if not effective["valid"]:
                 error = effective["errors"][0]
                 group = error.get("route", {}).get("group_id", "当前范围")
                 detail = ERROR_LABELS[error["reason"]]
                 if "variable" in error:
                     detail += f"：{error['variable']}"
-                raise ValueError(f"S03 {group} {error['field']}：{detail}")
+                raise ValueError(f"{scenario if scenario != SCENARIO else 'S03'} {group} {error['field']}：{detail}")
             route = payload["route"]
-            changed = (before["values"] != candidate["values"] or before.get("modes", {}) != candidate["modes"]
-                       or before["variables"] != candidate["variables"])
-            if changed:
-                key = self._key(route)
-                saved = self.store.put(self.kind, key, {"scenario": SCENARIO, "route": route,
+            if _changed(before, candidate):
+                key = self._key(route, scenario)
+                saved = self.store.put(self.kind, key, {"scenario": scenario, "route": route,
                     "values": candidate["values"], "modes": candidate["modes"],
                     "variables": candidate["variables"], "operator": actor},
-                    expected_version=before["version"])
+                    expected_version=max(0, before["version"]))
                 self.store.audit("reply-configuration:" + uuid4().hex, "wecom_reply_configuration_changed",
                     route["group_id"] if route is not None else "", key, "authenticated_operator",
                     {"operator": actor, "before": before, "after": saved})
-            return self.snapshot()
+            return self.snapshot(scenario)

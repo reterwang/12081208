@@ -41,6 +41,43 @@ def application(case, tmp_path, monkeypatch, request):
     return create_app(tmp_path / "configuration-ui", users=USERS, mode="connected", runtime=runtime)
 
 
+@pytest.mark.parametrize("scenario", ["purchase_first_matched", "purchase_first_empty"])
+def test_purchase_copy_sources_restore_backup_and_check_both_versions(application, case, scenario):
+    admin = application.test_client()
+    headers = login(admin, "reply_admin")
+    operator = application.test_client()
+    operator_headers = login(operator, "operator")
+    initial = admin.get(PATH).json["scenarios"][scenario]
+    group = next(item for item in initial["routes"] if item["route"] == case.route)
+    global_draft = {"route": None, "scenario": scenario, "modes": {}, "expected_version": initial["global"]["version"],
+        "expected_global_version": initial["global"]["version"], "variables": {"片段": "全局值"},
+        "values": {"quote_enabled": True, "mention_enabled": False, "quote_text": "{片段}", "mention_text": "备用艾特"}}
+    assert operator.put(PATH, headers=operator_headers, json=global_draft).status_code == 403
+    assert admin.put(PATH, json=global_draft).status_code == 403
+    saved = admin.put(PATH, headers=headers, json=global_draft)
+    assert saved.status_code == 200, saved.json
+    group = next(item for item in saved.json["routes"] if item["route"] == case.route)
+    modes = {field: "inherit" for field in group["values"]}
+    draft = {"route": case.route, "scenario": scenario, "modes": modes, "expected_version": group["version"],
+        "expected_global_version": initial["global"]["version"], "values": {**group["values"], "quote_text": "本群备用 {片段}"},
+        "variables": {"片段": {"mode": "inherit", "value": "本群备用值"}}}
+    assert admin.put(PATH, headers=headers, json=draft).status_code == 409
+    draft["expected_global_version"] = saved.json["global"]["version"]
+    first = admin.put(PATH, headers=headers, json=draft)
+    assert first.status_code == 200, first.json
+    read = next(item for item in first.json["routes"] if item["route"] == case.route)
+    assert read["effective"]["quote_text"] == "全局值" and read["effective"]["sources"]["quote_text"] == "global_default"
+    assert read["values"]["quote_text"] == "本群备用 {片段}"
+    assert admin.put(PATH, headers=headers, json=draft).status_code == 409
+    draft.update(expected_version=read["version"], modes={**modes, "quote_text": "override"},
+                 variables={"片段": {**read["variables"]["片段"], "mode": "override"}})
+    restored = admin.put(PATH, headers=headers, json=draft)
+    assert restored.status_code == 200, restored.json
+    effective = next(item["effective"] for item in restored.json["routes"] if item["route"] == case.route)
+    assert effective["quote_text"] == "本群备用 本群备用值" and effective["sources"]["quote_text"] == "group_override"
+    assert effective["variables"]["片段"]["source"] == "group_override"
+
+
 @pytest.mark.parametrize("role", ["admin", "reply_admin"])
 def test_authorized_editor_saves_and_reads_through_the_real_runtime_roles(application, case, role):
     client = application.test_client()

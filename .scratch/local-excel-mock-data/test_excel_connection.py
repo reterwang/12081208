@@ -18,7 +18,8 @@ import excel_reply_backend
 from excel_inventory import EXCEL_SOURCE, ExcelInventory, GOODS_HEADERS, STOCK_HEADERS, USER_CONFIG
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.inbound import extract_source_links
-from test_local_reply_backend import ReplyHarness
+from test_local_reply_backend import (ReplyHarness, install_synthetic_native_quote, save_configured_purchase,
+                                     verify_configured_purchase)
 from test_main_backend import deployment, rows, write_json
 
 
@@ -141,6 +142,45 @@ def excel(deployment, monkeypatch):
 def test_workbook_source_requires_an_explicit_absolute_path(filename):
     with pytest.raises(ValueError, match="explicit absolute workbook path"):
         ExcelInventory(filename)
+
+
+@pytest.mark.parametrize("branch", ["matched", "empty"])
+@pytest.mark.parametrize("quote_enabled,mention_enabled", [(True, True), (True, False), (False, True), (False, False)])
+def test_excel_first_check_uses_shared_configuration_and_native_receipt(excel, tmp_path, branch, quote_enabled, mention_enabled):
+    if branch == "matched":
+        excel.post()
+    path, headers, draft = save_configured_purchase(excel, branch, quote_enabled, mention_enabled)
+    calls, seed = install_synthetic_native_quote(excel, tmp_path)
+    event = excel.purchase("820102")
+    seed(event)
+    excel.run(60)
+    row, detail = verify_configured_purchase(excel, event, branch, quote_enabled, mention_enabled, calls)
+    preview = excel.client.post(path + "/preview", headers=headers, json={**draft, "preview_event_id": event["event_id"]})
+    assert preview.status_code == 200, preview.json
+    for field in ("quote_text", "mention_text"):
+        assert preview.json[field] == detail["reply_plan"][field]
+    assert detail["source"] == EXCEL_SOURCE
+    check = excel.store.get("match_check", row["demand_id"])
+    assert check["status"] == "checked" and check["count"] == (1 if branch == "matched" else 0)
+    if branch == "matched":
+        version, = detail["inventory_versions"]
+        assert version["sku"] == SKU and version["excel_version"] == row["matches"][0]["excel_version"]
+        assert version["excel_sha256"] == hashlib.sha256(excel.excel_file.read_bytes()).hexdigest()
+
+
+def test_excel_missing_trusted_name_stops_both_segments_but_keeps_checked_supply(excel):
+    excel.post()
+    path, headers, draft = save_configured_purchase(excel, "matched", True, True, mention_text="{商户名称}")
+    preview = excel.client.post(path + "/preview", headers=headers, json=draft)
+    assert preview.json["pending"] == [{"field": "mention_text", "reason": "system_field_pending_event", "variable": "商户名称"}]
+    event = excel.purchase("820103")
+    excel.run(60)
+    row = excel.decision(event)
+    assert row["state"] == "matched" and not excel.requests
+    assert excel.store.get("match_check", row["demand_id"])["count"] == 1
+    receipt = excel.receipt(event)
+    assert receipt["status"] == "not_sent" and receipt["reason"] == "mention_text:variable_missing:商户名称"
+    assert all(step["state"] == "not_sent" for step in receipt["steps"].values())
 
 
 def test_new_post_registers_source_specs_quantity_price_excel_and_native_purchase_quote(excel):

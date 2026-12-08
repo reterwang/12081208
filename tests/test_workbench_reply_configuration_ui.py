@@ -2,6 +2,48 @@ from pathlib import Path
 from subprocess import run as run_command
 
 
+def test_purchase_scenarios_keep_separate_drafts_versions_and_preview_targets():
+    script = r"""
+import assert from 'node:assert/strict';
+import {renderAdminPage, handleAdminAction} from './middle_platform/web/workbench/admin.js';
+const scenarios = Object.fromEntries(['publication_link_missing', 'purchase_first_matched', 'purchase_first_empty'].map((scenario, index) => {
+  const values = {quote_enabled: index !== 2, mention_enabled: true, quote_text: '引用', mention_text: '艾特'};
+  return [scenario, {scenario, text_limit: 2000, system_fields: ['原消息内容'], routes: [],
+    global: {values, variables: {}, modes: {}, version: index + 10}}];
+}));
+const requests = [];
+const ctx = {session: {role: 'reply_admin', operator: 'copy', authenticated: true, can_edit_wecom_reply_templates: true},
+  ui: {}, state: {reply_configuration_only: true}, icon: () => '', badge: String, formatTime: String,
+  escape: value => String(value).replaceAll('<', '&lt;').replaceAll('>', '&gt;'), render() {}, toast() {},
+  async api(url, options) {
+    if (!options) return {...scenarios.publication_link_missing, scenarios};
+    requests.push(options.body);
+    return {...options.body.values, valid: true};
+  }};
+const action = (name, element = {}) => handleAdminAction(name, {dataset: {}, ...element}, ctx);
+const input = (name, value) => action('admin-input', {name, value, dataset: {draft: 'reply-configuration'}});
+const render = () => renderAdminPage('policies', ctx);
+await action('admin-reply-configuration-read');
+await input('reply_configuration_scenario', 'purchase_first_matched');
+await input('mention_text', '<有货草稿>');
+await input('reply_configuration_scenario', 'purchase_first_empty');
+assert.doesNotMatch(render(), /有货草稿/);
+await action('admin-reply-configuration-preview');
+assert.equal(requests.at(-1).scenario, 'purchase_first_empty');
+assert.equal(requests.at(-1).expected_version, 12);
+assert.match(render(), /原求购消息.*原求购人/);
+assert.match(render(), /引用段 · 关闭/);
+await input('reply_configuration_scenario', 'purchase_first_matched');
+assert.match(render(), /&lt;有货草稿&gt;/);
+await action('admin-reply-configuration-preview');
+assert.equal(requests.at(-1).expected_global_version, 11);
+assert.equal(requests.at(-1).values.mention_text, '<有货草稿>');
+"""
+    result = run_command(["node", "--input-type=module", "-e", script], cwd=Path(__file__).resolve().parents[1],
+                         capture_output=True, encoding="utf-8", check=False)
+    assert result.returncode == 0, result.stderr
+
+
 def test_configuration_scope_preview_permissions_and_conflict_drafts():
     script = r"""
 import assert from 'node:assert/strict';

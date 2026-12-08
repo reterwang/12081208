@@ -369,6 +369,57 @@ def test_linked_post_enters_supply_then_verified_stock_matches_and_uses_existing
     assert row["reply_preview"]["text"].startswith(NOTICE)
     assert quote.commands[-1] == {"type": 11068, "client": CLIENT, "data": {"conversation_id": GROUP,
         "message_id": "820010", "text": row["reply_preview"]["text"]}}
+
+
+@pytest.mark.parametrize("branch", ["matched", "empty"])
+@pytest.mark.parametrize("quote_enabled,mention_enabled", [(True, True), (True, False), (False, True), (False, False)])
+def test_verified_group_supply_first_check_consumes_shared_configuration(quote, catalog, branch, quote_enabled, mention_enabled):
+    from middle_platform.group_message_supplies import NOTICE
+    from middle_platform.recognition import CatalogTradeRecognizer
+    from tests.test_catalog_purchase_trade import ScriptedModel, tool_call
+    from tests.test_catalog_seller_trade import SAMPLES, seller
+
+    quote.recognizer = CatalogTradeRecognizer(ScriptedModel(), "offline", catalog, max_calls=6, max_tokens=4096)
+    quote.start()
+    quote.clock.advance(1)
+    path = "/api/workbench/bridge/wecom-reply-configuration"
+    scenario = "purchase_first_" + branch
+    configuration = quote.trade.client.get(path).json["scenarios"][scenario]
+    group, = configuration["routes"]
+    draft = {"scenario": scenario, "route": quote.route, "expected_version": group["version"],
+             "expected_global_version": configuration["global"]["version"], "modes": {field: "override" for field in group["values"]},
+             "values": {"quote_enabled": quote_enabled, "mention_enabled": mention_enabled,
+                        "quote_text": "群货源引用", "mention_text": "群货源艾特"}}
+    saved = quote.trade.client.put(path, json=draft, headers=quote.trade.csrf)
+    assert saved.status_code == 200, saved.json
+    event_id = quote.publish(callback("810011", int(quote.clock()), sender=SELLER, text=SAMPLES[1][0] + " " + LINK))
+    intent = {**seller(SAMPLES[1], event_id), "source_links": [LINK]}
+    quote.recognizer.endpoint = ScriptedModel(tool_call("finish", {"intents": []}),
+        tool_call("lookup_phone_models", {"query": "13"}), tool_call("finish", {"intents": [intent]}))
+    quote.run(30)
+    supply, = quote.store.list("publication")
+    quote.service.decide("publication", supply["id"], {"decision": "correct", "expected_version": supply["_version"],
+        "reason": "synthetic stock confirmation", "inventory_status": "available" if branch == "matched" else "out_of_stock",
+        "inventory_quantity": 2 if branch == "matched" else 0}, "offline-reviewer")
+    quote.clock.advance(1)
+    buy_id = quote.publish(callback("820011", int(quote.clock()), text="求购国行13 256白色 1台"))
+    purchase = {"intent": "buy", "brand_source": "catalog", "model_name": "13", "catalog_model_id": "13",
+                "filters": {"brand": "苹果", "model": "iPhone 13", "capacity": "256G", "color": "白色"}, "quantity": 1}
+    quote.recognizer.endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": "13"}),
+                                             tool_call("finish", {"intents": [purchase]}))
+    quote.run(300)
+    row = quote.review(buy_id)
+    check = quote.store.get("match_check", row["demand_id"])
+    assert row["state"] == branch and check["status"] == "checked" and check["count"] == int(branch == "matched")
+    assert row["reply_preview"]["source"] == "group_message"
+    result = row["test_quote_reply"]
+    commands = [kind for kind, enabled in ((11068, quote_enabled), (11069, mention_enabled)) if enabled]
+    assert [command["type"] for command in quote.commands] == ([11035] if commands else []) + commands
+    assert result["status"] == ("submitted" if commands else "not_sent")
+    if quote_enabled:
+        assert quote.commands[1]["data"] == {"conversation_id": GROUP, "message_id": "820011", "text": NOTICE + "群货源引用"}
+    if mention_enabled:
+        assert quote.commands[-1]["data"] == {"conversation_id": GROUP, "at_list": [row["sender_id"]], "content": NOTICE + "群货源艾特"}
     quote.case.forbidden.assert_not_called()
 
 

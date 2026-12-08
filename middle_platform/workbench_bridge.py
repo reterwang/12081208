@@ -426,7 +426,8 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             require_operator(operator)
             state = self.service.state()
             for collection in ("demands", "publications", "issues", "batches", "actions"):
-                state[collection] = [{**item, "synthetic": self.synthetic, "account_id": self._account(item.get("group_id", "")),
+                state[collection] = [{**item, **(self._wecom_reply_preview(item) if collection == "demands" and item.get("group_rule_source") else {}),
+                    "synthetic": self.synthetic, "account_id": self._account(item.get("group_id", "")),
                     "blocked_by": self._blocked(item.get("group_id", "")), "effective_paused": bool(item.get("human_paused") or self._blocked(item.get("group_id", "")))}
                     for item in state[collection]]
             messages = [{"id": event["event_id"], "text": event.get("content", {}).get("text", ""), "media": event.get("content", {}).get("media", []),

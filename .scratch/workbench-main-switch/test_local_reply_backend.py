@@ -1,10 +1,12 @@
 """Synthetic acceptance for fresh native purchases over the fixed local sample."""
 
 from copy import deepcopy
+from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import time
 from unittest.mock import Mock
 
@@ -199,6 +201,130 @@ def reply(deployment, monkeypatch):
     case = ReplyHarness(deployment, monkeypatch)
     yield case
     case.ordinary_send.assert_not_called()
+
+
+def save_configured_purchase(harness, branch, quote_enabled, mention_enabled, *, mention_text="提示 {原消息内容}"):
+    credentials = harness.deployment["settings"]
+    login = harness.client.post("/api/session", json={"username": credentials.operator_id,
+        "password": Path(credentials.operator_key_file).read_text(encoding="utf-8")})
+    assert login.status_code == 200
+    path = PREFIX + "/wecom-reply-configuration"
+    scenario = "purchase_first_" + branch
+    configuration = harness.client.get(path).json["scenarios"][scenario]
+    group, = configuration["routes"]
+    draft = {"scenario": scenario, "route": harness.route,
+             "expected_version": group["version"], "expected_global_version": configuration["global"]["version"],
+             "modes": {field: "override" for field in group["values"]},
+             "values": {"quote_enabled": quote_enabled, "mention_enabled": mention_enabled,
+                        "quote_text": "结果 {短句}", "mention_text": mention_text},
+             "variables": {"短句": {"mode": "override", "value": "{原样} @普通文本"}}}
+    headers = {"X-CSRF-Token": login.json["csrf"]}
+    preview = harness.client.post(path + "/preview", headers=headers, json=draft)
+    assert preview.status_code == 200 and preview.json["valid"]
+    response = harness.client.put(path, headers=headers, json=draft)
+    assert response.status_code == 200, response.json
+    return path, headers, {**draft, "expected_version": response.json["routes"][0]["version"]}
+
+
+def install_synthetic_native_quote(harness, directory):
+    source = Path(__file__).resolve().parents[2] / "integrations" / "scrm106"
+    harness.patch.syspath_prepend(str(source))
+    from scrm_middle_platform import ensure_middle_platform_schema
+    from scrm_wecom_test_quote import WeComTestQuoteExecutor
+
+    database = directory / "synthetic-scrm.sqlite3"
+
+    def connect():
+        connection = sqlite3.connect(database)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    with closing(connect()) as connection, connection:
+        connection.executescript((source / "customer_service_schema.sql").read_text(encoding="utf-8"))
+        ensure_middle_platform_schema(connection)
+    route = harness.route
+    account, binding, group = (route[field] for field in ("account_id", "binding_id", "group_id"))
+    start, client = harness.clock() - 5, 78301
+    client_file = write_json(directory / "synthetic-scrm-client.json", {"binding_id": binding, "weling_user_id": account,
+        "online": True, "client_id": client, "updated_at": start})
+    key_file = directory / "synthetic-scrm-quote.key"
+    key_file.write_text("synthetic-executor-quote-key-" * 3, encoding="ascii")
+    settings = {"messaging_channel": "wecom", "binding_id": binding, "MIDDLE_PLATFORM_SCOPE": route["scope"],
+        "MIDDLE_PLATFORM_WECOM_INGRESS_ENABLED": True, "MIDDLE_PLATFORM_WECOM_INGRESS_MODE": "continuous",
+        "MIDDLE_PLATFORM_WECOM_POSTING_EVIDENCE_ENABLED": True, "MIDDLE_PLATFORM_WECOM_START_AT": start,
+        "MIDDLE_PLATFORM_WECOM_GROUP": group, "wecom_api": "http://127.0.0.1:8060/api/Client/ExecCommand"}
+    environment = {"SCRM_WELING_USER_ID": account, "SCRM_BINDING_ID": binding, "SCRM_CLIENT_STATE_FILE": client_file,
+        "MIDDLE_PLATFORM_WECOM_TEST_QUOTE_ENABLED": "true", "MIDDLE_PLATFORM_WECOM_TEST_QUOTE_GROUP": group,
+        "MIDDLE_PLATFORM_WECOM_TEST_QUOTE_KEY_FILE": str(key_file)}
+    calls = []
+
+    def vendor(client_id, kind, data, *, verify):
+        verify()
+        assert client_id == client
+        calls.append((kind, deepcopy(data)))
+        return {"type": kind, "code": 200, "client": client, "data": {"user_id": account}}
+
+    executor = WeComTestQuoteExecutor(connect, lambda: settings, lease_authorized=lambda: True, cutoff=lambda: start,
+                                    command=vendor, clock=harness.clock, environ=environment)
+    credential = "Bearer " + key_file.read_text(encoding="ascii")
+
+    def request(method, path, body):
+        assert method == "POST"
+        if path == INSPECT_PATH:
+            return executor.inspect(body, credential)
+        assert path == PATH
+        harness.requests.append(deepcopy(body))
+        return executor.send(body, credential)
+
+    def seed(event):
+        message, sender, at = (event[field] for field in ("message_id", "sender_id", "occurred_at"))
+        raw = {"type": 11041, "client": client, "data": {"conversation_id": group, "sender": sender,
+            "receiver": account, "server_id": message, "send_time": at, "content_type": 0, "content": event["content"]["text"]}}
+        with closing(connect()) as connection, connection:
+            connection.execute("INSERT INTO messages (message_id,server_id,conversation_id,account_id,client_id,"
+                "conversation_type,sender_id,receiver_id,event_type,direction,send_time,received_at,raw_json,created_at) "
+                "VALUES (?,?,?,?,?,'group',?,?,11041,'in',?,?,?,?)", (message, message, group, account, client,
+                sender, account, at, at, json.dumps(raw), at))
+            connection.execute("INSERT INTO middle_platform_source_outbox (event_id,scope,account_id,binding_id,"
+                "conversation_id,message_id,direction,payload_json,status,receipt_status,available_at,created_at,updated_at,accepted_at) "
+                "VALUES (?,?,?,?,?,?,'in',?,'accepted','accepted',?,?,?,?)", (event["event_id"], route["scope"],
+                account, binding, group, message, json.dumps(event), at, at, at, at))
+
+    harness.patch.setattr(harness.service.test_purchase_quotes.endpoint, "request", request)
+    return calls, seed
+
+
+def verify_configured_purchase(harness, event, branch, quote_enabled, mention_enabled, calls):
+    row = harness.decision(event)
+    assert row["state"] == branch
+    result = harness.receipt(event)
+    assert result["status"] == ("submitted" if quote_enabled or mention_enabled else "not_sent")
+    assert [kind for kind, _ in calls] == ([11035] if quote_enabled or mention_enabled else []) + [
+        code for code, enabled in ((11068, quote_enabled), (11069, mention_enabled)) if enabled]
+    for kind, data in calls[1:]:
+        if kind == 11068:
+            assert data["message_id"] == event["message_id"] and data["text"].endswith("结果 {原样} @普通文本")
+        else:
+            assert data["at_list"] == [event["sender_id"]] and data["content"].endswith("提示 " + event["content"]["text"])
+    for name, enabled in (("quote", quote_enabled), ("mention", mention_enabled)):
+        assert result["steps"][name]["state"] == ("submitted" if enabled else "not_sent")
+    detail = harness.client.get(PREFIX + "/matters/demand/" + row["demand_id"]).json["wecom_reply_preview"]
+    state = harness.client.get(PREFIX + "/state").json
+    surfaced, = [demand["wecom_reply_preview"] for demand in state["demands"] if demand["id"] == row["demand_id"]]
+    assert surfaced == detail and detail["receipt"]["reply_plan"] == result["reply_plan"]
+    assert detail["receipt"]["receiver_visible"] is False
+    return row, detail
+
+
+@pytest.mark.parametrize("branch", ["matched", "empty"])
+@pytest.mark.parametrize("quote_enabled,mention_enabled", [(True, True), (True, False), (False, True), (False, False)])
+def test_fresh_sample_runner_consumes_shared_segments(reply, tmp_path, branch, quote_enabled, mention_enabled):
+    save_configured_purchase(reply, branch, quote_enabled, mention_enabled)
+    calls, seed = install_synthetic_native_quote(reply, tmp_path)
+    event, _ = reply.buy("820101", filters=FILTERS if branch == "matched" else {**FILTERS, "model": "iPhone 16 Pro"})
+    seed(event)
+    reply.run(60)
+    verify_configured_purchase(reply, event, branch, quote_enabled, mention_enabled, calls)
 
 
 @pytest.mark.parametrize("lookup_state", ["matched", "empty"])

@@ -18,6 +18,83 @@ from tests.test_wecom_test_purchase_quote import TOKEN
 OPERATION = "native_quote_then_mention"
 
 
+@pytest.mark.parametrize("branch", ["matched", "empty"])
+@pytest.mark.parametrize("quote_enabled,mention_enabled", [(True, True), (True, False), (False, True), (False, False)])
+def test_csv_first_lookup_uses_shared_configuration_through_scrm(quote, branch, quote_enabled, mention_enabled):
+    path = "/api/workbench/bridge/wecom-reply-configuration"
+    client = quote.trade.client
+    scenario = "purchase_first_" + branch
+    configuration = client.get(path).json["scenarios"][scenario]
+    group, = configuration["routes"]
+    draft = {"scenario": scenario, "route": quote.route,
+             "expected_version": group["version"], "expected_global_version": configuration["global"]["version"],
+             "modes": {field: "override" for field in group["values"]}, "variables": {"提示": {"mode": "override", "value": "{字面} @other"}},
+             "values": {"quote_enabled": quote_enabled, "mention_enabled": mention_enabled,
+                        "quote_text": "引用 {提示}", "mention_text": "艾特 {提示}"}}
+    response = client.put(path, json=draft, headers=quote.trade.csrf)
+    assert response.status_code == 200, response.json
+    assert client.put(path, json=draft, headers=quote.trade.csrf).status_code == 409
+    quote.write_inventory(available=branch == "matched")
+    quote.offer()
+    event_id = quote.buy(sender_name="not the target")
+    quote.run(300)
+    row = quote.review(event_id)
+    assert row["state"] == branch
+    result = row["test_quote_reply"]
+    assert result["reply_plan"]["config_versions"]["group"] == response.json["routes"][0]["version"]
+    assert result["status"] == ("submitted" if quote_enabled or mention_enabled else "not_sent")
+    assert result["receiver_visible"] is False and result["recipient_read"] is False
+    assert [command["type"] for command in quote.commands] == ([11035] if quote_enabled or mention_enabled else []) + [
+        code for code, enabled in ((11068, quote_enabled), (11069, mention_enabled)) if enabled]
+    for command in quote.commands[1:]:
+        if command["type"] == 11068:
+            assert command["data"]["message_id"] == row["message_id"]
+            assert command["data"]["text"].endswith("引用 {字面} @other")
+        else:
+            assert command["data"]["at_list"] == [BUYER]
+            assert command["data"]["content"].endswith("艾特 {字面} @other")
+    for name, enabled in (("quote", quote_enabled), ("mention", mention_enabled)):
+        assert result["steps"][name]["state"] == ("submitted" if enabled else "not_sent")
+        if not enabled:
+            assert result["steps"][name]["reason"] == "configured_disabled"
+    if quote.requests:
+        body, = quote.requests
+        assert json.loads(quote.send_again(body)[1])["state"] == "submitted"
+    quote.case.forbidden.assert_not_called()
+
+
+def test_configured_unknown_quote_never_continues_after_hot_save(quote):
+    path = "/api/workbench/bridge/wecom-reply-configuration"
+    client, headers = quote.trade.client, quote.trade.csrf
+    scenario = "purchase_first_empty"
+    config = client.get(path).json["scenarios"][scenario]
+    draft = {"scenario": scenario, "route": None, "modes": {},
+             "expected_version": config["global"]["version"], "expected_global_version": config["global"]["version"],
+             "values": {"quote_enabled": True, "mention_enabled": True, "quote_text": "旧引用", "mention_text": "旧艾特"}}
+    first = client.put(path, json=draft, headers=headers)
+    assert first.status_code == 200, first.json
+    quote.write_inventory(available=False)
+    old = quote.buy()
+    quote.quote_response = {"type": 11068, "data": {"status": "unverified"}}
+    quote.run(300)
+    before = quote.review(old)["test_quote_reply"]
+    assert before["steps"]["quote"]["state"] == "unknown" and before["steps"]["mention"]["state"] == "not_sent"
+    assert [command["type"] for command in quote.commands] == [11035, 11068]
+    draft["expected_version"] = draft["expected_global_version"] = first.json["global"]["version"]
+    draft["values"].update(quote_enabled=False, mention_text="新艾特")
+    second = client.put(path, json=draft, headers=headers)
+    assert second.status_code == 200, second.json
+    fresh = quote.buy(message="820202")
+    quote.run(300)
+    assert [command["type"] for command in quote.commands] == [11035, 11068, 11035, 11069]
+    assert quote.commands[-1]["data"]["content"].endswith("新艾特")
+    after = quote.review(old)["test_quote_reply"]
+    assert after["reply_plan"] == before["reply_plan"] and after["steps"] == before["steps"]
+    assert len(quote.requests) == 2
+    assert quote.review(fresh)["test_quote_reply"]["steps"]["quote"]["reason"] == "configured_disabled"
+    assert quote.inspections
+
+
 def attempt(quote):
     quote.write_inventory(available=False)
     event_id = quote.buy(sender_name="Synthetic buyer", source="wecom_receive", event_type=2000, is_self=False)

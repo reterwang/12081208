@@ -36,3 +36,8 @@ Blocked by: 03（共享配置和四组合合同验收通过）
 ## Comments
 
 - 2026-12-08：拆分已批准，正式发布；本单 `not-started`，本轮不派 04+。最终完整 head、PR 链接、远端 ref 及 CI 结果以 PR 正文交付回执为准；Worker 开工再核实身份可取。
+- 2026-12-09：laptop32 `ZZ-20260807WMKK/admin`，执行机 Run `run_2e917e7d019c`、Task `task_4da5a74eb045`、Dispatch `ctx_67a479e3f178`。从干净的 `2aebaac5dd6105eae9b7b732c87fda9a559ad932` 执行，后台原 origin 可读、独立分支 dry-run 可推；交付 `codex/group-reply-05-purchase`，完整提交 SHA 见 Worker 回执。唯一 PR #13 的分支未修改，本条不代表已合入或由 Sol 签收。
+- 通用首查、CSV／群货源、LocalSampleRules／FreshPurchaseRunner 和 Excel 各自消费同一计划。有货／无货各四组合，原消息与原作者保持独立于正文；配置按场景及精确路由继承，角色、CSRF、审计、双版本与本群备用值保留。配置全关或缺可信字段无需外发，后台查货和事项保留。协议兼容原 `mention_author` 指纹，新配置逐段提交；已存快照与 unknown 不重放，inspect 不续发。合成 Excel 测试经真实装配及 SCRM 执行器的禁网协议替身验证，并回读 state／事项详情与 SKU／版本／哈希。两条多商品引用旧断言仅按 Sol 授权替换为原求购引用与提交前真实入站复核。
+- 指定 Python 3.12.13／Node 24.22.3：派单三组完整 `pytest -q … --tb=short -ra` 分别 184 passed（配置／UI／首查）、269 passed（协议／echo／巡检）、317 passed（两个 `.scratch` 测试根），均 0 failed／skipped／cancelled。追加群货源和热保存 unknown 专项 9 passed；最后的无改动预览兼容校对后再跑配置/API/UI 与 Excel 相关用例 14 passed。两项 `node --check` 和 `git diff --check` 通过。先前中间运行发现旧全局文案读取接缝、Excel 兼容商品证据、旧 UI 标题三个差异，已修正后复跑；没有放宽 echo 期限或修改既有 echo 测试。
+- 所有业务验证只使用合成数据、临时 CSV／XLSX／SQLite 和禁网的发件替身；未读真实货盘或聊天，未启动、部署、重启、接管在用实例，未真群发送或补发历史。收件可见、受管环境和 14 全场景验收仍待另行授权。
+- 补充回归：`pytest -q tests/test_group_message_supplies.py tests/test_workbench_wecom_group_arrivals.py tests/test_workbench_wecom_group_arrival_push.py tests/test_workbench_wecom_new_seller.py --tb=short -ra`，147 passed，0 failed／skipped／cancelled。

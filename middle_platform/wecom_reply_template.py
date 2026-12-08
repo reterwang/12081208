@@ -30,8 +30,8 @@ def valid_variable_name(name):
     return _valid_name(name) and name not in SYSTEM_NAMES
 
 
-def render_segments(scenario, values, variables, context_reader=None):
-    available = system_fields(scenario)
+def render_segments(scenario, values, variables, context_reader=None, *, compatibility_fields=()):
+    available = (*system_fields(scenario), *compatibility_fields)
     segments = {field: list(TOKEN.finditer(values[field])) for field in ("quote_text", "mention_text")
                 if values[field.replace("_text", "_enabled")]}
     requested = {match[1] for tokens in segments.values() for match in tokens if match[1] in available}
@@ -58,6 +58,8 @@ def render_segments(scenario, values, variables, context_reader=None):
                 continue
             item = context.get(name, {"value": None, "source": "missing"}) if name in available else variables[name]
             value = item["value"]
+            if name in compatibility_fields and value == "":
+                continue
             if not isinstance(value, str) or not value.strip():
                 used[name] = item
                 problems.append({"reason": "variable_missing", "variable": name})

@@ -373,7 +373,8 @@ class WeComTestQuoteExecutor:
             return None
         if evidence.get("purpose") == ARRIVAL_PURPOSE and self._competing_quote(connection, row, evidence):
             return None
-        if self._competing_quote(connection, row, evidence, followup_only=evidence.get("purpose") != FOLLOWUP_PURPOSE):
+        followup = evidence.get("purpose") == FOLLOWUP_PURPOSE
+        if self._competing_quote(connection, row, evidence, followup_only=not followup, other_purposes=followup):
             return None
         route = tuple(row[field] for field in ROUTE_FIELDS)
         account, group = row["account_id"], row["conversation_id"]
@@ -402,7 +403,29 @@ class WeComTestQuoteExecutor:
                     or not 0 <= original["received_at"] - original["send_time"] <= MAX_INTAKE_DELAY
                     or _wecom_positive_int(evidence["client_id"], "client") != client):
                 return None
-            started, cursor = evidence["submission_started_at"], evidence["submission_message_cursor"]
+            ceiling = 2**63 - 1
+            if followup:
+                boundary = self._followup_quote_boundary(row, evidence)
+                step = evidence["steps"]["quote"]
+                if (boundary is None or step["command"] != 11068 or step["state"] != "submitted"
+                        or step["proof_level"] != "submission" or step["reason"] != "" or "confirmation" in step):
+                    return None
+                started, cursor = boundary
+                peers = self._followup_quote_peers(connection, row, evidence)
+                if len(peers) > 64:
+                    return None
+                for peer in peers:
+                    other = self._followup_quote_boundary(peer, json.loads(peer["evidence_json"]))
+                    if other is None:
+                        return None
+                    other_started, other_cursor = other
+                    if (other_cursor == cursor or other_started < started and other_cursor > cursor
+                            or other_started > started and other_cursor < cursor):
+                        return None
+                    if other_cursor > cursor:
+                        ceiling = min(ceiling, other_cursor)
+            else:
+                started, cursor = evidence["submission_started_at"], evidence["submission_message_cursor"]
             if (type(started) not in (int, float) or not 0 < row["created_at"] <= started <= self.clock()
                     or original["received_at"] > started or type(cursor) is not int or cursor < original["id"]):
                 return None
@@ -412,9 +435,9 @@ class WeComTestQuoteExecutor:
             candidates = connection.execute(
                 "SELECT * FROM messages WHERE conversation_id=? AND account_id=? AND client_id=? "
                 "AND sender_id=? AND direction='out' AND event_type=11041 AND conversation_type='group' "
-                "AND id>? AND send_time BETWEEN ? AND ? AND json_extract(CASE WHEN json_valid(raw_json) "
+                "AND id>? AND id<=? AND send_time BETWEEN ? AND ? AND json_extract(CASE WHEN json_valid(raw_json) "
                 "THEN raw_json ELSE '{}' END,'$.data.quote.display_text') IN (?,?) LIMIT 2",
-                (group, account, client, account, cursor, int(started), started + MAX_REQUEST_LIFETIME, text, wrapped),
+                (group, account, client, account, cursor, ceiling, int(started), started + MAX_REQUEST_LIFETIME, text, wrapped),
             ).fetchall()
             if len(candidates) != 1:
                 return None
@@ -452,8 +475,10 @@ class WeComTestQuoteExecutor:
             return None
 
     @staticmethod
-    def _competing_quote(connection, row, evidence, *, followup_only=False):
+    def _competing_quote(connection, row, evidence, *, followup_only=False, other_purposes=False):
         condition = " AND json_extract(evidence_json,'$.purpose')='purchase_followup'" if followup_only else ""
+        if other_purposes:
+            condition = " AND COALESCE(json_extract(evidence_json,'$.purpose'),'')!='purchase_followup'"
         return connection.execute(
             "SELECT 1 FROM middle_platform_outbound WHERE scope=? AND binding_id=? AND account_id=? "
             "AND conversation_id=? AND action_key!=? AND text=? "
@@ -463,6 +488,34 @@ class WeComTestQuoteExecutor:
             (*[row[field] for field in ROUTE_FIELDS], row["action_key"], row["text"], evidence["client_id"],
              evidence["source_event_id"], evidence["quoted_message_id"]),
         ).fetchone() is not None
+
+    @staticmethod
+    def _followup_quote_boundary(row, evidence):
+        boundary = evidence.get("quote_boundary")
+        if not isinstance(boundary, dict) or not row["attempt_token"] or boundary.get("attempt") != row["attempt_token"]:
+            return None
+        started, cursor = boundary.get("at"), boundary.get("cursor")
+        prepared, floor = evidence.get("submission_started_at"), evidence.get("submission_message_cursor")
+        if (type(started) not in (int, float) or type(prepared) not in (int, float)
+                or not 0 < row["created_at"] <= prepared <= started < evidence["expires_at"]
+                or type(cursor) is not int or type(floor) is not int or not 0 < floor <= cursor):
+            return None
+        return started, cursor
+
+    @staticmethod
+    def _followup_quote_peers(connection, row, evidence):
+        return connection.execute(
+            "SELECT * FROM middle_platform_outbound WHERE scope=? AND binding_id=? AND account_id=? "
+            "AND conversation_id=? AND action_key!=? AND text=? "
+            "AND json_extract(evidence_json,'$.client_id')=? AND json_extract(evidence_json,'$.source_event_id')=? "
+            "AND json_extract(evidence_json,'$.quoted_message_id')=? "
+            "AND json_extract(evidence_json,'$.purpose')='purchase_followup' "
+            "AND json_extract(evidence_json,'$.submission_started_at') IS NOT NULL "
+            "AND (COALESCE(json_type(evidence_json,'$.quote_boundary'),'legacy')!='null' "
+            "OR json_extract(evidence_json,'$.steps.quote.state')='submitted') LIMIT 65",
+            (*[row[field] for field in ROUTE_FIELDS], row["action_key"], row["text"], evidence["client_id"],
+             evidence["source_event_id"], evidence["quoted_message_id"]),
+        ).fetchall()
 
     def _confirm_quote(self, key, token, body, settings):
         wait_seconds = max(0, ECHO_WAIT_SECONDS)
@@ -593,7 +646,7 @@ class WeComTestQuoteExecutor:
             evidence.update({field: body[field] for field in (*ARRIVAL_FIELDS, "sender_id", "mention_text", "expires_at")})
         if body.get("purpose") == FOLLOWUP_PURPOSE:
             evidence.update({field: body[field] for field in (*FOLLOWUP_FIELDS, "sender_id", "expires_at")})
-            evidence["request_hash"] = request_hash
+            evidence.update(request_hash=request_hash, quote_boundary=None)
         if "purpose" not in body and self.step_guard is not None and self.environ.get(FOLLOWUP_ENABLED) == "true":
             evidence.update(first_request=True, expires_at=body["expires_at"], sender_id=body["sender_id"])
         with closing(self.connect()) as connection, connection:
@@ -640,7 +693,13 @@ class WeComTestQuoteExecutor:
             if allowed is not True:
                 raise ChannelExecutionError("wecom_test_followup_step_denied", 403)
             verify()
-            return self.command(current_client, operation, data, verify=verify)
+
+            def verify_at_call():
+                verify()
+                if step == "quote":
+                    self._open_quote_boundary(scope, key, token, evidence, body, client, start)
+
+            return self.command(current_client, operation, data, verify=verify_at_call)
 
         def save(steps):
             evidence["steps"] = steps
@@ -776,6 +835,29 @@ class WeComTestFollowupExecutor(WeComTestNewSellerExecutor):
     def _inspect_identity(self, body, evidence):
         return (super()._inspect_identity(body, evidence) and type(body["expires_at"]) is int
                 and all(evidence.get(field) == body[field] for field in (*FOLLOWUP_FIELDS, "sender_id", "request_hash", "expires_at")))
+
+    def _open_quote_boundary(self, scope, key, token, evidence, body, client, start):
+        uncertain = ChannelExecutionError("wecom_test_followup_outbound_unattributed", 409)
+        with closing(self.connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT * FROM middle_platform_outbound WHERE scope=? AND action_key=?",
+                                     (scope, key)).fetchone()
+            if (row is None or row["attempt_token"] != token or row["state"] != "unknown"
+                    or json.loads(row["evidence_json"]) != evidence or evidence["quote_boundary"] is not None):
+                raise ChannelExecutionError("wecom_test_quote_attempt_lost", 409)
+            self._verify_source(connection, body, client, start)
+            peers = self._followup_quote_peers(connection, row, evidence)
+            if len(peers) > 64 or any(not self._local_echo(connection, peer, json.loads(peer["evidence_json"])) for peer in peers):
+                raise uncertain
+            cursor = connection.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]
+            now = self.clock()
+            boundary = {"attempt": token, "at": now, "cursor": cursor}
+            updated_evidence = {**evidence, "quote_boundary": boundary}
+            if self._followup_quote_boundary(row, updated_evidence) is None:
+                raise uncertain
+            connection.execute("UPDATE middle_platform_outbound SET evidence_json=? WHERE scope=? AND action_key=? AND attempt_token=?",
+                               (json.dumps(updated_evidence), scope, key, token))
+        evidence["quote_boundary"] = boundary
 
     def _verify_source(self, connection, body, client, start):
         super()._verify_source(connection, body, client, start)

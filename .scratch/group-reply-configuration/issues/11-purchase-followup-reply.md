@@ -53,3 +53,11 @@ python -m pytest -q tests/test_workbench_wecom_purchase_followup.py tests/test_t
 python -m pytest -q tests/test_scrm_local_test_quote.py tests/test_scrm_quote_echo_sequence.py tests/test_scrm_wecom_test_correction.py tests/test_scrm_trade_inbox.py tests/test_wecom_purchase_quote_mention.py tests/test_wecom_test_purchase_quote.py tests/test_wecom_patrol_native_contract.py tests/test_configured_patrol_outbound.py integrations/scrm106/test_scrm_outbound_echo.py integrations/scrm106/test_scrm_binding_router.py integrations/scrm106/test_scrm_test_support.py --durations=10 --tb=short -ra
 python -m pytest -q tests/test_middle_platform_api.py .scratch/workbench-main-switch/test_patch_scrm_release.py::test_real_workspace_source_can_be_patched_in_temporary_files_only --tb=short -ra
 ```
+
+### 2026-12-09：laptop32 返工，同原帖两次引用独立归属
+
+- 原工作树与 Worker Run `run_2e917e7d019c`，身份 `ZZ-20260807WMKK\admin`，协调 Run `run_d892ced028a8`，本次 Task `task_781500c197c8` / Dispatch `ctx_ff5b751d8e0e`。本地与原 origin 独立分支的返工基线均为 `ab31376f5ef670298de909928956146ba7133d58`，其直接父 `4f3427b1d21c8edf301d045599049ef520e4496a`、tree `8fca80de410056529fc7ee78350633f9c81d3084`；工具链仍为 Python 3.12.13、Node 24.22.3。
+- 原对象定向 **1 passed / 2 failed**：异文对照通过；同文间隔两秒、同文同秒均在 B 的 quote 阶段被阻断（Sol 窄复现错误码 `wecom_test_followup_outbound_unattributed`）。早期夹具一度使用不构成同步成功的替身响应，修正后才记录原对象红灯；后续定向也暴露负例早于入账及 Local 入站端点拒绝出站，最终夹具保留两项原保护。原始日志仅留本机临时目录；最终 10 项定向通过，不累计入全量。
+- 在既有 SCRM 动作证据内记录实际 11068 请求前的尝试 token 和原生消息游标；同文后续动作仅在所有先前同源引用已有同步提交和各自唯一精确回调时打开边界。未到调用边界的占位不会重写此前归属；同秒依赖持久顺序，不用时间戳打破平局。跨 purpose、歧义、未知和中断仍不自动续发，缺真实边界的旧证据不升级；严格 inspect 只读，不凭 echo 晋升 S09 回执。
+- Excel 真实装配与认证逐段 guard 使用合成 Excel 的同 SKU 库存 1→2→3，SCRM 真实回调分别落 SQLite，Local 严格 inspect 后仍各得原生 ID。两次独立动作各耗一额、推进基线；随后人工原生出站阻断第三次 SCRM 原生命令，Local 对未核实结果按原规则保留待处理，不推进基线。Local `/api/events` 仍限入站；本次验证 SCRM 回调落库与严格读回，不声称自动转发出站到 Local 入站端点。Excel 动态降价合同、真实收件/已读/上线、剩余工单与新跨平台 CI 均未验，默认关闭不变。
+- 最后一次源码修改后完整重跑：上节前三条完整命令依次 **625 / 493 / 454 passed**（首组含原发布补丁检查），第四组 `python -m pytest -q tests/test_middle_platform_api.py --tb=short -ra` **24 passed**；各组均 **0 failed / 0 skipped / 0 cancelled**。双 `node --check`（`admin.js`、`app.js`）及 `git diff --check` 通过。仅交付原独立分支，未开 PR、未合并。

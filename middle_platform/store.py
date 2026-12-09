@@ -89,6 +89,22 @@ class TradeStore:
         return {**json.loads(row["body"]), "id": row["id"], "_version": row["version"],
                 "created_at": row["created_at"], "updated_at": row["updated_at"]} if row else None
 
+    @contextmanager
+    def purchase_followup_snapshot(self) -> Iterator[None]:
+        if getattr(self._local, "connection", None) is not None:
+            raise RuntimeError("purchase followup guard cannot inherit a transaction")
+        connection = self.connect()
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA busy_timeout=500")
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            self._local.connection = connection
+            yield
+        finally:
+            self._local.connection = None
+            connection.close()
+
     def put(self, kind: str, identifier: str, body: dict, *, expected_version: int | None = None) -> dict:
         """Write an entity with optional optimistic concurrency control."""
         if not isinstance(kind, str) or not kind or not isinstance(identifier, str) or not identifier or not isinstance(body, dict):

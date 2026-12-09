@@ -4,6 +4,7 @@ from copy import deepcopy
 from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 from pathlib import Path
 import sqlite3
@@ -227,7 +228,8 @@ def save_configured_purchase(harness, branch, quote_enabled, mention_enabled, *,
     return path, headers, {**draft, "expected_version": response.json["routes"][0]["version"]}
 
 
-def install_synthetic_native_quote(harness, directory, *, seller=False, arrival=False):
+def install_synthetic_native_quote(harness, directory, *, seller=False, arrival=False, followup_scrm=None, guard_fault=None,
+                                   after_followup_quote=None):
     source = Path(__file__).resolve().parents[2] / "integrations" / "scrm106"
     harness.patch.syspath_prepend(str(source))
     from scrm_middle_platform import ensure_middle_platform_schema
@@ -249,7 +251,7 @@ def install_synthetic_native_quote(harness, directory, *, seller=False, arrival=
     client_file = write_json(directory / "synthetic-scrm-client.json", {"binding_id": binding, "weling_user_id": account,
         "online": True, "client_id": client, "updated_at": start})
     key_file = directory / "synthetic-scrm-quote.key"
-    if seller or arrival:
+    if seller or arrival or followup_scrm:
         key_file = Path(harness.deployment["config"]["local_reply"]["quote_key_file"])
     else:
         key_file.write_text("synthetic-executor-quote-key-" * 3, encoding="ascii")
@@ -275,6 +277,75 @@ def install_synthetic_native_quote(harness, directory, *, seller=False, arrival=
     executor = WeComTestQuoteExecutor(connect, lambda: settings, lease_authorized=lambda: True, cutoff=lambda: start,
                                     command=vendor, clock=harness.clock, environ=environment)
     credential = "Bearer " + key_file.read_text(encoding="ascii")
+    if followup_scrm:
+        from scrm_wecom_test_quote import FOLLOWUP_ENABLED, FOLLOWUP_PURPOSE, FOLLOWUP_VERIFY_PATH
+
+        test_settings = {**settings, "MIDDLE_PLATFORM_URL": "http://127.0.0.1:19484"}
+        for name, value in {**environment, FOLLOWUP_ENABLED: "true"}.items():
+            harness.patch.setenv(name, str(value))
+        harness.patch.setattr(followup_scrm, "CONFIG", test_settings)
+        harness.patch.setattr(followup_scrm, "db_connect", connect)
+        harness.patch.setattr(followup_scrm, "now_ts", harness.clock)
+        harness.patch.setattr(followup_scrm.AUTH_CONTROLLER, "enabled", True)
+        harness.patch.setattr(followup_scrm.AUTH_CONTROLLER, "device_lease_authorized", lambda: True)
+        harness.patch.setattr(followup_scrm.WECOM_QUOTE_SESSION, "live_since", start)
+        harness.guard_calls = []
+
+        class Loopback:
+            def __init__(self, host, port, *, timeout):
+                assert host == "127.0.0.1" and port in (19484, 8060)
+                self.port = port
+
+            def request(self, method, path, data, headers):
+                assert method == "POST"
+                payload = json.loads(data)
+                if self.port == 8060:
+                    assert path == "/api/Client/ExecCommand"
+                    calls.append((payload["type"], deepcopy(payload["data"])))
+                    if payload["type"] == 11068 and len(calls) > 2 and after_followup_quote:
+                        after_followup_quote()
+                    self.response = io.BytesIO(json.dumps({"type": payload["type"], "code": 200, "client": client,
+                                                           "data": {"user_id": account}}).encode())
+                    self.response.status = 200
+                    return
+                assert path == FOLLOWUP_VERIFY_PATH and payload["request"]["purpose"] == FOLLOWUP_PURPOSE
+                assert getattr(harness.store._local, "connection", None) is None
+                harness.guard_calls.append(deepcopy(payload))
+                if guard_fault == "timeout":
+                    raise TimeoutError("synthetic step verifier timeout")
+                if guard_fault == "malformed":
+                    self.response = io.BytesIO(b"invalid-json")
+                    self.response.status = 200
+                    return
+                if guard_fault in {"scope", "conversation_id", "followup_action_id", "text", "expires_at"}:
+                    field = guard_fault
+                    payload["request"][field] = payload["request"][field] + 1 if field == "expires_at" else "tampered"
+                if guard_fault == "step":
+                    payload["step"] = "mention" if payload["step"] == "quote" else "quote"
+                if guard_fault in {"source_key", "internal_key", "operator_key", "wrong_key"}:
+                    field = {"source_key": "api_key_file", "internal_key": "internal_key_file", "operator_key": "operator_key_file"}
+                    key = Path(getattr(harness.deployment["settings"], field[guard_fault])).read_text() if guard_fault in field else "incorrect-guard-key"
+                    headers = {**headers, "Authorization": "Bearer " + key}
+                databases = (harness.store, harness.manager.management)
+                before = []
+                for store in databases:
+                    with closing(store.connect()) as database:
+                        before.append(list(database.iterdump()))
+                result = harness.application.test_client().post(path, json=payload, headers=headers)
+                for store, original in zip(databases, before):
+                    with closing(store.connect()) as database:
+                        assert list(database.iterdump()) == original
+                self.response = io.BytesIO(result.data)
+                self.response.status = result.status_code
+
+            def getresponse(self):
+                return self.response
+
+            def close(self):
+                pass
+
+        harness.patch.setitem(followup_scrm.wecom_test_quote_command.__globals__, "HTTPConnection", Loopback)
+        executor = followup_scrm.wecom_test_quote_executor()
 
     def request(method, path, body, token=None):
         assert method == "POST"
@@ -300,7 +371,7 @@ def install_synthetic_native_quote(harness, directory, *, seller=False, arrival=
                 account, binding, group, message, json.dumps(event), at, at, at, at))
 
     endpoint = harness.service.test_purchase_quotes.endpoint
-    if seller or arrival:
+    if seller or arrival or followup_scrm:
         harness.patch.setattr(endpoint, "request", ENDPOINT_REQUEST.__get__(endpoint, JsonEndpoint))
         harness.patch.setattr(endpoint, "transport", request)
     else:

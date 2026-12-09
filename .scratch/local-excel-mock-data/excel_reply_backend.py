@@ -21,6 +21,7 @@ USER_CONFIG = {
     "host": "127.0.0.1",
     "port": 19484,
     "check": False,
+    "purchase_followup_enabled": False,
 }
 
 
@@ -53,9 +54,11 @@ class ExcelIdentityBackend(LocalSampleInventoryBackend):
 
 
 def create_app(filename, *, excel_config=None, members_reader=None, recognizer=None, start_worker=True,
-               purchase_arrival_enabled=False):
+               purchase_arrival_enabled=False, purchase_followup_enabled=False):
     if type(purchase_arrival_enabled) is not bool:
         raise ValueError("local purchase arrival requires an explicit boolean")
+    if type(purchase_followup_enabled) is not bool:
+        raise ValueError("local purchase followup requires an explicit boolean")
     config, inventory = validate_config(filename, excel_config or Path(filename).with_name("excel-source.json"))
     application = local_reply_backend.create_app(filename, members_reader=members_reader,
         recognizer=recognizer, start_worker=False)
@@ -68,15 +71,20 @@ def create_app(filename, *, excel_config=None, members_reader=None, recognizer=N
     service.group_rules = ExcelSupplyRules(service, backend)
     service.message_supplies = ExcelMessageSupplies(service, inventory,
         pending_batch_eligible=application.extensions["local_sample_runner"].eligible)
-    if purchase_arrival_enabled:
-        from local_arrival_push import LocalArrivalPush
-
+    if purchase_arrival_enabled or purchase_followup_enabled:
         if recognizer is None:
             purchase = service.recognizer
             service.recognizer = CatalogTradeRecognizer(purchase.endpoint, purchase.model, purchase.catalog,
                 max_calls=purchase.max_calls, max_tokens=purchase.max_tokens)
         service.group_rules.available_rules += ("purchase_followup",)
+    if purchase_arrival_enabled:
+        from local_arrival_push import LocalArrivalPush
+
         service.group_arrival_push.local = LocalArrivalPush(service)
+    if purchase_followup_enabled:
+        from local_purchase_followup import LocalPurchaseFollowup
+
+        service.purchase_followup.local = LocalPurchaseFollowup(service, excel=inventory, stock_source=EXCEL_SOURCE)
     if getattr(service, "local_test_patrol", None):
         service.posting.publication.reader = ExcelPostingProductLinks(service, inventory, config["route"])
     if getattr(service.recognizer, "direct_seller_supply", False) is not True:
@@ -131,6 +139,8 @@ def main(argv=None):
     parser.add_argument("--host", default=USER_CONFIG["host"])
     parser.add_argument("--port", type=int, default=USER_CONFIG["port"])
     parser.add_argument("--check", action="store_true", default=USER_CONFIG["check"])
+    parser.add_argument("--purchase-followup", action=argparse.BooleanOptionalAction,
+                        default=USER_CONFIG["purchase_followup_enabled"])
     options = parser.parse_args(argv)
     if not ipaddress.ip_address(options.host).is_loopback or options.port != USER_CONFIG["port"]:
         parser.error("retain the existing loopback backend port")
@@ -138,7 +148,7 @@ def main(argv=None):
         validate_config(options.config, options.excel_config)
         print("Excel test source validated; no application, worker, or sender was started.")
         return
-    create_app(options.config, excel_config=options.excel_config).run(
+    create_app(options.config, excel_config=options.excel_config, purchase_followup_enabled=options.purchase_followup).run(
         host=options.host, port=options.port, debug=False, use_reloader=False)
 
 

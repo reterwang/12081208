@@ -36,6 +36,36 @@ def evidence(quote):
     return json.loads(row["evidence_json"])
 
 
+def test_followup_purpose_defaults_closed_and_cannot_reuse_the_legacy_key(echo_quote):
+    quote, original = echo_quote
+    module = sys.modules["scrm_wecom_test_quote"]
+    request = {**original, "purpose": module.FOLLOWUP_PURPOSE, "followup_action_id": "d" * 64, "claim": "c" * 32,
+               "quote_enabled": True, "mention_enabled": False, "mention_text": "合成备用正文"}
+    executor = quote.scrm.wecom_test_quote_executor()
+    with pytest.raises(module.ChannelExecutionError, match="wecom_test_followup_disabled"):
+        executor.send(request, "Bearer " + TOKEN)
+    quote.patch.setenv(module.FOLLOWUP_ENABLED, "true")
+    executor.step_guard = None
+    with pytest.raises(module.ChannelExecutionError, match="wecom_test_followup_disabled"):
+        executor.send(request, "Bearer " + TOKEN)
+    assert not quote.commands and not quote.case.rows("middle_platform_outbound")
+
+
+def test_first_request_metadata_does_not_change_the_legacy_hash_or_renew_expiry(echo_quote):
+    quote, body = echo_quote
+    module = sys.modules["scrm_wecom_test_quote"]
+    quote.patch.setenv(module.FOLLOWUP_ENABLED, "true")
+    executor = quote.scrm.wecom_test_quote_executor()
+    original = executor.send(body, "Bearer " + TOKEN)
+    legacy_hash = hashlib.sha256(json.dumps({field: value for field, value in body.items() if field != "expires_at"},
+                                           sort_keys=True).encode()).hexdigest()
+    assert original["request_hash"] == legacy_hash and original["expires_at"] == body["expires_at"]
+    assert original["sender_id"] == body["sender_id"]
+    duplicate = executor.send({**body, "expires_at": body["expires_at"] + 1}, "Bearer " + TOKEN)
+    assert duplicate == original
+    assert [command["type"] for command in quote.commands] == [11035, 11068]
+
+
 def echo_event(quote, body, *, message="920001", wrapped=True):
     event = callback(message, int(quote.clock()), sender=ACCOUNT, text=body["text"])
     data = event["data"]
@@ -53,6 +83,134 @@ def echo_event(quote, body, *, message="920001", wrapped=True):
 
 def persist_echo(quote, event):
     assert quote.case.submit(event) == (200, b"ok")
+
+
+def followup_request(module, body, identifier, *, claim="c"):
+    return {**body, "purpose": module.FOLLOWUP_PURPOSE, "followup_action_id": identifier * 64,
+            "claim": claim * 32, "quote_enabled": True, "mention_enabled": False, "mention_text": "unused"}
+
+
+def inspect_followup(module, executor, body):
+    query = {field: body[field] for field in module.WeComTestFollowupExecutor.inspect_fields
+             if field not in {"action_key", "quoted_message_id", "request_hash"}}
+    query.update(action_key=module.FOLLOWUP_PREFIX + body["followup_action_id"], quoted_message_id=body["message_id"],
+                 request_hash=module._request_hash(body))
+    return executor.inspect(query, "Bearer " + TOKEN)
+
+
+@pytest.mark.parametrize("same_text,elapsed", [(False, 2), (True, 2), (True, 0)])
+def test_followup_sequential_quotes_keep_independent_native_owners(echo_quote, same_text, elapsed):
+    quote, original = echo_quote
+    module = sys.modules["scrm_wecom_test_quote"]
+    quote.patch.setenv(module.FOLLOWUP_ENABLED, "true")
+    quote.quote_response = {"type": 11068, "code": 200, "client": CLIENT}
+    executor = quote.scrm.wecom_test_quote_executor()
+    executor.step_guard = lambda *args: True
+    first = followup_request(module, original, "a")
+    authorization = "Bearer " + TOKEN
+    initial = executor.send(first, authorization)
+    assert initial["steps"]["quote"]["state"] == "submitted"
+    persist_echo(quote, echo_event(quote, first))
+    assert inspect_followup(module, executor, first)["local_echo"]["message_id"] == "920001"
+    quote.clock.advance(elapsed)
+    second = followup_request(module, {**original, "text": original["text"] if same_text else original["text"] + "!",
+                                       "expires_at": int(quote.clock()) + 60}, "b", claim="e")
+    later = executor.send(second, authorization)
+    assert later["steps"]["quote"]["state"] == "submitted", later
+    persist_echo(quote, echo_event(quote, second, message="920002"))
+    restarted = quote.scrm.wecom_test_quote_executor()
+    restarted.step_guard = executor.step_guard
+    before = quote.case.rows("middle_platform_outbound")
+    for request, expected, receipt in ((first, "920001", initial), (second, "920002", later)):
+        assert inspect_followup(module, restarted, request)["local_echo"]["message_id"] == expected
+        assert restarted.send(request, authorization) == receipt
+    assert quote.case.rows("middle_platform_outbound") == before
+    assert [command["type"] for command in quote.commands] == [11035, 11068, 11035, 11068]
+
+
+@pytest.mark.parametrize("problem", ["unknown", "no_callback", "two_candidates", "cross_purpose"])
+def test_followup_indistinguishable_outbound_does_not_gain_an_owner_or_retry(echo_quote, problem):
+    quote, original = echo_quote
+    module = sys.modules["scrm_wecom_test_quote"]
+    quote.patch.setenv(module.FOLLOWUP_ENABLED, "true")
+    if problem != "unknown":
+        quote.quote_response = {"type": 11068, "code": 200, "client": CLIENT}
+    executor = quote.scrm.wecom_test_quote_executor()
+    executor.step_guard = lambda *args: True
+    authorization = "Bearer " + TOKEN
+    first = followup_request(module, original, "a")
+    receipt = executor.send(first, authorization)
+    if problem != "no_callback":
+        persist_echo(quote, echo_event(quote, first))
+    if problem == "two_candidates":
+        persist_echo(quote, echo_event(quote, first, message="920002"))
+    if problem == "cross_purpose":
+        assert inspect_followup(module, executor, first)["local_echo"]["message_id"] == "920001"
+        assert executor.send(original, authorization)["state"] == "submitted"
+        persist_echo(quote, echo_event(quote, original, message="920002"))
+    inspected = inspect_followup(module, executor, first)
+    assert "local_echo" not in inspected
+    assert inspected["steps"]["quote"]["state"] == ("unknown" if problem == "unknown" else "submitted")
+    before = sum(command["type"] == 11068 for command in quote.commands)
+    second = followup_request(module, original, "b", claim="e")
+    if problem == "no_callback":
+        blocked = executor.send(second, authorization)
+        assert blocked["steps"]["quote"]["state"] == "blocked"
+        assert blocked["steps"]["quote"]["reason"] == "wecom_test_followup_outbound_unattributed"
+    else:
+        with pytest.raises(module.ChannelExecutionError, match="wecom_test_followup_outbound_unattributed"):
+            executor.send(second, authorization)
+    restarted = quote.scrm.wecom_test_quote_executor()
+    restarted.step_guard = executor.step_guard
+    assert restarted.send(first, authorization) == receipt
+    if problem == "no_callback":
+        assert restarted.send(second, authorization) == blocked
+        assert "local_echo" not in inspect_followup(module, restarted, second)
+    else:
+        with pytest.raises(module.ChannelExecutionError, match="wecom_test_followup_outbound_unattributed"):
+            restarted.send(second, authorization)
+    assert sum(command["type"] == 11068 for command in quote.commands) == before
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_followup_in_flight_quote_blocks_same_source_until_synchronous_result(echo_quote, interrupted):
+    quote, original = echo_quote
+    module = sys.modules["scrm_wecom_test_quote"]
+    quote.patch.setenv(module.FOLLOWUP_ENABLED, "true")
+    quote.quote_response = {"type": 11068, "code": 200, "client": CLIENT}
+    executor = quote.scrm.wecom_test_quote_executor()
+    executor.step_guard = lambda *args: True
+    authorization = "Bearer " + TOKEN
+    first = followup_request(module, original, "a")
+    competing = followup_request(module, original, "b", claim="e")
+
+    def while_in_flight(command):
+        if command["type"] != 11068:
+            return
+        persist_echo(quote, echo_event(quote, first))
+        assert "local_echo" not in inspect_followup(module, executor, first)
+        with pytest.raises(module.ChannelExecutionError, match="wecom_test_followup_outbound_unattributed"):
+            executor.send(competing, authorization)
+        if interrupted:
+            raise KeyboardInterrupt
+
+    quote.on_response = while_in_flight
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt):
+            executor.send(first, authorization)
+    else:
+        assert executor.send(first, authorization)["state"] == "submitted"
+    restarted = quote.scrm.wecom_test_quote_executor()
+    restarted.step_guard = executor.step_guard
+    inspected = inspect_followup(module, restarted, first)
+    assert restarted.send(first, authorization)["state"] == ("unknown" if interrupted else "submitted")
+    if interrupted:
+        assert "local_echo" not in inspected
+        with pytest.raises(module.ChannelExecutionError, match="wecom_test_followup_outbound_unattributed"):
+            restarted.send(competing, authorization)
+    else:
+        assert inspected["local_echo"]["message_id"] == "920001"
+    assert [command["type"] for command in quote.commands] == [11035, 11068]
 
 
 def update(quote, statement, parameters=()):

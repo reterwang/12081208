@@ -1,4 +1,6 @@
+from contextlib import closing
 from copy import deepcopy
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -20,6 +22,7 @@ from excel_inventory import EXCEL_SOURCE, ExcelInventory, GOODS_HEADERS, STOCK_H
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.inbound import extract_source_links
 from middle_platform.recognition import CatalogTradeRecognizer
+from middle_platform.wecom_purchase_followup import CATEGORY, SOURCE_KIND, is_followup
 from middle_platform.wecom_reply_configuration import ARRIVAL_SCENARIO
 from test_local_reply_backend import (ReplyHarness, install_synthetic_native_quote, save_configured_purchase,
                                      verify_configured_purchase)
@@ -27,6 +30,7 @@ from test_main_backend import deployment, rows, write_json
 from test_reply_configuration_flow import configuration_payload, login, save_configuration, workbench_snapshot
 from tests.test_catalog_purchase_trade import ScriptedModel, tool_call
 from tests.test_workbench_wecom_group_whitelist import submission
+from tests.test_wecom_workbench_ingress import callback, wecom_workbench
 
 
 SKU = "TEST-IP15P-256-BK"
@@ -150,12 +154,162 @@ def excel(deployment, monkeypatch):
     assert hashlib.sha256(source.read_bytes()).hexdigest() == original
 
 
+@pytest.mark.parametrize("followup_case", ["both", "quote", "repeat_quote", "mention", "off", "paused_after_quote", "left_after_quote",
+    "window_after_quote", "timeout", "malformed", "source_key", "internal_key", "operator_key", "wrong_key", "scope", "conversation_id", "followup_action_id", "text",
+    "expires_at", "step"])
+def test_actual_excel_followup_reuses_scrm_factory_and_live_step_guard(excel, tmp_path, wecom_workbench, followup_case):
+    scrm_case, _ = wecom_workbench
+    repeated = followup_case == "repeat_quote"
+    original_stock = 1 if repeated else 2
+    fixture_cells(excel.excel_file, {"D7": original_stock})
+    excel.start(purchase_followup_enabled=True, use_configured_recognizer=True)
+    assert isinstance(excel.service.recognizer, CatalogTradeRecognizer)
+    excel.service.settings = replace(excel.service.settings, aggregate_seconds=4, unanswered_limit=3 if repeated else 1,
+                                     **({"followup_daily_limit": 3} if repeated else {}))
+    excel.configuration_headers = login(excel)
+    save_configuration(excel, scenario="purchase_first_matched", group=True, values={"quote_enabled": True,
+        "mention_enabled": False, "quote_text": "首查结果", "mention_text": "不用发"}, modes={
+        "quote_enabled": "override", "mention_enabled": "override", "quote_text": "override", "mention_text": "override"})
+    quote_enabled = followup_case not in {"mention", "off"}
+    mention_enabled = followup_case not in {"quote", "repeat_quote", "off"}
+    quote_text = "同一 SKU 库存变动" if repeated else "变动：{原消息内容}"
+    save_configuration(excel, scenario=CATEGORY, group=True, values={"quote_enabled": quote_enabled,
+        "mention_enabled": mention_enabled, "quote_text": quote_text, "mention_text": "{提示}"},
+        modes={field: "override" for field in ("quote_enabled", "mention_enabled", "quote_text", "mention_text")},
+        variables={"提示": {"mode": "override", "value": "同一 SKU 的货源有变化"}})
+    response = excel.client.put("/api/workbench/bridge/wecom-group-rules/activation", headers=excel.configuration_headers,
+        json={"route": excel.route, "rule": CATEGORY, "enabled": True})
+    assert response.status_code == 200, response.json
+
+    def between_steps():
+        if followup_case == "paused_after_quote":
+            excel.pause(True)
+        elif followup_case == "left_after_quote":
+            excel.members[:] = [member for member in excel.members if member["member_id"] != "sender-original"]
+        elif followup_case == "window_after_quote":
+            excel.clock.advance(61)
+
+    bad_guard = followup_case if followup_case not in {"both", "quote", "repeat_quote", "mention", "off", "paused_after_quote",
+                                                     "left_after_quote", "window_after_quote"} else None
+    commands, seed = install_synthetic_native_quote(excel, tmp_path, followup_scrm=scrm_case.scrm, guard_fault=bad_guard,
+                                                     after_followup_quote=between_steps)
+    excel.clock.advance(1)
+    post = excel.event("912302", sender="second-merchant", text=SELL_TEXT)
+    lookup = tool_call("lookup_phone_models", {"query": "iPhone 15 Pro"})
+    model = ScriptedModel(tool_call("finish", {"intents": []}), lookup, tool_call("finish", {"intents": [{"intent": "sell", "brand_source": "catalog",
+        "catalog_model_id": "iphone-15-pro", "model_name": "iPhone 15 Pro", "filters": FILTERS, "quoted_price": 2900,
+        "quantity": 4, "condition_notes": ["靓机"], "source_links": [LINK], "source_message_ids": [post["event_id"]]}]}),
+        lookup, tool_call("finish", {"intents": [{"intent": "buy", "brand_source": "catalog", "catalog_model_id": "iphone-15-pro",
+        "model_name": "iPhone 15 Pro", "filters": {**FILTERS, "price_max": 3100}, "quantity": 1}]}),
+        tool_call("finish", {"intents": []}))
+    excel.patch.setattr(excel.service.recognizer.endpoint, "request", model.request)
+    seed(post)
+    assert excel.ingest(post)["accepted"]
+    excel.clock.advance(30)
+    excel.service.run()
+    excel.clock.advance(1)
+    buy = excel.event("912303", text=BUY_TEXT)
+    seed(buy)
+    if repeated:
+        with closing(scrm_case.scrm.db_connect()) as connection, connection:
+            connection.execute("UPDATE messages SET raw_json=json_set(raw_json,'$.data.clientMsgId','885533') WHERE message_id=?",
+                               (buy["message_id"],))
+    assert excel.ingest(buy)["accepted"]
+    excel.clock.advance(70)
+    excel.service.run()
+    row = excel.decision(buy)
+    assert row["state"] == "matched", row
+    assert [item[0] for item in commands] == [11035, 11068], (excel.receipt(buy), excel.requests)
+    baseline, = excel.store.list(SOURCE_KIND)
+    assert baseline["stock"]["sku"] == SKU and baseline["stock"]["quantity"] == original_stock
+    assert not excel.guard_calls
+    fixture_cells(excel.excel_file, {"D7": original_stock + 1, "J7": 2})
+    excel.service.run()
+    excel.clock.advance(4)
+    excel.service.run()
+    sent = [action for action in excel.store.actions() if is_followup(action)]
+    snapshot = workbench_snapshot(excel)
+    record, = snapshot["purchase_followup_records"]
+    assert record["reply_plan"]["quote_target"]["event_id"] == buy["event_id"]
+    assert record["reply_plan"]["mention_target"] == buy["sender_id"]
+    assert record["reply_plan"]["quote_text"] == (quote_text if repeated or not quote_enabled else "变动：" + BUY_TEXT)
+    if followup_case == "off":
+        assert not sent and record["reason"] == "configured_disabled" and not excel.guard_calls
+        assert not excel.store.get("demand", row["demand_id"])["quota"]
+        return
+    action, = sent
+    closed_after_quote = followup_case.endswith("after_quote")
+    expected = [11035] if bad_guard else [11035, 11068] if closed_after_quote else [11035] + [command for command, enabled in (
+        (11068, quote_enabled), (11069, mention_enabled)) if enabled]
+    assert [item[0] for item in commands[2:]] == expected, (action, excel.guard_calls)
+    if not bad_guard and quote_enabled:
+        assert commands[3][1]["message_id"] == buy["message_id"]
+    if not bad_guard and not closed_after_quote and mention_enabled:
+        assert commands[-1][1]["at_list"] == [buy["sender_id"]]
+    assert excel.store.get("demand", row["demand_id"])["unanswered"] == 1
+    assert action["state"] == ("unknown" if bad_guard or closed_after_quote else "submitted")
+    assert record["status"] == ("partial" if closed_after_quote else "blocked" if bad_guard else "submitted")
+    assert excel.store.list(SOURCE_KIND)[0]["stock"]["quantity"] == original_stock + (not bad_guard and not closed_after_quote)
+    assert len(excel.guard_calls) == (1 if bad_guard or not quote_enabled or not mention_enabled or followup_case == "window_after_quote" else 2)
+    excel.service.run()
+    assert [item[0] for item in commands[2:]] == expected
+    if not repeated:
+        return
+
+    def observe_outbound(message_id, *, quoted=True):
+        account = excel.route["account_id"]
+        group = excel.route["group_id"]
+        event = callback(message_id, int(excel.clock()), conversation=group, sender=account, text=quote_text)
+        event.update(client=78301)
+        event["data"].update(direction="out", receiver=group, source="wecom_receive", event_type=2000, is_self=True)
+        if quoted:
+            event["data"]["quote"] = {"display_text": quote_text, "fields": [{"number": 2, "utf8": "885533"}],
+                                      "status": "wire_decoded"}
+        assert scrm_case.submit(event) == (200, b"ok")
+        persisted, = [item for item in scrm_case.rows("messages") if item["message_id"] == message_id]
+        assert persisted["direction"] == "out" and json.loads(persisted["raw_json"]) == event
+
+    observe_outbound("912311")
+    consumer = excel.service.purchase_followup
+    assert consumer.inspect(action)["inspection"]["quote_message_id"] == "912311"
+    fixture_cells(excel.excel_file, {"D7": 3, "J7": 3})
+    excel.service.run()
+    excel.clock.advance(4)
+    excel.service.run()
+    second, = [item for item in excel.store.actions() if is_followup(item) and item["action_key"] != action["action_key"]]
+    assert second["state"] == "submitted"
+    assert [item[0] for item in commands] == [11035, 11068] * 3
+    assert commands[3] == commands[5] == (11068, {"conversation_id": buy["group_id"], "message_id": buy["message_id"], "text": quote_text})
+    observe_outbound("912312")
+    for sent_action, identifier in ((action, "912311"), (second, "912312")):
+        assert consumer.inspect(sent_action)["inspection"]["quote_message_id"] == identifier
+    demand = excel.store.get("demand", row["demand_id"])
+    assert demand["unanswered"] == 2 and list(demand["quota"].values()) == [2]
+    assert len(demand["notified_tokens"]) == 2 and not demand["pending_notification"]
+    assert excel.store.list(SOURCE_KIND)[0]["stock"]["quantity"] == 3
+    assert len(excel.guard_calls) == 2
+    observe_outbound("912313", quoted=False)
+    fixture_cells(excel.excel_file, {"D7": 4, "J7": 4})
+    excel.service.run()
+    excel.clock.advance(4)
+    excel.service.run()
+    third, = [item for item in excel.store.actions() if is_followup(item)
+              and item["action_key"] not in {action["action_key"], second["action_key"]}]
+    assert third["state"] == "unknown"
+    assert excel.store.get("demand", row["demand_id"])["pending_notification"] == third["action_key"]
+    assert len([entry for entry in scrm_case.rows("middle_platform_outbound") if entry["action_key"].startswith("wecom-purchase-followup:")]) == 2
+    assert excel.store.list(SOURCE_KIND)[0]["stock"]["quantity"] == 3
+    assert len(excel.guard_calls) == 2
+    assert [item[0] for item in commands] == [11035, 11068] * 3
+
+
 @pytest.mark.parametrize("quote_enabled,mention_enabled,fault", [(False, False, None), (True, False, None),
-    (False, True, None), (True, True, None), (True, True, "missing_name"), (True, True, "wrong_receipt")])
+    (False, True, None), (True, True, None), (True, True, "missing_name"), (True, True, "wrong_receipt"),
+    (True, True, "s09_enrolled")])
 def test_actual_excel_arrival_freezes_and_executes_both_source_roles(excel, tmp_path, quote_enabled, mention_enabled, fault):
     missing = fault == "missing_name"
     assert "purchase_followup" not in excel.service.group_rules.available_rules
-    excel.start(purchase_arrival_enabled=True, use_configured_recognizer=True)
+    excel.start(purchase_arrival_enabled=True, purchase_followup_enabled=fault == "s09_enrolled", use_configured_recognizer=True)
     assert isinstance(excel.service.recognizer, CatalogTradeRecognizer)
     excel.configuration_headers = login(excel)
     save_configuration(excel, scenario="purchase_first_empty", group=True, values={"quote_enabled": False, "mention_enabled": False},
@@ -238,6 +392,11 @@ def test_actual_excel_arrival_freezes_and_executes_both_source_roles(excel, tmp_
         assert {step["state"] for step in arrival["steps"].values()} == {"unknown"}
     if missing:
         assert plan["reason"] == "mention_text:variable_missing:商户名称"
+    if fault == "s09_enrolled":
+        baseline, = excel.store.list(SOURCE_KIND)
+        assert baseline["event_id"] == buy["event_id"] and baseline["stock"]["event_id"] == post["event_id"]
+        assert baseline["stock"]["price"] == 2900 and baseline["stock"]["quantity"] == 4
+        assert not any(is_followup(action) for action in excel.store.actions())
     preview_path = "/api/workbench/bridge/wecom-reply-configuration/preview"
     draft = configuration_payload(excel, scenario=ARRIVAL_SCENARIO, group=True)
     preview = excel.client.post(preview_path, headers=excel.configuration_headers,

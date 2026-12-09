@@ -70,6 +70,8 @@ class WeComGroupReplies:
             if row["state"] not in ("matched", "empty") or "first_reply_gate" not in row:
                 continue
             self._start(row["event_id"])
+            if self.trade.purchase_followup.native_enabled:
+                self._finish_baseline(row["event_id"])
 
     def _start(self, event_id):
         with self.store.transaction():
@@ -97,12 +99,34 @@ class WeComGroupReplies:
                 "reason": reason or "plan_not_completed"},
                 expected_version=0)
         quote_submitted = None
+        track = row["state"] == "matched" and self.trade.purchase_followup.native_enabled
         for name, key in actions.items():
             result = self.outbound.attempt(key, {"route": route, "purchase_event_id": event_id,
-                "target_event_id": event_id, "segment": name}, lambda: (None, "quote_not_submitted")
+                "target_event_id": event_id, "segment": name, **({"track_call_boundary": True} if track else {})},
+                lambda: (None, "quote_not_submitted")
                 if quote_submitted is False else self._prepare(row, key, name))
             if name == "quote":
                 quote_submitted = result["status"] == "submitted"
+
+    def _finish_baseline(self, event_id):
+        plan = self.store.get(self.kind, event_id) or {}
+        baseline = None
+        for segment, key in plan.get("segment_keys", {}).items():
+            frozen = self.store.get("wecom_purchase_first_native_request", key)
+            receipt = self.store.get(self.outbound.kind, key)
+            if not frozen or not frozen["snapshot"] or not receipt:
+                return
+            action = frozen["action"]
+            if (receipt["status"] != "submitted" or receipt["reason"] != "offline_receipt_verified"
+                    or not receipt.get("receipt_id") or receipt.get("segment") != segment
+                    or receipt.get("route") != action["route"] or receipt.get("operation") != action["operation"]
+                    or receipt.get("quoted_message_id") != action["quote"]["message_id"]
+                    or receipt.get("mention_member_ids") != action["mention_member_ids"]
+                    or baseline is not None and baseline != frozen["snapshot"]):
+                return
+            baseline = frozen["snapshot"]
+        if baseline:
+            self.trade.purchase_followup.promote(baseline, "first-native:" + event_id)
 
     @staticmethod
     def _decision_reason(gate):
@@ -163,4 +187,18 @@ class WeComGroupReplies:
             return None, reason
         if reason := self._gate(row):
             return None, reason
+        if row["state"] == "matched" and self.trade.purchase_followup.native_enabled:
+            kind = "wecom_purchase_first_native_request"
+            capture = self.trade.purchase_followup.capture(row, matches)
+            frozen = self.store.get(kind, key)
+            record = {"action": action, "snapshot": capture}
+            if frozen and (frozen["action"] != action or self.trade.purchase_followup.numbers(frozen["snapshot"])
+                           != self.trade.purchase_followup.numbers(capture)):
+                return None, "first_reply_request_changed"
+            if not frozen:
+                other = self.store.get(self.kind, row["event_id"])["segment_keys"].get("quote")
+                prior = self.store.get(kind, other) if other and other != key else None
+                if prior and self.trade.purchase_followup.numbers(prior["snapshot"]) != self.trade.purchase_followup.numbers(capture):
+                    return None, "first_reply_request_changed"
+                self.store.put(kind, key, {**record, "snapshot": prior["snapshot"] if prior else capture}, expected_version=0)
         return action, None

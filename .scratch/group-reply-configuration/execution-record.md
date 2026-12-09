@@ -306,3 +306,26 @@ Sol先以0335a99c4eec30b3afccb735c8df34994b0128ee保全09最终签收和新增�
 最终源码执行Python3.12.13、Node24.15.0，完整命令：`python -m pytest -q tests/test_group_message_supplies.py tests/test_purchase_model_options.py tests/test_workbench_group_whitelist_ui.py tests/test_workbench_wecom_group_whitelist.py tests/test_workbench_reply_configuration.py tests/test_group_posting_compliance.py tests/test_configured_patrol_outbound.py .scratch/workbench-main-switch/test_main_backend.py .scratch/workbench-main-switch/test_local_reply_backend.py .scratch/workbench-main-switch/test_wecom_members.py --tb=short -ra --durations=10`，结果360 passed／0 failed／0 skipped／0 cancelled，364.85s；双node --check、Python AST、无冲突标记和git diff --check均通过。前置新增夹具试跑曾因CSV production禁区、重复roster关键字、缺complete／模型规范名、实际入站单帖隔离和发布幂等内额外同源复核出现失败，仅修新增合成夹具／断言后完整重跑，不改生产校验、期限或旧门禁，不累计重复覆盖；最初原native定向13 passed保留。
 
 当前准备完成merge提交并非force推回同一总分支，PR13仍未合；必须核新准确完整head四片CI后才按期望head受控普通合并。旧782成功不代算新head；main合并后另核准确main CI及laptop32自身可取性，再派11。07真实事实方法、14有限验收及全部运行实例／真实外发禁区保持。
+
+## 34. 11源功能与准确CI签收，新独立PR准备
+
+本节是原Sol协调树第28–34节的必要成果摘要；原树各次开工、失败、裁决、返工和完整日志索引原样保留，11工单同时按字节保全Worker与Sol双方Comments。唯一主控仍为 `6d208fd2-07a4-4023-af74-a78e6241c7e5`，协调Run `run_d892ced028a8`。本批01–06／08／09／10经PR13最终head42cc61201fd976ff38213207c097f5fd0cba7c95正常合入main **4f3427b1d21c8edf301d045599049ef520e4496a**，保留双方历史。main双父8f33868c8e575fbe4ebdfa99bdf3c34a4be73c80／42cc61201fd976ff38213207c097f5fd0cba7c95，tree a5cefa5bd1c50e9d91a207c6f2f03855db6458d7；PR13 closed／merged，准确main push48228056545两平台workbench各1020 passed、core各1432 passed／1已知skip，laptop32自身可取性及工具链独立签收。旧段落中的未合状态是历史，不重复合并。
+
+11于12:53 +08:00在用户指定laptop32开工，原Task task_f13643d16c82／Dispatch ctx_c0e73a16920d，实际Worker Run run_2e917e7d019c；开工实际命令和准确4f预检已核。逐段业务守卫缺口由Sol在原问题裁决S09专属严格认证只读verify-step，不降为Local整组一次预检或TTL；不持写事务跨HTTP，不取得会回入SCRM的锁，不写业务事实。原交付ab31376f5ef670298de909928956146ba7133d58的四片完整push48244452194成功，Sol原四组624／493／445／25及6原生探针通过，但实际SCRM独立定位探针同文B失败、异文对照通过；已入账B占位错误污染A回调归属，未因CI成功直接签收。精确失败和原历史保留于11工单及原协调树。
+
+原Worker返工Task **task_781500c197c8**／Dispatch **ctx_ff5b751d8e0e**已succeeded；独立分支codex/group-reply-11-followup准确 **7eb32145b1e74a417289c927bf598f786331e098**，直接父ab313、tree **be47ac59a594d9341e5f0d0c4dc7e1b3d54caa9b**，原origin远端ref和完整SHA无引用fetch独立核准。返工4文件+294/-19，累计对准确main4f为25文件+1964/-62。Worker最后源码完整四组625／493／454／24 passed，均0 failed／skipped／cancelled，双JS／diff／干净树通过。
+
+Sol在Orca创建的setup skip独立干净7eb树实跑：外置TEMP独立撤销／中断与真实SCRM同文定位探针 **8 passed**，完整 `.scratch/local-excel-mock-data/test_excel_connection.py` **98 passed**，原第三组完整协议命令 **454 passed**，各0 failed／skipped／cancelled。双JS／diff／准确HEAD／干净树通过。本轮未重复第一、第二及API完整组，不将原ab313结果、定向重复或静态审查代算。实际Excel合成库存1→2→3的两次同文动作各有独立原生ID、一次额度与基线推进，人工出站阻断第三次；保留来源、未知、跨purpose竞争和只读inspect，不因echo升级S09未知。两轴固定对象只读审查无确证新问题，不算测试；原P1已独立复验关闭。
+
+Sol独立GET准确源push [48266035900](https://github.com/reterwang/12081208/actions/runs/48266035900) attempt1及完整四份job日志，completed/success。实际全部检出完整7eb、完整运行 `tests deploy/test_prepare.py .scratch/workbench-main-switch .scratch/local-excel-mock-data` 和原互补-k矩阵：
+
+| 分片 | passed／failed／skipped／cancelled | job |
+| --- | --- | --- |
+| Ubuntu workbench | 1039／0／0／0 | [148171599240](https://github.com/reterwang/12081208/actions/runs/48266035900/job/148171599240) |
+| Ubuntu core | 1466／0／1／0 | [148171599163](https://github.com/reterwang/12081208/actions/runs/48266035900/job/148171599163) |
+| Windows workbench | 1039／0／0／0 | [148171599070](https://github.com/reterwang/12081208/actions/runs/48266035900/job/148171599070) |
+| Windows core | 1466／0／1／0 | [148171598714](https://github.com/reterwang/12081208/actions/runs/48266035900/job/148171598714) |
+
+core各一skip按准确tests/test_autoloop_bridge.py:233及已装Node／未设AUTOLOOP_TEST_REPO的CI环境归因真实队列条件；-q仅汇总，不是逐条日志理由，不计已执行。上述是源7eb push，不能代算本次文档签收后新head或PR合成对象的CI。
+
+功能和准确源CI已分别签收；本分支只在7eb之上整合四个必要Markdown，生产、测试、适配器与CI的mode/blob不得改变。新独立PR、最终准确head完整push／PR CI及laptop32自身无引用可取性仍待核，11锁保留，12未派。未来按laptop32 12→13、最后本机14逐单独立验收与新PR，不自动合main。Excel动态降价缺可信合同、07的S05真实认领事实方法缺口及14有限范围保持；能力默认关闭，未部署、重启、读真实货盘聊天、真实外发／补历史，技术提交／本机echo不证明收件或已读。

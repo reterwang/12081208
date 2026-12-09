@@ -28,6 +28,7 @@ from .wecom_group_replies import WeComGroupReplies
 from .wecom_group_rules import WeComGroupRules, _coordinates, route_key
 from .wecom_group_whitelist import WeComGroupWhitelist, wecom_group_route_file_reader
 from .wecom_new_seller import WeComNewSeller
+from .wecom_purchase_followup import WeComPurchaseFollowup, is_followup
 from .wecom_reply_configuration import WeComReplyConfiguration
 from .wecom_test_purchase_quote import WeComTestPurchaseQuotes
 
@@ -54,7 +55,8 @@ class TradeService:
     def __init__(self, store: TradeStore, backend, messenger, recognizer, settings, clock=time.time, *,
                  posting_classifier=None, group_product_reader=None, group_rule_routes=(), group_rule_catalog=None,
                  group_rule_reply=None, group_rule_outbound=None, new_seller_reader=None, posting_roster_reader=None,
-                 posting_product_reader=None, posting_outbound=None, group_route_reader=None, native_groups=False):
+                 posting_product_reader=None, posting_outbound=None, group_route_reader=None, native_groups=False,
+                 purchase_followup_enabled=False):
         if store.scope != settings.scope:
             raise ValueError("store and deployment scopes must match")
         self.store = store
@@ -93,6 +95,7 @@ class TradeService:
         self.group_arrival_push = WeComGroupArrivalPush(self)
         self.new_seller = WeComNewSeller(self, new_seller_reader)
         self.message_supplies = GroupMessageSupplies(self)
+        self.purchase_followup = WeComPurchaseFollowup(self, native_enabled=purchase_followup_enabled)
 
     @staticmethod
     def _group_related(row):
@@ -390,9 +393,12 @@ class TradeService:
         self.group_replies.run()
         self.test_purchase_quotes.run()
         arrival_due = self.group_arrival_push.run()
+        purchase_followup_due = self.purchase_followup.run()
         self.new_seller.run()
         if arrival_due:
             later.insert(0, self._later("wecom-group-arrival-push", min(arrival_due), "复核企微同日到货"))
+        if purchase_followup_due:
+            later.insert(0, self._later("wecom-purchase-followup", min(purchase_followup_due), "等待求购跟进聚合或工作窗口"))
         if group_rule_due:
             later.insert(0, self._later("wecom-group-purchase-rules", min(group_rule_due), "等待企微求购查货判定"))
         for demand in self.store.list("demand"):
@@ -1407,20 +1413,28 @@ class TradeService:
                 self._queue_followup(key, items, day, channel)
 
     def _queue_followup(self, key, items, day, channel, group_id=None):
-        entries, texts, updates = [], [], []
+        texts = []
         for demand, result, tokens in items:
+            paused = demand["unanswered"] + 1 >= self.settings.unanswered_limit
+            reply_group = (demand["group_id"] if channel == demand["conversation_id"] else "") if group_id is None else (
+                group_id if channel == group_id else "")
+            texts.append(self._summary(demand, result, reply_group_id=reply_group)
+                         + (" 如仍需继续找，请回复；主动跟进已暂停。" if paused else ""))
+        return self._reserve_followup(key, [(demand, tokens) for demand, _, tokens in items], day,
+            lambda entries: self._message(key, items[0][0], channel, "\n".join(texts), entries=entries,
+                                          followup=True, group_id=group_id))
+
+    def _reserve_followup(self, key, items, day, queue):
+        entries, updates = [], []
+        for demand, tokens in items:
             quota = dict(demand["quota"])
             quota[day] = quota.get(day, 0) + 1
             unanswered = demand["unanswered"] + 1
             paused = unanswered >= self.settings.unanswered_limit
             updates.append({**demand, "quota": quota, "unanswered": unanswered, "pending_notification": key,
-                            "state": "paused" if paused else "active", "pause_reason": "no_response" if paused else ""})
+                            "state": "paused" if paused else demand["state"], "pause_reason": "no_response" if paused else ""})
             entries.append({"demand_id": demand["id"], "tokens": tokens, "condition_version": demand["condition_version"], "quota_day": day})
-            reply_group = (demand["group_id"] if channel == demand["conversation_id"] else "") if group_id is None else (
-                group_id if channel == group_id else "")
-            texts.append(self._summary(demand, result, reply_group_id=reply_group)
-                         + (" 如仍需继续找，请回复；主动跟进已暂停。" if paused else ""))
-        action = self._message(key, items[0][0], channel, "\n".join(texts), entries=entries, followup=True, group_id=group_id)
+        action = queue(entries)
         if action is not None:
             for demand in updates:
                 self.store.put("demand", demand["id"], demand)
@@ -1430,15 +1444,17 @@ class TradeService:
     def _dispatch(self) -> None:
         if self.group_whitelist.managed:
             for action in self.store.actions(("queued",)):
-                if action["kind"] in {"message", "backend"} and not self.group_action_current(action):
+                if action["kind"] in {"message", "backend"} and not is_followup(action) and not self.group_action_current(action):
                     self._cancel_group_action(action)
         if self.workbench_control is not None:
             self.workbench_control.before_dispatch(self)
         for action in self.store.actions(("confirmed", "submitted")):
+            if is_followup(action):
+                continue
             if action["kind"] in {"message", "backend"} and (action["state"] == "confirmed" or self._technical_message(action, action["outcome"])):
                 self._apply_action(action)
         for action in self.store.actions(("unknown", "submitted")):
-            if action["kind"] not in {"message", "backend"}:
+            if action["kind"] not in {"message", "backend"} or is_followup(action):
                 continue
             dependency = self.messenger if action["kind"] == "message" else self.backend
             try:
@@ -1458,6 +1474,8 @@ class TradeService:
                 self.store.settle(action["action_key"], "blocked", outcome)
                 self._issue("action", action["action_key"], "retry_requires_decision", "已核实未执行，可由业务决定续办", action)
         for action in self.store.due(("message", "backend")):
+            if is_followup(action):
+                continue
             key = action["action_key"]
             payload = action["payload"]
             if not self.group_action_current(action):
@@ -1591,6 +1609,8 @@ class TradeService:
                 self.store.put("outbound_observation", observation["id"], {**observation, "state": "operator_review", "affected_batch_ids": sorted(old_ids)})
 
     def _outbound_matches(self, event: dict, action: dict) -> bool:
+        if is_followup(action):
+            return self.purchase_followup.outbound_matches(event, action)
         receipt = self.store.get("message_submission", action["action_key"]) or action["outcome"]
         if not receipt.get("message_id") or not event.get("message_id"):
             return False
@@ -1633,6 +1653,8 @@ class TradeService:
                     quota[reservation["day"]] = max(0, quota.get(reservation["day"], 0) - 1)
                     self.store.put("quota_reservation", reservation_id, {**reservation, "state": "released"})
                 state = "active" if demand["state"] == "paused" and demand.get("pause_reason") == "no_response" else demand["state"]
+                if is_followup(action) and state == "active" and demand.get("completed_quantity", 0) > 0:
+                    state = "partial"
                 self.store.put("demand", demand["id"], {**demand, "quota": quota, "unanswered": max(0, demand["unanswered"] - 1),
                                  "pending_notification": "", "state": state})
 
@@ -1643,6 +1665,8 @@ class TradeService:
                 return
             payload = action["payload"]
             if action["kind"] == "message":
+                if is_followup(action) and (action["state"] != "submitted" or not self.purchase_followup.apply(action)):
+                    return
                 for entry in payload.get("entries", []):
                     demand = self.store.get("demand", entry["demand_id"])
                     if demand and demand["condition_version"] == entry["condition_version"]:
@@ -1695,6 +1719,8 @@ class TradeService:
                 return self.posting.decide(entity, body, operator)
             if kind == "action" and entity["kind"] in {"posting_check", REMINDER_KIND}:
                 raise ValueError("posting actions do not support manual execution")
+            if kind == "action" and is_followup(entity):
+                raise TradeConflict("purchase followup actions do not support generic operator decisions")
             if decision in {"split", "merge", "associate", "reidentify"} and (not isinstance(body.get("reason"), str) or not body["reason"].strip()):
                 raise ValueError("structural corrections require an audit reason")
             if kind == "action":
@@ -1878,7 +1904,7 @@ class TradeService:
             subjects.update(item["id"] for item in self.store.list("publication") if item.get("batch_id") == entity["id"])
         actions = [item for item in self.store.actions() if item["kind"] in {"message", "backend"}
                    and (item["subject"] in subjects or item["payload"].get("batch_id") == entity["id"])]
-        if any(item["state"] in {"executing", "submitted", "unknown"} and not self._technical_message(item, item["outcome"]) for item in actions):
+        if any(item["state"] in {"executing", "submitted", "unknown"} and not self._resolved_message(item) for item in actions):
             raise TradeConflict("submitted or uncertain side effects must be reconciled before reassociation")
         if any(item["kind"] == "backend" and item["state"] == "confirmed" for item in actions):
             raise TradeConflict("confirmed inventory writes cannot be replayed through reassociation")
@@ -1968,7 +1994,12 @@ class TradeService:
     def _has_unresolved_message(self, demand_id: str) -> bool:
         return any(any(entry["demand_id"] == demand_id for entry in action["payload"].get("entries", []))
                    for action in self.store.actions(("executing", "submitted", "unknown")) if action["kind"] == "message"
-                   and not self._technical_message(action, action["outcome"]))
+                   and not self._resolved_message(action))
+
+    def _resolved_message(self, action):
+        if is_followup(action):
+            return action["state"] == "submitted" and bool(self.store.get("applied", action["action_key"]))
+        return self._technical_message(action, action["outcome"])
 
     def source_batch_details(self, batch_ids) -> list[dict]:
         sources = []
@@ -2028,10 +2059,13 @@ class TradeService:
                     if result := self.group_arrival_push.snapshot(decision):
                         arrival_records.setdefault(key, []).append(result)
             arrivals = [record for records in arrival_records.values() for record in records]
+            followups = [record for row in self.store.list(self.group_rules.decision_kind)
+                         if routes.get(route_key(_coordinates(row))) == _coordinates(row) for record in self.purchase_followup.snapshot(row)]
         return {"scope": self.store.scope, "demands": self.store.list("demand"), "publications": self.store.list("publication"),
                 "group_product_posts": self.group_product_posts.list(),
                 **({"new_seller_records": seller_records} if seller_records else {}),
                 **({"arrival_push_records": arrivals} if arrivals else {}),
+                **({"purchase_followup_records": followups} if followups else {}),
                 "batches": self.store.list("batch"), "issues": self.store.list("issue"),
                 "actions": [self.posting.action_view(action) for action in self.store.actions()],
                 "posting_compliance": self.posting.state(),

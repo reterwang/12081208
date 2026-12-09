@@ -12,6 +12,8 @@
 
 ## 已验收起点与唯一 PR
 
+本节为早期接棒快照。2026-12-09本批01–06／08／09／10已通过唯一PR13普通合main `4f3427b1d21c8edf301d045599049ef520e4496a`；准确main完整四片CI和laptop32自身可取性均已独立签收。后续11→12→13在laptop32逐单接力、最后Sol本机14，每单新PR，不自动合main。最新11源签收摘要见执行记录第34节；11最终PR门槛仍待核、12／13未实施。旧open／dirty和未启动描述不覆盖这些后续事实。
+
 - 仓库当前 canonical：`https://github.com/reterwang/12081208`，repo ID `1478760815`；原 `origin` URL `https://github.com/reterwang/automated-group-operations.git` 仍指向同一仓库，不改登记和 remote。
 - Orca project ID 沿用 `github:reterwang/automated-group-operations`。
 - 唯一集成 PR：<https://github.com/reterwang/12081208/pull/13>，本次重新读回为 open、未 merged。

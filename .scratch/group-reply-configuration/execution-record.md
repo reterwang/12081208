@@ -1,7 +1,7 @@
 # 群回复配置：实施执行记录
 
 更新日期：2026-12-09
-最新确认：用户已确认两机执行04–13、最后本机14；唯一PR #13当前准确集成head为 `2b87fdfc67752798737bd97185b816ec7e08d2c7`。04／05／06／08／10全部接棒门槛已独立签收。09源完整eb8bcf275eac0d617d1836bc86065a0b0a825566现accepted-offline：Sol准确隔离树原三组422／275／744及6禁网探针、双JS／diff／干净树通过，三轴无确证P1/P2，准确源push48206174128完整四片日志通过；早期失败事实保留。09正准备保全协调文档并保留源历史接回唯一PR，新准确集成完整CI与laptop32自身可取性另验前整单锁保持，不能以源CI代算。本机合法caller及Run仍run_d892ced028a8，默认Codex不变，不借Desktop身份。07真实证据方法缺项仍暂挂，11–14未开始，12及14依赖不放宽。首单已验起点仍保留完整b732b04，不因main移动换基线。当前分配、受管身份及证据见[持续执行安排](continuation-plan.md)；下文发布前历史快照不作现行“未建PR／CI未运行／本轮不派”禁令。
+最新确认：唯一PR #13当前准确集成head为 `782f5ad60c1ff509d46617d9da7e9788ed3bc863`，09原完整三组422／275／744及6探针、准确源CI与三轴已签收，新准确集成push48213648498四片进行中；laptop32自身可取性另验前09锁保持。用户2026-12-09新增授权：完成09门槛后，正常保留双方行为／历史解决必要main冲突、最终准确完整CI通过，经唯一PR13正常合入本批01–06／08／09／10；不得force、绕门禁、吞main或原未提交内容，不合无关PR。合main后从可取且CI通过的新main准确SHA继续laptop32 11→12→13、最后本机14，后续新PR不自动合main。唯一Sol caller／Run仍原身份，Desktop只读，默认Codex不变；07事实缺口仍暂挂，14可做不依赖07的部分但不能称全通过，部署／重启／真实能力／真群／补历史仍禁止。当前分配和完整证据见[持续执行安排](continuation-plan.md)；历史“不合main／本轮不派”不覆盖此次有限新增授权。
 
 记录阶段：本机离线签收、发布 PR 前的快照；发布后的 PR、准确 head、远端 ref 与 CI 以 PR 正文交付回执为准。
 正式工单：[工单与依赖总览](ticket-plan.md)
@@ -23,7 +23,7 @@
 | 08／asus16 | accepted-offline；唯一PR集成、准确完整push CI及自身可取性已分别独立签收，释放整单锁 | 原Task `task_230ff31847f1`／Dispatch `ctx_391d740f0610`交付082，Sol原三组248／428／479及20探针等通过；保全cd0c及082为准确ff68ba4直接父，其他mode／blob全同，仅七协调文档。只读Task task_49b034c66d53／Dispatch ctx_9d513aea4f6c succeeded，Sol独立读准确push48160881648完整四片ZIP成功、自身对象可取及原树／引用不变亦通过；本地实际分支无codex/前缀与远端交付名分开，不改原分支 |
 | 10／asus16 | accepted-offline；唯一PR集成、准确完整push CI及自身可取性均已分别独立签收，释放整单写锁 | 完整5757319直接父85fe；Sol新三组277／214／689、3探针、双JS／diff／干净树及两轴通过。准确集成完整2b87fdf双父a4aadf0／5757319，tree0b1b938，相对源仅8协调Markdown，其余320对象全同，Comments按字节保全；总分支／PR head／本机／API一致。Sol另独立核准确push48187312556完整四片ZIP及asus16自身对象可取／原树引用不变，旧85fe失败保留，未混main |
 | 10准确集成只读跟进 | succeeded；Sol另独立签收门槛 | Task task_86e444821459／Dispatch ctx_c675a17344cf，实际asus16 Run run_e9a05746c0a5，执行机核liveness=exited。完整2b87fdf从原origin按SHA无引用fetch成功，双父／tree／八文档与320对象一致，原HEAD575／26引用／干净树不变；未重跑本地慢测试或CI、未写仓库或PR |
-| 09／laptop32 | accepted-offline；正准备保全并接回唯一PR，整单锁保持 | 原Task task_d5494ccdc51a／Dispatch ctx_f755ee7b7825已succeeded／settled，实际Worker Run run_2e917e7d019c。完整eb8唯一父2b87fdf、tree09510860、21文件+1020/-186及范围／diff已核。Sol原完整三组422／275／744及6探针通过，各0 failed／skipped／cancelled；双JS／准确HEAD／干净树／三轴通过，源完整CI另核成功。新准确集成CI与执行机自身可取性另验前不释放11 |
+| 09／laptop32 | accepted-offline；已正常集成782f5ad，新准确集成门槛待核，锁保持 | 原Task task_d5494ccdc51a／Dispatch ctx_f755ee7b7825已succeeded／settled，实际Worker Run run_2e917e7d019c。完整eb8父2b87fdf、21文件+1020/-186及范围已核；Sol原完整三组422／275／744、6探针／双JS／干净树／三轴与源CI通过。c0和eb8为准确782f5ad双父，仅七协调差量、其余325对象全同，源Comments逐字保全；准确集成push48213648498进行中，执行机可取性另验，11须本批main合入后再派 |
 | 11–14 | not-started | 继续laptop32 09→11→12→13、最后本机14；12须实际含09与11验收成果，07缺项仍暂挂，14依赖不放宽 |
 | 本轮测试／交付 | Sol独立100 passed；338 passed／1 failed；34 passed | 既有50ms时序失败、准确旧基线及受控时钟诊断均如实记录于04 Comments；未放宽生产期限或unknown保护。交付SHA的完整CI run `48078391309` 四片全success，不替代新集成head的失败事实；本次只对测试时钟作最小返工 |
 | 04返工前完整CI（d17） | push run [48083715198](https://github.com/reterwang/12081208/actions/runs/48083715198)：failure，Sol已独立读回四片完整日志 | Ubuntu workbench 921 passed；Ubuntu core 1328 passed／1 failed／1 skipped；Windows workbench 921 passed；Windows core 1329 passed／1 skipped，均0 cancelled；唯一失败为既有echo授权变化lease测试。该head无pull_request工作流，main冲突未处理，不用旧merge ref代算 |
@@ -280,3 +280,19 @@ Worker最终三组422／275／744 passed、双JS／diff／干净树及自身完�
 Sol另独立读取准确源push [48206174128](https://github.com/reterwang/12081208/actions/runs/48206174128) attempt1的run／四job及完整ZIP，completed/success。Ubuntu workbench `1014/0/0/0`（147970508882）、Ubuntu core `1427/0/1/0`（147970509329）、Windows workbench `1014/0/0/0`（147970509257）、Windows core `1427/0/1/0`（147970509184），顺序passed／failed／skipped／cancelled；四片实际检出完整eb8、运行完整四根和原互补矩阵。core各一skip按准确tests/test_autoloop_bridge.py:233及工作流环境归因未设AUTOLOOP_TEST_REPO真实队列条件，-q仅汇总，非逐条理由、不算执行。源CI只作辅助，不代算待产生的新集成CI。
 
 09功能范围现accepted-offline，不含真实收件／阅读／上线；默认新能力关闭。自身合法caller live、runtime及本机Run再次实核不变，正式总分支／PR仍完整2b87fdf，源分支完整eb8，实时main8f33868不混入。唯一Sol按精确七协调Markdown先保全，再保留eb8原历史整合，09 Comments双方原文完整一次、其他所有mode／blob与源全同；新准确完整CI及laptop32自身可取性另签收前锁保持、11不派，07及12／14依赖不放宽，全部真实业务禁区保持。
+
+## 25. 09准确集成已推送，新增本批main合并授权已接收
+
+准确head782f5ad60c1ff509d46617d9da7e9788ed3bc863双父依次c0c68754ffa4c145d1e0f29998e49e736ac247f9／eb8bcf275eac0d617d1836bc86065a0b0a825566，treeaafe3e4208169e3670ccf904c22282a1843f1009；相对源只有七协调Markdown，其余325mode／type／blob全同。09工单原始bytes严格等于c0完整文件加源新增Comments，header相同，双方及共享段恰一次；额外独立对象审查通过。首次PowerShell未引用HEAD树表达式解析错误改引用后取得准确tree，未改文件或对象。非force推送后本机／正式总分支／pull head／API一致；唯一PR正文增量后GET逐字核原文完整，仍open／未merged／dirty。
+
+准确集成push [48213648498](https://github.com/reterwang/12081208/actions/runs/48213648498) attempt1已产生，首次queued／null、四job随后in_progress：Ubuntu workbench147995890751、Ubuntu core147995890709、Windows workbench147995890332、Windows core147995890820。不把进行中或源CI代算为本次成功，09锁保持。原Dispatch只读跟进派单已准备，实际Task／Dispatch待发送回执，禁止Worker任何写入或提前开始11。
+
+用户新增有限授权已接收：09完整门槛后，唯一Sol正常处理本批必要main冲突、提交推送，对最终精确head完整CI通过后经PR13普通合main，覆盖本批01–06／08／09／10，不合无关PR、不force／绕门禁、不吞main变更或原脏工作区。Desktop仍只读。之后以可取且CI通过的新main准确SHA继续指定laptop32 11→12→13、最后本机14，PR13关闭后新PR交付，未来未验成果不自动合main。07事实缺口继续暂挂，14只能将不依赖07的验收与交付卡先推进，不宣称07或全14通过；部署、重启、真实能力、真群和补历史禁区不变。
+
+09准确集成只读跟进随后已实际开工：原链request5a264a6c-2414-4844-a2fb-6a74e2d7d9d4、mutation6acfa009-9811-4a0a-8711-5c5c1fd7edb0，Task **task_9f2f7176751f**／Dispatch **ctx_4befcbeab18d**。初始turn-start未观测按原回执／escalation先核原草稿与同Dispatch，再仅补一次Enter（request5ebf6491-e29e-4d7a-b898-a355ade1e12f、accepted／1字节），未重派或重发正文；执行机自身worker-show随后ready／live／working，实际Worker Run仍run_2e917e7d019c。原树复用、setup不适用、默认模型未改，跟进严格只读、不重复慢测试、不开始11。Sol再GET准确push此刻Ubuntu两片success、Windows仍运行，完整结论待Orca唤醒；三状态修改与一新派单保留未提交，不推动在验对象。
+
+## 26. 09全部接棒门槛签收，Sol独占main冲突处理
+
+原只读Task task_9f2f7176751f／Dispatch ctx_4befcbeab18d已succeeded／settled，实际Worker Run仍run_2e917e7d019c。laptop32自身无引用完整SHA fetch成功，双父c0／eb8、treeaafe3e4、七协调差量与其余325对象及09 Comments原字节保全均一致；原HEADeb8／分支／干净树／11引用／origin全不变。Sol以自身原合法live caller／runtime／Run另独立GET准确push48213648498 attempt1 run／四job及完整ZIP，completed/success：Ubuntu workbench1014/0/0/0（147995890751）、Ubuntu core1427/0/1/0（147995890709）、Windows workbench1014/0/0/0（147995890332）、Windows core1427/0/1/0（147995890820），顺序passed／failed／skipped／cancelled。四片实际完整782f5ad／四根／原矩阵保持，core skip按准确源码及环境归因未设AUTOLOOP_TEST_REPO真实队列条件，-q仅汇总、非逐条理由或已执行。
+
+09功能、保留源历史集成、准确完整push CI及执行机自身可取性分别签收；释放09实施锁，唯一Sol持main整合锁，11不得提前开工。正式总分支／pull head仍782f5ad，实时main8f33868，PR13仍open／未merged／dirty且准确head无pull_request run。按新增有限授权先保全当前精确四协调文档再正常merge准确main，保留两方历史与行为；必要native身份／库存群隔离／第二群组合及配置消费者回归、最终精确head完整四片CI均通过后才PR13普通合main。未合／未部署／未启用能力或真实外发，07阻塞与14有限推进界线不变。

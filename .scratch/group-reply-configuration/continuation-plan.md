@@ -4,7 +4,7 @@
 
 ## 授权、唯一写入者与接棒
 
-用户已确认在两台物理机完成 04–13，最后本机执行 14；每单验收后自动继续，不逐单再问是否开始。强阻塞单先挂起，继续具备前置且没有整单锁冲突的其他工单。未授权合入 main、部署、重启、真实群开关、真实外发或历史补发。
+用户已确认在两台物理机完成 04–13，最后本机执行 14；每单验收后自动继续，不逐单再问是否开始。强阻塞单先挂起，继续具备前置且没有整单锁冲突的其他工单。2026-12-09新增授权覆盖原“本批不合main”限制：09准确集成门槛完成后，正常处理必要main冲突、更新准确集成基线并验最终完整CI，经唯一PR13正常合入本批01–06／08／09／10，保留双方历史和行为、不得force或绕门禁。之后从可取且CI通过的新main准确SHA继续11→12→13、最后本机14；后续独立分支与新PR，未来未验成果不自动合main。仍未授权部署、重启、真实能力开关、真实外发或历史补发。
 
 正式 Orca 受管主控成功接收本文件并核实自己的身份后，取得本批唯一派工、集成写入与验收职责；原 Desktop 主控冻结派工和 Git／PR 写入，只读观察，避免双主控。新主控先在本文件追加真实 session／terminal 和 Run 身份，再派工；未确认接收时不得声称已经转交或已启动。新主控仍承担 Sol 的需求、方法、排程和最终验收职责，不把 Worker 回报当作签收。
 
@@ -404,3 +404,23 @@
 - Sol另独立读准确源push [48206174128](https://github.com/reterwang/12081208/actions/runs/48206174128) attempt1完整四片ZIP，completed/success；Ubuntu workbench `1014/0/0/0`（147970508882）、Ubuntu core `1427/0/1/0`（147970509329）、Windows workbench `1014/0/0/0`（147970509257）、Windows core `1427/0/1/0`（147970509184），顺序passed／failed／skipped／cancelled。四片均检出完整eb8、执行完整四根及原互补矩阵。core各一skip按准确源码与环境归因未设AUTOLOOP_TEST_REPO真实队列条件，-q仅汇总、非逐条理由、不算执行；源CI不代算待产生的新准确集成CI。
 - 09功能范围accepted-offline，实际Excel单帖纵向与多帖合成收尾边界分开，生产单源隔离、新能力默认关闭保持，真实收件／阅读／上线未验。唯一Sol将精确七协调Markdown先保全，再保留eb8原历史接回PR #13；09 Comments双方原文完整一次，其余生产／测试／合同／CI mode及对象全同。新准确完整CI及laptop32自身可取性另签收前09锁保持、11不派；07方法阻塞及12／14依赖不放宽。
 - 发送／集成前自身caller再次实核原session live=true、runtime及本机Run run_d892ced028a8不变，作者／提交者沿本机实际合法配置，不借Desktop身份；远端源完整eb8、总分支／PR head仍完整2b87fdf、实时main完整8f33868，不换基线。原Desktop脏目录及全部真实业务禁区保持。
+
+### 2026-12-09：09已接回唯一PR，新增本批main合并授权已接收
+
+- 正常merge保留源eb8及协调c0历史，准确集成head为 **`782f5ad60c1ff509d46617d9da7e9788ed3bc863`**，直接父依次c0c68754ffa4c145d1e0f29998e49e736ac247f9／eb8bcf275eac0d617d1836bc86065a0b0a825566，tree `aafe3e4208169e3670ccf904c22282a1843f1009`。相对源恰七协调Markdown，其余325路径mode／type／blob全同；09 Comments双方原始bytes完整一次，另六文档同c0，Sol索引／commit验证及额外独立对象审查均通过。一次未引用PowerShell的HEAD树表达式解析错误已改为引号后取得准确tree，不是提交树错误，未改文件或对象。
+- 非force推送后本机／正式总分支／refs/pull/13/head／PR API均完整782f5ad，PR13原正文完整保留并追加09签收／门槛待核及新增授权摘要，GET逐字核实，open／未merged／mergeable=false／dirty。实时main仍8f33868；此时尚未混入或处理冲突。
+- 准确集成push [48213648498](https://github.com/reterwang/12081208/actions/runs/48213648498) 已实际产生，attempt1首次queued／null，四job随后in_progress：Ubuntu workbench147995890751、Ubuntu core147995890709、Windows workbench147995890332、Windows core147995890820；不把运行中当成功，源CI不代算。只读跟进派单已固定准确head／run／七协调差量及原树不变要求，实际Task／Dispatch等发送后回执，09锁保持。
+- 用户经Desktop转达的新明确授权已由唯一Sol接受；Desktop仍只读、不接管、不另派Worker、不写控制树。本批01–06／08／09／10在09完整门槛后可正常处理必要main冲突、提交推送、最终精确head完整CI通过后经PR13受控普通合main，不合无关PR、不force、不吞main行为或原未提交内容。main合并完成后以可取且CI通过的新main准确SHA派指定laptop32 11→12→13、最后本机14，PR13关闭后用新PR交付；不把本次合并授权扩大至未来未验成果。07事实方法仍暂挂，14可推进不依赖07的验收／交付卡但不得称07或全14通过。部署／重启／真实能力／真群／补历史禁区保持。
+
+### 09准确集成只读跟进已实际开工
+
+- 沿原ctx_f755ee7b7825发送[准确782f5ad只读派单](dispatches/09-integrated-ci-verification.md)，request `5a264a6c-2414-4844-a2fb-6a74e2d7d9d4`、mutation `6acfa009-9811-4a0a-8711-5c5c1fd7edb0`；实际Task **`task_9f2f7176751f`**／Dispatch **`ctx_4befcbeab18d`**。指定laptop32原树复用，setup不适用、默认Codex／model及effort未指定，不改provider。原环境／Git ready／repoId发送前已刷新，自身合法caller live及本机Run再次核实不变。
+- 初始turn_start_unobserved，仅input_accepted不当成功。按原回执及专门escalation先核同Dispatch、worker-show/read和实际配对screen确认原完整草稿仍未提交；仅补一次Enter，request `5ebf6491-e29e-4d7a-b898-a355ade1e12f` accepted／1字节，不重发文字／新建Task／改spec。随后执行机自身worker-show为ready／live／working，实际Worker Run **`run_2e917e7d019c`**与Sol分开；不把unverifiable先验为退出，不作为常规终端指导。
+- Sol另GET准确push48213648498此刻in_progress／null，Ubuntu两片success、Windows两片仍运行，尚未读最终完整日志或签收。09整单锁保持、11未派；main语义只读审查发现需共同保留精确native身份／第二群隔离、多机型查询和本批消费者，不写实现或抢先混main。当前三状态修改及一新只读派单仅留控制树未提交，不推动在验head；按Orca唤醒读回全部门槛后再处理已授权main合并。
+
+### 2026-12-09：09准确完整CI及laptop32自身可取性独立签收，进入已授权main整合
+
+- 原只读Task task_9f2f7176751f／Dispatch ctx_4befcbeab18d已succeeded／settled；实际Worker Run仍run_2e917e7d019c，保留终端live／idle不表示在途写入。laptop32自身原origin按完整782f5ad无引用fetch成功，双父／tree、精确七协调差量、其余325mode／type／blob及09原始Comments保全均与Sol一致；原HEADeb8／独立分支／干净树／11本地引用／origin全不变。
+- Sol以自身原合法live caller／runtime／本机Run另独立GET准确push [48213648498](https://github.com/reterwang/12081208/actions/runs/48213648498) attempt1 run／四job及完整ZIP，completed/success。Ubuntu workbench **1014/0/0/0**（147995890751）、Ubuntu core **1427/0/1/0**（147995890709）、Windows workbench **1014/0/0/0**（147995890332）、Windows core **1427/0/1/0**（147995890820），顺序passed／failed／skipped／cancelled；四片实际检出完整782f5ad、运行完整四根及原互补矩阵。core各一skip按准确tests/test_autoloop_bridge.py:233及已装Node／未设AUTOLOOP_TEST_REPO环境归因为真实队列条件，-q仅汇总、非逐条理由、不算执行。
+- 当前本机／正式总分支／refs/pull/13/head仍782f5ad，实时main仍8f33868，PR13 open／未merged／dirty，准确head无pull_request run，与API旧base ecaabd分开、不用旧合成对象代算。09功能、源码历史集成、准确完整push CI及执行机自身可取性现分别独立签收，09实施锁结束；下一整单锁由唯一Sol持有用于已授权本批main冲突处理，不派11。
+- 进入合main准备：先精确保全当前三状态文档及09只读派单，再按准确main8f33868正常merge保留双亲历史。语义审查要求同时保留main native精确event／epoch／全局员工及独立商户门禁、第二群仅batch_work／货盘隔离，和本批多机型查询、冻结双段、可信名称／权限及实际Local／Excel消费者；不整文件任选一方。最终精确head的完整四片CI和必要新组合测试通过后才PR13普通合main，不force或绕门禁。部署／真实业务禁区和07／14限制保持。

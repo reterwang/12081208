@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+from subprocess import run as run_command
 import sys
 import xml.etree.ElementTree as ElementTree
 import zipfile
@@ -18,19 +19,26 @@ import excel_reply_backend
 from excel_inventory import EXCEL_SOURCE, ExcelInventory, GOODS_HEADERS, STOCK_HEADERS, USER_CONFIG
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.inbound import extract_source_links
+from middle_platform.recognition import CatalogTradeRecognizer
+from middle_platform.wecom_reply_configuration import ARRIVAL_SCENARIO
 from test_local_reply_backend import (ReplyHarness, install_synthetic_native_quote, save_configured_purchase,
                                      verify_configured_purchase)
 from test_main_backend import deployment, rows, write_json
+from test_reply_configuration_flow import configuration_payload, login, save_configuration, workbench_snapshot
+from tests.test_catalog_purchase_trade import ScriptedModel, tool_call
+from tests.test_workbench_wecom_group_whitelist import submission
 
 
 SKU = "TEST-IP15P-256-BK"
 LINK = USER_CONFIG["link_base"] + SKU
+OTHER_SKU = "TEST-IP15P-256-SECOND"
+OTHER_LINK = USER_CONFIG["link_base"] + OTHER_SKU
 FILTERS = {"brand": "苹果", "model": "iPhone 15 Pro", "capacity": "256G", "color": "黑色", "condition": "靓机"}
 SELL_TEXT = "【测试商品，不下单】\n手上有4台iPhone 15 Pro，256G，黑色，靓机，2900元一台。有需要的老板看下面商品链接。\n" + LINK
 BUY_TEXT = "收一台iPhone 15 Pro，256G，黑色，靓机，预算3100元以内，有货的老板联系一下。"
 
 
-def fixture_workbook(filename):
+def fixture_workbook(filename, *, two_products=False):
     workbook = Workbook()
     stock = workbook.active
     stock.title = "库存订单"
@@ -43,7 +51,10 @@ def fixture_workbook(filename):
             sheet.cell(6, column, header)
         for column, value in enumerate(values, 2):
             sheet.cell(7, column, value)
-        sheet.cell(8, 2, "")
+        if two_products:
+            for column, value in enumerate(values, 2):
+                sheet.cell(8, column, {SKU: OTHER_SKU, LINK: OTHER_LINK}.get(value, value))
+        sheet.cell(9 if two_products else 8, 2, "")
     workbook.save(filename)
     workbook.close()
 
@@ -74,7 +85,7 @@ def fixture_cells(filename, changes):
 
 
 class ExcelHarness(ReplyHarness):
-    def start(self):
+    def start(self, *, use_configured_recognizer=False, **options):
         directory = Path(self.deployment["file"]).parent
         self.excel_file = directory / "mock.xlsx"
         if not self.excel_file.exists():
@@ -85,7 +96,8 @@ class ExcelHarness(ReplyHarness):
             "dataset_id": USER_CONFIG["dataset_id"], "seller_binding": "first_verified_test_post"})
         self.recognizer.direct_seller_supply = True
         self.application = excel_reply_backend.create_app(self.deployment["file"],
-            members_reader=self.read_members, recognizer=self.recognizer, start_worker=False)
+            members_reader=self.read_members, recognizer=None if use_configured_recognizer else self.recognizer,
+            start_worker=False, **options)
         self.application.config.update(TESTING=True)
         self.client = self.application.test_client()
         self.service = self.application.extensions["trade_service"]
@@ -136,6 +148,199 @@ def excel(deployment, monkeypatch):
     yield case
     case.ordinary_send.assert_not_called()
     assert hashlib.sha256(source.read_bytes()).hexdigest() == original
+
+
+@pytest.mark.parametrize("quote_enabled,mention_enabled,fault", [(False, False, None), (True, False, None),
+    (False, True, None), (True, True, None), (True, True, "missing_name"), (True, True, "wrong_receipt")])
+def test_actual_excel_arrival_freezes_and_executes_both_source_roles(excel, tmp_path, quote_enabled, mention_enabled, fault):
+    missing = fault == "missing_name"
+    assert "purchase_followup" not in excel.service.group_rules.available_rules
+    excel.start(purchase_arrival_enabled=True, use_configured_recognizer=True)
+    assert isinstance(excel.service.recognizer, CatalogTradeRecognizer)
+    excel.configuration_headers = login(excel)
+    save_configuration(excel, scenario="purchase_first_empty", group=True, values={"quote_enabled": False, "mention_enabled": False},
+                       modes={"quote_enabled": "override", "mention_enabled": "override"})
+    with_name = quote_enabled and mention_enabled and not missing
+    if with_name:
+        for member in excel.members:
+            member["nickname"] = {"sender-original": "可信买家", "second-merchant": "可信卖家"}.get(member["member_id"], "合成成员")
+        roster = excel.service.posting.roster.snapshot(excel.route["group_id"])
+        excel.service.posting.roster.confirm({"route": excel.route, "roster_revision": roster["roster_revision"],
+            "expected_version": roster["version"], "employee_ids": ["employee-sender", excel.route["account_id"]]}, "synthetic-admin")
+    mention_text = "{商户名称}" if missing else "{商户名称}：{短句}" if with_name else "{短句}"
+    if quote_enabled or mention_enabled:
+        save_configuration(excel, scenario=ARRIVAL_SCENARIO, group=True, values={"quote_enabled": quote_enabled,
+            "mention_enabled": mention_enabled, "quote_text": "到货：{原消息内容}", "mention_text": mention_text},
+            modes={"quote_enabled": "override", "mention_enabled": "override", "quote_text": "override", "mention_text": "override"},
+            variables={"短句": {"mode": "override", "value": "请查看{原样} @普通文本"}})
+    response = excel.client.put("/api/workbench/bridge/wecom-group-rules/activation", headers=excel.configuration_headers,
+        json={"route": excel.route, "rule": "purchase_followup", "enabled": True})
+    assert response.status_code == 200, response.json
+    assert excel.service.settings.send_enabled is False and excel.service.group_whitelist.mode == "test"
+    native, seed = install_synthetic_native_quote(excel, tmp_path, arrival=True)
+    endpoint = excel.service.test_purchase_quotes.endpoint
+    request = endpoint.request
+
+    def traced_request(method, path, body):
+        assert getattr(excel.store._local, "connection", None) is None
+        receipt = request(method, path, body)
+        return {**receipt, "purchase_sender_id": "not-the-buyer"} if fault == "wrong_receipt" else receipt
+
+    excel.patch.setattr(endpoint, "request", traced_request)
+    excel.clock.advance(1)
+    buy = excel.event("812301", text=BUY_TEXT)
+    post = excel.event("812302", sender="second-merchant", text=SELL_TEXT + " {保留原样}", occurred_at=excel.clock() + 71)
+    model_lookup = tool_call("lookup_phone_models", {"query": "iPhone 15 Pro"})
+    model = ScriptedModel(model_lookup, tool_call("finish", {"intents": [{
+        "intent": "buy", "brand_source": "catalog", "catalog_model_id": "iphone-15-pro", "model_name": "iPhone 15 Pro",
+        "filters": {**FILTERS, "price_max": 3100}, "quantity": 1}]}), tool_call("finish", {"intents": []}),
+        model_lookup, tool_call("finish", {"intents": [{"intent": "sell", "brand_source": "catalog",
+            "catalog_model_id": "iphone-15-pro", "model_name": "iPhone 15 Pro", "filters": FILTERS,
+            "quoted_price": 2900, "quantity": 4, "condition_notes": ["靓机"], "source_links": [LINK],
+            "source_message_ids": [post["event_id"]]}]}))
+    excel.patch.setattr(excel.service.recognizer.endpoint, "request", model.request)
+    seed(buy)
+    assert excel.ingest(buy)["accepted"]
+    excel.clock.advance(70)
+    excel.service.run()
+    assert excel.decision(buy)["reason"] == "checked_group_message_supplies"
+    assert not native
+    excel.clock.advance(1)
+    seed(post)
+    assert excel.ingest(post)["accepted"]
+    excel.clock.advance(30)
+    excel.service.run()
+    supply, = excel.supplies()
+    assert supply["inventory_check"]["sku"] == SKU and len(supply["inventory_check"]["excel_sha256"]) == 64
+    snapshot = workbench_snapshot(excel)
+    arrival, = snapshot["arrival_push_records"]
+    plan = arrival["reply_plan"]
+    assert plan["quote_target"]["event_id"] == post["event_id"] and plan["mention_target"] == buy["sender_id"]
+    assert arrival["without_arrival"]["reason"] == "checked_group_message_supplies"
+    assert "text" not in arrival["trigger"] and arrival["receiver_visible"] is False
+    rule_snapshot = excel.client.get("/api/workbench/bridge/wecom-group-rules").json
+    record, = rule_snapshot["routes"][0]["records"]
+    assert record["arrival_push"] == arrival
+    commands = [] if missing else [command for command, enabled in ((11068, quote_enabled), (11069, mention_enabled)) if enabled]
+    assert [kind for kind, _ in native] == ([11035, *commands] if commands else []), (arrival["status"], arrival["reason"], plan["reason"], excel.requests)
+    if quote_enabled and not missing:
+        assert native[1][1] == {"conversation_id": excel.route["group_id"], "message_id": post["message_id"],
+                                "text": "到货：" + post["content"]["text"]}
+    if mention_enabled and not missing:
+        assert native[-1][1]["at_list"] == [buy["sender_id"]]
+        assert native[-1][1]["content"] == ("可信买家：" if with_name else "") + "请查看{原样} @普通文本"
+        if with_name:
+            assert plan["variables"]["商户名称"] == {"value": "可信买家", "source": "verified_member_profile"}
+    assert arrival["status"] == ("unknown" if fault == "wrong_receipt" else "submitted" if commands else "not_sent")
+    if commands:
+        assert arrival["actions"][0]["expires_at"] == excel.requests[0]["expires_at"] == excel.clock() + 60
+    if fault == "wrong_receipt":
+        assert {step["state"] for step in arrival["steps"].values()} == {"unknown"}
+    if missing:
+        assert plan["reason"] == "mention_text:variable_missing:商户名称"
+    preview_path = "/api/workbench/bridge/wecom-reply-configuration/preview"
+    draft = configuration_payload(excel, scenario=ARRIVAL_SCENARIO, group=True)
+    preview = excel.client.post(preview_path, headers=excel.configuration_headers,
+                               json={**draft, "preview_event_id": arrival["transition_id"]})
+    assert preview.status_code == 200, preview.json
+    assert preview.json["preview_target"]["sender_id"] == post["sender_id"]
+    assert preview.json["preview_mention_target"]["sender_id"] == buy["sender_id"]
+    assert excel.ingest(post)["duplicate"] is True
+    excel.service.run()
+    assert workbench_snapshot(excel)["arrival_push_records"] == [arrival]
+    assert len(excel.requests) == bool(commands)
+    if with_name and not fault:
+        script = """
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {renderArrivalPush} from './middle_platform/web/workbench/admin.js';
+const arrival = JSON.parse(readFileSync(0, 'utf8'));
+const html = renderArrivalPush({escape: (value) => String(value ?? ''), formatTime: String}, arrival);
+assert.ok(html.includes(arrival.reply_plan.quote_target.message_id));
+assert.ok(html.includes(arrival.reply_plan.mention_target));
+assert.ok(html.includes(arrival.reply_plan.mention_text));
+assert.ok(html.includes('已提交（未验证送达）'));
+"""
+        fixture = tmp_path / "synthetic-arrival-ui.json"
+        fixture.write_text(json.dumps(arrival), encoding="utf-8")
+        with fixture.open("rb") as source:
+            run_command(["node", "--input-type=module", "--eval", script], stdin=source, check=True, timeout=15)
+
+
+@pytest.mark.parametrize("guard", [None, "same_second", "partial", "old_epoch", "rollback", "other_pending"])
+def test_excel_uses_one_successful_current_batch_and_never_revisits_failed_admissions(excel, guard):
+    fixture_workbook(excel.excel_file, two_products=True)
+    excel.start(purchase_arrival_enabled=True)
+    rules, store = excel.service.group_rules, excel.store
+    rules.activate({"route": excel.route, "rule": "purchase_followup", "enabled": True}, "synthetic-admin")
+    excel.configuration_headers = login(excel)
+    save_configuration(excel, scenario="purchase_first_empty", group=True, values={"quote_enabled": False, "mention_enabled": False},
+                       modes={"quote_enabled": "override", "mention_enabled": "override"})
+    excel.clock.advance(1)
+    buy = excel.purchase()
+    excel.run(70)
+    assert excel.decision(buy)["reason"] == "checked_group_message_supplies"
+    excel.clock.advance(1)
+    first = excel.event("seller-batch-first", sender="second-merchant", text=SELL_TEXT)
+    second = excel.event("seller-batch-second", sender="second-merchant", text=SELL_TEXT.replace(LINK, OTHER_LINK),
+                         occurred_at=excel.clock() + (0 if guard == "same_second" else 1))
+    for post in (first, second):
+        excel.recognizer.plans[post["content"]["text"]] = {"intents": [{"intent": "sell", "filters": FILTERS,
+            "quantity": 4, "quoted_price": 2900, "source_links": extract_source_links(item["content"]["text"]),
+            "source_message_ids": [item["event_id"]], "catalog_model_id": "iphone-15-pro", "model_name": "iPhone 15 Pro"}
+            for item in (first, second)], "seller_intake": {"status": "recognized", "reasons": []}}
+    excel.clock.advance(1)
+    isolate = rules.isolate_purchase_source
+    with excel.patch.context() as patch:
+        patch.setattr(rules, "isolate_purchase_source", lambda event: False if event in (first, second) else isolate(event))
+        initial = excel.ingest(second)
+        assert excel.ingest(first)["batch_id"] == initial["batch_id"]
+    batch_id = initial["batch_id"]
+    if guard == "other_pending":
+        excel.clock.advance(15)
+        excel.ingest(excel.event("another-pending-batch", text="合成待处理消息"))
+        excel.clock.advance(15)
+    else:
+        excel.clock.advance(30)
+
+    publish = excel.service.message_supplies.publish
+    put = store.put
+
+    def faulty_publish(intent, batch, key):
+        if key.endswith(":1") and guard == "partial":
+            raise IntegrationUnavailable("synthetic second publication failure")
+        publish(intent, batch, key)
+        if key.endswith(":1") and guard == "old_epoch":
+            whitelist = excel.service.group_whitelist
+            for choice in ("off", "test"):
+                whitelist.save(submission(whitelist.snapshot(), {excel.route["group_id"]: choice}), "synthetic-admin")
+
+    def faulty_put(kind, identifier, body, **options):
+        if guard == "rollback" and kind == "wecom_group_arrival_transition":
+            assert getattr(store._local, "connection", None) is not None
+            raise RuntimeError("synthetic transition persistence interruption")
+        return put(kind, identifier, body, **options)
+
+    with excel.patch.context() as patch:
+        patch.setattr(excel.service.message_supplies, "publish", faulty_publish)
+        patch.setattr(store, "put", faulty_put)
+        excel.service.run()
+    assert len(excel.supplies()) == (1 if guard == "partial" else 2)
+    if guard == "partial":
+        assert store.event(f"intent:{batch_id}:0:0") == {"processed": True}
+        assert store.event(f"intent:{batch_id}:0:1") == {"review_required": True}
+    assert store.get("batch", batch_id)["state"] == {"old_epoch": "cancelled", "rollback": "blocked"}.get(guard, "processed")
+    transitions = store.list("wecom_group_arrival_transition")
+    rows = store.list("wecom_group_arrival_push")
+    if guard is None:
+        transition, = transitions
+        assert transition["match"]["event_id"] == first["event_id"]
+        assert transition["without_arrival"]["reason"] == "checked_group_message_supplies"
+        assert rows[0]["reply_plan"] == transition["reply_plan"]
+    else:
+        assert not transitions and not rows
+    excel.service.run()
+    assert store.list("wecom_group_arrival_transition") == transitions and not excel.requests
 
 
 @pytest.mark.parametrize("filename", ["", "relative.xlsx"])

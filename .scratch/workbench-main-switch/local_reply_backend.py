@@ -220,6 +220,8 @@ class FreshPurchaseRunner:
             service.group_rules.run()
             service.test_purchase_quotes.run()
         service.new_seller.run()
+        if service.group_arrival_push.local is not None:
+            service.group_arrival_push.run()
         return {"outcome": "done" if processed else "nothing", "summary": f"已处理 {processed} 个新测试群批次；样本查货与引用回执见群规则"}
 
 

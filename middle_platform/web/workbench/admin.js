@@ -226,7 +226,7 @@ function ruleState(ctx) {
   return store.wecomRules;
 }
 
-const REPLY_SCENARIOS = {publication_link_missing: "商品帖缺合规链接", publication_unrelated_promotion: "商品帖夹带无关引流", independent_advertisement: "独立广告或引流", purchase_first_matched: "求购首查有货", purchase_first_empty: "求购首查无货", new_seller_exposure: "新卖家曝光"};
+const REPLY_SCENARIOS = {publication_link_missing: "商品帖缺合规链接", publication_unrelated_promotion: "商品帖夹带无关引流", independent_advertisement: "独立广告或引流", purchase_first_matched: "求购首查有货", purchase_first_empty: "求购首查无货", new_seller_exposure: "新卖家曝光", purchase_arrival: "到货提醒"};
 
 function replyConfigurationState(ctx) {
   const identity = JSON.stringify([ctx.session?.operator, ctx.session?.role]);
@@ -414,9 +414,11 @@ function renderReplyConfiguration(ctx) {
   const readonly = !canEditReplyTemplates(ctx) || mobile(), disabled = readonly || store.busy;
   const global = store.snapshot?.global;
   const purchase = store.snapshot?.scenario?.startsWith("purchase_first_");
+  const arrival = store.snapshot?.scenario === "purchase_arrival";
   const names = draft ? replyVariableNames(store, draft) : [];
   const draftAttrs = `data-action="admin-input" data-draft="reply-configuration"`;
-  const previewEvents = entry?.route && ctx.session?.role !== "reply_admin" ? list(ctx.state?.posting_compliance?.records)
+  const previewEvents = entry?.route && ctx.session?.role !== "reply_admin" ? arrival ? list(ctx.state?.arrival_push_records)
+    .filter(record => groupSendKey(record.route) === groupSendKey(entry.route)).map(record => ({event_id: record.transition_id})) : list(ctx.state?.posting_compliance?.records)
     .filter(record => (record.reason === store.snapshot.scenario || record.violations?.some(hit => hit.reason === store.snapshot.scenario)) && record.event_id
       && ["group_id", "account_id", "binding_id"].every(field => record[field] === entry.route[field])) : [];
   const options = [{value: "", label: "通用配置"}, ...list(store.snapshot?.routes).map(item => ({value: groupSendKey(item.route),
@@ -452,7 +454,8 @@ function renderReplyConfiguration(ctx) {
     <div class="admin-field-grid">${variables}</div></section>` : "";
   const preview = store.preview;
   const target = preview?.preview_target;
-  const previewContent = preview ? `<section class="detail-block"><h3>草稿预览</h3><p class="muted">引用目标：${target ? escape(ctx, target.message_id) : purchase ? "原求购消息" : "本次违规商品原帖"}；原生艾特对象：${target ? escape(ctx, target.sender_id) : purchase ? "原求购人" : "原发帖商户"}。当前预览不会发送消息。</p>
+  const mention = preview?.preview_mention_target || (!arrival ? target : null);
+  const previewContent = preview ? `<section class="detail-block"><h3>草稿预览</h3><p class="muted">引用目标：${target ? escape(ctx, target.message_id) : arrival ? "首次到货卖家原帖" : purchase ? "原求购消息" : "本次违规商品原帖"}；原生艾特对象：${mention ? escape(ctx, mention.sender_id) : arrival || purchase ? "原求购人" : "原发帖商户"}。当前预览不会发送消息。</p>
     ${preview.valid ? "" : `<p class="form-error">${escape(ctx, replyConfigurationProblem(preview))}</p>`}
     ${list(preview.pending).length ? `<p class="muted">下列系统字段待事件：${escape(ctx, list(preview.pending).map(item => `${REPLY_CONFIGURATION_FIELDS[item.field]} {${item.variable}}`).join("、"))}。此处不是最终正文。</p>` : ""}
     <strong>引用段 · ${preview.quote_enabled ? "开启" : "关闭"}</strong><pre class="source-quote">${escape(ctx, preview.quote_text)}</pre>
@@ -462,7 +465,7 @@ function renderReplyConfiguration(ctx) {
     ${store.snapshot ? `${select(ctx, "场景", "reply_configuration_scenario", Object.keys(store.scenarios).map(value => ({value, label: REPLY_SCENARIOS[value]})), store.snapshot.scenario, `${draftAttrs}${store.busy ? " disabled" : ""}`)}${select(ctx, "生效范围", "reply_configuration_route", options, store.route, `data-action="admin-input" data-draft="reply-configuration"${store.busy ? " disabled" : ""}`)}
       <p class="admin-help">通用版本 v${global.version} · 本群版本 v${entry?.version ?? 0}。沿用全局时保留本群备用值。关闭消息段仍保留正文和后台巡检。</p><div class="admin-field-grid">${fields}</div>
       <p class="admin-help">可以直接填写固定文字，或插入字段。两段均开启时先引用再单独艾特。业务规则、群授权和外发门禁仍需满足。</p>${variableEditor}
-      ${store.route && ctx.session?.role !== "reply_admin" ? `<label class="field admin-field"><span>预览用${purchase ? "求购" : "违规"}事件 ID（可留空）</span><input id="reply-preview-event" name="preview_event" list="reply-preview-events" maxlength="128" value="${escape(ctx, store.previewEvent || "")}" ${draftAttrs}${store.busy ? " disabled" : ""}></label><datalist id="reply-preview-events">${previewEvents.map(record => `<option value="${escape(ctx, record.event_id)}"></option>`).join("")}</datalist>` : ""}${previewContent}` : ""}
+      ${store.route && ctx.session?.role !== "reply_admin" ? `<label class="field admin-field"><span>预览用${arrival ? "到货转变" : purchase ? "求购事件" : "违规事件"} ID（可留空）</span><input id="reply-preview-event" name="preview_event" list="reply-preview-events" maxlength="128" value="${escape(ctx, store.previewEvent || "")}" ${draftAttrs}${store.busy ? " disabled" : ""}></label><datalist id="reply-preview-events">${previewEvents.map(record => `<option value="${escape(ctx, record.event_id)}"></option>`).join("")}</datalist>` : ""}${previewContent}` : ""}
     ${store.busy ? '<p role="status">正在处理群回复配置…</p>' : ""}${store.feedback ? `<p role="status">${escape(ctx, store.feedback)}</p>` : ""}
     ${store.conflicted ? '<p class="form-error" role="alert">配置已有更新，本次未保存。草稿已保留；请核对后载入最新配置。</p>' : ""}${store.error ? `<p class="form-error" role="alert">${escape(ctx, store.error)}</p>` : ""}
     <footer class="admin-card-footer"><span class="muted">保存不启用业务规则、不发送消息、不补发历史。</span><div class="actions">${draft ? button(ctx, "预览草稿", "admin-reply-configuration-preview", {disabled: store.busy || store.conflicted}) : ""}
@@ -515,14 +518,17 @@ const FIRST_REPLY_STATES = {not_sent: "未发", submitted: "已提交（离线�
 function renderFirstReplyPlan(ctx, plan, steps) {
   if (!plan) return "";
   const seller = plan.scenario === "new_seller_exposure";
+  const arrival = plan.scenario === "purchase_arrival";
   const sources = {legacy_global: "原全局设置", legacy_group: "原本群设置", global_default: "通用", group_override: "本群"};
   return `<details><summary>查看冻结的引用与艾特计划</summary><p>通用 v${escape(ctx, plan.config_versions?.global)} · 本群 v${escape(ctx, plan.config_versions?.group)}</p>
     ${plan.valid ? "" : `<p class="form-error">整组未发：${escape(ctx, replyConfigurationProblem(plan))}。${seller ? "资格判定仍保留" : "查货结果仍保留"}。</p>`}
     ${Object.entries({quote: "引用", mention: "艾特"}).map(([name, title]) => {
       const step = steps?.[name];
-      const label = !plan[`${name}_enabled`] ? "配置关闭" : step?.confirmation === "local_outbound_echo" ? "本机回传已核对" : seller && step?.state === "submitted" ? "已提交（未验证送达）" : step ? FIRST_REPLY_STATES[step.state] || step.state : "无回执";
+      const label = !plan[`${name}_enabled`] ? "配置关闭" : step?.confirmation === "local_outbound_echo" ? "本机回传已核对" : (seller || arrival) && step?.state === "submitted" ? "已提交（未验证送达）" : step ? FIRST_REPLY_STATES[step.state] || step.state : "无回执";
       const target = name === "quote" ? plan.quote_target?.message_id : plan.mention_target;
-      return `<div><strong>${title} · ${escape(ctx, label)}</strong><span class="admin-cell-meta">${escape(ctx, target)} · ${escape(ctx, sources[plan.sources?.[`${name}_text`]])} · ${escape(ctx, step?.reason)}</span><pre class="source-quote">${escape(ctx, plan[`${name}_text`])}</pre></div>`;
+      const source = sources[plan.sources?.[`${name}_text`]];
+      const scope = arrival ? `开关：${sources[plan.sources?.[`${name}_enabled`]] ?? "—"} · 正文：${source ?? "—"}` : source;
+      return `<div><strong>${title} · ${escape(ctx, label)}</strong><span class="admin-cell-meta">${escape(ctx, target)} · ${escape(ctx, scope)} · ${escape(ctx, step?.reason)}</span><pre class="source-quote">${escape(ctx, plan[`${name}_text`])}</pre></div>`;
     }).join("")}</details>`;
 }
 
@@ -555,15 +561,15 @@ function renderCsvReply(ctx, preview, reply) {
     <pre class="source-quote">${escape(ctx, preview.quote?.text)}</pre>${plan ? "" : `<span class="admin-cell-meta">${escape(ctx, replyTextSource(preview.reply_text))}</span><p>${escape(ctx, preview.text)}</p>`}</details>${renderFirstReplyPlan(ctx, plan, reply?.steps)}${evidence}`;
 }
 
-function renderArrivalPush(ctx, push) {
+export function renderArrivalPush(ctx, push) {
   if (!push) return "—";
-  const label = ({ready: "待复核", waiting: "静默待开工", suggested: "已转跨日人工建议"})[push.status] ?? FIRST_REPLY_STATES[push.status];
+  const label = ({ready: "待复核", waiting: "静默待开工", suggested: "已转跨日人工建议", submitted: "已提交（未验证送达）", partial: "部分提交", blocked: "通道拒绝"})[push.status] ?? FIRST_REPLY_STATES[push.status];
   return `${escape(ctx, label)}<span class="admin-cell-meta">${escape(ctx, push.reason)} · ${time(ctx, push.due_at ?? push.at)}</span>
-    <div>原无匹配：${time(ctx, push.empty?.decided_at)} · 触发原帖 ${escape(ctx, push.trigger?.message_id)}
+    <div>原无匹配：${time(ctx, push.empty?.decided_at)} · ${escape(ctx, push.empty?.reason)} · 触发原帖 ${escape(ctx, push.trigger?.message_id)}
+    ${push.without_arrival ? `<span class="admin-cell-meta">剔除该帖后仍无匹配：${escape(ctx, push.without_arrival.reason)}</span>` : ""}
     <span class="admin-cell-meta">${escape(ctx, push.transition_reason)} · ${time(ctx, push.at)} · ${escape(ctx, push.merchant_id)}</span></div>
-    ${list(push.actions).map((action) => `<div>${escape(ctx, FIRST_REPLY_STATES[action.status])} · ${escape(ctx, action.product_id)} · 引用 ${escape(ctx, action.quoted_message_id)}
-      <span class="admin-cell-meta">${escape(ctx, action.text)} · ${escape(ctx, action.original_text)}</span>
-      <span class="admin-cell-meta">${escape(ctx, action.receipt_id ?? action.reason)}</span></div>`).join("")}`;
+    ${renderFirstReplyPlan(ctx, push.reply_plan, push.steps)}
+    ${list(push.actions).map((action) => `<div>${escape(ctx, action.product_id)}<span class="admin-cell-meta">${escape(ctx, action.receipt_id ?? action.reason)}</span></div>`).join("")}`;
 }
 
 function renderWecomRules(ctx) {

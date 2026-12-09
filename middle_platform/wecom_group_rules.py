@@ -65,6 +65,7 @@ def _coordinates(event):
 
 
 class WeComGroupRules:
+    arrival_empty_reason = "complete_group_post_check"
     settings_kind = "wecom_group_rule_settings"
     activation_kind = "wecom_group_rule_activation"
     decision_kind = "wecom_group_purchase_decision"

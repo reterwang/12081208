@@ -5,6 +5,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 import time
 import uuid
 from contextlib import closing
@@ -33,6 +34,9 @@ CORRECTION_PURPOSE = "posting_publication_correction"
 NEW_SELLER_ENABLED = "MIDDLE_PLATFORM_WECOM_TEST_NEW_SELLER_ENABLED"
 NEW_SELLER_PURPOSE = "new_seller_exposure"
 NEW_SELLER_PREFIX = "wecom-new-seller-exposure:"
+ARRIVAL_ENABLED = "MIDDLE_PLATFORM_WECOM_TEST_ARRIVAL_ENABLED"
+ARRIVAL_PURPOSE = "purchase_arrival"
+ARRIVAL_PREFIX = "wecom-purchase-arrival:"
 ADVERTISEMENT_CORRECTION = "independent_advertisement"
 CORRECTION_TEXT = "老板，这条商品帖不满足我们的要求，请重新发送。"
 MAX_INTAKE_DELAY = 30
@@ -41,6 +45,7 @@ ECHO_WAIT_SECONDS = 3
 ECHO_POLL_SECONDS = 0.1
 ROUTE_FIELDS = ("scope", "binding_id", "account_id", "conversation_id")
 SOURCE_FIELDS = ("source_event_id", "message_id", "sender_id")
+ARRIVAL_FIELDS = (*("purchase_" + field for field in SOURCE_FIELDS), "arrival_action_key")
 
 
 class WeComCommandResponseError(ValueError):
@@ -93,6 +98,7 @@ class WeComTestQuoteExecutor:
     fields = frozenset((*ROUTE_FIELDS, *SOURCE_FIELDS, "text", "expires_at"))
     inspect_fields = frozenset((*ROUTE_FIELDS, "source_event_id", "action_key", "quoted_message_id"))
     key_prefix = KEY_PREFIX
+    purpose = None
 
     def __init__(self, connect, config, *, lease_authorized, cutoff, command, clock=time.time, environ=None):
         self.connect, self.config, self.lease_authorized = connect, config, lease_authorized
@@ -176,6 +182,16 @@ class WeComTestQuoteExecutor:
             return {"quote_enabled": body["quote_enabled"], "mention_author": body["mention_enabled"],
                     "mention_text": body["mention_text"], "retain_disabled": True}
         return {"mention_author": body.get("mention_author", True)}
+
+    def _action_key(self, body):
+        return self.key_prefix + body["source_event_id"].removeprefix(WECOM_EVENT_PREFIX)
+
+    def _mention_sender(self, body):
+        return body["sender_id"]
+
+    def _inspect_identity(self, body, evidence):
+        return (self.purpose is None or evidence.get("purpose") == self.purpose) and all(
+            evidence.get(field) == body[field] for field in ("source_event_id", "quoted_message_id"))
 
     def _validate_content(self, body):
         configured = self.configuration_fields <= body.keys()
@@ -281,6 +297,9 @@ class WeComTestQuoteExecutor:
                     "new_seller_quote_local_echo_confirmed":
                     evidence["steps"]["quote"].get("confirmation") == "local_outbound_echo"}
                    if evidence.get("purpose") == NEW_SELLER_PURPOSE else {}),
+                **({**{field: evidence[field] for field in (*ARRIVAL_FIELDS, "sender_id", "expires_at")},
+                    "arrival_quote_local_echo_confirmed": evidence["steps"]["quote"].get("confirmation") == "local_outbound_echo"}
+                   if evidence.get("purpose") == ARRIVAL_PURPOSE else {}),
                 **({"quote_local_echo_confirmed": True} if (evidence.get("configured_promotion") is True
                    or evidence.get("configured_advertisement") is True)
                    and evidence["steps"]["quote"].get("confirmation") == "local_outbound_echo" else {}),
@@ -315,6 +334,8 @@ class WeComTestQuoteExecutor:
     def _local_echo(self, connection, row, evidence):
         if (row["state"] not in {"unknown", "submitted", "sending", "partial"}
                 or evidence.get("steps", {}).get("quote", {}).get("reason") == "configured_disabled"):
+            return None
+        if evidence.get("purpose") == ARRIVAL_PURPOSE and self._competing_quote(connection, row, evidence):
             return None
         route = tuple(row[field] for field in ROUTE_FIELDS)
         account, group = row["account_id"], row["conversation_id"]
@@ -360,7 +381,7 @@ class WeComTestQuoteExecutor:
             if len(candidates) != 1:
                 return None
             echo = candidates[0]
-            if evidence.get("purpose") == NEW_SELLER_PURPOSE and echo["send_time"] >= evidence["expires_at"]:
+            if evidence.get("purpose") in (NEW_SELLER_PURPOSE, ARRIVAL_PURPOSE) and echo["send_time"] >= evidence["expires_at"]:
                 return None
             message = echo["message_id"]
             if not isinstance(message, str) or not message.isascii() or not message.isdecimal() or not 0 < int(message) <= 2**64 - 1:
@@ -392,6 +413,18 @@ class WeComTestQuoteExecutor:
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             return None
 
+    @staticmethod
+    def _competing_quote(connection, row, evidence):
+        return connection.execute(
+            "SELECT 1 FROM middle_platform_outbound WHERE scope=? AND binding_id=? AND account_id=? "
+            "AND conversation_id=? AND action_key!=? AND text=? "
+            "AND json_extract(evidence_json,'$.client_id')=? AND json_extract(evidence_json,'$.source_event_id')=? "
+            "AND json_extract(evidence_json,'$.quoted_message_id')=? "
+            "AND json_extract(evidence_json,'$.submission_started_at') IS NOT NULL LIMIT 1",
+            (*[row[field] for field in ROUTE_FIELDS], row["action_key"], row["text"], evidence["client_id"],
+             evidence["source_event_id"], evidence["quoted_message_id"]),
+        ).fetchone() is not None
+
     def _confirm_quote(self, key, token, body, settings):
         wait_seconds = max(0, ECHO_WAIT_SECONDS)
         deadline = time.monotonic() + wait_seconds
@@ -399,6 +432,8 @@ class WeComTestQuoteExecutor:
             with closing(self.connect()) as connection:
                 connection.execute("PRAGMA busy_timeout=0")
                 connection.execute("PRAGMA query_only=ON")
+                if self.purpose == ARRIVAL_PURPOSE:
+                    connection.execute("BEGIN")
                 row = connection.execute("SELECT * FROM middle_platform_outbound WHERE scope=? AND action_key=?",
                                          (body["scope"], key)).fetchone()
                 if row is None or row["attempt_token"] != token or row["state"] != "unknown":
@@ -420,8 +455,11 @@ class WeComTestQuoteExecutor:
                 return None
 
     def inspect(self, body, authorization):
-        if type(self) is WeComTestQuoteExecutor and isinstance(body, dict) and body.get("purpose") == NEW_SELLER_PURPOSE:
-            return self._executor(WeComTestNewSellerExecutor).inspect(body, authorization)
+        if type(self) is WeComTestQuoteExecutor and isinstance(body, dict):
+            if body.get("purpose") == NEW_SELLER_PURPOSE:
+                return self._executor(WeComTestNewSellerExecutor).inspect(body, authorization)
+            if body.get("purpose") == ARRIVAL_PURPOSE:
+                return self._executor(WeComTestArrivalExecutor).inspect(body, authorization)
         self.authorize(authorization)
         route = self._settings(inspecting=True)
         if not isinstance(body, dict) or body.keys() != self.inspect_fields:
@@ -430,7 +468,7 @@ class WeComTestQuoteExecutor:
             for field in self.inspect_fields:
                 _identifier(body[field], field)
             if (not WECOM_EVENT_ID.fullmatch(body["source_event_id"])
-                    or body["action_key"] != self.key_prefix + body["source_event_id"].removeprefix(WECOM_EVENT_PREFIX)):
+                    or body["action_key"] != self._action_key(body)):
                 raise ValueError("invalid quote identity")
         except ValueError:
             raise ChannelExecutionError("invalid_wecom_test_quote_inspect_body") from None
@@ -445,8 +483,7 @@ class WeComTestQuoteExecutor:
                 raise ChannelExecutionError("wecom_test_quote_action_not_found", 404)
             evidence = json.loads(row["evidence_json"])
             if (tuple(row[field] for field in ROUTE_FIELDS) != route
-                    or "purpose" in self.inspect_fields and evidence.get("purpose") != NEW_SELLER_PURPOSE
-                    or any(evidence.get(field) != body[field] for field in ("source_event_id", "quoted_message_id"))):
+                    or not self._inspect_identity(body, evidence)):
                 raise ChannelExecutionError("wecom_test_quote_identity_mismatch", 403)
             receipt = self._receipt(row)
             echo = self._local_echo(connection, row, evidence)
@@ -454,7 +491,7 @@ class WeComTestQuoteExecutor:
                 receipt["local_echo"] = echo
                 if (receipt.get("operation") != OPERATION or "purpose" not in evidence
                         and receipt["steps"].get("mention", {}).get("reason") == "configured_disabled"
-                        or evidence.get("purpose") == NEW_SELLER_PURPOSE
+                        or evidence.get("purpose") in (NEW_SELLER_PURPOSE, ARRIVAL_PURPOSE)
                         and receipt["steps"]["mention"]["reason"] == "configured_disabled"):
                     receipt.update(state="local_echo_confirmed", proof_level="local_echo_confirmed",
                                    reason="wecom_test_quote_local_echo_not_delivery")
@@ -469,6 +506,8 @@ class WeComTestQuoteExecutor:
                 return self._executor(WeComTestPostingCorrectionExecutor)._send(body, authorization)
             if body["purpose"] == NEW_SELLER_PURPOSE:
                 return self._executor(WeComTestNewSellerExecutor)._send(body, authorization)
+            if body["purpose"] == ARRIVAL_PURPOSE:
+                return self._executor(WeComTestArrivalExecutor)._send(body, authorization)
             self.authorize(authorization)
             raise ChannelExecutionError("invalid_wecom_test_quote_body")
         return self._send(body, authorization)
@@ -482,7 +521,7 @@ class WeComTestQuoteExecutor:
         settings = self._settings()
         self._validate(body, settings)
         route, client, start = settings
-        key = self.key_prefix + body["source_event_id"].removeprefix(WECOM_EVENT_PREFIX)
+        key = self._action_key(body)
         scope = body["scope"]
         canonical = json.dumps({field: value for field, value in body.items() if field != "expires_at"}, sort_keys=True)
         request_hash = hashlib.sha256(canonical.encode()).hexdigest()
@@ -494,7 +533,7 @@ class WeComTestQuoteExecutor:
                     "steps": initial_steps(mention_author, quote_enabled=options.get("quote_enabled", True),
                                            retain_disabled=options.get("retain_disabled", False))}
         if mention_author or options.get("retain_disabled"):
-            evidence["mention_member_ids"] = [body["sender_id"]] if mention_author else []
+            evidence["mention_member_ids"] = [self._mention_sender(body)] if mention_author else []
         if "purpose" in body:
             evidence["purpose"] = body["purpose"]
         if "purpose" not in body and self.configuration_fields <= body.keys():
@@ -505,6 +544,8 @@ class WeComTestQuoteExecutor:
             evidence.update(configured_advertisement=True, mention_text=body["mention_text"])
         if body.get("purpose") == NEW_SELLER_PURPOSE:
             evidence.update(mention_text=body["mention_text"], expires_at=body["expires_at"])
+        if body.get("purpose") == ARRIVAL_PURPOSE:
+            evidence.update({field: body[field] for field in (*ARRIVAL_FIELDS, "sender_id", "mention_text", "expires_at")})
         with closing(self.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             prior = connection.execute("SELECT * FROM middle_platform_outbound WHERE scope=? AND action_key=?",
@@ -525,6 +566,11 @@ class WeComTestQuoteExecutor:
                 raise ChannelExecutionError("wecom_test_quote_client_changed", 403)
             with closing(self.connect()) as connection:
                 self._verify_source(connection, body, client, start)
+                if self.purpose == ARRIVAL_PURPOSE and evidence["steps"]["quote"].get("confirmation") == "local_outbound_echo":
+                    row = connection.execute("SELECT * FROM middle_platform_outbound WHERE scope=? AND action_key=?",
+                                             (scope, key)).fetchone()
+                    if row is None or self._competing_quote(connection, row, evidence):
+                        raise ChannelExecutionError("wecom_test_arrival_quote_echo_ambiguous", 409)
 
         def save(steps):
             evidence["steps"] = steps
@@ -560,7 +606,7 @@ class WeComTestQuoteExecutor:
             save(evidence["steps"])
         else:
             quote_then_mention(self.command, client, conversation_id=body["conversation_id"],
-                               message_id=body["message_id"], sender_id=body["sender_id"], text=body["text"],
+                               message_id=body["message_id"], sender_id=self._mention_sender(body), text=body["text"],
                                verify=reverify, save=save,
                                confirm_quote=lambda: self._confirm_quote(key, token, body, settings),
                                **options)
@@ -611,6 +657,7 @@ class WeComTestNewSellerExecutor(WeComTestQuoteExecutor):
     fields = WeComTestQuoteExecutor.fields | {"purpose"}
     inspect_fields = WeComTestQuoteExecutor.inspect_fields | {"purpose"}
     key_prefix = NEW_SELLER_PREFIX
+    purpose = NEW_SELLER_PURPOSE
 
     def authorize(self, authorization):
         super().authorize(authorization)
@@ -622,7 +669,7 @@ class WeComTestNewSellerExecutor(WeComTestQuoteExecutor):
                 and type(body["quote_enabled"]) is bool and type(body["mention_enabled"]) is bool)
 
     def _validate_content(self, body):
-        if body["purpose"] != NEW_SELLER_PURPOSE:
+        if body["purpose"] != self.purpose:
             raise ValueError("invalid new seller purpose")
         for name, text in (("quote", body["text"]), ("mention", body["mention_text"])):
             if (not isinstance(text, str) or len(text) > 2000
@@ -630,3 +677,41 @@ class WeComTestNewSellerExecutor(WeComTestQuoteExecutor):
                     or body[name + "_enabled"] and not text.strip()):
                 raise ValueError("invalid new seller contents")
             text.encode("utf-8")
+
+
+class WeComTestArrivalExecutor(WeComTestNewSellerExecutor):
+    fields = WeComTestNewSellerExecutor.fields | set(ARRIVAL_FIELDS)
+    inspect_fields = WeComTestNewSellerExecutor.inspect_fields | {*ARRIVAL_FIELDS, "sender_id"}
+    key_prefix = ARRIVAL_PREFIX
+    purpose = ARRIVAL_PURPOSE
+
+    def authorize(self, authorization):
+        WeComTestQuoteExecutor.authorize(self, authorization)
+        if self.environ.get(ARRIVAL_ENABLED) != "true":
+            raise ChannelExecutionError("wecom_test_arrival_disabled", 403)
+
+    def _action_key(self, body):
+        if (not re.fullmatch(r"[0-9a-f]{64}", body["arrival_action_key"])
+                or not WECOM_EVENT_ID.fullmatch(body["purchase_source_event_id"])):
+            raise ValueError("invalid arrival identity")
+        return self.key_prefix + body["arrival_action_key"]
+
+    def _mention_sender(self, body):
+        return body["purchase_sender_id"]
+
+    def _validate_content(self, body):
+        super()._validate_content(body)
+        for field in ARRIVAL_FIELDS:
+            _identifier(body[field], field)
+        self._action_key(body)
+        if body["purchase_source_event_id"] == body["source_event_id"] or body["purchase_message_id"] == body["message_id"]:
+            raise ValueError("arrival requires two source messages")
+
+    def _inspect_identity(self, body, evidence):
+        return (body["purpose"] == self.purpose and super()._inspect_identity(body, evidence)
+                and all(evidence.get(field) == body[field] for field in (*ARRIVAL_FIELDS, "sender_id")))
+
+    def _verify_source(self, connection, body, client, start):
+        super()._verify_source(connection, body, client, start)
+        purchase = {**body, **{field: body["purchase_" + field] for field in SOURCE_FIELDS}}
+        super()._verify_source(connection, purchase, client, start)

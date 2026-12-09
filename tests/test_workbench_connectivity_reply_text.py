@@ -102,7 +102,7 @@ def test_new_arrival_keeps_empty_facts_after_unrelated_reply_version_changes(rep
     case = replies
     mode = "inherit" if edit == "seller_global" else "override"
     assert write(case, "/settings", group_edit(settings(case)[0], mode)).status_code == 200
-    buy, = setup(case, hour=12, minute=30)
+    buy, = setup(case, hour=12, minute=30, mention=True)
     before = records(case)[buy["event_id"]]
     first_action, = before["first_reply"]["actions"]
     assert first_action["status"] == "submitted" and first_action["quoted_message_id"] == buy["message_id"]
@@ -128,16 +128,28 @@ def test_new_arrival_keeps_empty_facts_after_unrelated_reply_version_changes(rep
         assert item["purchase"]["event_id"] == buy["event_id"] and item["state"] == "pending"
         assert not case.channel.calls
     else:
-        action, = case.channel.calls
+        quote, mention = case.channel.calls
         key = outbound_key(case.service.group_arrival_push.kind, route_key(case.route), post["event_id"],
                            before["merchant_id"], "fixture-product")
-        assert action["action_key"] == key and action["route"] == case.route
-        assert action["quote"]["message_id"] == post["message_id"] and action["mention_member_ids"] == [buy["sender_id"]]
-        assert current["arrival_push"]["status"] == "submitted"
+        assert quote["operation"] == "native_quote" and mention["operation"] == "native_mention"
+        assert quote["route"] == mention["route"] == case.route
+        assert quote["quote"]["message_id"] == post["message_id"]
+        assert quote["quote"]["sender_id"] == post["sender_id"] and not quote["mention_member_ids"]
+        assert mention["mention_member_ids"] == [buy["sender_id"]]
+        ledger = case.service.group_arrival_push.outbound.kind
+        arrival = current["arrival_push"]
+        parent, = arrival["actions"]
+        assert parent["action_key"] == case.store.get(ledger, key)["id"] == key
+        assert arrival["status"] == "submitted"
+        for name, action in (("quote", quote), ("mention", mention)):
+            child_key = key + ":" + name
+            child = case.store.get(ledger, child_key)
+            assert action["action_key"] == child["id"] == child_key
+            assert child["status"] == arrival["steps"][name]["state"] == "submitted"
     assert case.ingest(post)["status"] == "duplicate"
     run(case, 31)
     assert case.store.list(WeComGroupArrivals.transition_kind) == [transition]
-    assert len(case.channel.calls) == (0 if cross_day else 1) and not case.messenger.sends
+    assert len(case.channel.calls) == (0 if cross_day else 2) and not case.messenger.sends
 
 
 @pytest.mark.parametrize("mode", ["override", "inherit"])

@@ -17,9 +17,11 @@ PUBLICATION_SCENARIOS = (SCENARIO, PROMOTION_SCENARIO)
 POSTING_CORRECTION_SCENARIOS = (*PUBLICATION_SCENARIOS, ADVERTISEMENT_SCENARIO)
 PURCHASE_SCENARIOS = {"matched": "purchase_first_matched", "empty": "purchase_first_empty"}
 NEW_SELLER_SCENARIO = "new_seller_exposure"
+ARRIVAL_SCENARIO = "purchase_arrival"
 SCENARIO_LABELS = {SCENARIO: "商品帖缺合规链接", PROMOTION_SCENARIO: "商品帖夹带无关引流",
                    ADVERTISEMENT_SCENARIO: "独立广告或引流",
                    NEW_SELLER_SCENARIO: "新卖家曝光",
+                   ARRIVAL_SCENARIO: "到货提醒",
                    PURCHASE_SCENARIOS["matched"]: "求购首查有货",
                    PURCHASE_SCENARIOS["empty"]: "求购首查无货"}
 PURCHASE_BRANCHES = {scenario: branch for branch, scenario in PURCHASE_SCENARIOS.items()}
@@ -36,6 +38,7 @@ ADVERTISEMENT_DEFAULTS = {"quote_enabled": False, "mention_enabled": False,
                           "quote_text": "本群禁止发布无关广告或引流，请勿再发此类消息。",
                           "mention_text": "请遵守本群禁止无关广告和引流的规则。"}
 VARIABLE_LIMIT = 64
+NO_PURCHASE_SOURCE = object()
 SAVE_FIELDS = frozenset({"scenario", "route", "values", "modes", "expected_version", "expected_global_version"})
 ERROR_LABELS = {"enabled_text_empty": "已开启段正文不能为空", "invalid_placeholder": "占位符语法无效",
                 "unknown_variable": "未知变量", "variable_missing": "变量缺值",
@@ -169,12 +172,29 @@ class WeComReplyConfiguration:
             "mention_text": DEFAULT_VALUES["mention_text"]}
         if not row and scenario == ADVERTISEMENT_SCENARIO:
             values = ADVERTISEMENT_DEFAULTS
+        if not row and scenario == ARRIVAL_SCENARIO:
+            from .wecom_group_rules import SETTINGS
+
+            values = {**DEFAULT_VALUES, "quote_enabled": False, "mention_enabled": False,
+                      "quote_text": SETTINGS["matched_text"]}
         return {"values": dict(values), "variables": row.get("variables", {}) if row else {},
                 "version": row["_version"] if row else -legacy["_version"] if legacy else 0,
                 **({"legacy": True} if legacy or scenario == PROMOTION_SCENARIO and not row else {})}
 
     def _group(self, route, global_settings, scenario=SCENARIO):
         row = self.store.get(self.kind, self._key(route, scenario))
+        if not row and scenario == ARRIVAL_SCENARIO:
+            from .wecom_group_rules import SETTINGS
+
+            rules = self.service.group_rules
+            legacy = self.store.get(rules.settings_kind, route_key(route))
+            copy = (legacy or {}).get("settings", {}).get("matched_text")
+            if copy is not None:
+                default_mode = "override" if copy != SETTINGS["matched_text"] else "inherit"
+                override = legacy.get("reply_modes", {}).get("matched", default_mode) == "override"
+                return {"route": dict(route), "values": {**global_settings["values"], "quote_text": copy},
+                        "modes": {field: "override" if override and field == "quote_text" else "inherit" for field in FIELDS},
+                        "variables": {}, "legacy_fields": ["quote_text"] if override else [], "version": -legacy["_version"]}
         if not row and scenario in LEGACY_BRANCHES:
             rules = self.service.group_rules
             if rules.routes.get(route_key(route)) == route:
@@ -222,23 +242,32 @@ class WeComReplyConfiguration:
                 "config_versions": {"global": global_settings["version"], "group": group["version"] if group else 0},
                 "sources": sources}
 
-    def plan(self, route, scenario=SCENARIO, *, event=None, roster_version=None, verified_result=None, draft=None):
+    def plan(self, route, scenario=SCENARIO, *, event=None, purchase_event=NO_PURCHASE_SOURCE, roster_version=None,
+             verified_result=None, draft=None):
         self._scenario(scenario)
         with self.store.transaction():
             self._authorize(route)
             global_settings = self._global(scenario)
-            context_reader = None if event is None else lambda fields: self._context(
-                scenario, route, event, fields, roster_version=roster_version, verified_result=verified_result)
+            context_reader = None if event is None and purchase_event is NO_PURCHASE_SOURCE else lambda fields: self._context(
+                scenario, route, event, fields, purchase_event=None if purchase_event is NO_PURCHASE_SOURCE else purchase_event,
+                roster_version=roster_version, verified_result=verified_result)
             return self._resolve(global_settings, draft or self._group(route, global_settings, scenario),
                                  scenario=scenario, context_reader=context_reader)
 
-    def _context(self, scenario, route, event, fields, *, roster_version=None, verified_result=None):
+    def _context(self, scenario, route, event, fields, *, purchase_event=None, roster_version=None, verified_result=None):
         if scenario in POSTING_CORRECTION_SCENARIOS:
             return self.service.posting.reply_context(route, event, fields, roster_version=roster_version,
                                                       scenario=scenario)
         rules = self.service.group_rules
-        if not rules._accepted(event):
+        if not event or not rules._accepted(event):
             return {}
+        if scenario == ARRIVAL_SCENARIO:
+            seller_fields = fields - {"商户名称"}
+            values = self.service.posting.reply_context(route, event, seller_fields)
+            if ("商户名称" in fields and purchase_event and rules._accepted(purchase_event)
+                    and all(purchase_event.get(field) == route[field] for field in ROUTE_FIELDS)):
+                values.update(self.service.posting.reply_context(route, purchase_event, {"商户名称"}))
+            return values
         values = self.service.posting.reply_context(route, event, fields)
         if "原消息内容" in fields:
             values["原消息内容"] = {"value": event["content"].get("text"), "source": "quoted_source_event"}
@@ -316,6 +345,17 @@ class WeComReplyConfiguration:
             scenario = draft["scenario"]
             if route is None or not isinstance(event_id, str) or not event_id or len(event_id) > 128:
                 raise ValueError("原消息预览需要选择一个群并填写有效事件 ID")
+            if scenario == ARRIVAL_SCENARIO:
+                consumer = self.service.group_arrival_push
+                transition = self.store.get("wecom_group_arrival_transition", event_id)
+                if not transition or transition["route"] != route or not (sources := consumer.sources(transition)):
+                    raise ValueError("在所选群内未找到可核验的到货转变")
+                seller_event, purchase_event = sources
+                if effective["valid"]:
+                    effective = self.plan(route, scenario, event=seller_event, purchase_event=purchase_event, draft=candidate)
+                return {**effective, "preview_target": {"message_id": seller_event["message_id"],
+                    "sender_id": seller_event["sender_id"]}, "preview_mention_target": {
+                    "message_id": purchase_event["message_id"], "sender_id": purchase_event["sender_id"]}}
             correction = scenario in POSTING_CORRECTION_SCENARIOS
             seller = scenario == NEW_SELLER_SCENARIO
             if seller:

@@ -14,6 +14,77 @@ DEFAULT_CATALOG_PATH = Path(__file__).resolve().parent / "data" / "phone_catalog
 MAX_QUERY_LENGTH = 200
 MAX_RESULT_BYTES = 65536
 MAX_CANDIDATES = 20
+TRADE_BRAND_PROMPT = """本贸易群的品牌规则：明确品牌优先，小米、OPPO、vivo等品牌不能被国行或简称覆盖。未写品牌的数字加Pro/Pro Max/P/PM/Plus/Air默认苹果，例如17Pro、18promax、14pm、15plus、17air；国行加纯数字苹果代际也按苹果查，例如国行13、国行11-128。国行仍作为地域原词保留，品牌是业务规则推断，不是原文明示。lookup可用brand=苹果，也可省略由工具应用规则；query仍取原文机型片段，不把容量、电池、数量当代际。单独Pro/Pro Max、无国行的普通数字、X100 Pro、Note系列不适用。逐个查询并核对目录编号；17air只在目录有该代际的iPhone Air时映射，不能补造型号。工具返回brand_policy时仍写brand_source=catalog，保留原词与目录编号。"""
+APPLE_SHORTHAND = r"\d{1,2}(?:pro(?:max)?|pm|p|plus|air)"
+
+
+def _standalone_model(query, source):
+    text = unicodedata.normalize("NFKC", source).casefold()
+    pattern = r"[\s_\-·.()\[\]]*".join(re.escape(character) for character in query)
+    for match in re.finditer(pattern, text):
+        prefix = text[:match.start()]
+        if not prefix or not re.search(r"[a-z0-9]$", prefix):
+            return True
+        if re.search(r"(?<![a-z0-9])" + APPLE_SHORTHAND + "$", normalize_name(prefix)):
+            return True
+    return False
+
+
+def trade_catalog_lookup(lookup, arguments, source_texts):
+    query = normalize_name(arguments["query"])
+    model_query = re.sub(r"^国行", "", query)
+    owner = getattr(lookup, "__self__", None)
+    brands = getattr(owner, "_brands", {})
+    names = {name for name in brands if len(name) >= 2 and not name.isdecimal()}
+    names.update({"苹果", "apple", "iphone", "小米", "xiaomi", "红米", "redmi", "华为", "huawei",
+                  "荣耀", "honor", "vivo", "iqoo", "oppo", "realme", "真我", "三星", "samsung", "一加", "oneplus"})
+    texts = [normalize_name(text) for text in source_texts if query in normalize_name(text)]
+    standalone = any(_standalone_model(query, text) for text in source_texts)
+    shorthand = re.fullmatch(APPLE_SHORTHAND, model_query)
+    if shorthand or model_query.isdecimal():
+        scoped = []
+        for text in texts:
+            for position in re.finditer(re.escape(query), text):
+                prefix, suffix = text[:position.start()], text[position.end():]
+                following = re.search(APPLE_SHORTHAND, suffix)
+                if following:
+                    suffix = suffix[:following.start()]
+                    suffix = re.split(r"或者|还是|以及|或|和|、|/", suffix)[0]
+                previous = list(re.finditer(APPLE_SHORTHAND, prefix))
+                latest = prefix[previous[-1].end():] if previous else prefix
+                if any(name in latest for name in names):
+                    prefix = latest
+                scoped.append(prefix + " " + suffix)
+        texts = scoped
+    mentioned = {name for name in names if any(name in text for text in texts)}
+    query_brands = {name for name in mentioned if name in query}
+    apple_names = {"苹果", "apple", "iphone"}
+    mainland_generation = model_query.isdecimal() and len(model_query) <= 2 and (query.startswith("国行") or any("国行" in text for text in texts))
+    default_apple = bool((shorthand or mainland_generation) and not mentioned and standalone)
+    supplied = normalize_name(arguments.get("brand", ""))
+    if supplied and not (supplied in mentioned or supplied in apple_names and mentioned & apple_names
+                         or default_apple and supplied in apple_names):
+        raise ValueError("catalog brand filter must occur in the original message or follow the trade Apple rule")
+    effective = dict(arguments)
+    policy = None
+    if default_apple:
+        effective["brand"] = "苹果"
+        policy = ("mainland_generation_apple" if mainland_generation else "unbranded_pro_apple"
+                  if re.fullmatch(r"\d+pro(?:max)?", query) else "apple_shorthand")
+    elif not supplied and mentioned and not query_brands and (shorthand or model_query.isdecimal()):
+        selected = mentioned
+        if selected <= apple_names:
+            effective["brand"] = "苹果"
+        elif len(selected) == 1:
+            effective["brand"] = next(iter(selected))
+    if query.startswith("国行") and (default_apple or effective.get("brand")):
+        effective["query"] = model_query
+    value = lookup(**effective)
+    if effective["query"] != arguments["query"]:
+        value = {**value, "query": arguments["query"]}
+    if policy:
+        value = {**value, "brand_policy": policy}
+    return value
 
 
 def normalize_name(value: str) -> str:
@@ -48,6 +119,8 @@ def model_aliases(record: dict) -> set[str]:
             if abbreviation:
                 short_name = generation + abbreviation
                 aliases.update({short_name, "苹果" + short_name, "iphone" + short_name})
+        if suffix == "air" and (generation := re.search(r"iPhone\s*(\d+)系列", record.get("series", ""), re.IGNORECASE)):
+            aliases.add(generation[1] + "air")
     for model_code in record.get("attributes", {}).get("小型号", []):
         aliases.add(normalize_name(model_code))
     return {alias for alias in aliases if alias}

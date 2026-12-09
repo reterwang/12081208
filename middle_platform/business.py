@@ -9,20 +9,26 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .contracts import FILTER_KEYS, IntegrationUnavailable, MissingTradeBackend, exact_match, normalize_filters, validate_snapshot
+from .contracts import (IntegrationUnavailable, MissingTradeBackend, exact_match, normalize_filters, query_goods_options,
+                        validate_filters, validate_snapshot)
 from .group_product_csv import GroupTestInventory
 from .inbound import is_wecom_recovery, select_source_references, source_message_evidence
 from .group_product_posts import GroupProductPosts
-from .posting_compliance import GroupPostingCompliance, ISSUE_REASON, REMINDER_KIND, valid_id, wecom_event_id
+from .group_message_supplies import GroupMessageSupplies, SOURCE as MESSAGE_SUPPLY_SOURCE
+from .posting_compliance import (GroupPostingCompliance, INTAKE_REPLY_REVIEW, ISSUE_REASON, REMINDER_KIND,
+                                 posting_verdict, valid_id, wecom_event_id)
 from .posting_publication import PostingPublication
 from .posting_roster import PostingRoster
 from .store import TradeConflict, TradeStore, encode
+from .seller import SELLER_REASONS
 from .wecom_group_arrival_push import WeComGroupArrivalPush
+from .wecom_group_arrivals import WeComGroupArrivals
 from .wecom_group_outbound import WeComGroupOutbound
 from .wecom_group_replies import WeComGroupReplies
-from .wecom_group_rules import WeComGroupRules, _coordinates
+from .wecom_group_rules import WeComGroupRules, _coordinates, route_key
 from .wecom_group_whitelist import WeComGroupWhitelist, wecom_group_route_file_reader
 from .wecom_new_seller import WeComNewSeller
+from .wecom_reply_configuration import WeComReplyConfiguration
 from .wecom_test_purchase_quote import WeComTestPurchaseQuotes
 
 
@@ -81,10 +87,12 @@ class TradeService:
                                                      test_route=test_inventory.route if test_inventory else None)
         self.group_rules = WeComGroupRules(self, group_rule_routes, group_rule_catalog, group_rule_reply,
                                           test_inventory=test_inventory)
+        self.reply_configuration = WeComReplyConfiguration(self)
         self.group_replies = WeComGroupReplies(self, group_rule_outbound)
         self.test_purchase_quotes = WeComTestPurchaseQuotes(self)
         self.group_arrival_push = WeComGroupArrivalPush(self)
         self.new_seller = WeComNewSeller(self, new_seller_reader)
+        self.message_supplies = GroupMessageSupplies(self)
 
     @staticmethod
     def _group_related(row):
@@ -306,6 +314,10 @@ class TradeService:
             self.store.reschedule(work_key, batch["quiet_at"])
             result = {"accepted": True, "event_id": event["event_id"], "batch_id": batch["id"], "quiet_at": batch["quiet_at"], **group_grant}
             self.store.finish_event(event["event_id"], event, result)
+            if gate:
+                self.new_seller.freeze_gate(event, gate)
+                batch["new_seller_intake"][event["event_id"]] = gate
+                self.store.put("batch", batch["id"], batch, expected_version=batch["_version"])
             if epoch and self.group_whitelist.native:
                 self.native_handoff[event["group_id"]] = (epoch, self.clock(), event["sender_id"], event["occurred_at"])
             self.store.audit("event:" + event["event_id"], "message_received" if event["type"] == "wechat.message" else event["type"],
@@ -501,6 +513,12 @@ class TradeService:
                              group_id=batch["group_id"], merchant_id=member["merchant_id"])
             self.store.put("batch", batch["id"], {**batch, "state": "processed"})
             return
+        patrol_verdicts = {event["event_id"]: posting_verdict(self.posting.check_for_intake(event) or {})
+                           for event in batch["events"]} if self.settings.posting_compliance_enabled else {}
+        patrol_violations = {event_id for event_id, verdict in patrol_verdicts.items() if verdict[0] == "violation"}
+        if patrol_violations and all(event["event_id"] in patrol_violations for event in batch["events"]):
+            self.store.put("batch", batch["id"], {**batch, "state": "processed"})
+            return
         try:
             member = self._resolve(batch["sender_id"], batch["group_id"], event=batch["events"][0])
         except IntegrationUnavailable:
@@ -514,7 +532,7 @@ class TradeService:
             return
         claims = self.group_product_posts.evidence.observe_claims(batch, member)
         batch = self.store.put("batch", batch["id"], {**batch, "state": "processing", "merchant_id": merchant})
-        if len(claims) == len(batch["events"]) and claims:
+        if claims and all(event["event_id"] in claims or event["event_id"] in patrol_violations for event in batch["events"]):
             self.store.put("batch", batch["id"], {**batch, "state": "processed"})
             return
         if "recognition" not in batch:
@@ -523,7 +541,8 @@ class TradeService:
                        "demands": [item for item in self.store.list("demand") if item["merchant_id"] == merchant],
                        "publications": [item for item in self.store.list("publication") if item["merchant_id"] == merchant],
                        "clarifications": [item for item in self.store.list("clarification") if item["merchant_id"] == merchant and item["state"] == "waiting"]}
-            messages = [{"message_id": item["event_id"], **item["content"]} for item in batch["events"] if item["event_id"] not in claims]
+            messages = [{"message_id": item["event_id"], **item["content"]} for item in batch["events"]
+                        if item["event_id"] not in claims and item["event_id"] not in patrol_violations]
             recognition = self.recognizer.recognize(messages, context)
             if not isinstance(recognition, dict) or not isinstance(recognition.get("intents"), list):
                 raise ValueError("recognition must contain intents")
@@ -541,11 +560,36 @@ class TradeService:
                 self._issue("batch", batch["id"], "purchase_conditions_need_review", "求购条件未能完整用于查货，请核对原文和识别依据", batch)
                 self.store.put("batch", batch["id"], {**batch, "state": "blocked"})
             return
-        self.group_product_posts.collect(batch, member)
+        direct_seller = self.message_supplies.handles(batch)
+        defer_arrivals = direct_seller and self.group_arrival_push.local is not None
+        admitted = (self.group_product_posts.collect(batch, member, defer_arrivals=True) if defer_arrivals
+                    else self.group_product_posts.collect(batch, member))
+        seller = batch["recognition"].get("seller_intake") or {}
+        if seller and seller.get("status") != "not_seller":
+            reasons = list(seller.get("reasons", []))
+            if (direct_seller and not self.message_supplies.accepts(batch, member)
+                    or not direct_seller and any(intent.get("intent") == "sell"
+                    and any(self.group_product_posts.get(event_id) is None for event_id in intent.get("source_message_ids", []))
+                    for intent in batch["recognition"]["intents"])):
+                reasons.append("source_unverified")
+            if reasons or seller.get("status") in {"needs_review", "unavailable"}:
+                reasons = list(dict.fromkeys(reasons or ["recognition_ambiguous"]))
+                with self.store.transaction():
+                    seller = {**seller, "status": "needs_review", "reasons": reasons}
+                    batch = self.store.put("batch", batch["id"], {**batch,
+                        "recognition": {**batch["recognition"], "seller_intake": seller}, "state": "blocked"})
+                    self._issue("batch", batch["id"], "seller_conditions_need_review",
+                                " ".join(SELLER_REASONS.get(reason, "请核对卖货原文。") for reason in reasons), batch)
+                return
         reply_intents = ("clarify", "customer_service")
-        patrol_violation = any(isinstance(intent, dict) and intent.get("intent") in reply_intents
-                               for intent in batch["recognition"]["intents"]) and any(
-            (self.posting.check_for_intake(event) or {}).get("state") == "violation" for event in batch["events"])
+        if any(isinstance(intent, dict) and intent.get("intent") in reply_intents
+               for intent in batch["recognition"]["intents"]):
+            for event in batch["events"]:
+                event_id = event["event_id"]
+                if not any(patrol_verdicts.get(event_id, ())):
+                    patrol_verdicts[event_id] = posting_verdict(self.posting.check_for_intake(event) or {})
+        patrol_violation = any(verdict[0] == "violation" for verdict in patrol_verdicts.values())
+        patrol_reply_review = any(verdict in INTAKE_REPLY_REVIEW for verdict in patrol_verdicts.values())
         for index, intent in enumerate(batch["recognition"]["intents"]):
             key = f"intent:{batch['id']}:{batch.get('recognition_revision', 0)}:{index}"
             with self.store.transaction():
@@ -557,9 +601,15 @@ class TradeService:
                     return
                 if self.store.event(key):
                     continue
-                if patrol_violation and isinstance(intent, dict) and intent.get("intent") in reply_intents:
-                    self.store.finish_event(key, intent, {"posting_review": True})
-                    continue
+                if isinstance(intent, dict) and intent.get("intent") in reply_intents:
+                    if patrol_reply_review:
+                        reason = "clarify" if intent["intent"] == "clarify" else "customer_service_review"
+                        self._issue("batch", batch["id"], reason, "巡检已记录本批交流，普通回复须人工确认", batch)
+                        self.store.finish_event(key, intent, {"review_required": True})
+                        continue
+                    if patrol_violation:
+                        self.store.finish_event(key, intent, {"posting_review": True})
+                        continue
                 try:
                     self._intent(intent, batch, key)
                 except (ValueError, TypeError, KeyError, IntegrationUnavailable) as exc:
@@ -567,7 +617,31 @@ class TradeService:
                     self.store.finish_event(key, intent, {"review_required": True})
                 else:
                     self.store.finish_event(key, intent, {"processed": True})
-        self.store.put("batch", batch["id"], {**self.store.get("batch", batch["id"]), "state": "processed"})
+        if defer_arrivals:
+            with self.store.transaction():
+                current = self.store.get("batch", batch["id"])
+                revision = batch.get("recognition_revision", 0)
+                if (current["state"] != "processing" or current.get("recognition_revision", 0) != revision
+                        or current.get("human_paused") or current.get("wecom_epoch") != batch.get("wecom_epoch")):
+                    return
+                if not self.group_work_current(current):
+                    self._cancel_group_batch(current)
+                    return
+                sells = [(index, intent) for index, intent in enumerate(batch["recognition"]["intents"])
+                         if isinstance(intent, dict) and intent.get("intent") == "sell"]
+                self.store.put("batch", current["id"], {**current, "state": "processed"})
+                if admitted and sells and all(
+                        (receipt := self.store.event_record(f"intent:{batch['id']}:{revision}:{index}"))
+                        and receipt["payload"] == intent and receipt["result"] == {"processed": True}
+                        for index, intent in sells):
+                    WeComGroupArrivals(self).observe_batch(admitted)
+        else:
+            self.store.put("batch", batch["id"], {**self.store.get("batch", batch["id"]), "state": "processed"})
+        if batch.get("prior_recognition"):
+            for issue in self.store.list("issue"):
+                if (issue.get("kind") == "batch" and issue.get("subject_id") == batch["id"] and issue.get("state") == "open"
+                        and issue.get("reason") == "purchase_conditions_need_review"):
+                    self.store.put("issue", issue["id"], {**issue, "state": "resolved", "decision": "recognition_rechecked"})
 
     def _intent(self, intent: dict, batch: dict, key: str) -> None:
         if not isinstance(intent, dict):
@@ -607,6 +681,9 @@ class TradeService:
                 return
             self._issue("batch", batch["id"], name, intent.get("reason", "需要核实具体事项"), batch)
             return
+        if name == "sell" and self.message_supplies.handles(batch):
+            self.message_supplies.publish(intent, batch, key)
+            return
         if name == "sell" and self.group_product_posts.handles(batch):
             return
         filters = self._filters(intent.get("filters", {}))
@@ -637,17 +714,7 @@ class TradeService:
 
     @staticmethod
     def _filters(filters: Any) -> dict:
-        if not isinstance(filters, dict) or set(filters) - FILTER_KEYS:
-            raise ValueError("unsupported explicit filters")
-        for key, value in filters.items():
-            if key in {"price_min", "price_max"}:
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-                    raise ValueError("invalid price condition")
-            elif not isinstance(value, str) or not value.strip() or len(value) > 200:
-                raise ValueError("invalid explicit condition")
-        if filters.get("price_min", 0) > filters.get("price_max", math.inf):
-            raise ValueError("price range is reversed")
-        return normalize_filters(filters)
+        return validate_filters(filters, text_limit=200)
 
     @staticmethod
     def _validate_buy_source_condition(filters: dict, batch: dict) -> None:
@@ -789,7 +856,13 @@ class TradeService:
         else:
             if not filters and intent.get("quantity") is None:
                 raise ValueError("revision has no explicit changes")
-            merged = self._filters({**demand["filters"], **filters})
+            prior_filters = dict(demand["filters"])
+            if "model_options" in filters:
+                prior_filters.pop("brand", None)
+                prior_filters.pop("model", None)
+            elif "model" in filters:
+                prior_filters.pop("model_options", None)
+            merged = self._filters({**prior_filters, **filters})
             changes.update(filters=merged, condition_version=demand["condition_version"] + 1,
                            state="active", current_matches={}, notified_tokens=[], pending_since=None)
             if intent.get("quantity") is not None:
@@ -825,7 +898,7 @@ class TradeService:
                        or self.store.scope != getattr(backend, "scope", None)
                        or not isinstance(dataset, str) or not dataset):
             raise PermissionError("sample inventory is outside the authorized scope or group")
-        snapshot = backend.query_goods(demand["buyer_id"], demand["filters"],
+        snapshot = query_goods_options(backend, demand["buyer_id"], demand["filters"],
             **({"group_id": group_id} if self.group_whitelist.native and group_id else {}))
         data_source = snapshot.get("data_source") if isinstance(snapshot, dict) else None
         if sample != (data_source == "sample") or sample and snapshot.get("dataset_id") != dataset:
@@ -862,7 +935,7 @@ class TradeService:
                 return self._refresh_locked(current, initial=initial, request_key=request_key, conversation=conversation, reply_group_id=reply_group_id)
             except (IntegrationUnavailable, PermissionError, TimeoutError, ConnectionError, ValueError, TypeError) as exc:
                 self.store.put("match_check", current["id"], {"status": "unavailable",
-                    "condition_version": current["condition_version"], "checked_at": self.clock()})
+                    "condition_version": current["condition_version"], "checked_at": self.clock(), "reason": str(exc)[:400]})
                 self.store.put("demand", current["id"], {**current, "match_status": "unavailable",
                     "match_condition_version": current["condition_version"], "match_count": None,
                     "match_quantity": None, "group_match_count": None, "group_match_quantity": None,
@@ -885,16 +958,18 @@ class TradeService:
         checked_at = self.clock()
         self.store.put("match_check", demand["id"], {**provenance, "status": "checked", "permission_checked": True,
             "condition_version": demand["condition_version"], "checked_at": checked_at,
+            **({"model_queries": snapshot["model_queries"]} if "model_queries" in snapshot else {}),
             "count": len(snapshot["products"]), "quantity": snapshot["quantity"], "quantity_reliable": snapshot["quantity_reliable"],
             "preferred_group_id": preferred_group_id, "group_count": snapshot["group_match_count"],
             "group_quantity": snapshot["group_match_quantity"],
             "products": [{key: row[key] for key in ("id", "stock_id", "model", "brand", "memory", "capacity", "color",
-                "condition", "price", "quantity", "seller_id", "group_id", "data_source", "dataset_id") if key in row} for row in snapshot["products"][:100]]})
+                "condition", "price", "quantity", "seller_id", "group_id", "data_source", "dataset_id",
+                "battery_health", "original", "location", "purchase_channel", "warranty_days") if key in row} for row in snapshot["products"][:100]]})
         current = {}
         for product in snapshot["tracking_products"]:
             stock = str(product.get("stock_id") or product["id"])
             stock_fields = {key: product.get(key) for key in ("price", "model", "capacity", "condition", "color")}
-            stock_fields.update({key: product[key] for key in ("brand", "memory") if key in product})
+            stock_fields.update({key: product[key] for key in ("brand", "memory", "battery_health", "original", "location", "purchase_channel", "warranty_days") if key in product})
             fingerprint = stable_id(stock, stock_fields)
             prior = demand.get("current_matches", {}).get(stock)
             quantity = product.get("quantity")
@@ -940,8 +1015,11 @@ class TradeService:
 
     @staticmethod
     def _summary(demand: dict, result: dict, *, reply_group_id: str = "") -> str:
-        labels = {"brand": "品牌", "model": "机型", "memory": "运行内存", "capacity": "容量", "condition": "成色", "color": "颜色", "price_min": "最低价", "price_max": "最高价"}
-        conditions = "、".join(f"{labels[key]}{value}" for key, value in demand["filters"].items())
+        labels = {"brand": "品牌", "model": "机型", "memory": "运行内存", "capacity": "容量", "condition": "成色", "color": "颜色", "price_min": "最低价", "price_max": "最高价",
+                  "battery_min": "电池至少", "battery_max": "电池至多", "original": "原机要求", "location": "地区", "purchase_channel": "渠道", "warranty_days_min": "保修至少天数"}
+        conditions = "、".join("机型任选" + " / ".join(option["model"] for option in value) if key == "model_options"
+                              else "、".join(f"{labels[field]}任选{' / '.join(choices)}" for field, choices in value.items()) if key == "options"
+                              else f"{labels[key]}{value}" for key, value in demand["filters"].items())
         if demand.get("quantity") is not None:
             remaining = max(0, demand["quantity"] - demand.get("completed_quantity", 0))
             conditions += f"、还需{remaining}台"
@@ -972,7 +1050,7 @@ class TradeService:
         viewer = self.backend.authenticate_viewer(viewer_credential)
         if not isinstance(viewer, str) or not viewer:
             raise PermissionError("viewer authentication is required")
-        snapshot = validate_snapshot(self.backend.query_goods(viewer, result["filters"]), result["filters"],
+        snapshot = validate_snapshot(query_goods_options(self.backend, viewer, result["filters"]), result["filters"],
                                      preferred_group_id=result.get("preferred_group_id", ""))
         self.store.audit("click:" + stable_id(result_id, self.clock(), len(self.store.evidence())), "result_opened", "",
                          result["demand_id"], "platform_authenticated", {"result_id": result_id, "condition_version": result["condition_version"]})
@@ -1133,6 +1211,8 @@ class TradeService:
                          linked["group_id"], linked["id"], "platform_reference", {"source_message_ids": publication["source_message_ids"]})
 
     def _link_publication(self, publication: dict) -> None:
+        if publication.get("source") == MESSAGE_SUPPLY_SOURCE:
+            return
         if not self._entity_group_current(publication):
             return
         if self.workbench_control is not None and not self.workbench_control.group_allowed(publication.get("group_id", "")):
@@ -1175,6 +1255,7 @@ class TradeService:
             self._issue("publication", publication["id"], "linking_unavailable", str(exc), publication)
 
     def _maintain_publications(self) -> None:
+        self.message_supplies._reconcile_claims()
         for publication in self.store.list("publication"):
             if publication["state"] in {"waiting_listing", "price_conflict", "waiting_reference", "reference_unavailable"} and publication.get("next_check_at", 0) <= self.clock():
                 try:
@@ -1614,7 +1695,7 @@ class TradeService:
                 return self.posting.decide(entity, body, operator)
             if kind == "action" and entity["kind"] in {"posting_check", REMINDER_KIND}:
                 raise ValueError("posting actions do not support manual execution")
-            if decision in {"split", "merge", "associate"} and (not isinstance(body.get("reason"), str) or not body["reason"].strip()):
+            if decision in {"split", "merge", "associate", "reidentify"} and (not isinstance(body.get("reason"), str) or not body["reason"].strip()):
                 raise ValueError("structural corrections require an audit reason")
             if kind == "action":
                 if decision in {"retry", "resume", "continue"} and not self.group_action_current(entity):
@@ -1641,6 +1722,9 @@ class TradeService:
                 result = self._split_demand(entity, body, operator)
             elif kind == "demand" and decision == "merge":
                 result = self._merge_demands(entity, body, operator)
+            elif kind == "publication" and entity.get("source") == MESSAGE_SUPPLY_SOURCE and decision == "correct":
+                self._prepare_reassociation(kind, entity)
+                result = self.message_supplies.correct(entity, body, operator)
             elif kind == "publication" and decision in {"associate", "correct"}:
                 self._prepare_reassociation(kind, entity)
                 product_ids = self._product_ids(body.get("product_ids", []))
@@ -1666,7 +1750,7 @@ class TradeService:
                         raise ValueError("product association is not supported by authoritative seller inventory")
                     changes["state"] = "waiting_listing"
                 result = self.store.put(kind, identifier, {**entity, **changes}, expected_version=version)
-            elif kind == "issue" and decision in {"resume", "continue", "correct", "cancel", "complete", "retry", "associate"}:
+            elif kind == "issue" and decision in {"resume", "continue", "correct", "cancel", "complete", "retry", "associate", "reidentify"}:
                 target_kind = entity["kind"]
                 target_id = entity["subject_id"]
                 target = self.store.action(target_id) if target_kind == "action" else self.store.get(target_kind, target_id)
@@ -1683,6 +1767,18 @@ class TradeService:
                 elif decision in {"dismiss", "ignore"} and kind == "batch":
                     self._prepare_reassociation(kind, entity)
                     changes.update(state="processed", human_dismissed=True)
+                elif decision == "reidentify" and kind == "batch":
+                    if (entity.get("state") != "blocked" or entity.get("corrected_by")
+                            or entity.get("recognition", {}).get("intents")
+                            or any(identifier in item.get("source_batch_ids", []) for item in self.store.list("demand"))):
+                        raise TradeConflict("仅可重新识别未产生业务事项且未经人工纠正的待核批次")
+                    self._prepare_reassociation(kind, entity)
+                    revision = entity.get("recognition_revision", 0) + 1
+                    changes.update(state="waiting", quiet_at=self.clock(), recognition_revision=revision, human_paused=False,
+                                   prior_recognition=entity.get("recognition"))
+                    entity = {key: value for key, value in entity.items() if key != "recognition"}
+                    self.store.queue("process:" + identifier + ":" + str(revision), "batch_work", entity["subject"],
+                                     {"batch_id": identifier, "recognition_revision": revision}, self.clock(), entity["group_id"])
                 elif decision in {"resume", "continue"} or kind == "batch" and decision in {"correct", "associate"}:
                     changes.update(human_paused=False)
                     if kind == "demand":
@@ -1702,6 +1798,8 @@ class TradeService:
                                          {"batch_id": identifier, "recognition_revision": revision}, self.clock(), entity["group_id"])
                     elif kind == "publication":
                         changes.update(state="waiting_listing", next_check_at=self.clock())
+                        if entity.get("source") == MESSAGE_SUPPLY_SOURCE:
+                            changes.update(state="reported")
                         if entity.get("reference_required"):
                             changes["state"] = entity["state"] if entity["state"] in {"linked", "partially_sold"} else "waiting_reference"
                             if entity.get("collected_publication"):
@@ -1881,7 +1979,8 @@ class TradeService:
             recognition = batch.get("original_recognition") or batch.get("recognition") or {}
             intake = recognition.get("purchase_intake") or batch.get("purchase_intake")
             sources.append({"batch_id": batch["id"], "events": batch["events"],
-                            **({"purchase_intake": intake} if intake else {})})
+                            **({"purchase_intake": intake} if intake else {}),
+                            **({"seller_intake": recognition["seller_intake"]} if recognition.get("seller_intake") else {})})
         return sources
 
     def detail(self, kind: str, identifier: str) -> dict | None:
@@ -1889,6 +1988,8 @@ class TradeService:
         entity = self.store.action(identifier) if kind == "action" else self.store.get(kind, identifier)
         if entity is None:
             return None
+        if kind == "action":
+            entity = self.posting.action_view(entity)
         source = entity
         if kind == "issue":
             source = self.store.action(entity["subject_id"]) if entity["kind"] == "action" else self.store.get(entity["kind"], entity["subject_id"])
@@ -1915,9 +2016,24 @@ class TradeService:
             item = daily.setdefault((entry["group_id"], day), {"group_id": entry["group_id"], "date": day, "counts": {}, "sources": {}})
             item["counts"][entry["name"]] = item["counts"].get(entry["name"], 0) + 1
             item["sources"].setdefault(entry["source"], []).append(entry["event_key"])
+        with self.store.transaction():
+            seller_records = [{"route": route, "records": records} for route in self.group_rules.routes.values()
+                              if (records := self.new_seller.snapshot(route))]
+            routes = self.group_rules.routes
+            arrival_records = {}
+            for decision in reversed(self.store.list(self.group_rules.decision_kind)) if routes else ():
+                route = _coordinates(decision)
+                key = route_key(route)
+                if routes.get(key) == route and len(arrival_records.get(key, ())) < 50:
+                    if result := self.group_arrival_push.snapshot(decision):
+                        arrival_records.setdefault(key, []).append(result)
+            arrivals = [record for records in arrival_records.values() for record in records]
         return {"scope": self.store.scope, "demands": self.store.list("demand"), "publications": self.store.list("publication"),
                 "group_product_posts": self.group_product_posts.list(),
-                "batches": self.store.list("batch"), "issues": self.store.list("issue"), "actions": self.store.actions(),
+                **({"new_seller_records": seller_records} if seller_records else {}),
+                **({"arrival_push_records": arrivals} if arrivals else {}),
+                "batches": self.store.list("batch"), "issues": self.store.list("issue"),
+                "actions": [self.posting.action_view(action) for action in self.store.actions()],
                 "posting_compliance": self.posting.state(),
                 "daily_metrics": list(daily.values()), "external_metrics": {"platform_orders": None, "registrations": None,
                 "daily_active_users": None, "shares": None}, "deferred_modules": ["admission_rules", "approved_daily_content",

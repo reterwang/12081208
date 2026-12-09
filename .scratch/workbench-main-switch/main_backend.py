@@ -94,7 +94,8 @@ def validate_config(config_file=None):
     deployment = _json(filename)
     required = {"original_settings_file", "source_directory", "source_commit", "group_routes_file", "members_options"}
     optional = {"hold_reason", "python_executable", "backend_port", "ui_port", "frontend",
-                "original_settings_sha256", "snapshot_archive_sha256", "local_reply", "native_group_onboarding"}
+                "original_settings_sha256", "snapshot_archive_sha256", "local_reply", "local_patrol",
+                "native_group_onboarding"}
     if not required <= deployment.keys() or set(deployment) - required - optional:
         raise ValueError("invalid main deployment settings")
     source = _absolute(deployment["source_directory"], directory=True)
@@ -118,6 +119,12 @@ def validate_config(config_file=None):
         raise ValueError("automatic rules, CSV integration and all external sends must remain disabled")
     route = {"scope": settings.scope, **{field: params["Q13_WECOM_" + field.upper()]
               for field in ROUTE_FIELDS if field != "scope"}}
+    patrol = deployment.get("local_patrol")
+    if "local_patrol" in deployment and (
+            not isinstance(patrol, dict) or set(patrol) != {"enabled", "reminders_enabled", "route"}
+            or patrol["enabled"] is not True or type(patrol["reminders_enabled"]) is not bool
+            or patrol["route"] != route):
+        raise ValueError("local patrol requires explicit switches and the original authorized route")
     start_at = params["Q13_WECOM_START_AT"]
     if (type(start_at) not in (int, float) or not math.isfinite(start_at)
             or not 0 < start_at <= time.time()):
@@ -151,7 +158,7 @@ def validate_config(config_file=None):
         posting_account_id=route["account_id"], posting_binding_id=route["binding_id"], posting_group_id=route["group_id"])
     return {"settings": settings, "route": route, "start_at": start_at,
             "native": native, "members_options": {**options, **({"native_groups": True, "cache_seconds": 0} if native else {})},
-            "hold_reason": hold_reason, "source_commit": deployment["source_commit"]}
+            "hold_reason": hold_reason, "source_commit": deployment["source_commit"], "local_patrol": patrol}
 
 
 def create_app(config_file=None, *, members_reader=None, group_directory=None, start_worker=True,

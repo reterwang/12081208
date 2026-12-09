@@ -21,6 +21,7 @@ from werkzeug.exceptions import HTTPException
 from .contracts import IntegrationUnavailable
 from .store import TradeConflict
 from .workbench_group_send import authorize_operator, simulation_group_sends
+from .wecom_reply_configuration import UnverifiedInventoryClaim, reply_configuration_shell
 
 
 WEB_DIRECTORY = Path(__file__).parent / "web" / "workbench"
@@ -167,7 +168,8 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
                 if role == "reply_templates" and operator["role"] not in REPLY_TEMPLATE_EDITORS:
                     return jsonify(error="此操作需要文案配置权限"), 403
                 if request.method not in {"GET", "HEAD", "OPTIONS"}:
-                    if operator["role"] == "reply_admin" and role != "reply_templates" and request.endpoint != "logout":
+                    if (operator["role"] == "reply_admin" and role not in {"reply_templates", "reply_configuration"}
+                            and request.endpoint != "logout"):
                         return jsonify(error="文案配置账号不能提交其他业务变更"), 403
                     supplied = request.headers.get("X-CSRF-Token", "")
                     expected = session.get("csrf")
@@ -377,6 +379,8 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
     @application.get("/api/state")
     @require()
     def state():
+        if current_operator()["role"] == "reply_admin":
+            return jsonify(reply_configuration_shell(current_operator(), runtime_mode))
         return call_runtime("snapshot", current_operator())
 
     if runtime_mode == "connected":
@@ -384,7 +388,8 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
         @require()
         def connection():
             with runtime.lock:
-                snapshot = runtime.snapshot(current_operator())
+                snapshot = (reply_configuration_shell(current_operator(), runtime_mode)
+                            if current_operator()["role"] == "reply_admin" else runtime.snapshot(current_operator()))
                 return jsonify(mode=runtime_mode, connection=snapshot.get("connection", {}), readiness=snapshot.get("readiness", {}))
 
     @application.get("/api/matters/<kind>/<identifier>")
@@ -432,6 +437,24 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
     @require("reply_templates")
     def save_wecom_reply_templates():
         return call_runtime("save_wecom_reply_templates", body(), current_operator())
+
+    @application.get("/api/workbench/wecom-reply-configuration")
+    @require("reply_configuration")
+    def wecom_reply_configuration():
+        return call_runtime("wecom_reply_configuration", current_operator())
+
+    @application.post("/api/workbench/wecom-reply-configuration/preview")
+    @require("reply_configuration")
+    def preview_wecom_reply_configuration():
+        return call_runtime("preview_wecom_reply_configuration", body(), current_operator())
+
+    @application.put("/api/workbench/wecom-reply-configuration")
+    @require("reply_templates")
+    def save_wecom_reply_configuration():
+        try:
+            return call_runtime("save_wecom_reply_configuration", body(), current_operator())
+        except UnverifiedInventoryClaim as error:
+            return jsonify(error.response()), 400
 
     @application.get("/api/workbench/wecom-group-arrivals")
     @require()

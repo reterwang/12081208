@@ -381,19 +381,35 @@ class PostingRoster:
                                      "member_count": len(memberships), "employee_count": len(employee_ids)})
         return self._view(route, current, saved)
 
-    def role(self, sender_id, *, version, occurred_at, group_id=None):
-        """Classify the reviewed membership only after its confirmation second."""
-        route = self._route(group_id)
+    def _confirmed_member(self, route, sender_id, *, version, occurred_at):
         if (route is None or not _valid_id(sender_id) or sender_id == route["account_id"]
                 or type(version) is not int or version <= 0 or type(occurred_at) is not int):
-            return "review"
+            return None, None
         saved = self._saved(route)
         if (not saved or version != saved["_version"] or occurred_at <= saved["confirmed_at"]
                 or sender_id not in saved["memberships"]):
-            return "review"
+            return None, None
         proof = self._read(route)
         member = proof.get(sender_id) if proof is not None else None
         if (not member or member["membership_id"] != saved["memberships"][sender_id]
-                or self._route(group_id) != route or version != self.version(group_id)):
+                or self._route(route["group_id"]) != route or version != self.version(route["group_id"])):
+            return None, None
+        return saved, member
+
+    def role(self, sender_id, *, version, occurred_at, group_id=None):
+        """Classify the reviewed membership only after its confirmation second."""
+        saved, _member = self._confirmed_member(self._route(group_id), sender_id,
+                                                version=version, occurred_at=occurred_at)
+        if saved is None:
             return "review"
         return "employee" if sender_id in saved["employee_ids"] else "merchant"
+
+    def merchant_name(self, route, sender_id, *, version, occurred_at):
+        if self._route(route["group_id"]) != route:
+            return None
+        saved, member = self._confirmed_member(route, sender_id, version=version, occurred_at=occurred_at)
+        if saved and sender_id not in saved["employee_ids"]:
+            name = member["nickname"]
+            if name.strip() and name.strip() not in {sender_id, member["membership_id"]}:
+                return name
+        return None

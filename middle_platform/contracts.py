@@ -157,10 +157,15 @@ class Messenger:
         })
 
 
-FILTER_KEYS = frozenset({"brand", "model", "memory", "capacity", "condition", "color", "price_min", "price_max"})
+FILTER_KEYS = frozenset({"brand", "model", "memory", "capacity", "condition", "color", "price_min", "price_max",
+                         "model_options", "options", "battery_min", "battery_max", "original", "location", "purchase_channel", "warranty_days_min"})
+SPEC_FILTER_FIELDS = {"price_min": "price", "price_max": "price", "battery_min": "battery_health",
+                      "battery_max": "battery_health", "warranty_days_min": "warranty_days"}
+PRODUCT_CONDITION_FIELDS = frozenset({"battery_health", "original", "location", "purchase_channel", "warranty_days"})
+STRUCTURED_CONDITION_KEYS = frozenset({"model_options", "options", "battery_min", "battery_max", "original", "location", "purchase_channel", "warranty_days_min"})
 MODEL_ALIASES = {"15pro": "15 Pro", "iphone15pro": "15 Pro", "16pro": "16 Pro", "iphone16pro": "16 Pro"}
 BRAND_ALIASES = {"apple": "苹果", "iphone": "苹果", "huawei": "华为"}
-GIGABYTE_SPEC = re.compile(r"([0-9]+)\s*gb?", re.IGNORECASE)
+GIGABYTE_SPEC = re.compile(r"([0-9]+)\s*([gt])b?", re.IGNORECASE)
 
 
 def normalize_model(value: str) -> str:
@@ -173,46 +178,133 @@ def _normalize_text_filter(field: str, value: str) -> str:
     if field == "brand":
         return BRAND_ALIASES.get(value.strip().casefold(), value)
     if field in {"memory", "capacity"} and (size := GIGABYTE_SPEC.fullmatch(value.strip())):
-        return size[1] + "G"
+        return str(int(size[1]) * (1024 if size[2].casefold() == "t" else 1)) + "G"
     return value
 
 
 def normalize_filters(filters: dict) -> dict:
-    return {field: _normalize_text_filter(field, value) if isinstance(value, str) else value
+    return {field: [normalize_filters(option) for option in value] if field == "model_options" else
+            {name: list(dict.fromkeys(_normalize_text_filter(name, choice) for choice in choices))
+             for name, choices in value.items()} if field == "options" else
+            _normalize_text_filter(field, value) if isinstance(value, str) else value
             for field, value in filters.items()}
 
 
-def validate_filters(filters: dict) -> dict:
+def validate_filters(filters: dict, *, text_limit: int = 120) -> dict:
     """Explicit requirements must be representable and finite, never silently removed."""
     if not isinstance(filters, dict) or set(filters) - FILTER_KEYS:
         raise ValueError("unsupported explicit demand conditions")
     for key, value in filters.items():
-        if key in {"price_min", "price_max"}:
+        if key == "model_options":
+            if (not isinstance(value, list) or not 2 <= len(value) <= 10 or set(filters) & {"brand", "model"}
+                    or any(not isinstance(option, dict) or set(option) != {"brand", "model"} for option in value)):
+                raise ValueError("accepted models require separate brand/model pairs and shared conditions")
+            normalized = [validate_filters(option) for option in value]
+            if len({json.dumps(option, sort_keys=True, ensure_ascii=False) for option in normalized}) != len(value):
+                raise ValueError("accepted models must be distinct")
+        elif key == "options":
+            if (not isinstance(value, dict) or not value or set(value) - {"capacity", "color", "condition"}
+                    or set(value) & set(filters)):
+                raise ValueError("alternative specifications conflict with scalar conditions")
+            for choices in value.values():
+                if (not isinstance(choices, list) or not 1 <= len(choices) <= 20
+                        or any(not isinstance(choice, str) or not choice.strip() or len(choice) > 120 for choice in choices)):
+                    raise ValueError("invalid alternative specifications")
+        elif key == "original":
+            if type(value) is not bool:
+                raise ValueError("original condition requires a verified boolean")
+        elif key in {"price_min", "price_max", "battery_min", "battery_max", "warranty_days_min"}:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-                raise ValueError("invalid price condition")
-        elif not isinstance(value, str) or not value.strip() or len(value) > 120:
+                raise ValueError("invalid numeric condition")
+            if key.startswith("battery_") and value > 100 or key == "warranty_days_min" and type(value) is not int:
+                raise ValueError("invalid battery or warranty condition")
+        elif not isinstance(value, str) or not value.strip() or len(value) > text_limit:
             raise ValueError("invalid explicit condition")
     if filters.get("price_min", 0) > filters.get("price_max", float("inf")):
         raise ValueError("price range is reversed")
+    if filters.get("battery_min", 0) > filters.get("battery_max", 100):
+        raise ValueError("battery range is reversed")
     return normalize_filters(filters)
+
+
+def filter_branches(filters: dict) -> list[dict]:
+    filters = validate_filters(filters)
+    options = filters.get("model_options")
+    if options is None:
+        return [filters]
+    shared = {key: value for key, value in filters.items() if key != "model_options"}
+    return [{**shared, **option} for option in options]
+
+
+def query_goods_options(backend, viewer_id: str, filters: dict, **scope) -> dict:
+    branches = filter_branches(filters)
+    if len(branches) == 1:
+        return backend.query_goods(viewer_id, branches[0], **scope)
+    snapshots = []
+    for branch in branches:
+        try:
+            snapshot = backend.query_goods(viewer_id, branch, **scope)
+            if (not isinstance(snapshot, dict) or snapshot.get("complete") is not True
+                    or snapshot.get("permission_checked") is not True or not isinstance(snapshot.get("products"), list)):
+                raise IntegrationUnavailable("model inventory coverage is incomplete")
+            snapshots.append(snapshot)
+        except (IntegrationUnavailable, PermissionError, OSError, ValueError, TypeError) as error:
+            raise IntegrationUnavailable(f"机型 {branch['model']} 查货未完成，请核对后重查全部可接受机型") from error
+    first = snapshots[0]
+    provenance = ("data_source", "dataset_id", "source", "synthetic", "catalog_version")
+    if any(any(snapshot.get(key) != first.get(key) for key in provenance) for snapshot in snapshots):
+        raise IntegrationUnavailable("各机型的查货来源不一致，查询未完成")
+    products = [snapshot["products"][index] for index in range(max(len(snapshot["products"]) for snapshot in snapshots))
+                for snapshot in snapshots if index < len(snapshot["products"])]
+    return {**first, "products": products,
+            "quantity_reliable": all(snapshot.get("quantity_reliable") is True for snapshot in snapshots),
+            "complete": True, "model_queries": [{"filters": branch, "status": "checked"} for branch in branches]}
+
+
+def match_conditions(product: dict, filters: dict) -> bool | None:
+    filters = validate_filters(filters)
+    if not isinstance(product, dict):
+        return None
+    if "model_options" in filters:
+        matches = [match_conditions(product, branch) for branch in filter_branches(filters)]
+        return True if True in matches else None if None in matches else False
+    missing = False
+    for key, expected in filters.items():
+        if key == "options":
+            for field, choices in expected.items():
+                value = product.get(field)
+                if not isinstance(value, str) or not value.strip():
+                    missing = True
+                elif not any(_normalize_text_filter(field, value).casefold().replace(" ", "") ==
+                             choice.casefold().replace(" ", "") for choice in choices):
+                    return False
+            continue
+        field = SPEC_FILTER_FIELDS.get(key, key)
+        actual = product.get(field)
+        if key == "original":
+            if type(actual) is not bool:
+                missing = True
+            elif actual != expected:
+                return False
+        elif key in SPEC_FILTER_FIELDS:
+            if (type(actual) not in (int, float) or not math.isfinite(actual) or actual < 0
+                    or field == "battery_health" and actual > 100
+                    or field == "warranty_days" and type(actual) is not int):
+                missing = True
+            elif key.endswith("_min") and actual < expected or key.endswith("_max") and actual > expected:
+                return False
+        elif not isinstance(actual, str) or not actual.strip():
+            missing = True
+        elif _normalize_text_filter(key, actual).casefold().replace(" ", "") != expected.casefold().replace(" ", ""):
+            return False
+    return None if missing else True
 
 
 def exact_match(product: dict, filters: dict) -> bool:
     try:
-        filters = validate_filters(filters)
-        for key, expected in filters.items():
-            actual = product.get("price") if key in {"price_min", "price_max"} else product.get(key)
-            if actual is None:
-                return False
-            if key in {"price_min", "price_max"}:
-                if isinstance(actual, bool) or not math.isfinite(float(actual)):
-                    return False
-                if key == "price_min" and float(actual) < expected or key == "price_max" and float(actual) > expected:
-                    return False
-            elif _normalize_text_filter(key, str(actual)).casefold().replace(" ", "") != expected.casefold().replace(" ", ""):
-                return False
         quantity = product.get("quantity", 1)
-        return product.get("status") == "available" and type(quantity) is int and quantity > 0
+        return (product.get("status") == "available" and type(quantity) is int and quantity > 0
+                and match_conditions(product, filters) is True)
     except (TypeError, ValueError):
         return False
 
@@ -222,6 +314,8 @@ def validate_snapshot(snapshot: dict, filters: dict, *, preferred_group_id: str 
     validate_filters(filters)
     if not isinstance(snapshot, dict) or snapshot.get("permission_checked") is not True:
         raise IntegrationUnavailable("platform must verify current viewer permissions")
+    if STRUCTURED_CONDITION_KEYS & filters.keys() and snapshot.get("complete") is not True:
+        raise IntegrationUnavailable("求购全部机型和条件的库存覆盖尚未核实，不能确认匹配或无货")
     unique = {}
     reliable = snapshot.get("quantity_reliable") is True
     products = snapshot.get("products", [])
@@ -230,6 +324,9 @@ def validate_snapshot(snapshot: dict, filters: dict, *, preferred_group_id: str 
     if preferred_group_id:
         products = sorted(products, key=lambda product: not isinstance(product, dict) or product.get("group_id") != preferred_group_id)
     for product in products:
+        if (isinstance(product, dict) and product.get("status") == "available"
+                and match_conditions(product, filters) is None):
+            raise IntegrationUnavailable("货源缺少或未核实求购条件所需参数，不能确认匹配或无货")
         if not isinstance(product, dict) or not product.get("id") or not exact_match(product, filters):
             continue
         stock_key = product.get("stock_id") or product["id"]

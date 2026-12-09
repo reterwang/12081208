@@ -1,4 +1,4 @@
-import { renderAdminPage, handleAdminAction, loadWecomReplyTemplates, saveWecomReplyTemplates } from './admin.js';
+import { renderAdminPage, handleAdminAction, loadWecomReplyTemplates, saveWecomReplyTemplates, renderArrivalPush } from './admin.js';
 import { environmentFor } from './environment.js';
 import { renderGroupArrivals, loadGroupArrivals, followGroupArrival } from './group-arrivals.js';
 
@@ -66,13 +66,30 @@ function shortId(value) { return String(value || '—').length > 22 ? `${String(
 function groupName(groupId) { return state.directory.groups.find(group => group.id === groupId)?.name || groupId || '私聊'; }
 function merchantName(merchantId) { return state.directory.merchants.find(merchant => merchant.id === merchantId)?.name || merchantId || '—'; }
 function accountId(entity) { return entity.account_id || state.directory.groups.find(group => group.id === entity.group_id)?.account_id || ''; }
+function extraConditionFields(filters) {
+  return [['电池下限', filters.battery_min == null ? null : `${filters.battery_min}%`],
+    ['电池上限', filters.battery_max == null ? null : `${filters.battery_max}%`],
+    ['原机', filters.original == null ? null : filters.original ? '是' : '否'], ['地区', filters.location], ['渠道', filters.purchase_channel],
+    ['保修期下限', filters.warranty_days_min == null ? null : `${filters.warranty_days_min} 天`],
+    ...Object.entries(filters.options || {}).map(([key, choices]) => [`${{capacity: '容量', color: '颜色', condition: '成色'}[key]}任选`, choices.join(' / ')])]
+    .filter(([, value]) => value != null && value !== '');
+}
+function editableFilters(subject) {
+  if (subject.filters) return subject.filters;
+  const raw = subject.recognition?.purchase_intake?.intent || {};
+  return {...raw.filters, ...raw.requirements, ...(raw.options ? {options: raw.options} : {}),
+    ...(raw.memory ? {memory: raw.memory} : {}),
+    ...(raw.model_options ? {model_options: raw.model_options.map(option => ({brand: option.filters?.brand || '', model: option.filters?.model || option.model_name || ''}))} : {})};
+}
 function conditionTitle(entity) {
   const filters = entity.filters || {};
-  return [filters.brand, filters.model, filters.memory, filters.capacity, filters.condition].filter(Boolean).join(' · ') || entity.title || '条件待确认';
+  const models = filters.model_options?.map(option => `${option.brand} ${option.model}`).join(' 或 ');
+  return [models || filters.brand, models ? '' : filters.model, filters.memory, filters.capacity, filters.condition].filter(Boolean).join(' · ') || entity.title || '条件待确认';
 }
 function conditionSummary(entity) {
   const filters = entity.filters || {};
-  return [entity.quantity == null ? '数量未指定' : `${entity.quantity} 台`, filters.color, filters.price_max != null ? `预算 ≤ ${filters.price_max}` : ''].filter(Boolean).join(' / ');
+  return [filters.model_options?.length ? '机型任选，共享总数量' : '', entity.quantity == null ? '数量未指定' : `${entity.quantity} 台`, filters.color,
+    ...extraConditionFields(filters).map(([name, value]) => `${name} ${value}`), filters.price_max != null ? `预算 ≤ ${filters.price_max}` : ''].filter(Boolean).join(' / ');
 }
 function isPaused(entity) {
   if (typeof entity.effective_paused === 'boolean') return entity.effective_paused;
@@ -81,7 +98,8 @@ function isPaused(entity) {
     control.scope_type === 'account' && control.scope_id === accountId(entity)
   ));
 }
-const stockSources = { sample: '样本库存', platform: '平台库存', simulation: '演练库存' };
+const stockSources = { sample: '样本库存', platform: '平台库存', simulation: '演练库存', group_message: '群内商家自报货源' };
+const supplyInventoryStates = { pending: '库存待核', available: '已核实可售', out_of_stock: '已核实缺货', off_shelf: '已核实下架' };
 
 function stockSource(entity) { return Object.hasOwn(stockSources, entity?.data_source) ? stockSources[entity.data_source] : '来源未核实'; }
 
@@ -91,6 +109,10 @@ function currentMatchStatus(entity) {
 }
 
 function statusOf(entity, kind) {
+  const seller = entity.recognition?.seller_intake || entity.seller_intake;
+  if (kind === 'batch' && seller && seller.status !== 'not_seller') return sellerIntakeStatus(seller);
+  if (kind === 'batch' && entity.recognition?.purchase_intake?.status === 'needs_review') return [
+    entity.recognition.purchase_intake.reason === 'recognition_unavailable' ? '求购识别失败' : '求购识别待核对', 'warning'];
   if (kind === 'batch' && isPurchasePreview()) return purchasePreviewStatus(entity);
   if (kind === 'batch' && entity.purchase_intake) return ['历史识别记录', 'neutral'];
   if (kind === 'action' && ['message', 'posting_reminder'].includes(entity.kind)) return messageSendStatus(entity).slice(0, 2);
@@ -104,7 +126,8 @@ function statusOf(entity, kind) {
     if (matchStatus !== 'checked') return ['库存待查询', 'neutral'];
     return entity.match_count ? [`已匹配 ${entity.match_count} 条`, 'brand'] : ['等待新货源', 'brand'];
   }
-  if (kind === 'publication') return [{ linked: '在售', partially_sold: '部分售出', waiting_reference: '待确认关联', waiting_listing: '等待上架' }[entity.state] || '持续核对中', entity.state === 'waiting_reference' ? 'warning' : 'brand'];
+  if (kind === 'publication' && entity.source === 'group_message') return [supplyInventoryStates[entity.inventory_check?.status] || '库存待核', entity.inventory_check?.status === 'available' ? 'brand' : 'warning'];
+  if (kind === 'publication') return [{ reported: '商家自报货源', linked: '在售', partially_sold: '部分售出', waiting_reference: '待确认关联', waiting_listing: '等待上架' }[entity.state] || '持续核对中', entity.state === 'waiting_reference' ? 'warning' : 'brand'];
   if (kind === 'issue') return [entity.state === 'open' ? '待人工确认' : '已处理', entity.state === 'open' ? 'warning' : 'success'];
   return [{ confirmed: environment().synthetic ? '合成回执已核对' : '执行回执已核对', queued: '待执行', failed: '执行失败', blocked: '待人工确认', waiting: '等待合批', processed: '已识别', resolved: '已处理' }[entity.state] || entity.state || '已记录', entity.state === 'failed' ? 'error' : 'brand'];
 }
@@ -160,6 +183,10 @@ function policyContext(event) {
 function route() {
   const [page, tab] = location.hash.slice(1).split('/');
   currentPage = navigation.some(item => item[0] === page) ? page : 'overview';
+  if (session?.role === 'reply_admin' && !['policies', 'settings'].includes(currentPage)) {
+    currentPage = 'policies';
+    history.replaceState(null, '', '#policies');
+  }
   if (state && currentPage === 'simulation' && !environment().simulationAllowed) {
     currentPage = 'settings';
     history.replaceState(null, '', '#settings');
@@ -182,7 +209,8 @@ function groupArrivalsContext() {
 }
 
 function shellNavigation(items) {
-  return items.filter(([page]) => page !== 'simulation' || environment().simulationAllowed).map(([page, label, symbol]) => `<button class="nav-item ${currentPage === page ? 'active' : ''}" data-action="navigate" data-page="${page}" ${currentPage === page ? 'aria-current="page"' : ''}>${icon(symbol)}<span>${label}</span>${page === 'pending' ? `<span class="nav-count">${state.issues.filter(issue => issue.state === 'open').length || ''}</span>` : ''}</button>`).join('');
+  return items.filter(([page]) => (session?.role !== 'reply_admin' || ['policies', 'settings'].includes(page))
+    && (page !== 'simulation' || environment().simulationAllowed)).map(([page, label, symbol]) => `<button class="nav-item ${currentPage === page ? 'active' : ''}" data-action="navigate" data-page="${page}" ${currentPage === page ? 'aria-current="page"' : ''}>${icon(symbol)}<span>${label}</span>${page === 'pending' ? `<span class="nav-count">${state.issues.filter(issue => issue.state === 'open').length || ''}</span>` : ''}</button>`).join('');
 }
 
 function renderShell() {
@@ -191,6 +219,8 @@ function renderShell() {
   const pending = state.issues.filter(issue => issue.state === 'open').length;
   const [roleLabel, roleMark] = session.role === 'admin' ? ['管理员', '管']
     : session.role === 'reply_admin' ? ['文案配置员', '文'] : ['运营', '运'];
+  const mobileNavigation = session.role === 'reply_admin' ? [['policies', '配置', 'sliders'], ['settings', '我的', 'users']]
+    : [['overview', '总览', 'grid'], ['business', '业务', 'briefcase'], ['pending', '待办', 'check'], ['settings', '我的', 'users']];
   application.innerHTML = `<aside class="sidebar" aria-label="主要导航">
     <div class="brand-lockup"><span class="brand-mark" aria-hidden="true">商</span><div><div class="brand-name">${WORKBENCH_NAME}</div><div class="brand-subtitle">BUSINESS OPERATIONS</div></div></div>
     <nav class="nav-list">${shellNavigation(navigation.slice(0, 7))}</nav>
@@ -200,7 +230,7 @@ function renderShell() {
     <header class="mobile-header"><div class="mobile-brand"><span class="brand-mark" aria-hidden="true">商</span><span>${WORKBENCH_NAME}</span><span class="environment-chip">${escape(currentEnvironment.chip)}</span></div><div class="mobile-page-title"><h1>${title}</h1><button class="text-button" data-action="notifications" aria-label="站内通知">${icon('bell')}</button></div></header>
     <div id="connection-status" class="notice warning connection-status" role="status" hidden></div>
     <main id="page-content" class="page-content" tabindex="-1"></main>
-    <nav class="mobile-bottom-nav" aria-label="移动导航">${[['overview', '总览', 'grid'], ['business', '业务', 'briefcase'], ['pending', '待办', 'check'], ['settings', '我的', 'users']].map(([page, label, symbol]) => `<button data-action="navigate" data-page="${page}" class="${currentPage === page ? 'active' : ''}" ${currentPage === page ? 'aria-current="page"' : ''}>${icon(symbol)}<span>${label}</span></button>`).join('')}</nav>
+    <nav class="mobile-bottom-nav" aria-label="移动导航">${mobileNavigation.map(([page, label, symbol]) => `<button data-action="navigate" data-page="${page}" class="${currentPage === page ? 'active' : ''}" ${currentPage === page ? 'aria-current="page"' : ''}>${icon(symbol)}<span>${label}</span></button>`).join('')}</nav>
   </div>`;
   application.setAttribute('aria-busy', 'false');
   updateConnectionStatus();
@@ -233,6 +263,7 @@ function empty(title, message, action = '') {
 }
 
 function issueTitle(issue) {
+  if (issue.reason === 'seller_conditions_need_review') return '核对卖货商品帖';
   if (isPostingComplianceIssue(issue)) return '核对群规违规发言';
   return ({ recognition_invalid: '求购条件存在歧义', purchase_conditions_need_review: '核对求购条件', matching_unavailable: '库存查询未完成', result_link_unavailable: '买家结果入口未生成', reference_missing: '货源缺少商品链接', reference_ambiguous: '确认商品关联', ambiguous_demand: '求购条件存在歧义', model_decision_error: '业务条件需要确认', action_unknown: '发送结果待核实', unknown_outcome: '核实动作执行结果' })[issue.reason] || (issue.kind === 'action' ? '核实动作执行结果' : issue.kind === 'publication' ? '确认商品关联' : '确认业务条件');
 }
@@ -378,7 +409,8 @@ function renderBusiness() {
   const kind = ui.businessTab;
   const preview = isPurchasePreview();
   const posts = state.group_product_posts || [];
-  const tabs = [['demand', '求购', state.demands.length], ['publication', '货源', state.publications.length], ['group-product-posts', '本群商品原帖', posts.length], ['matching', '匹配与跟进', state.actions.filter(item => item.payload?.followup).length], ['group-arrivals', '跨日到货建议']];
+  const activePublications = state.publications.filter(item => !terminal.has(item.state));
+  const tabs = [['demand', '求购', state.demands.length], ['publication', '货源', activePublications.length], ['group-product-posts', '本群商品原帖', posts.length], ['matching', '匹配与跟进', state.actions.filter(item => item.payload?.followup).length], ['group-arrivals', '跨日到货建议']];
   const tabList = `<div class="tabs" role="tablist" aria-label="业务类型">${tabs.map(([value, label, count]) => `<button role="tab" aria-selected="${kind === value}" class="tab ${kind === value ? 'active' : ''}" data-action="business-tab" data-tab="${value}">${label}${preview || count === undefined ? '' : ` ${count}`}</button>`).join('')}</div>`;
   if (preview && kind === 'demand') return `${heading('业务中心', '查看企微测试群的求购识别结果。')}${tabList}${renderPurchaseDrafts()}`;
   if (kind === 'group-product-posts') return `${heading('业务中心', '按来源群回看商品原文。')}${tabList}${renderGroupProductPosts(posts)}`;
@@ -398,8 +430,8 @@ function businessRow(item, kind) {
   const [status, tone] = statusOf(item, kind);
   const product = kind === 'publication' ? state.products.find(product => (item.product_ids || []).includes(product.id)) : null;
   const title = kind === 'action' ? item.payload?.followup ? '求购状态跟进' : item.kind === 'message' ? '求购结果入口通知' : '货源状态更新' : conditionTitle(item);
-  const summary = kind === 'publication' ? `可售 ${product?.quantity ?? '待核对'} 台 / 原价 ${product?.price ?? item.quoted_price ?? '待核对'}` : kind === 'action' ? '按当前条件与策略办理' : conditionSummary(item);
-  return `<tr><td><div class="primary-cell"><strong>${escape(title)}</strong><small>${escape(shortId(identifier(item)))} · ${escape(merchantName(item.merchant_id))} ${escape(item.merchant_id || '')} · ${kind === 'publication' ? `商品 ${escape((item.product_ids || []).join(' / ') || '待关联')}` : `条件 v${item.condition_version || 1}`}</small></div></td><td class="muted"><div class="primary-cell">${escape(summary)}${kind === 'demand' ? `<small>${escape(stockSource(item))}</small>` : ''}</div></td><td class="scope-cell">${escape(groupName(item.group_id))} · ${escape(accountId(item))}</td><td><span class="status-label ${tone}">${escape(status)}</span></td><td class="caption muted number">${formatTime(item.updated_at || item.created_at)}</td><td><button class="text-button" data-action="matter" data-kind="${kind}" data-id="${escape(identifier(item))}">查看详情</button></td></tr>`;
+  const summary = kind === 'publication' ? item.source === 'group_message' ? `自报数量 ${item.quantity == null ? '未提供' : `${item.quantity} 台`} / 报价 ${item.quoted_price == null ? '未提供' : `¥ ${item.quoted_price}`}` : `可售 ${product?.quantity ?? '待核对'} 台 / 原价 ${product?.price ?? item.quoted_price ?? '待核对'}` : kind === 'action' ? '按当前条件与策略办理' : conditionSummary(item);
+  return `<tr><td><div class="primary-cell"><strong>${escape(title)}</strong><small>${escape(shortId(identifier(item)))} · ${escape(merchantName(item.merchant_id))} ${escape(item.merchant_id || '')} · ${kind === 'publication' ? item.source === 'group_message' ? `原消息 ${escape(item.message_id)}` : `商品 ${escape((item.product_ids || []).join(' / ') || '待关联')}` : `条件 v${item.condition_version || 1}`}</small></div></td><td class="muted"><div class="primary-cell">${escape(summary)}${kind === 'demand' ? `<small>${escape(stockSource(item))}</small>` : ''}</div></td><td class="scope-cell">${escape(groupName(item.group_id))} · ${escape(accountId(item))}</td><td><span class="status-label ${tone}">${escape(status)}</span></td><td class="caption muted number">${formatTime(item.updated_at || item.created_at)}</td><td><button class="text-button" data-action="matter" data-kind="${kind}" data-id="${escape(identifier(item))}">查看详情</button></td></tr>`;
 }
 
 function renderPending() {
@@ -423,6 +455,7 @@ const POSTING_REASONS = {
   quote_target_unavailable: '暂不能核实被引用的原消息', classification_uncertain: '证据不足，无法可靠分类',
   unsupported_content: '当前无法判定此消息类型', patrol_identity_unverified: '巡查身份待确认',
   publication_link_missing: '未附合规的小程序商品链接', publication_unrelated_promotion: '商品帖夹带无关引流',
+  independent_advertisement: '独立广告或引流', normal_communication: '正常交流（不违规）', legacy_non_trade_unresolved: '旧非交易分类待核',
   publication_link_unverified: '暂不能核实小程序商品链接',
 };
 const POSTING_DAY = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' });
@@ -442,7 +475,12 @@ function isPostingComplianceIssue(issue) {
 }
 
 function postingComplianceReason(record) {
+  if (record.violations?.length) return record.violations.map(hit => POSTING_REASONS[hit.reason] || hit.reason).join('；');
   return POSTING_REASONS[record.reason] || record.reason || '未提供判定依据';
+}
+
+function postingViolationEvidence(violations) {
+  return (violations || []).map(hit => `<small class="source-quote">${escape(POSTING_REASONS[hit.reason] || hit.reason)}${hit.evidence?.excerpt ? `：${escape(hit.evidence.excerpt)}` : ''}${hit.evidence?.rule === 'trade_group_no_unrelated_advertising' ? '（适用群规：禁止无关广告或引流）' : ''}</small>`).join('');
 }
 
 function postingReminder(record) {
@@ -459,8 +497,20 @@ function renderPostingCounts(counts, limit, provided) {
 
 function renderPostingCompliance() {
   const compliance = state.posting_compliance;
-  const mode = !compliance.enabled ? '未启用' : compliance.reminders_enabled ? '已配置提醒' : '仅观察';
-  const group = compliance.group_id;
+  const runtime = compliance.runtime || {};
+  const publicationReminders = runtime.publication_reminders_effective === true;
+  const remindersBlocked = compliance.reminders_enabled && runtime.publication_reminders_effective === false;
+  const mode = !compliance.enabled ? '未启用' : publicationReminders ? '巡检及商品帖整改已启用' : remindersBlocked ? '巡检已启用，提醒受阻' : compliance.reminders_enabled ? '已配置提醒' : '仅观察';
+  const group = compliance.group_id || runtime.group_id;
+  const blockerLabels = {
+    test_group_remediation_transport_unavailable: '原测试群的整改发送通道尚未接通',
+    native_mention_and_quote_provider_missing: '商品帖的引用及单独 @ 发送能力尚未接通',
+    generic_patrol_sender_missing: '其他群规的通用提醒发送通道尚未接通',
+    generic_sender_missing: '其他群规目前仅登记，通用提醒发送通道尚未接通',
+    publication_remediation_transport_unavailable: '商品帖的引用及单独 @ 发送通道当前不可用',
+  };
+  const blockers = (runtime.blocked_by || []).map(reason => blockerLabels[reason] || reason);
+  const execution = runtime.last_finished_at ? `最近一次巡检执行：${formatTime(runtime.last_finished_at, true)}` : runtime.started_at ? '巡检执行入口已装配，等待本次启动后的新消息' : '';
   const records = (compliance.records || []).map(record => ({ ...record, date: Number.isFinite(record.occurred_at) ? POSTING_DAY.format(record.occurred_at * 1000) : '' }));
   const hasCounts = Array.isArray(compliance.violation_counts);
   const counts = hasCounts ? compliance.violation_counts : [];
@@ -481,6 +531,8 @@ function renderPostingCompliance() {
     const [label, tone] = POSTING_RESULTS[record.state] || ['未提供', 'neutral'];
     const action = postingReminder(record);
     const [reminder, reminderTone, reminderReason] = action ? messageSendStatus(action) : [record.action_key ? '未读到回执' : '未生成提醒', 'neutral'];
+    const correctionSteps = postingCorrectionSteps(action);
+    const planProblem = !action && record.reply_plan?.valid === false ? postingReplyProblem(record.reply_plan) : '';
     const resolution = POSTING_DECISIONS[record.resolution]?.[1];
     const source = record.event_id && state.messages.some(message => message.id === record.event_id) ?
       `<button class="text-button" data-action="record-detail" data-kind="message" data-id="${escape(record.event_id)}">查看原消息</button>` :
@@ -488,10 +540,12 @@ function renderPostingCompliance() {
     const original = record.quoted_event_id && state.messages.some(message => message.id === record.quoted_event_id) ?
       `<button class="text-button" data-action="record-detail" data-kind="message" data-id="${escape(record.quoted_event_id)}">查看被引消息</button>` : '';
     const issue = record.issue_id ? `<button class="text-button" data-action="matter" data-kind="issue" data-id="${escape(record.issue_id)}">查看待办</button>` : '';
-    const excerpt = record.excerpt ? `<small class="source-quote">${escape(record.excerpt)}</small>` : '';
-    return `<tr><td class="caption muted number">${formatTime(record.occurred_at, true)}</td><td><div class="primary-cell"><strong>${escape(groupName(record.group_id))}</strong><small>${escape(record.sender_id || '未记录发言人')}</small></div></td><td>${badge(resolution ? `原判定：${label}` : label, tone)}${resolution ? `<p class="caption muted">${escape(resolution)}</p>` : ''}</td><td><div class="primary-cell">${escape(postingComplianceReason(record))}${excerpt}</div></td><td>${badge(reminder, reminderTone)}${reminderReason ? `<p class="caption muted">${escape(reminderReason)}</p>` : ''}</td><td>${source}${original}${issue}</td></tr>`;
+    const receipt = action ? `<button class="text-button" data-action="matter" data-kind="action" data-id="${escape(action.action_key)}">查看提醒回执</button>` : '';
+    const excerpt = postingViolationEvidence(record.violations) || (record.excerpt ? `<small class="source-quote">${escape(record.excerpt)}</small>` : '');
+    const unresolvedLink = record.violations?.length && record.link_check?.state === 'review' ? `<small class="source-quote">${escape(postingComplianceReason(record.link_check))}（未计为缺链接）</small>` : '';
+    return `<tr><td class="caption muted number">${formatTime(record.occurred_at, true)}</td><td><div class="primary-cell"><strong>${escape(groupName(record.group_id))}</strong><small>${escape(record.sender_id || '未记录发言人')}</small></div></td><td>${badge(resolution ? `原判定：${label}` : label, tone)}${resolution ? `<p class="caption muted">${escape(resolution)}</p>` : ''}</td><td><div class="primary-cell">${escape(postingComplianceReason(record))}${excerpt}${unresolvedLink}</div></td><td>${badge(reminder, reminderTone)}${reminderReason || planProblem ? `<p class="caption muted">${escape(reminderReason || planProblem)}</p>` : ''}${correctionSteps ? `<p class="caption muted">${escape(correctionSteps)}</p>` : ''}</td><td>${source}${original}${issue}${receipt}</td></tr>`;
   });
-  return `<section class="notice"><div>${badge(mode, compliance.enabled ? 'brand' : 'neutral')} <strong>${escape(group ? groupName(group) : '未配置群')}</strong>${group && groupName(group) !== group ? ` <span class="caption muted">${escape(group)}</span>` : ''}</div><p>仅显示授权群的巡检记录。提醒配置不代表已发送；接收方可见须核实。处罚仅记录人工决定。</p></section>
+  return `<section class="notice"><div>${badge(mode, remindersBlocked ? 'warning' : compliance.enabled ? 'brand' : 'neutral')} <strong>${escape(group ? groupName(group) : '未配置群')}</strong>${group && groupName(group) !== group ? ` <span class="caption muted">${escape(group)}</span>` : ''}</div><p>仅显示授权群的巡检记录。提醒配置不代表已发送；接收方可见须核实。处罚仅记录人工决定。</p>${publicationReminders ? '<p>商品帖整改先引用原帖，确认提交后再单独 @ 原作者；两步分别保留回执。</p>' : ''}${execution ? `<p class="caption muted">${escape(execution)}</p>` : ''}${blockers.length ? `<p class="caption">${escape(blockers.join('；'))}。</p>` : ''}${runtime.last_error ? `<p class="caption">最近执行异常：${escape(runtime.last_error)}</p>` : ''}</section>
     <div class="filters">${fields.map(([name, label, , choices]) => selectFilter(name, label, choices)).join('')}</div>
     ${renderPostingCounts(dailyCounts, limit, hasCounts)}<p class="page-footnote">每条原消息最多计一次；待核、误报不计，提醒结果不影响次数。</p>
     <section class="card table-card" aria-label="最近群规判定">${rows.length ? `<div class="table-scroll"><table class="data-table"><thead><tr>${['时间', '来源群 / 发言人', '判定与处置', '判定依据', '提醒状态', '关联记录'].map(label => `<th scope="col">${label}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>` : empty('暂无对应的群规巡检记录', '调整筛选；暂无可读回的判定不代表没有违规发言。')}</section>${entries.length > limit || dailyCounts.length > limit ? '<div class="pagination"><button data-action="more-records">加载更多记录</button></div>' : ''}`;
@@ -618,8 +672,45 @@ function linkedActions(entity) {
   return state.actions.filter(item => item.subject === id || (item.payload?.entries || []).some(entry => entry.demand_id === id));
 }
 
+function postingCorrectionSteps(action) {
+  const proof = action?.outcome;
+  if (proof?.purpose !== 'posting_publication_correction' || !proof.steps) return '';
+  const labels = {submitted: '已提交', unknown: '结果待核', blocked: '未发出', not_sent: '未发送'};
+  const label = name => proof.steps[name]?.reason === 'configured_disabled' ? '配置关闭' :
+    proof.steps[name]?.confirmation === 'local_outbound_echo' ? '已核对本机回传，未核实送达' : labels[proof.steps[name]?.state] || '未提供';
+  const plan = proof.reply_plan || action.payload?.reply_plan;
+  const configuration = plan ? `；${postingConfigurationSummary(plan)}` : '';
+  return `引用：${label('quote')}；单独 @：${label('mention')}${configuration}`;
+}
+
+function postingConfigurationSummary(plan) {
+  const sources = {global_default: '通用', group_override: '本群', legacy_global: '兼容原配置'};
+  const describe = item => `配置：全局 v${item.config_versions.global ?? '未提供'} / 本群 v${item.config_versions.group ?? '未提供'}；引用正文来源：${sources[item.sources.quote_text] || '未提供'}；@ 正文来源：${sources[item.sources.mention_text] || '未提供'}`;
+  return plan.merge_order ? `合并顺序：${plan.merge_order.map(scenario => {
+    const item = plan.scenario_plans[scenario];
+    return `${POSTING_REASONS[scenario]}（${describe(item)}；引用开关：${sources[item.sources.quote_enabled] || '未提供'} · ${item.quote_enabled ? '开启' : '关闭'}；艾特开关：${sources[item.sources.mention_enabled] || '未提供'} · ${item.mention_enabled ? '开启' : '关闭'}）`;
+  }).join(' → ')}` : describe(plan);
+}
+
+function postingReplyProblem(plan) {
+  const segments = {quote_text: '引用正文', mention_text: '艾特正文'};
+  const reasons = {variable_missing: '变量缺值', rendered_text_too_long: '渲染正文超过 2000 字', invalid_rendered_characters: '含不可用字符',
+    unknown_variable: '未知变量', invalid_placeholder: '占位符语法无效', enabled_text_empty: '启用段正文为空',
+    reply_configuration_unavailable: '无法读取群回复配置',
+    unverified_inventory_claim: '首查正文不能添加未经核实的数字、链接或可售承诺'};
+  return (plan?.errors || []).map(error => {
+    const scenarios = (error.scenarios || (error.scenario ? [error.scenario] : [])).map(name => POSTING_REASONS[name] || name);
+    return `${scenarios.length ? scenarios.join(' + ') + ' · ' : ''}${segments[error.field] || error.field}：${reasons[error.reason] || error.reason}${error.variable ? ` ${error.variable}` : ''}`;
+  }).join('；')
+    || (plan?.reason === 'reply_configuration_unavailable' ? '无法读取群回复配置' : plan?.reason) || '请核对群回复配置';
+}
+
 function messageSendStatus(action) {
   const proof = action.outcome || {};
+  if (action.kind === 'posting_reminder' && proof.reason === 'configured_disabled') return ['群回复已关闭', 'neutral', '本次两段均关闭；违规事实、次数及后台登记仍保留。'];
+  if (action.kind === 'posting_reminder' && proof.reason === 'reply_configuration_invalid') return ['配置缺项、未发送', 'warning', `本次整组未发送：${postingReplyProblem(proof.reply_plan || action.payload?.reply_plan)}。后台登记仍保留。`];
+  if (action.kind === 'posting_reminder' && proof.remediation_status === 'partial') return ['整改部分完成', 'warning', '引用已提交，单独 @ 尚未完成；请核对分步回执，不自动重发。'];
+  if (action.kind === 'posting_reminder' && proof.reason === 'patrol_roster_unverified') return ['确认未发', 'warning', '缺少当前已核验的巡检成员名单；不使用通用提醒代发。'];
   if (action.state === 'cancelled') return ['已取消', 'neutral', proof.reason === 'queued_message_reassessment' ? '发送前按最新条件重新核对，此版本拟发文案已取消。' : '这条发送指令已取消。'];
   if (action.state === 'queued') return isPaused(action) ? ['范围已暂停', 'warning', '当前暂停提交此通知。'] : ['待提交', 'neutral', '等待工作台按现有规则处理。'];
   if (action.state === 'executing') return ['发送处理中', 'warning', '尚未取得发送结果。'];
@@ -657,12 +748,24 @@ function renderMessageReceipt(action) {
   const [label, tone, reason] = messageSendStatus(action);
   const [targetLabel, target] = messageTarget(action);
   const proof = action.outcome || {};
+  const plan = proof.reply_plan || action.payload?.reply_plan;
+  const configured = action.kind === 'posting_reminder' && ['publication_link_missing', 'publication_unrelated_promotion', 'independent_advertisement'].includes(plan?.scenario);
+  const frozenTarget = action.payload?.reply_target;
+  const variableSources = {global_default: '通用配置', group_override: '本群设置', trusted_group_catalog: '可信群目录',
+    verified_member_profile: '已核验成员档案', quoted_source_event: '原消息', posting_scenario: '违规场景', missing: '未提供'};
+  const variables = (plan?.merge_order?.map(scenario => plan.scenario_plans[scenario]) || [plan]).flatMap(item =>
+    Object.entries(item?.variables || {}).map(([name, variable]) =>
+      `${plan?.merge_order ? POSTING_REASONS[item.scenario] + ' · ' : ''}${name}：${variableSources[variable.source] || '未提供'}${variable.value?.trim() ? '' : '（缺值）'}`)).join('；');
+  const copy = configured ? `<div class="key-value"><span class="caption muted">引用目标（原消息 ID）</span><p class="source-quote">${escape(frozenTarget?.message_id || (plan.quote_enabled ? proof.quoted_message_id || '未提供' : '配置关闭'))}</p></div>
+    <div class="key-value"><span class="caption muted">艾特对象（成员 ID）</span><p class="source-quote">${escape(frozenTarget?.sender_id || (plan.mention_enabled ? proof.mention_member_ids?.join('、') || '未提供' : '配置关闭'))}</p></div>
+    ${[['quote', '引用'], ['mention', '艾特']].map(([name, title]) => `<div class="key-value"><span class="caption muted">${title}${plan[name + '_enabled'] ? (plan.errors || []).some(error => error.field === name + '_text') ? '模板（未生成最终正文）' : '正文' : '备用正文（配置关闭）'}</span><p class="source-quote">${escape(plan[name + '_text'] || '未填写')}</p></div>`).join('')}`
+    : `<div class="key-value"><span class="caption muted">拟发文案</span><p class="source-quote">${escape(action.payload?.text || '未提供')}</p></div>`;
   const scrmRecorded = proof.synthetic !== true && proof.binding_id && proof.account_id && action.scope && action.action_key && proof.scope === action.scope &&
     proof.action_key === action.action_key && action.payload?.conversation_id && proof.conversation_id === action.payload.conversation_id;
   return `<div class="drawer-status">${badge(label, tone)}<span class="caption muted">${formatTime(action.updated_at)}</span></div>
-    <p class="muted">${escape(reason)}</p>${scrmRecorded ? '<p class="caption muted">SCRM 已登记发送指令，登记不等于发出。</p>' : ''}
+    <p class="muted">${escape(reason)}</p>${postingCorrectionSteps(action) ? `<p class="caption muted">${escape(postingCorrectionSteps(action))}</p>` : ''}${scrmRecorded ? '<p class="caption muted">SCRM 已登记发送指令，登记不等于发出。</p>' : ''}
     <div class="key-value"><span class="caption muted">${targetLabel}</span><p class="source-quote">${escape(target)}</p></div>
-    <div class="key-value"><span class="caption muted">拟发文案</span><p class="source-quote">${escape(action.payload?.text || '未提供')}</p></div>`;
+    ${postingViolationEvidence(action.payload?.violations)}${copy}${configured && variables ? `<p class="caption muted">冻结变量来源：${escape(variables)}</p>` : ''}`;
 }
 
 function renderDemandReceipts(demand) {
@@ -681,20 +784,32 @@ function wecomReplyPreview(entity) {
   if (!preview) return '';
   const { quote } = preview;
   const event = quote?.event_id ? sourceEvents(entity).find(item => item.event_id === quote.event_id) : null;
-  const originalText = event?.content?.text || event?.text;
+  const originalText = event?.content?.text || event?.text || quote?.text;
   const messageIdLabel = entity.synthetic === true ? '模拟原消息 ID' : entity.synthetic === false ? '企微原消息 ID' : '原消息 ID';
   const reason = {
     native_quote_unverified: '原消息已定位；企微原生引用发送尚未验收，当前不会外发。',
     quote_source_unverified: '无法核实这条求购的原消息；不会用其他消息替代，不外发。',
     inventory_unverified: '本次查数暂未核实；不会按“无匹配”回复，不外发。',
+    group_rule_recorded_preview: '此处显示首查判定时保存的正文；提交结果见授权群规则。',
   }[preview.reason] || '仅供工作台查看，不外发。';
   const template = { matched: '有匹配', empty: '无匹配' }[preview.template];
+  const copy = preview.reply_text;
+  const plan = preview.receipt?.reply_plan || preview.reply_plan;
+  const steps = preview.receipt?.steps;
+  const source = {global_default: '通用', group_override: '本群', legacy_global: '原全局配置', legacy_group: '原本群设置'};
+  const segments = plan ? Object.entries({quote: '引用', mention: '艾特'}).map(([name, label]) => {
+    const step = steps?.[name];
+    const status = !plan[`${name}_enabled`] ? '配置关闭' : ({submitted: '已提交，未验证送达', unknown: '待核实', blocked: '未发送', not_sent: '未发送', failed: '提交失败'})[step?.state] || '尚无回执';
+    return `<div><h3>${label}正文 · ${status}</h3><p class="caption muted">${escape(source[plan.sources?.[`${name}_text`]])} ${name === 'mention' && plan.mention_target ? `· 原生对象 ID：${escape(plan.mention_target)}` : ''}</p><pre class="source-quote">${escape(plan[`${name}_text`])}</pre>${step?.reason ? `<p class="caption muted">${escape(step.reason)}</p>` : ''}</div>`;
+  }).join('') : '';
+  const version = copy?.source === 'group_override' ? `分群覆盖 v${copy.group_version}`
+    : copy ? `全局默认 v${copy.global_version}` : preview.template_version !== undefined ? `v${preview.template_version}` : '';
   return `<section class="detail-block" aria-labelledby="wecom-reply-preview">
-    <div class="card-header"><h2 id="wecom-reply-preview">企微引用回复预览</h2>${badge(preview.status === 'preview' ? '仅预览，未发送' : '不外发', preview.status === 'preview' ? 'neutral' : 'warning')}</div>
+    <div class="card-header"><h2 id="wecom-reply-preview">企微引用回复预览</h2>${badge(preview.reason === 'group_rule_recorded_preview' ? '判定正文留档' : preview.status === 'preview' ? '仅预览，未发送' : '不外发', preview.status === 'preview' ? 'neutral' : 'warning')}</div>
     ${preview.data_domain === 'sample' ? '<p class="caption muted">库存来源：演练样本，不可作为真实可售或下单依据。</p>' : ''}
     <p class="muted">${reason}</p>
-    ${quote ? `<div><h3>拟引用的求购原消息</h3>${originalText ? `<p class="source-quote">${escape(originalText)}</p>` : '<p class="muted">详情中未找到此 ID 对应的原文。</p>'}<p class="caption muted source-quote">${messageIdLabel}：${escape(quote.message_id)} · 发送人 ID：${escape(quote.sender_id)} · 会话 ID：${escape(quote.conversation_id)}</p></div>` : ''}
-    ${preview.text ? `<div><h3>回复正文${template ? ` · ${template} v${escape(preview.template_version)}` : ' · 核实提示'}</h3><p class="source-quote">${escape(preview.text)}</p></div>` : ''}
+    ${quote ? `<div><h3>拟引用的求购原消息</h3>${originalText ? `<p class="source-quote">${escape(originalText)}</p>` : '<p class="muted">详情中未找到此 ID 对应的原文。</p>'}<p class="caption muted source-quote">${messageIdLabel}：${escape(quote.message_id)} · 发送人 ID：${escape(quote.sender_id)} · 会话 ID：${escape(quote.conversation_id ?? preview.route?.group_id)}</p></div>` : ''}
+    ${plan ? `<p class="caption muted">配置版本：通用 v${escape(plan.config_versions?.global)} · 本群 v${escape(plan.config_versions?.group)}</p>${!plan.valid ? `<p class="caption muted">整组未发：${escape(postingReplyProblem(plan))}。查货结果仍保留。</p>` : ''}${segments}` : preview.text ? `<div><h3>回复正文${template ? ` · ${template} ${escape(version)}` : ' · 核实提示'}</h3><p class="source-quote">${escape(preview.text)}</p></div>` : ''}
   </section>`;
 }
 
@@ -731,7 +846,9 @@ function renderDemandMatch(subject) {
   const groupSummary = valid && check.preferred_group_id ? `来源群 ${check.group_count} 条${check.quantity_reliable ? ` / ${check.group_quantity} 台` : ''} · ` : '';
   return `<section class="detail-block"><div class="card-header"><h2>符合条件的当前货源</h2>${link ? `<a href="${link}" target="_blank" rel="noopener" class="text-button">打开买家结果</a>` : ''}</div>
     <p>${escape(matchCheckText(check))}</p><p class="caption muted">库存来源：${escape(stockSource(check?.data_source ? check : subject))}${valid && check.dataset_id ? ` · ${escape(check.dataset_id)}` : ''}</p>
+    ${!valid && check?.reason ? `<p class="source-quote warning">${escape(check.reason)}</p>` : ''}
     ${check ? `<p class="caption muted">${escape(groupSummary)}${valid ? '查询时已核验买家权限 · ' : ''}条件 v${escape(check.condition_version)} · ${formatTime(check.checked_at, true)}</p>` : ''}
+    ${check?.model_queries?.length ? `<ul>${check.model_queries.map(query => `<li>${escape(conditionTitle(query))} · ${query.status === 'checked' ? '已完成查货' : '查货未完成'}</li>`).join('')}</ul>` : ''}
     ${renderStockRows(products, subject, Boolean(link) && environment().synthetic, Boolean(check?.quantity_reliable))}${valid && products.length < check.count ? `<p class="caption muted">仅展示前 ${products.length} 条库存明细。</p>` : ''}</section>`;
 }
 
@@ -746,25 +863,96 @@ function renderPurchaseIntakeFields(intent) {
     ['运行内存', intent.memory], ['容量', filters.capacity], ['颜色', filters.color], ['成色', filters.condition],
     ['数量', intent.quantity == null ? null : `${intent.quantity} 台`],
     ['单价下限', filters.price_min == null ? null : `¥ ${filters.price_min} / 台`], ['单价上限', filters.price_max == null ? null : `¥ ${filters.price_max} / 台`],
-    ['容量任选', options.capacity?.join(' / ')], ['颜色任选', options.color?.join(' / ')],
+    ['容量任选', options.capacity?.join(' / ')], ['颜色任选', options.color?.join(' / ')], ['成色任选', options.condition?.join(' / ')],
     ['不限条件', intent.unrestricted?.map(key => ({ capacity: '容量', color: '颜色', condition: '成色' }[key])).join('、')],
     ['原机', requirements.original == null ? null : requirements.original ? '是' : '否'], ['地区', requirements.location], ['购买渠道', requirements.purchase_channel],
     ['电池下限', requirements.battery_min == null ? null : `${requirements.battery_min}%`], ['电池上限', requirements.battery_max == null ? null : `${requirements.battery_max}%`],
     ['保修期下限', requirements.warranty_days_min == null ? null : `${requirements.warranty_days_min} 天`], ['排除项', requirements.excluded?.join('、')],
     ['偏好', [preferences.price === 'lower' && '价格较低', preferences.battery === 'higher' && '电池较好', preferences.condition === 'newer' && '成色较新'].filter(Boolean).join('、')],
+    ['原文条件说明', intent.reason],
   ].filter(([, value]) => value != null && value !== '');
-  return `<section class="detail-block"><h2>系统识别结果</h2><dl class="key-values">${fields.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd class="source-quote">${escape(value)}</dd></div>`).join('')}</dl><p class="caption muted">这是原消息的识别记录，不等同于当前生效条件。未提及或无法确认的条件不作默认补全。</p>${intent.reason ? `<p class="source-quote">${escape(intent.reason)}</p>` : ''}</section>`;
+  const models = intent.model_options?.map((option, index) => `<div class="key-value"><dt>可接受机型 ${index + 1}</dt><dd class="source-quote">${escape([option.filters?.brand, option.filters?.model || option.model_name].filter(Boolean).join(' · '))}${option.catalog_model_id ? ' · 已核实目录' : ' · 机型待核实'}</dd></div>`).join('') || '';
+  return `<section class="detail-block"><h2>系统识别结果</h2>${models ? '<p>同一项求购，机型任选，共享一份总数量和共同条件。</p>' : ''}<dl class="key-values">${models}${fields.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd class="source-quote">${escape(value)}</dd></div>`).join('')}</dl><p class="caption muted">这是原消息的识别记录，不等同于当前生效条件。未提及或无法确认的条件不作默认补全。</p>${intent.reason ? `<p class="source-quote">${escape(intent.reason)}</p>` : ''}</section>`;
 }
 
 function renderSourceRecognition(subject) {
   const sources = subject.source_batches || [];
+  const seller = sources.find(batch => batch.seller_intake)?.seller_intake || subject.recognition?.seller_intake;
+  if (seller && seller.status !== 'not_seller') return renderSellerIntake(seller);
   const intake = sources.find(batch => batch.batch_id === subject.last_batch_id)?.purchase_intake || sources.find(batch => batch.purchase_intake)?.purchase_intake;
-  if (!intake) return '';
-  return `${intake.intent ? renderPurchaseIntakeFields(intake.intent) : ''}${renderPurchaseIntakeEvidence(intake)}`;
+  const purchase = intake || subject.recognition?.purchase_intake;
+  if (!purchase) return '';
+  const reasons = {model_option_unresolved: '某个可接受机型尚未核实，整项求购待核对，尚未完成查货。',
+    model_unresolved: '机型尚未核实，求购待核对。', unsupported_conditions: '部分原文条件尚不能完整用于查货，求购待核对。',
+    recognition_unavailable: '求购识别调用或结果校验失败，原文已保留，可重新识别或人工纠正。',
+    purchase_intent_unresolved: '原文有明确求购表达，但尚未取得有效机型和条件，已保留待核，不能当作处理完成。',
+    version_not_in_model: '目录机型与原文版本不一致，求购待核对。'};
+  return `${purchase.status === 'needs_review' ? `<div class="notice warning"><p>${escape(reasons[purchase.reason] || '求购识别未完成，请核对原文和目录依据。')}</p></div>` : ''}${purchase.intent ? renderPurchaseIntakeFields(purchase.intent) : ''}${renderPurchaseIntakeEvidence(purchase)}`;
+}
+
+function sellerIntakeStatus(intake) {
+  if (intake.reasons?.includes('model_unavailable')) return ['卖货识别未完成', 'error'];
+  if (intake.reasons?.includes('model_unresolved')) return ['卖货机型待核实', 'warning'];
+  if (intake.reasons?.includes('recognition_ambiguous')) return ['商品信息待核对', 'warning'];
+  if (intake.reasons?.includes('product_link_missing')) return ['卖货待补商品链接', 'warning'];
+  if (intake.status === 'needs_review' || intake.status === 'unavailable') return ['卖货待核对', 'warning'];
+  return ['卖货已识别', 'brand'];
+}
+
+function renderSellerIntake(intake) {
+  const reasons = {
+    product_link_missing: '缺少原文商品链接，尚未收录为本群商品原帖。',
+    source_ambiguous: '商品与原消息或链接不能一一对应，需要核对。',
+    model_unresolved: '机型尚未通过目录核实，保留原词和候选。',
+    recognition_ambiguous: '买卖语义或商品条件存在歧义，需要核对原文。',
+    model_unavailable: '识别暂不可用，原文已保留。',
+    source_unverified: '本群商品原帖来源未核实，暂不收录。',
+  };
+  const [label, tone] = sellerIntakeStatus(intake);
+  return `<section class="detail-block"><div class="card-header"><h2>卖货识别结果</h2>${badge(label, tone)}</div>
+    ${(intake.reasons || []).map(reason => `<p class="source-quote">${escape(reasons[reason] || '请核对原文和识别依据。')}</p>`).join('')}
+    ${intake.reason ? `<p class="source-quote">${escape(intake.reason)}</p>` : ''}
+    ${(intake.intents || []).map((intent, index) => {
+      const filters = intent.filters || {};
+      const fields = [['品牌', filters.brand], ['机型', filters.model || intent.model_name], ['原机型词', intent.model_name],
+        ['运行内存', intent.memory], ['容量', filters.capacity], ['颜色', filters.color], ['成色', filters.condition],
+        ['卖家报价', intent.quoted_price == null ? null : `¥ ${intent.quoted_price} / 台`],
+        ['数量', intent.quantity == null ? null : `${intent.quantity} 台`], ['机况原文', (intent.condition_notes || []).join('；')],
+        ['商品链接', (intent.source_links || []).join('；') || '未提供']].filter(([, value]) => value != null && value !== '');
+      return `<h3>商品 ${index + 1}</h3><dl class="key-values">${fields.map(([name, value]) => `<div class="key-value"><dt>${name}</dt><dd class="source-quote">${escape(value)}</dd></div>`).join('')}</dl>${renderPurchaseIntakeEvidence({...intake, intent})}`;
+    }).join('')}<p class="caption muted">沿用原商品链接与原帖收录门槛；收录后自动结构化登记到货源，再核实库存。报价、数量和机况保留商家原意。</p></section>`;
+}
+
+function renderReportedSupply(supply) {
+  const attributes = supply.attributes || {};
+  const fields = [['商家报价', supply.quoted_price == null ? '未提供' : `¥ ${supply.quoted_price} / 台`],
+    ['自报数量', supply.quantity == null ? '未提供' : `${supply.quantity} 台`],
+    ['库存核实', supplyInventoryStates[supply.inventory_check?.status] || '库存待核'],
+    ['核实可售数量', supply.inventory_check?.status === 'available' ? `${supply.inventory_check.quantity} 台` : '—'],
+    ['核实依据', ({not_checked: '尚未核实', supply_changed: '货源规格或数量已变更，请重新核实'})[supply.inventory_check?.reason] || supply.inventory_check?.reason || '尚未核实'],
+    ['核实人', supply.inventory_check?.operator || '—'],
+    ['核实时间', supply.inventory_check?.checked_at ? formatTime(supply.inventory_check.checked_at, true) : '—'],
+    ['电池健康', attributes.battery_health == null ? '未提供' : `${attributes.battery_health}%`],
+    ['原机', attributes.original == null ? '未提供' : attributes.original ? '是' : '否'],
+    ['地区', attributes.location || '未提供'], ['渠道', attributes.purchase_channel || '未提供'],
+    ['机况原文', (supply.condition_notes || []).join('；') || '未提供'], ['商品链接', (supply.source_links || []).join('；') || '未提供']];
+  return `<section class="detail-block"><h2>商品帖结构化货源</h2><dl class="key-values">${fields.map(([name, value]) => `<div class="key-value"><dt>${name}</dt><dd class="source-quote">${escape(value)}</dd></div>`).join('')}</dl><p class="caption muted">商品帖已登记，库存单独核实；未查询其他库存。可在“核对并纠正条件”中记录核实结果；库存待核时不作为已核实匹配，不代表订单或成交。</p></section>`;
+}
+
+function reportedSupplyFields(subject) {
+  const draft = ui.drafts[identifier(subject)] || {};
+  const fields = [['brand', '品牌'], ['model', '机型'], ['memory', '运行内存'], ['capacity', '容量'], ['condition', '成色'], ['color', '颜色']];
+  return `<div class="field-grid">${fields.map(([name, label]) => `<label class="field">${label}<input name="${name}" data-draft="${name}" value="${escape(draft[name] ?? subject.filters?.[name] ?? '')}" ${['brand', 'model'].includes(name) ? 'required' : ''}></label>`).join('')}
+    <label class="field">商家自报数量<input name="quantity" data-draft="quantity" type="number" min="1" max="1000000" step="1" value="${escape(draft.quantity ?? subject.quantity ?? '')}"></label>
+    <label class="field">商家报价<input name="quoted_price" data-draft="quoted_price" type="number" min="0" step="0.01" value="${escape(draft.quoted_price ?? subject.quoted_price ?? '')}"></label></div>
+    <section class="detail-block"><h3>核实此货源的库存</h3><p class="muted">当前：${escape(supplyInventoryStates[subject.inventory_check?.status] || '库存待核')}。先核对原帖与商家，再记录结果和下方依据；只更新此货源，不修改外部平台库存。</p>
+    <div class="field-grid"><label class="field">本次核实结果<select name="inventory_status" data-draft="inventory_status">${[['', '不改变当前结果'], ...Object.entries(supplyInventoryStates)].map(([value, label]) => `<option value="${value}" ${draft.inventory_status === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+    <label class="field">核实可售数量<input name="inventory_quantity" data-draft="inventory_quantity" type="number" min="0" max="1000000" step="1" value="${escape(draft.inventory_quantity ?? subject.inventory_check?.quantity ?? '')}"></label></div><p class="caption muted">确认可售须填写明确正整数数量；缺货、下架记为零。修改规格或自报数量后，旧核实结果失效，需重新核实。</p></section>`;
 }
 
 function renderPurchaseIntakeEvidence(intake) {
   const intent = intake.intent || {};
+  if (intent.model_options) return intent.model_options.map((option, index) => `<h3>可接受机型 ${index + 1} 的依据</h3>${renderPurchaseIntakeEvidence({...intake, intent: option})}`).join('');
   const confirmation = intent.model_confirmation;
   const confirmationKind = { typo: '错字纠正', homophone: '谐音核对', mixed_attributes: '属性拆分' }[confirmation?.kind];
   const candidates = intent.model_candidates || [];
@@ -774,7 +962,7 @@ function renderPurchaseIntakeEvidence(intake) {
     ${intent.catalog_model_id ? `<p class="source-quote">标准目录编号：${escape(intent.catalog_model_id)}</p>` : ''}
     ${confirmation ? `<p class="source-quote">原文片段：${escape(confirmation.source_text)}${confirmationKind ? `<br>核对方式：${confirmationKind}` : ''}<br>核对依据：${escape(confirmation.reason)}</p>` : ''}
     ${candidates.length ? `<div><p>目录候选</p><ul>${candidates.map(item => `<li class="source-quote">${escape(item.brand)} · ${escape(item.model)} · ${escape(item.model_id)}</li>`).join('')}</ul></div>` : ''}
-    ${lookups.length ? `<div><p>模型查表记录</p><ul>${lookups.map(item => `<li class="source-quote">${escape(item.query)} · ${escape({ exact: '精确', alias: '别名', partial: '部分', fuzzy: '近似', none: '未查到' }[item.match_type] || item.match_type)} · ${escape(item.total)} 个候选${item.truncated ? '（候选未完整返回）' : ''}</li>`).join('')}</ul></div>` : ''}
+    ${lookups.length ? `<div><p>模型查表记录</p><ul>${lookups.map(item => `<li class="source-quote">${escape(item.query)} · ${escape({ exact: '精确', alias: '别名', partial: '部分', fuzzy: '近似', none: '未查到' }[item.match_type] || item.match_type)} · ${escape(item.total)} 个候选${item.truncated ? '（候选未完整返回）' : ''}${escape({unbranded_pro_apple: ' · 未注明品牌的数字 + Pro／Pro Max，按苹果规则查表', mainland_generation_apple: ' · 国行加基础代际，按本群苹果规则查表', apple_shorthand: ' · 苹果机型简称，按本群规则查表'}[item.brand_policy] || '')}</li>`).join('')}</ul></div>` : ''}
     ${intake.model ? `<p class="caption muted source-quote">模型：${escape(intake.model)}</p>` : ''}
     ${intake.catalog_sha256 ? `<p class="caption muted source-quote">目录 SHA-256：${escape(intake.catalog_sha256)}</p>` : ''}
     <p class="caption muted">目录提供机型参考，不代表实际库存。</p></section>`;
@@ -825,47 +1013,83 @@ function renderDrawer() {
   const historical = kind === 'batch' && Boolean(subject.purchase_intake);
   const canDecide = session.role !== 'reply_admin';
   const filters = subject.filters || {};
-  const fields = [['品牌', filters.brand], ['机型', filters.model], ['运行内存', filters.memory], ['容量', filters.capacity],
+  const fields = [['品牌', filters.brand], ['机型', filters.model], ['可接受机型', filters.model_options?.map(option => `${option.brand} ${option.model}`).join(' 或 ')], ['运行内存', filters.memory], ['容量', filters.capacity],
     ['需求数量', subject.quantity == null ? null : `${subject.quantity} 台`], ['成色', filters.condition], ['颜色', filters.color],
-    ['单价下限', filters.price_min == null ? null : `¥ ${filters.price_min} / 台`], ['单价上限', filters.price_max == null ? null : `¥ ${filters.price_max} / 台`]];
+    ['单价下限', filters.price_min == null ? null : `¥ ${filters.price_min} / 台`], ['单价上限', filters.price_max == null ? null : `¥ ${filters.price_max} / 台`], ...extraConditionFields(filters)];
   const productIds = subject.product_ids || [];
   const products = state.products.filter(product => productIds.includes(product.id));
   drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">${kindName}${selected.kind === 'issue' ? ` · ${escape(shortId(detail.id))}` : ''}</p><h1>${escape(kind === 'batch' ? '核对消息中的业务条件' : conditionTitle(subject))}</h1><p class="caption muted">${escape(shortId(identifier(subject)))} · ${escape(merchantName(subject.merchant_id))} ${escape(subject.merchant_id || '')} · ${escape(groupName(subject.group_id))}</p></div><button class="text-button" data-action="close-drawer">关闭</button></header>
     <div class="drawer-status">${badge(status, tone)}<span class="caption muted">${historical ? '保留原记录，未纳入求购事项 · ' : `条件 v${subject.condition_version || 1} · `}更新于 ${formatTime(subject.updated_at || subject.created_at)}</span>${canDecide && !historical && !terminal.has(subject.state) ? `<button class="button secondary desktop-only" data-action="matter-pause">${subject.human_paused ? '恢复事项' : '暂停事项'}</button>` : ''}</div>
     <div class="drawer-content">${selected.kind === 'issue' && detail.state === 'open' ? `<div class="notice warning"><p>${escape(issueSummary(detail))}</p></div>` : ''}
-    ${kind !== 'batch' ? `<section class="detail-block"><div class="card-header"><h2>${kind === 'publication' ? '当前货源条件' : '当前生效条件'}</h2>${canDecide && !terminal.has(subject.state) ? '<button class="text-button desktop-only" data-action="correct">纠正条件</button>' : ''}</div><dl class="key-values">${fields.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd>${escape(value ?? '未指定')}</dd></div>`).join('')}</dl><p class="caption muted">明确的条件严格匹配；价格保留来源商品原价。</p></section>` : ''}
-    ${kind === 'demand' ? renderDemandMatch(subject) : kind === 'publication' ? `<section class="detail-block"><h2>已关联商品</h2>${renderStockRows(products, subject, true) || `<p class="muted">当前未提供商品明细 · 关联编号：${escape(productIds.join(' / ') || '未关联')}</p>`}</section>` : ''}
+    ${kind !== 'batch' ? `<section class="detail-block"><div class="card-header"><h2>${kind === 'publication' ? '当前货源条件' : '当前生效条件'}</h2>${canDecide && !terminal.has(subject.state) ? `<button class="text-button desktop-only" data-action="correct">${kind === 'publication' && subject.source === 'group_message' ? '核对并纠正条件' : '纠正条件'}</button>` : ''}</div><dl class="key-values">${fields.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd>${escape(value ?? '未指定')}</dd></div>`).join('')}</dl><p class="caption muted">明确的条件严格匹配；价格保留来源商品原价。</p></section>` : ''}
+    ${kind === 'demand' ? renderDemandMatch(subject) : kind === 'publication' ? subject.source === 'group_message' ? renderReportedSupply(subject) : `<section class="detail-block"><h2>已关联商品</h2>${renderStockRows(products, subject, true) || `<p class="muted">当前未提供商品明细 · 关联编号：${escape(productIds.join(' / ') || '未关联')}</p>`}</section>` : ''}
     ${kind === 'demand' ? wecomReplyPreview(subject) : ''}
+    ${kind === 'demand' ? (state.arrival_push_records || []).filter(record => record.empty?.demand_id === subject.id)
+      .map(record => `<section class="detail-block"><h3>到货提醒</h3>${renderArrivalPush(context(), record)}</section>`).join('') : ''}
     <section class="detail-block"><div class="card-header"><h2>来源与判断依据</h2><button class="text-button" data-action="trace">展开完整链路</button></div>${sourceContent(subject)}<p class="caption muted">${environment().connected ? '原中台识别与人工决定' : '有限场景规则识别'} · 已保留原文</p></section>
     ${renderSourceRecognition(subject)}
     ${kind === 'demand' ? renderDemandReceipts(subject) : ''}</div>
     ${canDecide && kind === 'demand' && !terminal.has(subject.state) ? '<footer class="drawer-footer desktop-only"><span class="caption muted">更多事项操作</span><button class="text-button" data-action="split">拆分事项</button><button class="text-button" data-action="merge">合并事项</button><button class="text-button muted" data-action="complete">结束求购</button></footer>' : ''}
+    ${canDecide && !historical && kind === 'batch' && subject.state === 'blocked' && !subject.corrected_by && !subject.recognition?.intents?.length ? '<button class="button secondary desktop-only" data-action="reidentify">重新识别这条消息</button>' : ''}
     ${canDecide && !historical && (kind === 'batch' || selected.kind === 'issue' && detail.state === 'open') ? '<button class="button primary desktop-only" data-action="correct">核对并纠正条件</button>' : ''}${canDecide ? '<div class="mobile-only notice"><p>请在电脑端完成纠正、拆分与合并。</p></div>' : ''}`, kindName);
 }
 
 function decisionFields(subject, prefix = '') {
-  const filters = subject.filters || {};
+  const filters = editableFilters(subject);
   const draft = ui.drafts[identifier(subject)] || {};
-  return `<div class="field-grid">${[['brand', '品牌', 'text'], ['model', '机型', 'text'], ['memory', '运行内存', 'text'], ['capacity', '容量', 'text'], ['quantity', '数量', 'number'], ['condition', '成色', 'text'], ['color', '颜色', 'text'], ['price_min', '单价下限', 'number'], ['price_max', '单价上限', 'number']].map(([name, label, type]) => `<label class="field">${label}<input name="${prefix}${name}" data-draft="${name}" type="${type}" ${name === 'quantity' ? 'min="1" max="1000000" step="1"' : type === 'number' ? 'min="0" step="0.01"' : ''} value="${escape(draft[name] ?? (name === 'quantity' ? subject.quantity : filters[name]) ?? '')}"></label>`).join('')}</div>`;
+  const models = filters.model_options?.map(option => `${option.brand} | ${option.model}`).join('\n') || '';
+  return `<div class="field-grid">${[['brand', '品牌', 'text'], ['model', '机型', 'text'], ['memory', '运行内存', 'text'], ['capacity', '容量', 'text'], ['quantity', '数量', 'number'], ['condition', '成色', 'text'], ['color', '颜色', 'text'], ['price_min', '单价下限', 'number'], ['price_max', '单价上限', 'number'], ['battery_min', '电池下限（%）', 'number'], ['battery_max', '电池上限（%）', 'number'], ['location', '地区（原词）', 'text'], ['warranty_days_min', '保修至少天数', 'number']].map(([name, label, type]) => `<label class="field">${label}<input name="${prefix}${name}" data-draft="${name}" type="${type}" ${models && ['brand', 'model'].includes(name) ? 'disabled' : ''} ${name === 'quantity' ? 'min="1" max="1000000" step="1"' : name.startsWith('battery_') ? 'min="0" max="100" step="0.1"' : type === 'number' ? 'min="0" step="0.01"' : ''} value="${escape(draft[name] ?? (name === 'quantity' ? subject.quantity ?? subject.recognition?.purchase_intake?.intent?.quantity : filters[name]) ?? '')}"></label>`).join('')}
+    <label class="field">渠道（原词）<input name="${prefix}purchase_channel" data-draft="purchase_channel" value="${escape(draft.purchase_channel ?? filters.purchase_channel ?? '')}" maxlength="120"></label>
+    <label class="field">原机要求<select name="${prefix}original" data-draft="original">${[['', '未指定'], ['true', '要求原机'], ['false', '明确要求非原机']].map(([value, label]) => `<option value="${value}" ${String(draft.original ?? filters.original ?? '') === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+    ${['capacity', 'color', 'condition'].map(name => `<label class="field">${{capacity: '容量', color: '颜色', condition: '成色'}[name]}任选（用 / 分隔）<input name="${prefix}${name}_options" data-draft="${name}_options" value="${escape(draft[`${name}_options`] ?? filters.options?.[name]?.join(' / ') ?? '')}" maxlength="2400"></label>`).join('')}</div><label class="field">可接受机型（每行：品牌 | 机型）<textarea name="${prefix}model_options" data-draft="model_options" maxlength="3000" placeholder="苹果 | iPhone 17 Pro&#10;苹果 | iPhone 18 Pro">${escape(draft.model_options ?? models)}</textarea></label><p class="caption muted">多行表示任选，共享上方的数量与其他条件；一行改为单一机型。不填写时使用上方的品牌与机型。填写任选后替代该项单值；原机未指定表示未限制，不代表允许忽略已有原机要求。</p>`;
 }
 
 function renderCorrection() {
   const { subject, subjectKind: kind, detail } = selected;
   const reason = ui.drafts[identifier(subject)]?.reason || '';
-  if (kind === 'publication' && !state.products.some(product => product.seller_id === subject.merchant_id)) {
+  if (kind === 'publication' && subject.source !== 'group_message' && !state.products.some(product => product.seller_id === subject.merchant_id)) {
     drawerFrame(`<header class="drawer-header"><h1>暂时无法纠正商品关联</h1><button class="text-button" data-action="drawer-back">返回详情</button></header><div class="notice warning"><p>当前中台未提供可选择的卖家商品明细。保留原关联 ${escape((subject.product_ids || []).join(' / ') || '未提供')}，取得有权商品后再提交决定。</p></div>${sourceContent(subject)}`, '商品关联待核对');
     return;
   }
   drawerFrame(`<header class="drawer-header"><div class="drawer-heading"><p class="eyebrow">${selected.kind === 'issue' ? `待办 ${escape(shortId(detail.id))}` : '人工纠正'} · 条件确认</p><h1>确认后，让事项继续</h1></div><button class="text-button" data-action="close-drawer">关闭</button></header><div class="drawer-status">${badge('当前事项待人工确认', 'warning')}<span class="caption muted">${escape(shortId(identifier(subject)))} · 条件 v${subject.condition_version || 1}</span></div>
     <section class="detail-block warning"><h2>买家 / 卖家原文</h2>${sourceContent(subject)}<p class="muted">${subject.human_paused || subject.effective_paused ? '当前事项暂停自动动作，其他获准事项继续。' : '提交前请核对当前条件；保存后按最新状态重新判断。'}</p></section>
-    <form id="correction-form" class="drawer-form" data-form="correction"><h2>核对并纠正业务条件</h2>${decisionFields(subject)}${kind === 'batch' ? '<label class="field">业务类型<select name="intent"><option value="buy">求购</option><option value="sell">货源描述加商品链接</option></select></label>' : ''}${kind === 'publication' ? `<label class="field">关联商品（按当前卖家货盘选择）<select name="product_id" required>${state.products.filter(product => product.seller_id === subject.merchant_id).map(product => `<option value="${escape(product.id)}" ${(subject.product_ids || []).includes(product.id) ? 'selected' : ''}>${escape(product.id)} · ${escape(product.model)} · ${escape(product.capacity)}</option>`).join('')}</select></label><p class="caption muted">引用原文已有的商品链接与消息，不创建新的链接证据。</p>` : ''}<label class="field">决定原因（必填）<textarea name="reason" required maxlength="1000" data-draft="reason" placeholder="填写核对依据和判断原因">${escape(reason)}</textarea></label><div class="detail-block brand"><h3>确认后将发生什么</h3><p class="muted">保存条件与决定，记录处理人和原因。按最新条件、库存、权限和策略重新判断尚未提交动作。</p></div><p class="form-error" role="alert" hidden></p><footer class="drawer-footer"><button type="button" class="button secondary" data-action="drawer-back">暂不处理</button><span></span><button type="submit" class="button primary">确认决定并续办</button></footer><p class="caption muted">提交前再次校验事项版本；如已变化，本次决定不提交并保留原因草稿。</p></form>`, '人工纠正');
+    <form id="correction-form" class="drawer-form" data-form="correction"><h2>核对并纠正业务条件</h2>${kind === 'publication' && subject.source === 'group_message' ? reportedSupplyFields(subject) : decisionFields(subject)}${kind === 'batch' ? '<label class="field">业务类型<select name="intent"><option value="buy">求购</option><option value="sell">货源描述加商品链接</option></select></label>' : ''}${kind === 'publication' && subject.source !== 'group_message' ? `<label class="field">关联商品（按当前卖家货盘选择）<select name="product_id" required>${state.products.filter(product => product.seller_id === subject.merchant_id).map(product => `<option value="${escape(product.id)}" ${(subject.product_ids || []).includes(product.id) ? 'selected' : ''}>${escape(product.id)} · ${escape(product.model)} · ${escape(product.capacity)}</option>`).join('')}</select></label><p class="caption muted">引用原文已有的商品链接与消息，不创建新的链接证据。</p>` : ''}<label class="field">决定原因（必填）<textarea name="reason" required maxlength="1000" data-draft="reason" placeholder="填写核对依据和判断原因">${escape(reason)}</textarea></label><div class="detail-block brand"><h3>确认后将发生什么</h3><p class="muted">保存条件与决定，记录处理人和原因。按最新条件、库存、权限和策略重新判断尚未提交动作。</p></div><p class="form-error" role="alert" hidden></p><footer class="drawer-footer"><button type="button" class="button secondary" data-action="drawer-back">暂不处理</button><span></span><button type="submit" class="button primary">确认决定并续办</button></footer><p class="caption muted">提交前再次校验事项版本；如已变化，本次决定不提交并保留原因草稿。</p></form>`, '人工纠正');
 }
 
 function formConditions(data, existing = {}) {
   const filters = { ...existing };
-  for (const key of ['brand', 'model', 'memory', 'capacity', 'condition', 'color', 'price_min', 'price_max']) {
+  for (const key of ['brand', 'model', 'memory', 'capacity', 'condition', 'color', 'price_min', 'price_max', 'battery_min', 'battery_max', 'warranty_days_min', 'location', 'purchase_channel']) {
     if (data[key] === '') delete filters[key];
-    else if (data[key] != null) filters[key] = key.startsWith('price_') ? Number(data[key]) : data[key].trim();
+    else if (data[key] != null) filters[key] = key.startsWith('price_') || key.startsWith('battery_') || key === 'warranty_days_min' ? Number(data[key]) : data[key].trim();
+  }
+  if (data.original != null) {
+    if (data.original === '') delete filters.original;
+    else filters.original = data.original === 'true';
+  }
+  const alternatives = {...filters.options};
+  for (const name of ['capacity', 'color', 'condition']) {
+    if (data[`${name}_options`] == null) continue;
+    const choices = [...new Set(data[`${name}_options`].split(/[／/]/).map(value => value.trim()).filter(Boolean))];
+    if (choices.length > 20 || choices.some(value => value.length > 120)) throw new Error('每项最多填写二十个有效任选条件。');
+    if (choices.length) { alternatives[name] = choices; delete filters[name]; }
+    else delete alternatives[name];
+  }
+  if (Object.keys(alternatives).length) filters.options = alternatives;
+  else delete filters.options;
+  if (data.model_options != null) {
+    delete filters.model_options;
+    if (data.model_options.trim()) {
+      const choices = data.model_options.trim().split(/\r?\n/).filter(line => line.trim()).map(line => {
+        const fields = line.split('|').map(value => value.trim());
+        if (fields.length !== 2 || fields.some(value => !value || value.length > 120)) throw new Error('每行可接受机型须填写“品牌 | 机型”。');
+        return {brand: fields[0], model: fields[1]};
+      });
+      if (choices.length > 10) throw new Error('一次最多接受十个机型。');
+      delete filters.brand;
+      delete filters.model;
+      if (choices.length === 1) Object.assign(filters, choices[0]);
+      else filters.model_options = choices;
+    }
   }
   return filters;
 }
@@ -994,8 +1218,8 @@ function scopeControl() {
 
 function askMatterDecision(decision) {
   const subject = selected.subject;
-  const title = { pause: '暂停这个事项', resume: '按最新状态重新判断', complete: '结束这条求购', retry: '确认未执行，重新办理' }[decision];
-  openModal({ title, subtitle: `${shortId(identifier(subject))} · 当前版本已载入`, body: `<div class="notice ${decision === 'resume' ? '' : 'warning'}"><p>${decision === 'resume' ? '恢复后按最新条件、库存、权限和策略重新判断。上层暂停仍然生效，不集中补发旧消息。' : decision === 'complete' ? '结束后停止继续匹配和跟进，保留历史和旧结果入口。' : decision === 'retry' ? '仅在账本已证明未执行时允许重新排队，仍受额度与时段限制。' : '仅暂停当前事项的自动动作，入站消息仍然保留。'}</p></div><label class="field">决定原因（必填）<textarea name="reason" required></textarea></label>`, onSubmit: async data => {
+  const title = { pause: '暂停这个事项', resume: '按最新状态重新判断', complete: '结束这条求购', retry: '确认未执行，重新办理', reidentify: '重新识别这条消息' }[decision];
+  openModal({ title, subtitle: `${shortId(identifier(subject))} · 当前版本已载入`, body: `<div class="notice ${decision === 'resume' ? '' : 'warning'}"><p>${decision === 'reidentify' ? '保留当前批次原文和上次识别结果，重新提取机型与条件。仅限尚未产生业务事项、未经人工纠正的待核消息；继续遵守群授权和发送门禁。' : decision === 'resume' ? '恢复后按最新条件、库存、权限和策略重新判断。上层暂停仍然生效，不集中补发旧消息。' : decision === 'complete' ? '结束后停止继续匹配和跟进，保留历史和旧结果入口。' : decision === 'retry' ? '仅在账本已证明未执行时允许重新排队，仍受额度与时段限制。' : '仅暂停当前事项的自动动作，入站消息仍然保留。'}</p></div><label class="field">决定原因（必填）<textarea name="reason" required></textarea></label>`, onSubmit: async data => {
     try {
       await submitDecision(decision, { reason: data.reason });
       closeModal();
@@ -1082,6 +1306,7 @@ async function handleAction(action, element, event) {
   else if (action === 'posting-decision') { askPostingDecision(element.dataset.decision); }
   else if (action === 'complete') { askMatterDecision('complete'); }
   else if (action === 'retry-action') { askMatterDecision('retry'); }
+  else if (action === 'reidentify') { askMatterDecision('reidentify'); }
   else if (action === 'inspect-action') {
     openModal({ title: environment().synthetic ? '核对合成账本' : '核对执行账本', subtitle: '读取这个动作保留的执行效果与回执。', body: '<p class="muted">核对结果仍不明确时，动作继续保持待核实。</p><label class="field">核对原因（必填）<textarea name="reason" required></textarea></label>', onSubmit: async data => { await api(`${detailUrl('action', selected.subject.action_key)}/inspect`, { method: 'POST', body: { expected_version: selected.subject._version, reason: data.reason } }); closeModal(); await refresh(); await showMatter(selected.kind, selected.id); toast('账本已重新核对，请以当前结果为准'); } });
   }
@@ -1112,9 +1337,17 @@ async function handleCorrection(form) {
   const data = Object.fromEntries(new FormData(form));
   const subject = selected.subject;
   if (!data.reason.trim()) throw new Error('请填写决定原因');
-  const filters = formConditions(data, subject.filters);
+  const directSupply = selected.subjectKind === 'publication' && subject.source === 'group_message';
+  const filters = directSupply ? Object.fromEntries(['brand', 'model', 'memory', 'capacity', 'condition', 'color'].filter(name => data[name]?.trim()).map(name => [name, data[name].trim()])) : formConditions(data, editableFilters(subject));
   const extra = { reason: data.reason.trim(), filters, quantity: data.quantity === '' ? null : Number(data.quantity) };
-  if (selected.subjectKind === 'publication') {
+  if (directSupply) {
+    extra.quoted_price = data.quoted_price === '' ? null : Number(data.quoted_price);
+    if (data.inventory_status) {
+      extra.inventory_status = data.inventory_status;
+      extra.inventory_quantity = data.inventory_status === 'pending' ? null : data.inventory_status === 'available' ? Number(data.inventory_quantity) : 0;
+    }
+  }
+  if (selected.subjectKind === 'publication' && subject.source !== 'group_message') {
     if (!state.products.some(product => product.id === data.product_id && product.seller_id === subject.merchant_id)) throw new Error('缺少可核验的卖家商品，请取得商品明细后再提交');
     extra.product_ids = [data.product_id];
     extra.source_links = subject.source_links?.length ? subject.source_links : (subject.sources || []).flatMap(source => source.source_links || []);

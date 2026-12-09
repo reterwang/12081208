@@ -196,3 +196,20 @@ def test_file_changes_apply_to_new_purchases_and_csv_records_do_not_leak_to_norm
 def test_csv_cannot_be_combined_with_outbound(case):
     with pytest.raises(ValueError, match="preview-only"):
         start(case, send_enabled=True, group_test_inventory_file=str(case.inventory_file))
+
+
+@pytest.mark.parametrize("battery,original,expected", [(86, "true", "matched"), (69, "true", "empty"),
+    (86, "false", "empty"), ("", "true", "unknown"), (86, "", "unknown")])
+def test_csv_verified_condition_fields_are_required_for_purchase_results(case, battery, original, expected):
+    save_inventory(case, battery_health=battery, original=original, color="白色", condition="小靓", location="国行")
+    case.ingest(offer(case))
+    buy = case.event("求购15 Pro 256白色 原机 电池70以上 靓/小靓 国行")
+    case.recognizer.plans[buy["content"]["text"]] = [{"intent": "buy", "filters": {"model": "iPhone 15 Pro",
+        "capacity": "256G", "color": "白色", "original": True, "battery_min": 70,
+        "options": {"condition": ["靓", "小靓"]}, "location": "国行"}, "quantity": 1}]
+    case.ingest(buy)
+    run(case, 300)
+    assert records(case)[buy["event_id"]]["state"] == expected
+    if expected == "unknown":
+        assert any(issue["reason"] == "matching_unavailable" for issue in case.store.list("issue"))
+    assert not case.messenger.sends

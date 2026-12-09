@@ -147,6 +147,11 @@ def test_linkless_post_triggers_one_exact_in_group_native_reminder_without_busin
     assert (action["state"], action["attempts"], action["outcome"]["receiver_visible"]) == (receipt, 1, False)
     assert state["group_product_posts"] == state["publications"] == state["demands"] == patrol.messenger.sends == []
     assert not [item for item in state["actions"] if item["kind"] == "message"]
+    batch = patrol.store.get("batch", accepted["batch_id"])
+    assert batch["state"] == "processed" and batch["events"] == [event]
+    assert "merchant_id" not in batch and "recognition" not in batch and not patrol.recognizer.calls
+    assert [issue["reason"] for issue in state["issues"]
+            if issue["subject_id"] == accepted["batch_id"]] == ["group_posting_violation"]
 
 
 @pytest.mark.parametrize("status,promotion,approved,recognized,verdict,reasons,enters", [
@@ -315,7 +320,8 @@ def test_mixed_batch_only_sends_patrol_correction_and_keeps_the_independent_purc
     patrol.recognizer.answer_result = {"auto_send": True, "final_action": "reply", "risk_level": "low", "reply": "已收到咨询"}
     patrol.recognizer.plans[purchase_text] = [{"intent": "buy", "filters": {"model": "iPhone 14", "capacity": "256G"},
         "quantity": 1, "source_message_ids": [purchase["event_id"]]}]
-    assert patrol.trade.ingest(publication)["batch_id"] == patrol.trade.ingest(purchase)["batch_id"]
+    accepted = patrol.trade.ingest(publication)
+    assert accepted["batch_id"] == patrol.trade.ingest(purchase)["batch_id"]
     patrol.run()
 
     rows = patrol.records()
@@ -328,3 +334,6 @@ def test_mixed_batch_only_sends_patrol_correction_and_keeps_the_independent_purc
     assert native["quote"]["event_id"] == publication["event_id"] and native["mention_member_ids"] == [SELLER]
     assert not [action for action in state["actions"] if action["kind"] == "message"]
     assert not patrol.messenger.sends
+    assert [[message["message_id"] for message in messages] for messages, _ in patrol.recognizer.calls] == [[purchase["event_id"]]]
+    assert patrol.store.get("batch", accepted["batch_id"])["events"] == [publication, purchase]
+    assert [issue["reason"] for issue in state["issues"]] == ["group_posting_violation"]

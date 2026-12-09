@@ -287,11 +287,8 @@ class LocalSampleRules(WeComGroupRules):
                     "availability_verified": False, "reason": "native_quote_seen_stock_unverified"}
         return None
 
-    def _test_reply_preview(self, row, state):
+    def _test_reply_preview(self, row, state, *, draft=None):
         if state not in ("matched", "empty"):
-            return None
-        preview = super()._test_reply_preview(row, state)
-        if preview is None:
             return None
         demand, filters, reason = self._current(row)
         if reason:
@@ -299,11 +296,13 @@ class LocalSampleRules(WeComGroupRules):
         current, _, matches = self._lookup(row, filters, self._remaining(demand))
         if current != state:
             return None
-        lines = [PREVIEW_NOTICE]
-        if state == "empty":
-            lines.append("模拟小程序查询：样本货盘中暂无符合条件的商品。")
-        else:
-            lines.append("模拟小程序查询，符合条件的样本商品：")
+        verified = "本群找到符合条件的样本商品" if state == "matched" else "样本货盘中暂无符合条件的商品"
+        def compose(text, source):
+            if source not in ("legacy_global", "legacy_group"):
+                return text
+            lines = ["", "模拟小程序查询", text]
+            if source == "legacy_group" and verified not in text:
+                lines.append(verified + "。")
             for index, match in enumerate(matches, 1):
                 specs = match["specs"]
                 details = [label + " " + str(specs[field]) for field, label in (
@@ -311,11 +310,14 @@ class LocalSampleRules(WeComGroupRules):
                 details.extend(("价格 " + format(specs["price"], ".2f").rstrip("0").rstrip(".") + " 元",
                                 "库存 " + str(specs["quantity"]) + " 台"))
                 lines.append(str(index) + ". " + "｜".join(details))
-        text = "\n".join(lines)
-        if len(text) > 2000:
+            return "\n".join(lines)
+
+        preview = self._purchase_reply(row, state, source=SOURCE, notice=PREVIEW_NOTICE, draft=draft,
+                                       verified_result=verified, compose=compose)
+        if preview is None:
             return None
-        return {**preview, "source": SOURCE, "data_source": "sample", "dataset_id": self.backend.dataset_id,
-                "product_ids": [match["product_id"] for match in matches], "text": text}
+        return {**preview, "data_source": "sample", "dataset_id": self.backend.dataset_id,
+                "product_ids": [match["product_id"] for match in matches]}
 
     def _snapshot(self):
         snapshot = super()._snapshot()

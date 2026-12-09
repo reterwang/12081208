@@ -6,6 +6,7 @@ import pytest
 
 from tests.test_scrm_trade_inbox import LOCAL_FETCH, LOCAL_HOST, local_request
 from tests.test_wecom_test_purchase_quote import ORIGIN, OTHER, TOKEN, QuoteHarness
+from middle_platform.wecom_test_purchase_quote import INSPECT_PATH, PATH
 from tests.test_wecom_workbench_ingress import ACCOUNT, BINDING, CLIENT, GROUP, wecom_workbench
 
 
@@ -43,11 +44,12 @@ def local_quote(tmp_path, wecom_workbench):
     upstream = case.open_upstream
 
     def open_local(request, timeout=None):
-        if request.full_url != ORIGIN + scrm.WECOM_TEST_QUOTE_PATH:
+        if request.full_url not in (ORIGIN + PATH, ORIGIN + INSPECT_PATH):
             return upstream(request, timeout)
         body = json.loads(request.data)
-        quote.requests.append(body)
-        status, response, _ = local_request(scrm, scrm.WECOM_TEST_QUOTE_PATH, MACHINE_HEADERS,
+        path = INSPECT_PATH if request.full_url.endswith(INSPECT_PATH) else PATH
+        (quote.inspections if path == INSPECT_PATH else quote.requests).append(body)
+        status, response, _ = local_request(scrm, path, MACHINE_HEADERS,
                                            method="POST", payload=body)
         if status != 200:
             raise HTTPError(request.full_url, status, "fixture rejection", {}, io.BytesIO(response))

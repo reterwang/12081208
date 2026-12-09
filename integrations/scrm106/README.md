@@ -48,6 +48,12 @@
 
 `POST /v1/channel/wecom-test-purchase-quote` 是单独启用、仅同机机器凭据可用的测试群入口，不使用通用 `/v1/channel/send`。配置与验收范围见[测试群 CSV 首查引用](../../docs/integrations.md#测试群-csv-首查引用)。在验证当前微灵构建支持原生引用并获准联调前保持关闭；请求回执不证明收件人可见。
 
+该入口调用 `scrm_wecom_quote_mention.py` 的组合能力：`11068` 引用回复获可信提交应答后，再以 `11069` 单独 @ 原消息作者。每一步重新核对既有授权与来源，分别持久记录状态；引用未确认则不 @，第二步未完成保留 `partial`，不重发或自动补发历史消息。工作台分别展示两步结果；此处的能力不扩展人工收件箱、其他发送器或群范围。
+
+求购回复可由工作台管理员按群配置是否 @ 原求购人。新请求显式发送布尔字段 `mention_author`：`false` 只引用，`true` 先原生引用 `11068`、可信提交后再原生单人 @ `11069`，正文固定「请查看上面的回复。」。缺字段的新请求沿用既有双段默认；已有记录按原指纹与持久结果返回，不补发旧艾特。只采用已核对入站的稳定原作者 ID，每步独立占位与重核，不支持前端任意人员或群发。组合回执回显 `operation=native_quote_then_mention`、`mention_member_ids` 和 `steps.quote/mention`，各步仅保存受限同步诊断；部分完成不自动补发。`inspect` 即使核实了引用回传，也不推断 @ 成功，不触发补 @，并保留原 `submission` 与分步结果。部署组件时需包含 `scrm_wecom_quote_mention.py` 和同版工作台，不能只替换入口文件。旧只引用记录与回传核对继续兼容。
+
+S03 商品帖缺链接整改在同一专用入口接收成组的 `quote_enabled`、`mention_enabled`、`mention_text`，引用正文沿用 `text`。两开、仅引用、仅艾特、全关均有明确逐段结果；关闭段为 `not_sent/configured_disabled`。这组字段只允许缺链接场景，原路由、原帖、原作者、当前客户端、独立密钥和时效核验保持生效。S04 保留固定双段，变量和人工补艾特尚未接入。工作台与协议完整接缝见[公共计划合同](../../.scratch/group-reply-configuration/reply-plan-contract.md)。
+
 在仓库根目录安装工作台的开发依赖后，运行 `python -m pytest -q tests/test_wecom_workbench_ingress.py`。测试使用临时数据、合成回调和进程内工作台，阻断网络连接和真实发送，不需要启动企微 SCRM。
 
 同样在仓库根目录运行 `python -m pytest -q tests/test_scrm_trade_inbox.py tests/test_scrm_local_test_quote.py`，验证正式收件箱登录与回复，以及本机只读入口、同源与授权群范围、媒体、原工作台交接和独立机器引用门禁。测试使用临时数据库和企微替身，不代表真实群送达。

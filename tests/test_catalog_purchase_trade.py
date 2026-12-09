@@ -71,10 +71,8 @@ def test_catalog_purchase_keeps_full_evidence_and_submits_only_bounded_text(cata
 
 
 @pytest.mark.parametrize("source,query,intent,reason", [
-    ("华为 Mate X6 典藏版，红色蓝色都行，要一台", COLLECTOR,
-     purchase_intent(options={"color": ["红色", "蓝色"]}), "unsupported_conditions"),
-    ("华为 Mate X6 典藏版，有原机没", COLLECTOR,
-     purchase_intent(requirements={"original": True}), "unsupported_conditions"),
+    ("华为 Mate X6 典藏版，不要换屏机", COLLECTOR,
+     purchase_intent(requirements={"excluded": ["换屏机"]}), "unsupported_conditions"),
     (COLLECTOR_TEXT, "Mate X6", purchase_intent(catalog_model_id="base", filters={"brand": "华为", "model": "华为 Mate X6"}),
      "version_not_in_model"),
     ("vivo X200 Lite，要一台", "vivo X200 Lite", {"intent": "buy", "brand_source": "explicit", "version": "e",
@@ -83,7 +81,6 @@ def test_catalog_purchase_keeps_full_evidence_and_submits_only_bounded_text(cata
     ("13 Pro 256谁有", "13 Pro", {"intent": "buy", "brand_source": "unresolved", "model_name": "13 Pro",
                                "filters": {"capacity": "256G"}, "model_candidates": [
                                    {"model_id": "apple-13", "model": "iPhone 13 Pro", "brand": "苹果"},
-                                   {"model_id": "xiaomi-13", "model": "小米 13 Pro", "brand": "小米"},
                                ]}, "model_unresolved"),
 ])
 def test_unsupported_or_ambiguous_purchase_retains_evidence_without_creating_a_buy(catalog, source, query, intent, reason):
@@ -129,9 +126,11 @@ def test_invalid_or_oversized_batch_does_not_call_model(catalog, messages, reaso
 
 def test_model_failure_does_not_leak_details(catalog):
     endpoint = ScriptedModel(IntegrationUnavailable("private upstream failure detail"))
-    with pytest.raises(IntegrationUnavailable, match="^catalog purchase recognition is unavailable$") as failure:
-        recognize(catalog, endpoint, [{"text": COLLECTOR_TEXT}])
-    assert failure.value.__suppress_context__ is True
+    result = recognize(catalog, endpoint, [{"text": COLLECTOR_TEXT}])
+    assert result["intents"] == []
+    assert result["purchase_intake"]["status"] == "needs_review"
+    assert result["purchase_intake"]["reason"] == "recognition_unavailable"
+    assert "private upstream" not in json.dumps(result)
 
 
 def test_brand_and_ram_are_hard_filters_with_exact_gb_aliases():

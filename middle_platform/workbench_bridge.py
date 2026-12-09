@@ -21,6 +21,7 @@ from .sandbox_state import MERCHANTS
 from .scoped_inventory import ScopedInventoryBackend
 from .store import TradeConflict, TradeStore, encode
 from .workbench_group_send import UNAVAILABLE
+from .wecom_reply_configuration import UnverifiedInventoryClaim, require_reply_configuration_actor
 from .workbench_runtime import DEFAULT_POLICIES, WorkbenchBackend, WorkbenchRuntime, WorkbenchTradeService, require_object, require_operator, require_reason
 from .workbench_simulation import DEFAULT_PRODUCTS, DIRECTORY, SCENARIOS
 
@@ -426,7 +427,8 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             require_operator(operator)
             state = self.service.state()
             for collection in ("demands", "publications", "issues", "batches", "actions"):
-                state[collection] = [{**item, "synthetic": self.synthetic, "account_id": self._account(item.get("group_id", "")),
+                state[collection] = [{**item, **(self._wecom_reply_preview(item) if collection == "demands" and item.get("group_rule_source") else {}),
+                    "synthetic": self.synthetic, "account_id": self._account(item.get("group_id", "")),
                     "blocked_by": self._blocked(item.get("group_id", "")), "effective_paused": bool(item.get("human_paused") or self._blocked(item.get("group_id", "")))}
                     for item in state[collection]]
             messages = [{"id": event["event_id"], "text": event.get("content", {}).get("text", ""), "media": event.get("content", {}).get("media", []),
@@ -459,6 +461,12 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             if isinstance(self.service.backend, ScopedInventoryBackend):
                 readiness.update(recognizer="phone_catalog_purchase", worker_path="local_trade_runner",
                                  inventory_data_source="sample", inventory_dataset_id=self.service.backend.dataset_id)
+            if self.service.message_supplies.enabled:
+                readiness.update(recognizer="phone_catalog_trade", inventory_data_source="group_message",
+                                 inventory_dataset_id=self.store.scope)
+            if getattr(self.service.backend, "excel_inventory", None) is not None:
+                readiness.update(inventory_source="local-excel-group-supplies", inventory_data_source="sample",
+                                 inventory_dataset_id="local-excel-mock-v1", match_source="registered_group_supplies")
             if self.synthetic:
                 readiness.update(model_requests=self.source.evidence.count(), model_request_budget=self.source.evidence.maximum,
                                  text_model=self.service.settings.model_name, vision_model=self.service.settings.vision_model_name,
@@ -500,6 +508,13 @@ def register_workbench_bridge(application, service, settings, require, body, run
         require_operator(forwarded)
         if len(forwarded["id"]) > 200 or any(ord(character) < 32 for character in forwarded["id"]):
             raise ValueError("操作员标识无效")
+        return {"id": session["operator"] + "/" + forwarded["id"], "role": forwarded["role"]}
+
+    def reply_configuration_actor(payload=None):
+        forwarded = (payload or {}).pop("_operator", None)
+        if forwarded is None:
+            return {"id": session["operator"], "role": "admin"}
+        require_reply_configuration_actor(forwarded)
         return {"id": session["operator"] + "/" + forwarded["id"], "role": forwarded["role"]}
 
     def mutate(function, *arguments):
@@ -561,9 +576,34 @@ def register_workbench_bridge(application, service, settings, require, body, run
     @require("operator")
     def bridge_save_wecom_reply_templates():
         payload = body()
-        operator = actor(payload)
+        operator = reply_configuration_actor(payload)
         with run_lock:
             return jsonify(manager.save_wecom_reply_templates(payload, operator))
+
+    @application.get(PREFIX + "/wecom-reply-configuration")
+    @require("operator")
+    def bridge_wecom_reply_configuration():
+        with run_lock:
+            return jsonify(manager.wecom_reply_configuration(reply_configuration_actor()))
+
+    @application.post(PREFIX + "/wecom-reply-configuration/preview")
+    @require("operator")
+    def bridge_preview_wecom_reply_configuration():
+        payload = body()
+        operator = reply_configuration_actor(payload)
+        with run_lock:
+            return jsonify(manager.preview_wecom_reply_configuration(payload, operator))
+
+    @application.put(PREFIX + "/wecom-reply-configuration")
+    @require("operator")
+    def bridge_save_wecom_reply_configuration():
+        payload = body()
+        operator = reply_configuration_actor(payload)
+        with run_lock:
+            try:
+                return jsonify(manager.save_wecom_reply_configuration(payload, operator))
+            except UnverifiedInventoryClaim as error:
+                return jsonify(error.response()), 400
 
     @application.post(PREFIX + "/directory/<kind>/<identifier>")
     @require("operator")

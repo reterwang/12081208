@@ -17,6 +17,9 @@ def source_text():
         "def wecom_test_quote_executor():\n    return 'reviewed-executor'\n\n\n"
         "class CallbackHandler:\n    def do_POST(self):\n"
         "        unchanged_before = 'synthetic-private-content'\n" + patcher.POST_AFTER
+        + "        if trade_inbox_enabled(CONFIG):\n" + patcher.ROUTES_AFTER
+        + "                            '/unchanged-route'}:\n                return\n"
+        + patcher.QUOTE_GATE_AFTER + "            if True:\n" + patcher.DISPATCH_AFTER
         + "        unchanged_after = True\n\n\n"
         "if __name__ == '__main__':\n" + patcher.OPTIONS_AFTER + "    unchanged_startup = True\n")
 
@@ -106,18 +109,36 @@ def test_line_endings_may_normalize_to_source_lf(files):
 
 
 def test_real_workspace_source_can_be_patched_in_temporary_files_only(tmp_path):
-    source = Path(patcher.USER_CONFIG["source_file"]).read_bytes()
+    workspace_source = Path(patcher.USER_CONFIG["source_file"])
+    source = workspace_source.read_bytes()
     temporary_source, temporary_target = tmp_path / "source.py", tmp_path / "release.py"
     temporary_source.write_bytes(source)
     temporary_target.write_bytes(original_text(patcher.normalized(source)).encode("utf-8"))
     before = temporary_target.read_bytes()
-    patcher.patch_release(temporary_source, temporary_target, patcher.digest(before), tmp_path / "backup", apply=True)
+    backup_dir = tmp_path / "backup"
+    planned = patcher.patch_release(temporary_source, temporary_target, patcher.digest(before), backup_dir)
+    assert planned["mode"] == "dry-run" and planned["exact_fragments"] == 6
+    assert temporary_target.read_bytes() == before and not backup_dir.exists()
+    result = patcher.patch_release(temporary_source, temporary_target, patcher.digest(before), backup_dir, apply=True)
     assert temporary_target.read_bytes() == patcher.normalized(source).encode("utf-8")
+    assert Path(result["backup_file"]).read_bytes() == before
+    assert workspace_source.read_bytes() == source
 
 
 def test_modified_exact_post_gate_is_not_treated_as_an_approved_function_replacement(files):
     source, target, backups = files
     before = target.read_bytes().replace(b'"/wecom"', b'"/unknown-route"', 1)
+    target.write_bytes(before)
+    with pytest.raises(ValueError, match="reviewed exact"):
+        patcher.patch_release(source, target, patcher.digest(before), backups, apply=True)
+    assert target.read_bytes() == before and not backups.exists()
+
+
+@pytest.mark.parametrize("fragment", [patcher.ROUTES_BEFORE, patcher.QUOTE_GATE_BEFORE, patcher.DISPATCH_BEFORE])
+def test_modified_inspection_route_fragments_are_rejected(files, fragment):
+    source, target, backups = files
+    changed = fragment.replace("WECOM_TEST_QUOTE_PATH", "WECOM_UNREVIEWED_PATH").replace("executor.send(", "executor.inspect(")
+    before = target.read_bytes().replace(fragment.encode("utf-8"), changed.encode("utf-8"))
     target.write_bytes(before)
     with pytest.raises(ValueError, match="reviewed exact"):
         patcher.patch_release(source, target, patcher.digest(before), backups, apply=True)

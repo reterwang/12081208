@@ -9,6 +9,7 @@ import pytest
 from middle_platform.wecom_group_outbound import OfflineWeComChannel
 from tests import test_group_posting_compliance as posting
 from tests.test_workbench_group_product_posts import LINK, offer
+from tests.test_workbench_reply_configuration import BRIDGE_PATH as CONFIGURATION_PATH
 from tests.test_workbench_wecom_group_rules import case, enable, offline, purchase, records, run, settings, write
 
 
@@ -62,7 +63,7 @@ def originals_for(case, product_ids):
     return originals
 
 
-def test_latest_three_distinct_products_with_native_quote_and_verbatim_original(replies):
+def test_product_evidence_keeps_originals_but_quotes_only_the_purchase(replies):
     case = replies
     originals = originals_for(case, ("older-fourth", "third", "second", "latest", "latest"))
     enable(case)
@@ -70,16 +71,17 @@ def test_latest_three_distinct_products_with_native_quote_and_verbatim_original(
     run(case, 299)
     assert not case.channel.calls
     run(case, 1)
-    assert [act["quote"]["event_id"] for act in case.channel.calls] == [originals[index]["event_id"] for index in (4, 2, 1)]
-    for action, original in zip(case.channel.calls, (originals[4], originals[2], originals[1])):
-        assert action["route"] == case.route
-        assert action["operation"] == "native_mention_and_quote"
-        assert action["mention_member_ids"] == [buy["sender_id"]]
-        assert action["quote"]["message_id"] == original["message_id"]
-        assert action["quote"]["text"] == original["content"]["text"]
-        assert action["quote"]["text"].count(LINK) == 1 and LINK not in action["text"]
-        assert action["text"] == settings(case)[0]["settings"]["matched_text"]
-    assert [act["status"] for act in review(case, buy)["actions"]] == ["submitted"] * 3
+    record = records(case)[buy["event_id"]]
+    assert record["state"] == "matched"
+    assert {match["event_id"]: match["text"] for match in record["matches"]} == {
+        original["event_id"]: original["content"]["text"] for original in originals}
+    assert len({match["product_id"] for match in record["matches"]}) == 4
+    action, = case.channel.calls
+    assert action["route"] == case.route and action["operation"] == "native_quote"
+    assert action["quote"]["event_id"] == buy["event_id"] and action["quote"]["message_id"] == buy["message_id"]
+    assert action["quote"]["text"] == buy["content"]["text"] and LINK not in action["text"]
+    assert action["text"] == settings(case)[0]["settings"]["matched_text"]
+    assert [item["status"] for item in review(case, buy)["actions"]] == ["submitted"]
     assert not case.messenger.sends
 
 
@@ -165,25 +167,123 @@ def test_keeps_unsafe_results_out_of_channel(replies, blocked):
     assert review(case, buy)["status"] == "not_sent"
 
 
-def test_rechecks_late_accepted_reply_between_distinct_actions(replies):
+def test_rechecks_late_accepted_reply_after_first_qualification(replies):
     case = replies
     originals_for(case, ("older", "newer"))
     enable(case)
     buy = purchase(case)
 
-    def respond(action):
+    capability = case.channel.capabilities
+
+    def incoming(route):
         event = case.event("有符合条件的合成货", sender="seller", quote_status="linked", quoted=buy)
         case.reply_matches.add(event["event_id"])
         accepted = case.service.ingest(event)
         assert case.store.get("batch", accepted["batch_id"])["state"] == "waiting"
-        return {"action": action, "status": "submitted", "receipt_id": "offline-first"}
+        return capability(route)
 
-    case.channel.respond = respond
+    case.channel.capabilities = incoming
     run(case, 300)
-    assert len(case.channel.calls) == 1
+    assert not case.channel.calls
     row = records(case)[buy["event_id"]]
     assert row["state"] == "skipped" and row["reason"] == "verified_native_reply"
-    assert [act["status"] for act in row["first_reply"]["actions"]] == ["submitted", "not_sent"]
+    action, = row["first_reply"]["actions"]
+    assert (action["status"], action["reason"]) == ("not_sent", "verified_native_reply")
+
+
+@pytest.mark.parametrize("branch", ["matched", "empty"])
+@pytest.mark.parametrize("quote,mention", [(True, True), (True, False), (False, True), (False, False)])
+def test_first_lookup_uses_independent_segments_and_stable_buyer(replies, branch, quote, mention):
+    case = replies
+    case.capabilities.append("native_mention")
+    if branch == "matched":
+        case.ingest(offer(case))
+        run(case, 31)
+    scenario = "purchase_first_" + branch
+    config = case.service.reply_configuration
+    entry = config.snapshot(scenario)["global"]
+    saved = config.save({"scenario": scenario, "route": None, "expected_version": entry["version"],
+        "expected_global_version": entry["version"], "modes": {}, "variables": {"片段": "@other {字面}"},
+        "values": {"quote_enabled": quote, "mention_enabled": mention, "quote_text": "引用 {片段}",
+                   "mention_text": "艾特 {原消息内容}"}}, "synthetic-admin")
+    assert saved["global"]["effective"]["sources"]["quote_text"] == "global_default"
+    enable(case)
+    buy = purchase(case)
+    run(case, 300)
+    row = records(case)[buy["event_id"]]
+    assert row["state"] == branch
+    result = row["first_reply"]
+    assert [action["operation"] for action in case.channel.calls] == [name for name, enabled in (
+        ("native_quote", quote), ("native_mention", mention)) if enabled]
+    for action in case.channel.calls:
+        assert action["quote"]["message_id"] == buy["message_id"]
+        if action["operation"] == "native_quote":
+            assert action["text"] == "引用 @other {字面}" and not action["mention_member_ids"]
+        else:
+            assert action["text"] == "艾特 " + buy["content"]["text"] and action["mention_member_ids"] == [buy["sender_id"]]
+    for name, enabled in (("quote", quote), ("mention", mention)):
+        assert result["steps"][name]["state"] == ("submitted" if enabled else "not_sent")
+        if not enabled:
+            assert result["steps"][name]["reason"] == "configured_disabled"
+
+
+@pytest.mark.parametrize("field,copy,variables,variable", [
+    ("quote_text", "保证有货，现有99台，可直接下单", {}, None),
+    ("mention_text", "{承诺}", {"承诺": "保证有货，现有99台，可直接下单"}, "承诺"),
+    ("quote_text", "现有９９台", {}, None),
+    ("quote_text", "请访问 https://example.test", {}, None),
+    ("mention_text", "可{短句}", {"短句": "直接下单"}, None),
+    ("quote_text", "可{other_result}直接下单", {}, None),
+])
+def test_first_lookup_rejects_operator_stock_claims_after_inheritance(replies, field, copy, variables, variable):
+    case = replies
+    case.capabilities.append("native_mention")
+    scenario = "purchase_first_empty"
+    initial = case.client.get(CONFIGURATION_PATH).json["scenarios"][scenario]
+    group = next(item for item in initial["routes"] if item["route"] == case.route)
+    enabled = field.replace("_text", "_enabled")
+    other = "mention_text" if field == "quote_text" else "quote_text"
+    global_draft = {"scenario": scenario, "route": None, "modes": {}, "expected_version": initial["global"]["version"],
+        "expected_global_version": initial["global"]["version"], "variables": {**variables, "提示": "@普通文本 {原样}"},
+        "values": {"quote_enabled": True, "mention_enabled": True, field: copy, other: "{提示} {原消息内容}"}}
+    error = {"field": field, "reason": "unverified_inventory_claim"}
+    if variable:
+        error["variable"] = variable
+    preview = case.client.post(CONFIGURATION_PATH + "/preview", headers=case.csrf, json=global_draft)
+    assert preview.status_code == 200 and preview.json["scenario"] == scenario
+    assert not preview.json["valid"] and preview.json["errors"] == [error]
+    rejected = case.client.put(CONFIGURATION_PATH, headers=case.csrf, json=global_draft)
+    assert rejected.status_code == 400 and scenario in rejected.text and field in rejected.text
+
+    disabled = {**global_draft, "values": {**global_draft["values"], enabled: False}}
+    saved = case.client.put(CONFIGURATION_PATH, headers=case.csrf, json=disabled)
+    assert saved.status_code == 200, saved.json
+    group_draft = {"scenario": scenario, "route": case.route, "expected_version": group["version"],
+        "expected_global_version": saved.json["global"]["version"], "values": {**group["values"], enabled: True},
+        "modes": {key: "override" if key == enabled else "inherit" for key in group["values"]}}
+    preview = case.client.post(CONFIGURATION_PATH + "/preview", headers=case.csrf, json=group_draft)
+    assert preview.status_code == 200 and preview.json["errors"] == [error]
+    assert preview.json["sources"][field] == "global_default"
+    assert case.client.put(CONFIGURATION_PATH, headers=case.csrf, json=group_draft).status_code == 400
+
+    enable(case)
+    safe = purchase(case, "求购合成手机 2台 " + LINK)
+    run(case, 300)
+    assert records(case)[safe["event_id"]]["state"] == "empty"
+    action, = case.channel.calls
+    assert action["text"] == "@普通文本 {原样} " + safe["content"]["text"]
+    assert action["mention_member_ids"] == ([safe["sender_id"]] if other == "mention_text" else [])
+
+    config = case.service.reply_configuration
+    group_key = config._key(case.route, scenario)
+    case.store.put(config.kind, group_key, {key: group_draft[key] for key in ("scenario", "route", "values", "modes")})
+    blocked = purchase(case, "求购另一台合成手机")
+    run(case, 300)
+    row = records(case)[blocked["event_id"]]
+    assert row["state"] == "empty" and row["demand_id"]
+    assert row["first_reply"]["status"] == "not_sent"
+    assert row["first_reply"]["reply_plan"]["errors"] == [error]
+    assert case.channel.calls == [action] and not case.messenger.sends
 
 
 @pytest.mark.parametrize("state", ["unknown", "skipped", "historical", "unverified"])

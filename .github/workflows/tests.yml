@@ -18,7 +18,7 @@ jobs:
           - name: core
             expression: not workbench
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       PYTHONUTF8: '1'
     steps:
@@ -32,4 +32,4 @@ jobs:
         with:
           node-version: '24'
       - run: python -m pip install -r requirements-dev.txt
-      - run: python -m pytest -q tests deploy/test_prepare.py .scratch/workbench-main-switch -k "${{ matrix.suite.expression }}" --durations=10
+      - run: python -m pytest -q tests deploy/test_prepare.py .scratch/workbench-main-switch .scratch/local-excel-mock-data -k "${{ matrix.suite.expression }}" --durations=10

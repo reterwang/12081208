@@ -79,7 +79,7 @@ def assert_submission_rejected(catalog, query, submission, lookup_result=None, s
     assert result == fallback
     assert len(endpoint.requests) == 3
     assert "error" in json.loads(endpoint.requests[2]["messages"][-1]["content"])
-    assert lookup_calls == [{"query": query, "limit": 20}]
+    assert lookup_calls == [{"query": query, "limit": 20, **({"brand": "苹果"} if query == "17p" else {})}]
     return endpoint
 
 
@@ -232,7 +232,7 @@ def test_confirmation_cannot_resolve_cross_brand_equal_evidence(catalog, query):
     if query == "13Pro":
         evidence["match_type"] = "alias"
     submission = confirmed_purchase(candidates[0], query)
-    assert_submission_rejected(catalog, query, submission, evidence)
+    assert_submission_rejected(catalog, query, submission, evidence, source_text="求购" + query + "，苹果小米品牌未定")
 
 
 def test_mixed_attributes_confirmation_uses_actual_catalog_color(catalog):
@@ -303,7 +303,7 @@ def test_complete_original_evidence_can_confirm_existing_candidates_without_requ
     ], source_text=source_text)
     assert result == submission
     assert len(endpoint.requests) == 2
-    assert lookup_calls == [{"query": query, "limit": 20}]
+    assert lookup_calls == [{"query": query, "limit": 20, **({"brand": "苹果"} if query == "17Pro" else {})}]
 
 
 @pytest.mark.parametrize("query,source_text,model,with_confirmation", [

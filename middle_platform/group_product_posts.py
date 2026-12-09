@@ -114,7 +114,7 @@ class GroupProductPosts:
                 self.store.put(self.pending_repeat_kind, event_id, {"candidates": {}})
         return admitted_posts
 
-    def collect(self, batch, member):
+    def collect(self, batch, member, *, defer_arrivals=False):
         coordinates = self.batch_coordinates(batch)
         merchant = member["merchant_id"]
         if (not coordinates or batch["group_id"] != coordinates["group_id"] or batch.get("corrected_by")
@@ -139,6 +139,8 @@ class GroupProductPosts:
         admitted = []
         for event_id, event in events.items():
             mappings = mapped.get(event_id, [])
+            if self.trade.message_supplies.enabled:
+                mappings = [mapping for index, mapping in enumerate(mappings) if mapping not in mappings[:index]]
             if len(mappings) != 1 or self.get(event_id) is not None:
                 continue
             links, message_ids, products = mappings[0]
@@ -162,8 +164,9 @@ class GroupProductPosts:
                 original.update(merchant_id=merchant, text=text, short_link=link, state="candidate")
                 if not self._withhold_repeat(original, posting):
                     admitted.extend(self._admit(original))
-            if admitted and (rules := getattr(self.trade, "group_rules", None)) and rules.routes:
+            if not defer_arrivals and admitted and (rules := getattr(self.trade, "group_rules", None)) and rules.routes:
                 WeComGroupArrivals(self.trade).observe_batch(admitted)
+        return admitted
 
     def get(self, event_id):
         if self.trade.group_whitelist.managed and not self.test_route:

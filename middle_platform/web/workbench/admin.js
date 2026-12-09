@@ -11,9 +11,12 @@ const POLICY_FIELDS = {
 };
 
 const WECOM_REPLY_PATH = "/api/settings/wecom-reply-templates";
-const WECOM_REPLY_FIELDS = {matched: "有匹配", empty: "无匹配"};
+const WECOM_REPLY_FIELDS = {matched: "有匹配", empty: "已核实无匹配", new_seller: "新卖家"};
 const WECOM_REPLY_LIMIT = 500;
 const WECOM_REPLY_RESULTS = ["{group_result}", "{other_result}"];
+const REPLY_CONFIGURATION_PATH = "/api/workbench/wecom-reply-configuration";
+const REPLY_CONFIGURATION_FIELDS = {quote_enabled: "引用开关", mention_enabled: "艾特开关", quote_text: "引用正文", mention_text: "艾特正文"};
+const REPLY_VARIABLE_MODES = [{value: "inherit", label: "沿用全局"}, {value: "override", label: "本群单独设置"}];
 const GROUP_SEND_PATH = "/api/workbench/group-sends";
 const GROUP_SEND_ADDRESS = ["scope", "account_id", "binding_id", "group_id"];
 const GROUP_SEND_KINDS = {group_notice: "群通知（不 @）", targeted_group_message: "定向群消息（原生 @ 一名商户）"};
@@ -28,7 +31,6 @@ const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_fo
 const WECOM_RULE_FIELDS = {purchase_wait_minutes: "求购等待（分钟）", followup_hours: "跟进建议时限（小时）",
   new_seller_gap_days: "新卖家间隔（自然日）", new_seller_last_day: "新卖家最晚日（含）",
   work_start: "北京时间开始（HH:MM）", work_end: "北京时间结束（HH:MM）"};
-const WECOM_RULE_TEXTS = {matched_text: "有匹配文案", empty_text: "已核实无匹配文案", new_seller_text: "新卖家文案"};
 const WECOM_RULE_STATES = {waiting: "等待中", skipped: "有效引用回复，跳过", matched: "有匹配", empty: "已核实无匹配", unknown: "未知 / 待核实"};
 const PRODUCT_STATES = {available: "在售", sold: "已售完", unlisted: "未上架"};
 const ROLE_LABELS = {admin: "管理员", operator: "运营人员", reply_admin: "文案配置员", buyer: "买家", seller: "卖家", both: "买卖双方"};
@@ -175,7 +177,7 @@ function applyReplyTemplates(store, values) {
     throw new Error("未收到可用的企微回复文案版本。");
   }
   store.values = values;
-  store.draft = {matched: values.matched, empty: values.empty};
+  store.draft = Object.fromEntries(Object.keys(WECOM_REPLY_FIELDS).map((name) => [name, values[name]]));
   store.conflicted = false;
 }
 
@@ -187,6 +189,7 @@ export async function loadWecomReplyTemplates(ctx, reload = false) {
   ctx.render();
   try {
     applyReplyTemplates(store, await ctx.api(WECOM_REPLY_PATH));
+    reflectGlobalReplies(ctx, store.values);
   } catch (error) {
     store.error = [404, 405, 501].includes(error.status)
       ? "当前服务暂不支持读取企微回复文案。原有贸易群策略不受影响。"
@@ -205,11 +208,11 @@ function renderReplyTemplates(ctx) {
   const switchAccount = ctx.session?.can_edit_wecom_reply_templates === false && !mobile()
     ? button(ctx, "使用文案配置账号", "admin-role-switch", {data: {role: "reply_admin"}}) : "";
   return `<form class="card admin-policy-card admin-reply-card" data-admin-form="wecom-reply-templates" aria-labelledby="wecom-reply-title">
-    <div class="admin-card-heading"><div><h2 id="wecom-reply-title">企微求购回复文案</h2><p class="muted">用同一条求购原消息做引用目标；工作台根据已核实的查询结果选择文案。</p></div>${version === undefined ? "" : ctx.badge(`v${version}`, "brand")}</div>
-    <p class="admin-help" id="wecom-reply-help"><code>{group_result}</code> 是本群结果，<code>{other_result}</code> 是可在本群披露的其他货源，两者各保留一次且本群在前。没有获准的其他结果时，系统会把后一个占位替换为空；有结果时自带分隔符。每份最多 ${WECOM_REPLY_LIMIT} 字，不加链接、写死的数量或可售承诺。</p>
+    <div class="admin-card-heading"><div><h2 id="wecom-reply-title">企微求购回复文案 · 全局默认</h2><p class="muted">仅对选择继承全局默认的群和文案分支生效。分群覆盖请在「企微授权群规则」核对。</p></div>${version === undefined ? "" : ctx.badge(`v${version}`, "brand")}</div>
+    <p class="admin-help" id="wecom-reply-help">有匹配和无匹配须按顺序各保留一次 <code>{group_result}</code>、<code>{other_result}</code>。未获准披露其他结果时，后一个占位替换为空。新卖家文案不用占位符。每份最多 ${WECOM_REPLY_LIMIT} 字，不加链接、写死的数量或可售承诺。</p>
     <p class="admin-help">「无匹配」只用于查数成功且范围完整的情况；查数未知、失败或引用未核实均不外发。样本回复由系统固定添加「仅供演练，不代表真实可售库存，不可下单」声明。</p>
     ${store.values ? `<div class="admin-field-grid">${Object.entries(WECOM_REPLY_FIELDS).map(([name, label]) => `<label class="field admin-field" for="wecom-reply-${name}"><span>${label}</span><textarea id="wecom-reply-${name}" name="${name}" rows="4" maxlength="${WECOM_REPLY_LIMIT}" aria-describedby="wecom-reply-help" data-action="admin-input" data-draft="wecom-reply-templates" required${readonly || busy ? " readonly" : ""}>
-${escape(ctx, store.draft[name])}</textarea></label>`).join("")}</div>` : ""}
+${escape(ctx, store.draft[name])}</textarea><span class="admin-cell-meta">已保存的全局默认 v${version}</span><span class="source-quote">${escape(ctx, store.values[name])}</span></label>`).join("")}</div>` : ""}
     ${busy || !store.values && !store.error ? `<p class="admin-help" role="status">${store.saving ? "正在保存企微回复文案…" : "正在读取企微回复文案…"}</p>` : ""}
     ${store.conflicted ? `<p class="form-error" role="alert">文案已有更新，本次未保存。草稿已保留；可先复制，再载入最新文案核对后重新编辑。</p>` : ""}
     ${store.error ? `<p class="form-error" role="alert">${escape(ctx, store.error)}</p>` : ""}
@@ -224,36 +227,350 @@ function ruleState(ctx) {
   return store.wecomRules;
 }
 
+const REPLY_SCENARIOS = {publication_link_missing: "商品帖缺合规链接", publication_unrelated_promotion: "商品帖夹带无关引流", independent_advertisement: "独立广告或引流", purchase_first_matched: "求购首查有货", purchase_first_empty: "求购首查无货", new_seller_exposure: "新卖家曝光", purchase_arrival: "到货提醒"};
+
+function replyConfigurationState(ctx) {
+  const identity = JSON.stringify([ctx.session?.operator, ctx.session?.role]);
+  const store = ui(ctx);
+  if (store.replyConfiguration?.identity !== identity) store.replyConfiguration = {identity, drafts: new Map(), otherDrafts: new Map(), route: ""};
+  return store.replyConfiguration;
+}
+
+function currentReplyConfiguration(ctx, store) {
+  return ui(ctx).replyConfiguration === store
+    && store.identity === JSON.stringify([ctx.session?.operator, ctx.session?.role]);
+}
+
+function replyConfigurationEntry(store) {
+  return store.route ? list(store.snapshot?.routes).find(entry => groupSendKey(entry.route) === store.route) : store.snapshot?.global;
+}
+
+function replyConfigurationDraft(store) {
+  const entry = replyConfigurationEntry(store);
+  if (!entry) return null;
+  if (!store.drafts.has(store.route)) store.drafts.set(store.route, {values: {...entry.values}, modes: {...entry.modes}, variables: {...entry.variables},
+    expectedVersion: entry.version, expectedGlobalVersion: store.snapshot.global.version});
+  return store.drafts.get(store.route);
+}
+
+function replyConfigurationDraftDirty(store, key, draft) {
+  const entry = key ? list(store.snapshot?.routes).find(item => groupSendKey(item.route) === key) : store.snapshot?.global;
+  return entry && (JSON.stringify(draft.values) !== JSON.stringify(entry.values) || JSON.stringify(draft.modes) !== JSON.stringify(entry.modes)
+    || JSON.stringify(draft.variables) !== JSON.stringify(entry.variables || {}));
+}
+
+function replyConfigurationDirty(store) {
+  return [...store.drafts].some(([key, draft]) => replyConfigurationDraftDirty(store, key, draft))
+    || [...store.otherDrafts].some(([scenario, drafts]) => [...drafts].some(([key, draft]) =>
+      replyConfigurationDraftDirty({snapshot: store.scenarios[scenario]}, key, draft)));
+}
+
+async function readReplyConfiguration(ctx, store, confirmed = false) {
+  if (store.busy) return;
+  if (!confirmed && replyConfigurationDirty(store)) {
+    ctx.openModal({title: "载入最新群回复配置", body: notice(ctx, "成功载入后将替换尚未保存的草稿。可先复制正文再继续。", "warning"),
+      footer: footer(ctx, "载入最新配置"), onSubmit: async () => {
+        if (!currentReplyConfiguration(ctx, store)) throw new Error("会话已变化，请重新读取配置");
+        ctx.closeModal();
+        await readReplyConfiguration(ctx, store, true);
+      }});
+    return;
+  }
+  store.busy = true;
+  store.error = "";
+  ctx.render();
+  try {
+    const snapshot = await ctx.api(REPLY_CONFIGURATION_PATH);
+    if (!currentReplyConfiguration(ctx, store)) return;
+    if (snapshot?.scenario !== "publication_link_missing" || !snapshot.global?.values || !Array.isArray(snapshot.routes)) {
+      throw new Error("未收到可用的群回复配置");
+    }
+    store.scenarios = snapshot.scenarios || {[snapshot.scenario]: snapshot};
+    store.snapshot = store.scenarios[store.snapshot?.scenario] || snapshot;
+    if (store.route && !store.snapshot.routes.some(entry => groupSendKey(entry.route) === store.route)) store.route = "";
+    store.drafts = new Map();
+    store.otherDrafts.clear();
+    store.preview = null;
+    store.previewEvent = "";
+    store.newVariable = "";
+    store.conflicted = false;
+    store.feedback = "";
+  } catch (error) {
+    if (currentReplyConfiguration(ctx, store)) store.error = error.message;
+  } finally {
+    store.busy = false;
+    if (currentReplyConfiguration(ctx, store)) ctx.render();
+  }
+}
+
+function replyConfigurationPayload(store) {
+  const entry = replyConfigurationEntry(store), draft = replyConfigurationDraft(store);
+  return {scenario: store.snapshot.scenario, route: entry.route || null, values: {...draft.values}, modes: {...draft.modes}, variables: {...draft.variables},
+    expected_version: draft.expectedVersion, expected_global_version: draft.expectedGlobalVersion};
+}
+
+function replyConfigurationProblem(plan) {
+  const labels = {enabled_text_empty: "开启后正文不能为空", invalid_placeholder: "占位符语法无效", unknown_variable: "未知变量",
+    variable_missing: "变量缺值", invalid_rendered_characters: "含不可用字符", rendered_text_too_long: "渲染正文超过 2000 字",
+    unverified_inventory_claim: "首查正文不能添加未经核实的数字、链接或可售承诺"};
+  return list(plan.errors).map(error => `${error.route ? `${error.route.group_id} · ` : ""}${REPLY_CONFIGURATION_FIELDS[error.field] || error.field}：${labels[error.reason] || error.reason}${error.variable ? ` ${error.variable}` : ""}`).join("；") || plan.reason;
+}
+
+function replyVariableNames(store, draft) {
+  return [...new Set([...Object.keys(store.route ? store.snapshot.global.variables || {} : {}), ...Object.keys(draft.variables)])].sort();
+}
+
+function editReplyVariable(ctx, store, action, element) {
+  if (!canEditReplyTemplates(ctx) || mobile()) return;
+  const draft = replyConfigurationDraft(store);
+  if (!draft) return;
+  const names = replyVariableNames(store, draft);
+  if (action === "admin-reply-configuration-add-variable") {
+    const name = (store.newVariable || "").trim();
+    if (!/^[\p{L}_][\p{L}\p{N}_]{0,31}$/u.test(name) || list(store.snapshot.system_fields).includes(name) || names.includes(name)) {
+      store.error = "变量名称须以字母、汉字或下划线开头，最多 32 字，不得重复或与系统字段同名。";
+      ctx.render();
+      return;
+    }
+    draft.variables = {...draft.variables, [name]: store.route ? {mode: "override", value: ""} : ""};
+    store.newVariable = "";
+  } else {
+    const {segment, variable} = element.dataset;
+    if (!["quote_text", "mention_text"].includes(segment) || (store.route && draft.modes[segment] !== "override")
+      || ![...list(store.snapshot.system_fields), ...names].includes(variable)) return;
+    const id = `reply-configuration-${segment}`;
+    const control = globalThis.document?.getElementById(id);
+    const text = draft.values[segment], token = `{${variable}}`;
+    const start = control?.selectionStart ?? text.length, end = control?.selectionEnd ?? start;
+    const inserted = text.slice(0, start) + token + text.slice(end);
+    if ([...inserted].length > store.snapshot.text_limit) {
+      store.error = "插入后超过正文长度上限。";
+      ctx.render();
+      return;
+    }
+    draft.values[segment] = inserted;
+    store.preview = null;
+    store.error = "";
+    store.feedback = "";
+    ctx.render();
+    const updated = globalThis.document?.getElementById(id);
+    updated?.focus({preventScroll: true});
+    updated?.setSelectionRange(start + token.length, start + token.length);
+    return;
+  }
+  store.preview = null;
+  store.error = "";
+  store.feedback = "";
+  ctx.render();
+}
+
+async function useReplyConfiguration(ctx, action, element) {
+  const store = replyConfigurationState(ctx);
+  if (action === "admin-reply-configuration-read") return readReplyConfiguration(ctx, store);
+  if (!store.snapshot || store.busy || store.conflicted) return;
+  if (["admin-reply-configuration-add-variable", "admin-reply-configuration-insert"].includes(action)) {
+    return editReplyVariable(ctx, store, action, element);
+  }
+  const saving = action === "admin-reply-configuration-save";
+  if (saving && (!canEditReplyTemplates(ctx) || mobile())) return;
+  const payload = replyConfigurationPayload(store);
+  if (!saving && store.route && ctx.session?.role !== "reply_admin" && store.previewEvent?.trim()) payload.preview_event_id = store.previewEvent.trim();
+  store.busy = true;
+  store.error = "";
+  store.feedback = "";
+  ctx.render();
+  try {
+    if (saving) {
+      const preview = await ctx.api(REPLY_CONFIGURATION_PATH + "/preview", {method: "POST", body: payload});
+      if (!currentReplyConfiguration(ctx, store)) return;
+      if (!preview.valid) {
+        store.preview = preview;
+        store.error = replyConfigurationProblem(preview);
+        return;
+      }
+    }
+    const response = await ctx.api(REPLY_CONFIGURATION_PATH + (saving ? "" : "/preview"), {method: saving ? "PUT" : "POST", body: payload});
+    if (!currentReplyConfiguration(ctx, store)) return;
+    if (saving) {
+      store.drafts = new Map([...store.drafts].filter(([key, draft]) => replyConfigurationDraftDirty(store, key, draft)));
+      store.snapshot = response;
+      store.scenarios = response.scenarios || {...store.scenarios, [response.scenario]: response};
+      store.drafts.delete(store.route);
+      store.preview = null;
+      store.feedback = "配置已保存。后续新触发生效，无需重启。";
+    } else store.preview = response;
+  } catch (error) {
+    if (currentReplyConfiguration(ctx, store)) {
+      store.error = error.message;
+      if (error.status === 409) store.conflicted = true;
+    }
+  } finally {
+    store.busy = false;
+    if (currentReplyConfiguration(ctx, store)) ctx.render();
+  }
+}
+
+function renderReplyConfiguration(ctx) {
+  const store = replyConfigurationState(ctx), entry = replyConfigurationEntry(store), draft = replyConfigurationDraft(store);
+  const readonly = !canEditReplyTemplates(ctx) || mobile(), disabled = readonly || store.busy;
+  const global = store.snapshot?.global;
+  const purchase = store.snapshot?.scenario?.startsWith("purchase_first_");
+  const arrival = store.snapshot?.scenario === "purchase_arrival";
+  const names = draft ? replyVariableNames(store, draft) : [];
+  const draftAttrs = `data-action="admin-input" data-draft="reply-configuration"`;
+  const previewEvents = entry?.route && ctx.session?.role !== "reply_admin" ? arrival ? list(ctx.state?.arrival_push_records)
+    .filter(record => groupSendKey(record.route) === groupSendKey(entry.route)).map(record => ({event_id: record.transition_id})) : list(ctx.state?.posting_compliance?.records)
+    .filter(record => (record.reason === store.snapshot.scenario || record.violations?.some(hit => hit.reason === store.snapshot.scenario)) && record.event_id
+      && ["group_id", "account_id", "binding_id"].every(field => record[field] === entry.route[field])) : [];
+  const options = [{value: "", label: "通用配置"}, ...list(store.snapshot?.routes).map(item => ({value: groupSendKey(item.route),
+    label: `${item.route.group_id} · ${item.route.account_id} / ${item.route.binding_id}`}))];
+  const fields = draft ? Object.entries(REPLY_CONFIGURATION_FIELDS).map(([name, label]) => {
+    const inherited = Boolean(store.route && draft.modes[name] === "inherit");
+    const value = inherited ? global.values[name] : draft.values[name];
+    const valueControl = name.endsWith("_enabled")
+      ? `<label class="admin-toggle-label"><input id="reply-configuration-${name}" type="checkbox" name="${name}" data-action="admin-input" data-draft="reply-configuration"${draft.values[name] ? " checked" : ""}${disabled || inherited ? " disabled" : ""}><span>${draft.values[name] ? "开启" : "关闭"}</span></label>`
+      : `<textarea id="reply-configuration-${name}" name="${name}" rows="3" maxlength="${store.snapshot.text_limit}" data-action="admin-input" data-draft="reply-configuration"${disabled || inherited ? " disabled" : ""}>${escape(ctx, draft.values[name])}</textarea>`;
+    const source = store.route ? select(ctx, `${label}生效来源`, `mode_${name}`, REPLY_VARIABLE_MODES, draft.modes[name],
+      `data-action="admin-input" data-draft="reply-configuration"${disabled ? " disabled" : ""}`) : '<p class="muted">来源：通用配置</p>';
+    const savedSource = ({legacy_global: "兼容原全局配置", legacy_group: "兼容原本群设置"})[entry.effective?.sources?.[name]];
+    const insert = name.endsWith("_text") && !readonly ? [...list(store.snapshot.system_fields), ...names].map(variable =>
+      button(ctx, `{${variable}}`, "admin-reply-configuration-insert", {className: "secondary", disabled: disabled || inherited || store.conflicted,
+        disabledReason: "此正文当前不可编辑", data: {segment: name, variable}})).join("") : "";
+    return `<section class="detail-block"><h3>${label}</h3>${source}<label class="field admin-field"><span>${store.route ? "本群备用值" : "通用值"}</span>${valueControl}</label>
+      ${insert ? `<div class="actions" aria-label="插入${label}变量">${insert}</div>` : ""}
+      <div class="admin-field-hint">当前生效：${inherited ? "沿用全局" : store.route ? "本群单独设置" : "通用配置"}${savedSource ? ` · ${savedSource}` : ""} · ${name.endsWith("_enabled") ? value ? "开启" : "关闭" : `<pre class="source-quote">${escape(ctx, value)}</pre>`}</div></section>`;
+  }).join("") : "";
+  const variables = names.map(name => {
+    const variable = Object.hasOwn(draft.variables, name) ? draft.variables[name] : null;
+    const own = variable?.value ?? "", mode = variable?.mode || "inherit";
+    const inherited = store.route && mode === "inherit";
+    const value = store.route ? inherited ? (Object.hasOwn(global.variables || {}, name) ? global.variables[name] : "") : own : variable;
+    return `<section class="detail-block"><h4>${escape(ctx, `{${name}}`)}</h4>
+      ${store.route ? select(ctx, "生效来源", `variable_mode_${escape(ctx, name)}`, REPLY_VARIABLE_MODES, mode, `${draftAttrs}${disabled ? " disabled" : ""}`) : ""}
+      <label class="field admin-field"><span>${store.route ? "本群备用值" : "通用值"}</span><textarea id="reply-variable-${escape(ctx, name)}" name="variable_value_${escape(ctx, name)}" rows="2" maxlength="${store.snapshot.text_limit}" ${draftAttrs}${disabled || inherited ? " disabled" : ""}>${escape(ctx, store.route ? own : variable)}</textarea></label>
+      <div class="admin-field-hint">当前生效：${inherited ? "沿用全局" : store.route ? "本群单独设置" : "通用配置"}<pre class="source-quote">${escape(ctx, value?.trim() ? value : "未填写")}</pre></div></section>`;
+  }).join("");
+  const variableEditor = draft ? `<section class="detail-block"><h3>自定义文字变量</h3><p class="muted">变量值仅替换一次，其中的花括号保留为普通文字。</p>
+    ${!readonly ? `<label class="field admin-field"><span>新变量名</span><input id="reply-new-variable" name="new_variable" value="${escape(ctx, store.newVariable || "")}" maxlength="32" ${draftAttrs}${disabled ? " disabled" : ""}></label>${button(ctx, "添加文字变量", "admin-reply-configuration-add-variable", {disabled: disabled || store.conflicted})}` : ""}
+    <div class="admin-field-grid">${variables}</div></section>` : "";
+  const preview = store.preview;
+  const target = preview?.preview_target;
+  const mention = preview?.preview_mention_target || (!arrival ? target : null);
+  const previewContent = preview ? `<section class="detail-block"><h3>草稿预览</h3><p class="muted">引用目标：${target ? escape(ctx, target.message_id) : arrival ? "首次到货卖家原帖" : purchase ? "原求购消息" : "本次违规商品原帖"}；原生艾特对象：${mention ? escape(ctx, mention.sender_id) : arrival || purchase ? "原求购人" : "原发帖商户"}。当前预览不会发送消息。</p>
+    ${preview.valid ? "" : `<p class="form-error">${escape(ctx, replyConfigurationProblem(preview))}</p>`}
+    ${list(preview.pending).length ? `<p class="muted">下列系统字段待事件：${escape(ctx, list(preview.pending).map(item => `${REPLY_CONFIGURATION_FIELDS[item.field]} {${item.variable}}`).join("、"))}。此处不是最终正文。</p>` : ""}
+    <strong>引用段 · ${preview.quote_enabled ? "开启" : "关闭"}</strong><pre class="source-quote">${escape(ctx, preview.quote_text)}</pre>
+    <strong>艾特段 · ${preview.mention_enabled ? "开启" : "关闭"}</strong><pre class="source-quote">${escape(ctx, preview.mention_text)}</pre></section>` : "";
+  return `<section class="card admin-policy-card admin-reply-card" aria-labelledby="group-reply-configuration-title"><div class="admin-card-heading"><div><h2 id="group-reply-configuration-title">群回复配置</h2>
+    <p class="muted">按场景分别控制引用和原生艾特。当前场景：${REPLY_SCENARIOS[store.snapshot?.scenario] || REPLY_SCENARIOS.publication_link_missing}。</p></div>${button(ctx, store.snapshot ? "载入最新群回复配置" : "读取群回复配置", "admin-reply-configuration-read", {disabled: store.busy})}</div>
+    ${store.snapshot ? `${select(ctx, "场景", "reply_configuration_scenario", Object.keys(store.scenarios).map(value => ({value, label: REPLY_SCENARIOS[value]})), store.snapshot.scenario, `${draftAttrs}${store.busy ? " disabled" : ""}`)}${select(ctx, "生效范围", "reply_configuration_route", options, store.route, `data-action="admin-input" data-draft="reply-configuration"${store.busy ? " disabled" : ""}`)}
+      <p class="admin-help">通用版本 v${global.version} · 本群版本 v${entry?.version ?? 0}。沿用全局时保留本群备用值。关闭消息段仍保留正文和后台巡检。</p><div class="admin-field-grid">${fields}</div>
+      <p class="admin-help">可以直接填写固定文字，或插入字段。两段均开启时先引用再单独艾特。业务规则、群授权和外发门禁仍需满足。</p>${variableEditor}
+      ${store.route && ctx.session?.role !== "reply_admin" ? `<label class="field admin-field"><span>预览用${arrival ? "到货转变" : purchase ? "求购事件" : "违规事件"} ID（可留空）</span><input id="reply-preview-event" name="preview_event" list="reply-preview-events" maxlength="128" value="${escape(ctx, store.previewEvent || "")}" ${draftAttrs}${store.busy ? " disabled" : ""}></label><datalist id="reply-preview-events">${previewEvents.map(record => `<option value="${escape(ctx, record.event_id)}"></option>`).join("")}</datalist>` : ""}${previewContent}` : ""}
+    ${store.busy ? '<p role="status">正在处理群回复配置…</p>' : ""}${store.feedback ? `<p role="status">${escape(ctx, store.feedback)}</p>` : ""}
+    ${store.conflicted ? '<p class="form-error" role="alert">配置已有更新，本次未保存。草稿已保留；请核对后载入最新配置。</p>' : ""}${store.error ? `<p class="form-error" role="alert">${escape(ctx, store.error)}</p>` : ""}
+    <footer class="admin-card-footer"><span class="muted">保存不启用业务规则、不发送消息、不补发历史。</span><div class="actions">${draft ? button(ctx, "预览草稿", "admin-reply-configuration-preview", {disabled: store.busy || store.conflicted}) : ""}
+      ${draft && !readonly ? button(ctx, "保存群回复配置", "admin-reply-configuration-save", {className: "primary admin-desktop-write", disabled: store.busy || store.conflicted}) : ""}</div></footer></section>`;
+}
+
 function selectRuleRoute(store, key) {
   const entry = list(store.snapshot?.routes).find((item) => groupSendKey(item.route) === key);
   store.route = entry ? key : "";
   store.draft = entry ? {...entry.settings} : null;
+  store.modes = entry?.reply_text ? Object.fromEntries(Object.entries(entry.reply_text).map(([branch, copy]) => [branch, copy.mode])) : null;
+  store.editGlobalVersion = entry?.global_reply_version;
+  store.conflicted = false;
+  store.dirty = false;
+}
+
+function reflectGlobalReplies(ctx, values) {
+  const store = ruleState(ctx);
+  for (const entry of list(store.snapshot?.routes)) {
+    if (!entry.reply_text || values._version < entry.global_reply_version) continue;
+    entry.global_reply_version = values._version;
+    for (const [branch, copy] of Object.entries(entry.reply_text)) {
+      if (copy.mode === "inherit") Object.assign(copy, {text: values[branch], global_version: values._version});
+    }
+  }
+  if (!store.dirty) store.editGlobalVersion = list(store.snapshot?.routes).find((item) => groupSendKey(item.route) === store.route)?.global_reply_version;
+}
+
+function replyTextSource(copy) {
+  if (!copy) return "";
+  return copy.source === "group_override" ? `分群覆盖 v${copy.group_version}` : `全局默认 v${copy.global_version} · 分群 v${copy.group_version}`;
+}
+
+function renderRuleCopy(ctx, entry, store, disabled) {
+  return Object.entries(WECOM_REPLY_FIELDS).map(([branch, label]) => {
+    const name = `${branch}_text`;
+    const copy = entry.reply_text?.[branch];
+    const inherits = store.modes?.[branch] === "inherit";
+    const mode = copy ? select(ctx, `${label}来源`, `reply_mode_${branch}`, [
+      {value: "inherit", label: "继承全局默认"}, {value: "override", label: "分群覆盖"},
+    ], store.modes[branch], `data-action="admin-input" data-draft="wecom-rules"${disabled ? " disabled" : ""}`) : "";
+    return `<div>${mode}<label class="field admin-field"><span>${label}覆盖草稿</span><textarea name="${name}" rows="3" maxlength="2000" required data-action="admin-input" data-draft="wecom-rules"${disabled || inherits ? " disabled" : ""}>\n${escape(ctx, store.draft[name])}</textarea></label>${copy ? `
+      <p class="admin-cell-meta">已保存覆盖值：${escape(ctx, copy.saved_text ?? "未保存")}</p>
+      <p class="admin-cell-meta">当前有效 · ${escape(ctx, replyTextSource(copy))}</p><p class="source-quote">${escape(ctx, copy.text)}</p>` : ""}</div>`;
+  }).join("");
 }
 
 const FIRST_REPLY_STATES = {not_sent: "未发", submitted: "已提交（离线回执）", failed: "提交失败", unknown: "待核实", mixed: "见各动作结果"};
+
+function renderFirstReplyPlan(ctx, plan, steps) {
+  if (!plan) return "";
+  const seller = plan.scenario === "new_seller_exposure";
+  const arrival = plan.scenario === "purchase_arrival";
+  const sources = {legacy_global: "原全局设置", legacy_group: "原本群设置", global_default: "通用", group_override: "本群"};
+  return `<details><summary>查看冻结的引用与艾特计划</summary><p>通用 v${escape(ctx, plan.config_versions?.global)} · 本群 v${escape(ctx, plan.config_versions?.group)}</p>
+    ${plan.valid ? "" : `<p class="form-error">整组未发：${escape(ctx, replyConfigurationProblem(plan))}。${seller ? "资格判定仍保留" : "查货结果仍保留"}。</p>`}
+    ${Object.entries({quote: "引用", mention: "艾特"}).map(([name, title]) => {
+      const step = steps?.[name];
+      const label = !plan[`${name}_enabled`] ? "配置关闭" : step?.confirmation === "local_outbound_echo" ? "本机回传已核对" : (seller || arrival) && step?.state === "submitted" ? "已提交（未验证送达）" : step ? FIRST_REPLY_STATES[step.state] || step.state : "无回执";
+      const target = name === "quote" ? plan.quote_target?.message_id : plan.mention_target;
+      const source = sources[plan.sources?.[`${name}_text`]];
+      const scope = arrival ? `开关：${sources[plan.sources?.[`${name}_enabled`]] ?? "—"} · 正文：${source ?? "—"}` : source;
+      return `<div><strong>${title} · ${escape(ctx, label)}</strong><span class="admin-cell-meta">${escape(ctx, target)} · ${escape(ctx, scope)} · ${escape(ctx, step?.reason)}</span><pre class="source-quote">${escape(ctx, plan[`${name}_text`])}</pre></div>`;
+    }).join("")}</details>`;
+}
 
 function renderFirstReply(ctx, reply) {
   if (!reply) return "—";
   const label = ["silent_at_decision", "silent_at_attempt"].includes(reply.reason) ? "静默未发" : FIRST_REPLY_STATES[reply.status];
   return `${escape(ctx, label)}<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.at)}</span>${list(reply.actions).map((action) =>
-    `<div>${escape(ctx, FIRST_REPLY_STATES[action.status])} · ${escape(ctx, action.product_id ?? action.quoted_message_id ?? action.target_event_id)}<span class="admin-cell-meta">${escape(ctx, action.receipt_id ?? action.reason)}</span></div>`).join("")}`;
+    `<div>${escape(ctx, FIRST_REPLY_STATES[action.status])} · ${escape(ctx, action.product_id ?? action.quoted_message_id ?? action.target_event_id)}<span class="admin-cell-meta">${escape(ctx, action.receipt_id ?? action.reason)}</span></div>`).join("")}${renderFirstReplyPlan(ctx, reply.reply_plan, reply.steps)}`;
 }
 
 function renderCsvReply(ctx, preview, reply) {
-  const label = ({submitted: "已提交 · 未验证送达", unknown: "结果待核实 · 不重试", not_sent: "未发送"})[reply?.status] ?? "未发送";
-  return `<strong>CSV 演练 · ${escape(ctx, label)}</strong>${reply ? `<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.updated_at)}</span>` : ""}<details><summary>引用求购原消息 ${escape(ctx, preview.quote?.message_id)}</summary>
-    <pre class="source-quote">${escape(ctx, preview.quote?.text)}</pre><p>${escape(ctx, preview.text)}</p></details>`;
+  const source = ({group_message: "群内商家自报货源", "sample-miniapp-json": "JSON 样本", "local-excel-group-supplies": "Excel 模拟货源"})[preview.source] || "CSV 演练";
+  const states = {submitted: "已提交 · 未验证送达", unknown: "结果待核实 · 不重试", not_sent: "未发送", blocked: "未发送",
+    partial: "部分完成 · 查看分步结果",
+    local_echo_confirmed: "发送账号已回传 · 收件未核实"};
+  const plan = reply?.reply_plan || preview.reply_plan;
+  const mention = plan ? plan.mention_enabled : (reply?.operation ?? preview.operation) === "native_quote_then_mention";
+  const complete = reply?.steps?.quote?.state === "submitted" && reply?.steps?.mention?.state === "submitted";
+  const label = mention && (!plan || plan.quote_enabled) && reply?.status === "submitted"
+    ? complete ? "引用与 @ 已提交 · 未验证送达" : "引用已提交 · @ 结果待核实" : states[reply?.status] ?? "未发送";
+  const steps = reply?.steps ? `<div class="admin-cell-meta">${Object.entries({quote: "引用回复", mention: "@ 求购人"}).map(([name, title]) =>
+    `${title}：${escape(ctx, reply.steps[name]?.reason === "configured_disabled" ? "配置关闭" : name === "quote" && reply.local_echo?.status === "confirmed"
+      ? states.local_echo_confirmed : states[reply.steps[name]?.state] ?? "结果待核实")} · ${escape(ctx, reply.steps[name]?.reason)}`).join("<br>")}</div>` : "";
+  const evidence = reply?.submission ? `<details><summary>查看回执依据</summary><p>原接口回执：${escape(ctx,
+    ({submitted: "已提交", unknown: "结果待核实", blocked: "未发送", partial: "部分完成"})[reply.submission.state] ?? "结果待核实")}。</p>
+    ${reply.local_echo?.status === "confirmed" ? `<p>发送账号原生回传消息：${escape(ctx, reply.local_echo.message_id)} · ${time(ctx, reply.local_echo.observed_at)}</p>` : ""}
+    <p>对方是否收到、是否已读：尚未核实。</p></details>` : "";
+  return `<strong>${source} · ${escape(ctx, label)}</strong>${reply ? `<span class="admin-cell-meta">${escape(ctx, reply.reason)} · ${time(ctx, reply.updated_at)}</span>` : ""}
+    <span class="admin-cell-meta">${mention ? `${!plan || plan.quote_enabled ? "引用后单独" : "单独"} @ 原求购人 ${escape(ctx, preview.quote?.sender_id)}` : "未启用 @ 求购人"}</span>${steps}<details><summary>${!plan || plan.quote_enabled ? "引用" : ""}求购原消息 ${escape(ctx, preview.quote?.message_id)}</summary>
+    <pre class="source-quote">${escape(ctx, preview.quote?.text)}</pre>${plan ? "" : `<span class="admin-cell-meta">${escape(ctx, replyTextSource(preview.reply_text))}</span><p>${escape(ctx, preview.text)}</p>`}</details>${renderFirstReplyPlan(ctx, plan, reply?.steps)}${evidence}`;
 }
 
-function renderArrivalPush(ctx, push) {
+export function renderArrivalPush(ctx, push) {
   if (!push) return "—";
-  const label = ({ready: "待复核", waiting: "静默待开工", suggested: "已转跨日人工建议"})[push.status] ?? FIRST_REPLY_STATES[push.status];
+  const label = ({ready: "待复核", waiting: "静默待开工", suggested: "已转跨日人工建议", submitted: "已提交（未验证送达）", partial: "部分提交", blocked: "通道拒绝"})[push.status] ?? FIRST_REPLY_STATES[push.status];
   return `${escape(ctx, label)}<span class="admin-cell-meta">${escape(ctx, push.reason)} · ${time(ctx, push.due_at ?? push.at)}</span>
-    <div>原无匹配：${time(ctx, push.empty?.decided_at)} · 触发原帖 ${escape(ctx, push.trigger?.message_id)}
+    <div>原无匹配：${time(ctx, push.empty?.decided_at)} · ${escape(ctx, push.empty?.reason)} · 触发原帖 ${escape(ctx, push.trigger?.message_id)}
+    ${push.without_arrival ? `<span class="admin-cell-meta">剔除该帖后仍无匹配：${escape(ctx, push.without_arrival.reason)}</span>` : ""}
     <span class="admin-cell-meta">${escape(ctx, push.transition_reason)} · ${time(ctx, push.at)} · ${escape(ctx, push.merchant_id)}</span></div>
-    ${list(push.actions).map((action) => `<div>${escape(ctx, FIRST_REPLY_STATES[action.status])} · ${escape(ctx, action.product_id)} · 引用 ${escape(ctx, action.quoted_message_id)}
-      <span class="admin-cell-meta">${escape(ctx, action.text)} · ${escape(ctx, action.original_text)}</span>
-      <span class="admin-cell-meta">${escape(ctx, action.receipt_id ?? action.reason)}</span></div>`).join("")}`;
+    ${renderFirstReplyPlan(ctx, push.reply_plan, push.steps)}
+    ${list(push.actions).map((action) => `<div>${escape(ctx, action.product_id)}<span class="admin-cell-meta">${escape(ctx, action.receipt_id ?? action.reason)}</span></div>`).join("")}`;
 }
 
 function renderWecomRules(ctx) {
@@ -280,23 +597,32 @@ function renderWecomRules(ctx) {
     `${escape(ctx, record.trigger.message_id)} · ${time(ctx, record.trigger.occurred_at)}`,
     `${record.window ? `${escape(ctx, record.day ?? "—")} / ${escape(ctx, record.window.first_day)}–${escape(ctx, record.window.last_day)} 日` : "—"}
      ${record.work_window ? `<span class="admin-cell-meta">原帖工作窗 ${escape(ctx, record.work_window.work_start)}–${escape(ctx, record.work_window.work_end)}</span>` : ""}`,
-    `${escape(ctx, FIRST_REPLY_STATES[record.status] ?? "待复核")}<span class="admin-cell-meta">${escape(ctx, record.reason ?? "")}</span>`,
+    `${escape(ctx, ({submitted: "已提交（未验证送达）", partial: "部分提交", blocked: "通道拒绝"})[record.status] ?? FIRST_REPLY_STATES[record.status] ?? "待复核")}<span class="admin-cell-meta">${escape(ctx, record.reason ?? "")}</span>
+      ${record.qualified === true ? '<span class="admin-cell-meta">满足业务资格</span>' : ""}
+      ${record.opportunity ? `<span class="admin-cell-meta">机会：${escape(ctx, ({available: "未占用", reserved: "占位，不重试", consumed: "已使用"})[record.opportunity])}</span>` : ""}`,
     `${escape(ctx, list(record.gaps).join(" · ") || record.first_sale?.evidence?.kind || "—")}
-      <span class="admin-cell-meta">${escape(ctx, record.receipt?.receipt_id ?? "")}</span>`,
+      <span class="admin-cell-meta">${escape(ctx, record.receipt?.receipt_id ?? "")}</span>${renderFirstReplyPlan(ctx, record.reply_plan, record.steps)}`,
   ]);
   return `<section class="card admin-policy-card admin-wecom-rule-card" aria-labelledby="wecom-group-rules-title">
     <div class="admin-card-heading"><div><h2 id="wecom-group-rules-title">企微授权群规则</h2><p class="muted">默认停用；保存参数不启用规则。工作时间只约束自动外发；已提交不是已送达。</p></div>
     ${button(ctx, store.snapshot ? "刷新设置与判定" : "读取授权群规则", "admin-wecom-rules-read", {disabled: busy, disabledReason: "正在处理请求"})}</div>
     ${store.error ? notice(ctx, store.error, "warning") : ""}
+    ${store.conflicted ? notice(ctx, "配置已有更新，本次未保存。草稿已保留；请先复制需要保留的内容，再刷新载入最新版本。", "warning") : ""}
     ${store.snapshot && !entries.length ? notice(ctx, "没有已核实的企微规则授权路由。") : ""}
     ${entry?.inventory_source === "group-test-csv" ? notice(ctx, entry.test_quote_configured
-      ? "当前只查本群 CSV 样本库存。首查规则启用后，符合条件的新求购会在此测试群原生引用回复一次。"
+      ? "当前只查本群 CSV 样本库存。首查规则启用后，符合条件的新求购会按下方设置引用回复，可选随后单独 @ 求购人。"
       : "当前只查本群 CSV 样本库存。结果引用求购原消息，只有工作台预览，不发送。") : ""}
+    ${entry?.inventory_source === "group_message" ? notice(ctx, "当前只匹配本群商品帖形成的商家自报货源，不查询其他库存；请核对原帖和实时可售情况。自动回复仍须满足现有启用设置及发送门禁。") : ""}
     ${entry ? `${select(ctx, "授权路由", "rule_route", options, store.route, `data-action="admin-input" data-draft="wecom-rules"${busy ? " disabled" : ""}`)}
       <form class="admin-wecom-rule-form">
         <div class="admin-field-grid">${Object.entries(WECOM_RULE_FIELDS).map(([name, label]) => field(ctx, label, name, store.draft[name], {type: name.startsWith("work_") ? "text" : "number", required: true, min: name.startsWith("work_") ? undefined : 1, disabled, draft: "wecom-rules"})).join("")}</div>
-        <div class="admin-field-grid">${Object.entries(WECOM_RULE_TEXTS).map(([name, label]) => `<label class="field admin-field"><span>${label}</span><textarea name="${name}" rows="3" maxlength="2000" required data-action="admin-input" data-draft="wecom-rules"${disabled ? " disabled" : ""}>\n${escape(ctx, store.draft[name])}</textarea></label>`).join("")}</div>
-        ${editable ? button(ctx, "保存参数（不启用）", "admin-wecom-rules-save", {className: "primary", disabled: busy, disabledReason: "正在处理请求"}) : ""}
+        ${entry.inventory_source ? `${select(ctx, "引用回复时是否 @ 求购人", "purchase_reply_mention",
+          [{value: "false", label: "否"}, {value: "true", label: "是"}], String(store.draft.purchase_reply_mention === true || store.draft.purchase_reply_mention === "true"),
+          `data-action="admin-input" data-draft="wecom-rules"${disabled ? " disabled" : ""}`)}
+          <p class="admin-help">选是：先引用回复，引用提交成功后再单独 @ 原求购人。两步分别记录；结果不明或失败不自动补发。选否：只引用回复。保存不会发送历史消息。</p>` : ""}
+        ${entry.reply_text ? `<p class="admin-help">群参数 v${escape(ctx, entry.settings_version)}。分群覆盖使用普通正文，不用占位符；每份新文案最多 ${WECOM_REPLY_LIMIT} 字。切换来源只更新草稿，保存后生效。</p>` : ""}
+        <div class="admin-field-grid">${renderRuleCopy(ctx, entry, store, disabled)}</div>
+        ${editable ? button(ctx, "保存参数（不启用）", "admin-wecom-rules-save", {className: "primary", disabled: busy || store.conflicted, disabledReason: store.conflicted ? "请载入最新版本" : "正在处理请求"}) : ""}
       </form>
       <div class="admin-wecom-rule-toggles">${list(store.snapshot.rules).filter((rule) => Object.hasOwn(WECOM_RULE_LABELS, rule)).map((rule) => {
         const active = entry.activation?.[rule];
@@ -316,10 +642,12 @@ async function useWecomRules(ctx, action, element) {
   if (action !== "admin-wecom-rules-read" && (!entry || !admin(ctx) || mobile())) return;
   let request = null;
   if (action === "admin-wecom-rules-save") {
-    if (!element.closest("form")?.reportValidity()) return;
+    if (store.conflicted || !element.closest("form")?.reportValidity()) return;
     const settings = {...store.draft};
     for (const key of Object.keys(WECOM_RULE_FIELDS).filter((key) => !key.startsWith("work_"))) settings[key] = Number(settings[key]);
-    request = ["/settings", {route: entry.route, settings}];
+    if (Object.hasOwn(settings, "purchase_reply_mention")) settings.purchase_reply_mention = settings.purchase_reply_mention === true || settings.purchase_reply_mention === "true";
+    request = ["/settings", {route: entry.route, settings, ...(store.modes ? {reply_modes: {...store.modes},
+      expected_version: entry.settings_version, expected_global_version: store.editGlobalVersion} : {})}];
   } else if (action === "admin-wecom-rules-activate" && Object.hasOwn(WECOM_RULE_LABELS, element.dataset.rule)) {
     request = ["/activation", {route: entry.route, rule: element.dataset.rule, enabled: element.dataset.enabled === "true"}];
   }
@@ -332,8 +660,8 @@ async function useWecomRules(ctx, action, element) {
       const [suffix, body] = request;
       const saved = await ctx.api(WECOM_RULE_PATH + suffix, {method: "PUT", body});
       if (suffix === "/settings") {
-        entry.settings = saved.settings;
-        store.draft = {...saved.settings};
+        Object.assign(entry, saved);
+        selectRuleRoute(store, store.route);
         ctx.toast("规则参数已保存；启用状态未改变。");
       } else {
         entry.activation = saved.activation;
@@ -346,7 +674,8 @@ async function useWecomRules(ctx, action, element) {
       selectRuleRoute(store, selected ? groupSendKey(selected.route) : "");
     }
   } catch (error) {
-    store.error = error.message || "未能确认规则操作，请刷新核对。";
+    if (request?.[0] === "/settings" && error.status === 409) store.conflicted = true;
+    else store.error = error.message || "未能确认规则操作，请刷新核对。";
   } finally {
     store.busy = false;
     ctx.render();
@@ -354,6 +683,7 @@ async function useWecomRules(ctx, action, element) {
 }
 
 function renderPolicies(ctx) {
+  if (ctx.session?.role === "reply_admin") return `${mobileNotice(ctx)}${heading(ctx, "自动化策略", "配置各场景的群内回复。")}${renderReplyConfiguration(ctx)}${renderReplyTemplates(ctx)}`;
   const policy = ctx.state.policies || {};
   const values = policy.values || {};
   const stored = policyDraft(ctx);
@@ -396,7 +726,7 @@ function renderPolicies(ctx) {
         <section class="card admin-context-card"><h2>生效范围</h2><p class="muted">版本 v${escape(ctx, policy.version ?? "—")} · ${stateBadge}</p><strong>贸易业务 · 全部已授权群</strong><p class="muted">${rowsFor(ctx, "accounts").length} 个接入账号 / ${rowsFor(ctx, "groups").length} 个群</p><div class="admin-rule"></div><strong>暂停依然有效</strong><p class="admin-help">事项、群、账号与全局的暂停共同约束自动动作；策略启用不会越过暂停范围。</p></section>
         <section class="card admin-context-card"><h2>最近修改</h2><p class="muted">每次生效保留前后值与修改人。</p>${historyContent(ctx, history.slice(0, 3))}${history.length ? button(ctx, "查看全部版本记录", "admin-policy-history", {className: "ghost"}) : ""}</section>
       </aside>
-    </div>${renderReplyTemplates(ctx)}`;
+    </div>${renderReplyConfiguration(ctx)}${renderReplyTemplates(ctx)}`;
 }
 
 function directoryActions(ctx, kind, item) {
@@ -1166,7 +1496,7 @@ function renderSettings(ctx) {
   const worker = readiness.worker_path === "local_trade_runner" ? "本机业务处理" : orchestratorState(ctx);
   const modelFields = env.connected ? `${field(ctx, "文本模型", "text_model", readiness.text_model || "未提供", {readonly: true, hint: `视觉模型：${readiness.vision_model || "未提供"}`})}${field(ctx, "模型请求 / 预算", "model_budget", `${readiness.model_requests ?? "未提供"} / ${readiness.model_request_budget ?? "未提供"}`, {readonly: true})}${field(ctx, "业务 Worker", "orchestrator", worker, {readonly: true, hint: `Autoloop：${orchestratorState(ctx)}`})}` : "";
   const channels = `平台：${channelState(readiness.platform_mode, readiness.platform_configured)} / 消息：${channelState(readiness.messenger_mode, readiness.messenger_configured)}`;
-  const stock = readiness.inventory_data_source === "sample" ? field(ctx, "当前库存来源", "inventory_source", "样本库存", {readonly: true, hint: readiness.inventory_dataset_id}) : "";
+  const stock = ["sample", "group_message"].includes(readiness.inventory_data_source) ? field(ctx, "当前货源来源", "inventory_source", readiness.inventory_data_source === "group_message" ? "群内商家商品帖（结构化自报）" : "样本库存", {readonly: true, hint: readiness.inventory_dataset_id}) : "";
   const sending = `发送开关${enabledState(readiness.sending_enabled)} · 飞书${enabledState(readiness.feishu_enabled)} / ${configuration(readiness.feishu_configured)}`;
   const sessionHelp = session.remember_login_enabled ? "退出也会清除本浏览器的一键登录。" : "切换后按对应角色限制操作。";
   const switchRole = button(ctx, currentRole === "admin" ? "切换为运营身份" : "切换为管理员", "admin-role-switch", {className: "secondary admin-desktop-write", data: {role: currentRole === "admin" ? "operator" : "admin"}});
@@ -1174,7 +1504,7 @@ function renderSettings(ctx) {
 }
 
 export function renderAdminPage(page, ctx) {
-  const renderers = {policies: (ctx) => renderPolicies(ctx) + renderWecomRules(ctx), accounts: (ctx) => renderAccounts(ctx) + renderGroupSends(ctx), simulation: renderSimulation, settings: renderSettings};
+  const renderers = {policies: (ctx) => renderPolicies(ctx) + (ctx.session?.role === "reply_admin" ? "" : renderWecomRules(ctx)), accounts: (ctx) => renderAccounts(ctx) + renderGroupSends(ctx), simulation: renderSimulation, settings: renderSettings};
   return renderers[page] ? `<div class="admin-page">${renderers[page](ctx)}</div>` : "";
 }
 
@@ -1210,16 +1540,15 @@ export async function saveWecomReplyTemplates(ctx, form) {
   if (!canEditReplyTemplates(ctx)) throw new Error("此操作需要文案配置权限");
   const store = replyTemplatesState(ctx);
   if (!store.values || store.loading || store.saving || store.conflicted) return;
-  const {matched, empty} = formData(form);
-  store.draft = {matched, empty};
+  store.draft = formData(form);
   store.error = "";
   const [groupResult, otherResult] = WECOM_REPLY_RESULTS;
   for (const [name, label] of Object.entries(WECOM_REPLY_FIELDS)) {
     const template = (store.draft[name] || "").trim();
     if (!template || [...template].length > WECOM_REPLY_LIMIT) {
       store.error = `「${label}」文案须填写 1 至 ${WECOM_REPLY_LIMIT} 字。`;
-    } else if (template.split(groupResult).length !== 2 || template.split(otherResult).length !== 2
-        || template.indexOf(groupResult) > template.indexOf(otherResult)) {
+    } else if (name !== "new_seller" && (template.split(groupResult).length !== 2 || template.split(otherResult).length !== 2
+        || template.indexOf(groupResult) > template.indexOf(otherResult))) {
       store.error = `「${label}」文案须按 {group_result}、{other_result} 的顺序各保留一次。`;
     }
     if (store.error) { ctx.render(); return; }
@@ -1227,8 +1556,10 @@ export async function saveWecomReplyTemplates(ctx, form) {
   store.saving = true;
   ctx.render();
   try {
-    const body = {matched: matched.trim(), empty: empty.trim(), expected_version: store.values._version};
+    const body = {...Object.fromEntries(Object.keys(WECOM_REPLY_FIELDS).map((name) => [name, store.draft[name].trim()])),
+      expected_version: store.values._version};
     applyReplyTemplates(store, await ctx.api(WECOM_REPLY_PATH, {method: "PUT", body}));
+    reflectGlobalReplies(ctx, store.values);
     ctx.toast("企微回复文案已保存；未启用或执行外发。");
   } catch (error) {
     if (error.status === 409) store.conflicted = true;
@@ -1492,6 +1823,64 @@ async function exportRun(ctx) {
 
 function updateDraft(ctx, element) {
   const value = element.type === "checkbox" ? element.checked : element.value;
+  if (element.dataset.draft === "reply-configuration") {
+    const store = replyConfigurationState(ctx);
+    if (store.busy) return;
+    if (element.name === "reply_configuration_scenario") {
+      if (!Object.hasOwn(store.scenarios, value) || store.snapshot.scenario === value) return;
+      store.otherDrafts.set(store.snapshot.scenario, store.drafts);
+      store.snapshot = store.scenarios[value];
+      store.drafts = store.otherDrafts.get(value) || new Map();
+      store.otherDrafts.delete(value);
+      if (store.route && !replyConfigurationEntry(store)) store.route = "";
+      Object.assign(store, {preview: null, previewEvent: "", newVariable: "", feedback: ""});
+      ctx.render();
+      return;
+    }
+    if (element.name === "reply_configuration_route") {
+      if (value && !list(store.snapshot?.routes).some(entry => groupSendKey(entry.route) === value)) return;
+      store.route = value;
+      store.preview = null;
+      store.previewEvent = "";
+      store.newVariable = "";
+      store.feedback = "";
+      ctx.render();
+      return;
+    }
+    if (element.name === "preview_event" && store.route && ctx.session?.role !== "reply_admin") {
+      store.previewEvent = value;
+      store.preview = null;
+      ctx.render();
+      return;
+    }
+    if (!canEditReplyTemplates(ctx) || mobile() || store.conflicted) return;
+    const draft = replyConfigurationDraft(store);
+    if (!draft) return;
+    if (element.name === "new_variable") {
+      store.newVariable = value;
+      return;
+    }
+    if (element.name.startsWith("variable_mode_") && store.route) {
+      const name = element.name.slice("variable_mode_".length);
+      if (!replyVariableNames(store, draft).includes(name) || !["inherit", "override"].includes(value)) return;
+      const previous = Object.hasOwn(draft.variables, name) ? draft.variables[name].value : "";
+      draft.variables = {...draft.variables, [name]: {mode: value, value: previous}};
+    } else if (element.name.startsWith("variable_value_")) {
+      const name = element.name.slice("variable_value_".length);
+      if (!Object.hasOwn(draft.variables, name) || (store.route && draft.variables[name].mode !== "override")) return;
+      draft.variables = {...draft.variables, [name]: store.route ? {mode: "override", value} : value};
+    } else if (element.name.startsWith("mode_") && store.route) {
+      const field = element.name.slice(5);
+      if (!Object.hasOwn(REPLY_CONFIGURATION_FIELDS, field) || !["inherit", "override"].includes(value)) return;
+      draft.modes[field] = value;
+    } else if (Object.hasOwn(REPLY_CONFIGURATION_FIELDS, element.name) && (!store.route || draft.modes[element.name] === "override")) {
+      draft.values[element.name] = value;
+    } else return;
+    store.preview = null;
+    store.feedback = "";
+    ctx.render();
+    return;
+  }
   if (["group-whitelist-query", "global-employee-query"].includes(element.dataset.draft)) {
     const store = element.dataset.draft === "group-whitelist-query" ? groupWhitelistState(ctx) : globalEmployeeState(ctx);
     store.query = value;
@@ -1558,8 +1947,13 @@ function updateDraft(ctx, element) {
     if (element.name === "rule_route") {
       selectRuleRoute(store, value);
       ctx.render();
+    } else if (admin(ctx) && !mobile() && store.modes && Object.hasOwn(store.modes, element.name.replace(/^reply_mode_/, ""))) {
+      store.modes[element.name.slice("reply_mode_".length)] = value;
+      store.dirty = true;
+      ctx.render();
     } else if (admin(ctx) && !mobile() && store.draft && Object.hasOwn(store.draft, element.name)) {
       store.draft[element.name] = value;
+      store.dirty = true;
     }
   }
   if (element.dataset.draft === "group-send" && canGroupSend(ctx)) {
@@ -1612,6 +2006,10 @@ export async function handleAdminAction(action, element, ctx) {
   }
   if (ctx.event && ctx.event.type !== "click") return true;
   ctx.event?.preventDefault();
+  if (action.startsWith("admin-reply-configuration-")) {
+    await useReplyConfiguration(ctx, action, element);
+    return true;
+  }
   if (action.startsWith("admin-group-whitelist-")) {
     if (!canReadPatrolMembers(ctx) || !environment(ctx).connected) return true;
     const store = groupWhitelistState(ctx);

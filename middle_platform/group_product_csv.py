@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .contracts import FILTER_KEYS, validate_filters
+from .contracts import PRODUCT_CONDITION_FIELDS, validate_filters
 from .inbound import extract_source_links
 from .posting_compliance import valid_id
 
@@ -14,7 +14,7 @@ from .posting_compliance import valid_id
 SOURCE = "group-test-csv"
 PREVIEW_NOTICE = "【样本库存｜仅供演练，不代表真实可售库存，不可下单】"
 REQUIRED_FIELDS = {"short_link", "merchant_id", "product_id", "model", "quantity", "status"}
-SPEC_FIELDS = FILTER_KEYS - {"price_min", "price_max"}
+SPEC_FIELDS = {"brand", "model", "memory", "capacity", "condition", "color", "location", "purchase_channel"}
 STATUSES = {"available": "sellable", "off_shelf": "off_shelf", "out_of_stock": "unavailable",
             "pending_shipment": "unavailable", "shipped": "unavailable"}
 MAX_BYTES = 1024 * 1024
@@ -34,7 +34,7 @@ class GroupTestInventory:
         reader = csv.DictReader(io.StringIO(contents.decode("utf-8-sig"), newline=""), strict=True)
         columns = reader.fieldnames or []
         if (len(columns) != len(set(columns)) or not REQUIRED_FIELDS <= set(columns)
-                or set(columns) - REQUIRED_FIELDS - SPEC_FIELDS - {"price"}):
+                or set(columns) - REQUIRED_FIELDS - SPEC_FIELDS - PRODUCT_CONDITION_FIELDS - {"price"}):
             raise ValueError("invalid CSV test inventory columns")
         rows, products = {}, set()
         for row in reader:
@@ -55,6 +55,21 @@ class GroupTestInventory:
             if not specs.get("model") or any(not value.isprintable() for value in specs.values()):
                 raise ValueError("invalid CSV test product specifications")
             specs = validate_filters(specs)
+            if row.get("battery_health", "").strip():
+                battery = float(row["battery_health"])
+                if not math.isfinite(battery) or not 0 <= battery <= 100:
+                    raise ValueError("invalid CSV battery evidence")
+                specs["battery_health"] = battery
+            if row.get("original", "").strip():
+                original = row["original"].strip().casefold()
+                if original not in {"true", "false", "1", "0"}:
+                    raise ValueError("invalid CSV original evidence")
+                specs["original"] = original in {"true", "1"}
+            if row.get("warranty_days", "").strip():
+                warranty = row["warranty_days"].strip()
+                if not warranty.isascii() or not warranty.isdecimal() or len(warranty) > 7:
+                    raise ValueError("invalid CSV warranty evidence")
+                specs["warranty_days"] = int(warranty)
             if row.get("price", "").strip():
                 price = float(row["price"])
                 if not math.isfinite(price) or price < 0:

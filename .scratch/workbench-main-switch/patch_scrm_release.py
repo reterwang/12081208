@@ -27,6 +27,7 @@ IMPORT_BEFORE = '''from scrm_wecom_test_quote import (ENABLED as WECOM_TEST_QUOT
 '''
 IMPORT_AFTER = '''from scrm_wecom_test_quote import (ENABLED as WECOM_TEST_QUOTE_ENABLED, GROUP as WECOM_TEST_QUOTE_GROUP,
                                    KEY_FILE as WECOM_TEST_QUOTE_KEY_FILE, PATH as WECOM_TEST_QUOTE_PATH,
+                                   INSPECT_PATH as WECOM_TEST_QUOTE_INSPECT_PATH,
                                    VENDOR_ENDPOINT as WECOM_TEST_QUOTE_ENDPOINT,
                                    WeComQuoteSession, WeComTestQuoteExecutor, vendor_command as wecom_test_quote_command)
 '''
@@ -37,7 +38,7 @@ POST_BEFORE = '''        if trade_inbox_local_read_only() and (
             self.write_json({"error": "local_inbox_read_only"}, status=403)
             return
 '''
-POST_AFTER = '''        local_quote = trade_inbox_local_test_quote() and self.path == WECOM_TEST_QUOTE_PATH
+POST_AFTER = '''        local_quote = trade_inbox_local_test_quote() and self.path in {WECOM_TEST_QUOTE_PATH, WECOM_TEST_QUOTE_INSPECT_PATH}
         if trade_inbox_local_read_only() and (
             (self.path != "/wecom" and not local_quote) or not self.trade_inbox_local_origin() or self.headers.get_all("Origin")
             or self.headers.get_all("Referer") or any(name.lower().startswith("sec-fetch-") for name in self.headers)
@@ -51,6 +52,19 @@ POST_AFTER = '''        local_quote = trade_inbox_local_test_quote() and self.pa
             self.write_json({"error": "invalid_wecom_test_quote_headers"}, status=403)
             return
 '''
+ROUTES_BEFORE = '''            if path not in {"/wecom", "/v1/channel/send", "/v1/channel/inspect", WECOM_TEST_QUOTE_PATH,
+'''
+ROUTES_AFTER = '''            if path not in {"/wecom", "/v1/channel/send", "/v1/channel/inspect", WECOM_TEST_QUOTE_PATH, WECOM_TEST_QUOTE_INSPECT_PATH,
+'''
+QUOTE_GATE_BEFORE = '''        if path == WECOM_TEST_QUOTE_PATH:
+'''
+QUOTE_GATE_AFTER = '''        if path in {WECOM_TEST_QUOTE_PATH, WECOM_TEST_QUOTE_INSPECT_PATH}:
+'''
+DISPATCH_BEFORE = '''                self.write_json(executor.send(payload, authorization))
+'''
+DISPATCH_AFTER = '''                self.write_json(executor.inspect(payload, authorization) if path == WECOM_TEST_QUOTE_INSPECT_PATH
+                                else executor.send(payload, authorization))
+'''
 OPTIONS_BEFORE = '''    if os.environ.get("SCRM_TRADE_INBOX_LOCAL_READ_ONLY") not in (None, "0", "1"):
         raise SystemExit("本机只读收件箱启动参数无效")
 '''
@@ -59,7 +73,9 @@ OPTIONS_AFTER = '''    try:
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
 '''
-EXACT_CHANGES = ((IMPORT_BEFORE, IMPORT_AFTER), (POST_BEFORE, POST_AFTER), (OPTIONS_BEFORE, OPTIONS_AFTER))
+EXACT_CHANGES = ((IMPORT_BEFORE, IMPORT_AFTER), (POST_BEFORE, POST_AFTER), (ROUTES_BEFORE, ROUTES_AFTER),
+                 (QUOTE_GATE_BEFORE, QUOTE_GATE_AFTER), (DISPATCH_BEFORE, DISPATCH_AFTER),
+                 (OPTIONS_BEFORE, OPTIONS_AFTER))
 
 
 def digest(content):

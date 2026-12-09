@@ -157,6 +157,14 @@ class LocalMainInbox:
                     MIDDLE_PLATFORM_WECOM_TEST_QUOTE_ENABLED="true",
                     MIDDLE_PLATFORM_WECOM_TEST_QUOTE_GROUP=group,
                     MIDDLE_PLATFORM_WECOM_TEST_QUOTE_KEY_FILE=str(key.resolve(strict=True)))
+                patrol = current.get("local_patrol")
+                if patrol is not None:
+                    authorized = {"scope": scope, "account_id": account, "binding_id": self.binding, "group_id": group}
+                    if (not isinstance(patrol, dict) or set(patrol) != {"enabled", "reminders_enabled", "route"}
+                            or patrol["enabled"] is not True or type(patrol["reminders_enabled"]) is not bool
+                            or patrol["route"] != authorized):
+                        raise ValueError("本机商品整改配置与原测试群不符")
+                    self.environment["MIDDLE_PLATFORM_WECOM_TEST_CORRECTION_ENABLED"] = str(patrol["reminders_enabled"]).lower()
         self.source_key_file = Path(environment["TRADE_API_KEY_FILE"]).resolve(strict=True)
         self.entry = Path(options["release_dir"]) / "scrm106" / "wecom_customer_service_demo.py"
         self.url = f"http://127.0.0.1:{self.port}/"
@@ -171,6 +179,7 @@ class LocalMainInbox:
         environment = dict(self.environment)
         if legacy:
             environment.pop("SCRM_TRADE_INBOX_LOCAL_TEST_QUOTE", None)
+            environment.pop("MIDDLE_PLATFORM_WECOM_TEST_CORRECTION_ENABLED", None)
             environment["MIDDLE_PLATFORM_WECOM_TEST_QUOTE_ENABLED"] = "false"
             environment["MIDDLE_PLATFORM_WECOM_POSTING_EVIDENCE_ENABLED"] = self.legacy_posting_evidence
         credential = self.source_key_file.read_text(encoding="utf-8-sig").strip()

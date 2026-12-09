@@ -12,6 +12,7 @@ from .wecom_group_rules import ROUTE_FIELDS
 
 NATIVE_QUOTE = "native_quote"
 NATIVE_MENTION_AND_QUOTE = "native_mention_and_quote"
+NATIVE_MENTION = "native_mention"
 
 
 def outbound_key(*parts):
@@ -43,12 +44,14 @@ class WeComGroupOutbound:
         self.store, self.clock, self.channel = store, clock, channel
         self.source_current = source_current
 
-    def native_action(self, *, key, route, quote, text, merchant=None, sender=None, mention=False, member_only=False):
+    def native_action(self, *, key, route, quote, text, merchant=None, sender=None, mention=False, member_only=False,
+                      mention_only=False):
         """Validate native capability and (when targeted) the exact current group member."""
         channel = self.channel
         if channel is None:
             return None, "offline_channel_unavailable"
-        if (type(member_only) is not bool or member_only and (
+        if (type(mention_only) is not bool or mention_only and mention is not True
+                or type(member_only) is not bool or member_only and (
                 not isinstance(route, dict) or not isinstance(quote, dict) or not valid_id(key)
                 or mention is not True or merchant is not None or sender != quote.get("sender_id"))):
             return None, "native_action_unverified"
@@ -59,7 +62,7 @@ class WeComGroupOutbound:
                 or quote.get("event_id") != wecom_event_id(route["binding_id"], route["account_id"],
                                                           route["group_id"], quote["message_id"])):
             return None, "native_action_unverified"
-        operation = NATIVE_MENTION_AND_QUOTE if mention else NATIVE_QUOTE
+        operation = NATIVE_MENTION if mention_only else NATIVE_MENTION_AND_QUOTE if mention else NATIVE_QUOTE
         proof = channel.capabilities(dict(route))
         if (not isinstance(proof, dict) or proof.get("route") != route
                 or not isinstance(proof.get("operations"), (list, tuple)) or operation not in proof["operations"]):
@@ -123,28 +126,18 @@ class WeComGroupOutbound:
                 return prior
             self.store.put(self.kind, key, {**identity, "status": "unknown", "reason": "attempt_not_reconciled",
                                            "reserved_at": self.clock()}, expected_version=0)
+        if identity.get("track_call_boundary") is True:
+            with self.store.transaction():
+                entry = self.store.get(self.kind, key)
+                action, reason = self._prepare_action(key, identity, prepare)
+                if action is None:
+                    return self._not_called(key, entry, reason)
+                self.store.put(self.kind, key, {**entry, "call_started_at": self.clock()})
         with self.store.transaction():
             entry = self.store.get(self.kind, key)
-            try:
-                action, reason = prepare()
-            except Exception:
-                action, reason = None, "preflight_evidence_unavailable"
+            action, reason = self._prepare_action(key, identity, prepare)
             if action is None:
-                return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": reason})
-            if action["action_key"] != key or action["route"] != identity["route"] or self.channel is None:
-                return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": "native_action_unverified"})
-            sources = {action["quote"]["event_id"], identity.get("purchase_event_id"), identity.get("arrival_event_id")} - {None}
-            for source_id in sources:
-                source = self.store.event_record(source_id)
-                if source and is_wecom_recovery(source["payload"]):
-                    return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": "wecom_recovery_no_send"})
-            if self.source_current is not None:
-                try:
-                    sources_current = self._sources_current(action, identity)
-                except Exception:
-                    sources_current = False
-                if not sources_current:
-                    return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": "native_source_not_authorized"})
+                return self._not_called(key, entry, reason)
             entry = {**entry, "operation": action["operation"], "mention_member_ids": action["mention_member_ids"],
                      "quoted_message_id": action["quote"]["message_id"], "attempted_at": self.clock()}
             try:
@@ -158,3 +151,33 @@ class WeComGroupOutbound:
             else:
                 entry["reason"] = "offline_receipt_unverified"
             return self.store.put(self.kind, key, entry)
+
+    def _not_called(self, key, entry, reason):
+        if entry.get("track_call_boundary") is True:
+            entry = {**entry, "never_called": True}
+        return self.store.put(self.kind, key, {**entry, "status": "not_sent", "reason": reason})
+
+    def _prepare_action(self, key, identity, prepare):
+        try:
+            action, reason = prepare()
+        except Exception:
+            return None, "preflight_evidence_unavailable"
+        if action is None:
+            return None, reason
+        if action["action_key"] != key or action["route"] != identity["route"] or self.channel is None:
+            return None, "native_action_unverified"
+        sources = {action["quote"]["event_id"], identity.get("purchase_event_id"), identity.get("arrival_event_id")} - {None}
+        for source_id in sources:
+            source = self.store.event_record(source_id)
+            if source and is_wecom_recovery(source["payload"]):
+                return None, "wecom_recovery_no_send"
+        if self.source_current is not None:
+            try:
+                sources_current = self._sources_current(action, identity)
+            except Exception:
+                sources_current = False
+            if not sources_current:
+                return None, "native_source_not_authorized"
+        if "call_deadline" in identity and self.clock() >= identity["call_deadline"]:
+            return None, "silent_at_decision_or_attempt"
+        return action, None

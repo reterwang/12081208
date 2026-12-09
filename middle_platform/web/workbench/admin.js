@@ -1000,7 +1000,7 @@ function groupWhitelistState(ctx) {
   const settings = ui(ctx);
   const session = ctx.session;
   if (settings.groupWhitelist?.session !== session || settings.groupWhitelist?.role !== session.role) {
-    settings.groupWhitelist = {session, role: session.role, draft: new Map()};
+    settings.groupWhitelist = {session, role: session.role, draft: new Map(), pickerOpen: false};
   }
   return settings.groupWhitelist;
 }
@@ -1037,6 +1037,13 @@ function applyGroupWhitelist(store, snapshot) {
   store.stale = false;
 }
 
+function groupWhitelistEffective(state, active, native) {
+  if (state === "confirmation_required") return {label: "待重新确认", tone: "warning"};
+  if (state === "handoff_unverified") return {label: "已选择，交接待核", tone: "warning"};
+  if (active) return {label: native ? "已接管" : "在白名单内", tone: "brand"};
+  return {label: "不参与", tone: "neutral"};
+}
+
 function renderGroupWhitelist(ctx) {
   if (!canReadPatrolMembers(ctx)) return "";
   const connected = environment(ctx).connected;
@@ -1046,30 +1053,55 @@ function renderGroupWhitelist(ctx) {
   const canConfigure = store.role === "admin" && !mobile();
   const options = Object.entries(GROUP_WHITELIST_LABELS).map(([value, label]) => ({value, label}));
   const query = String(store.query || "").trim().toLowerCase();
+  const native = snapshot?.native === true;
+  const identityNote = (identity) => ({pending: "商户身份后端未就绪", requires_member_approval: "业务身份须逐人核准",
+    sample: "仅原群样本身份，非真实商户后端"}[identity] || "");
   const rows = list(snapshot?.routes).filter(({route, name}) => `${name} ${route.group_id}`.toLowerCase().includes(query)).map(({route, name, category, active, status: state, member_count: count, business_identity: identity}) => {
     const key = groupSendKey(route);
-    const adjustment = snapshot.native ? `<label><input type="checkbox" data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" ${store.draft.get(key) === snapshot.mode ? "checked" : ""}${editable ? "" : " disabled"}> 纳入 ${escape(ctx, route.group_id)}</label>` : select(ctx, "分组草稿", "whitelist_category", options, store.draft.get(key),
+    const adjustment = native ? `<label><input type="checkbox" data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" ${store.draft.get(key) === snapshot.mode ? "checked" : ""}${editable ? "" : " disabled"}> 纳入 ${escape(ctx, route.group_id)}</label>` : select(ctx, "分组草稿", "whitelist_category", options, store.draft.get(key),
       `data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" aria-label="调整 ${escape(ctx, route.group_id)}（${escape(ctx, route.account_id)} / ${escape(ctx, route.binding_id)}）的分组"${editable ? "" : " disabled"}`);
-    const effective = state === "confirmation_required" ? "待重新确认" : state === "handoff_unverified" ? "已选择，交接待核" :
-      active && snapshot.native ? "已接管" : active ? "在白名单内" : "不参与";
-    const businessIdentity = {pending: "商户身份后端未就绪", requires_member_approval: "业务身份须逐人核准",
-      sample: "仅原群样本身份，非真实商户后端"}[identity];
-    return [`<strong>${escape(ctx, name || route.group_id)}</strong>${patrolScope(ctx, route)}${snapshot.native ? `<small>人数：${count ?? "未知"}</small>` : ""}`,
+    const effective = groupWhitelistEffective(state, active, native);
+    const note = identityNote(identity);
+    return [`<strong>${escape(ctx, name || route.group_id)}</strong>${patrolScope(ctx, route)}${native ? `<small>人数：${count ?? "未知"}</small>` : ""}`,
       escape(ctx, GROUP_WHITELIST_LABELS[category]),
-      ctx.badge(effective, active ? "brand" : "neutral") + (typeof businessIdentity === "string" ? `<small>${businessIdentity}</small>` : ""),
+      ctx.badge(effective.label, effective.tone) + (note ? `<small>${note}</small>` : ""),
       ...(canConfigure ? [adjustment] : [])];
   });
+  const selected = native ? list(snapshot?.routes).filter((entry) => store.draft.get(groupSendKey(entry.route)) === snapshot.mode
+      || entry.status === "confirmation_required") : [];
+  const chips = selected.map(({route, name, active, status: state, business_identity: identity}) => {
+    const effective = groupWhitelistEffective(state, active, true);
+    const note = identityNote(identity);
+    return `<span class="admin-group-chip"><strong>${escape(ctx, name || route.group_id)}</strong><small>${escape(ctx, route.group_id)} · ${effective.label}${note ? ` · ${note}` : ""}</small></span>`;
+  }).join("");
+  const pickerItems = native ? list(snapshot?.routes).filter(({route, name}) => `${name} ${route.group_id}`.toLowerCase().includes(query)).sort((left, right) => {
+    const leftChecked = store.draft.get(groupSendKey(left.route)) === snapshot.mode;
+    const rightChecked = store.draft.get(groupSendKey(right.route)) === snapshot.mode;
+    return Number(rightChecked) - Number(leftChecked);
+  }).map(({route, name, active, status: state, member_count: count}) => {
+    const key = groupSendKey(route);
+    const checked = store.draft.get(key) === snapshot.mode;
+    const effective = groupWhitelistEffective(state, active, true);
+    return `<li><label class="admin-checkbox"><input type="checkbox" data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" aria-label="纳入 ${escape(ctx, name || route.group_id)}（${escape(ctx, route.group_id)}）"${checked ? " checked" : ""}${editable ? "" : " disabled"}><span>${escape(ctx, name || route.group_id)}<small class="admin-cell-meta">${escape(ctx, route.group_id)} · 人数：${count ?? "未知"} · ${effective.label}</small></span></label>${ctx.badge(effective.label, effective.tone)}</li>`;
+  }) : [];
   const changes = groupWhitelistChanges(store);
   const status = busy === "read" ? "正在读取群白名单…" : busy === "save" ? "正在核对群白名单保存结果…"
-    : snapshot ? `${stale ? "上次核实模式" : "当前运行模式"}：${GROUP_WHITELIST_MODES[snapshot.mode]}（只读）`
+    : snapshot ? `${stale ? "上次核实模式" : "当前运行模式"}：${GROUP_WHITELIST_MODES[snapshot.mode]}（只读）${native ? ` · 已选 ${selected.length} 个群` : ""}`
       : feedback ? "" : "尚未读取群白名单。";
+  const nativePanel = native && snapshot ? `
+      ${selected.length ? `<p class="admin-group-chips" aria-label="已选群">${chips}</p>` : `<p class="admin-help">尚未勾选任何群。</p>`}
+      ${canConfigure ? button(ctx, store.pickerOpen ? "收起群列表" : "添加 / 调整群", "admin-group-whitelist-picker", {className: "ghost admin-desktop-write", disabled: !editable, disabledReason: stale ? "请先刷新群白名单" : "正在处理请求"}) : ""}
+      <div class="admin-group-picker"${store.pickerOpen ? "" : " hidden"}>
+        ${field(ctx, "按群名或原生群 ID 搜索", "group_query", store.query || "", {type: "search", draft: "group-whitelist-query"})}
+        <ul class="admin-patrol-roster" aria-label="可勾选接入的群">${pickerItems.join("") || "<li>没有匹配的群</li>"}</ul>
+      </div>` : "";
   return `<section class="card admin-policy-card admin-group-whitelist" aria-labelledby="admin-group-whitelist-title" aria-busy="${Boolean(connected && busy)}">
     <div class="admin-card-heading"><div><h2 id="admin-group-whitelist-title">${store.native ? "企微群接入" : "企微群白名单"}</h2><p class="muted">只选择当前绑定账号可核实的原生群。选择接管不授权发送。</p></div>
     ${connected ? button(ctx, snapshot || feedback ? "刷新群白名单" : "读取群白名单", "admin-group-whitelist-read", {disabled: busy, disabledReason: "正在处理请求"}) : ""}</div>
     ${connected ? `<p class="admin-help" role="status">${status}</p>${feedback ? `<div role="status">${notice(ctx, feedback.text, feedback.tone)}</div>` : ""}`
       : notice(ctx, "仅连接中台时可读取群白名单；本地演练不能配置正式接入范围。")}
     ${store.pending?.length ? `<ul>${store.pending.map(({route, name}) => `<li>${escape(ctx, name)} · ${patrolScope(ctx, route)} · 已保存，目录待核</li>`).join("")}</ul>` : ""}
-    ${connected && snapshot ? `${snapshot.native ? field(ctx, "按群名或原生群 ID 搜索", "group_query", store.query || "", {type: "search", draft: "group-whitelist-query"}) : ""}${table(ctx, ["已授权路由", stale ? "上次保存分组" : "已保存分组", stale ? "上次白名单状态" : "当前模式白名单", ...(canConfigure ? ["调整分组"] : [])], rows, "没有可配置的授权群路由")}
+    ${connected && snapshot ? `${native ? nativePanel : `${table(ctx, ["已授权路由", stale ? "上次保存分组" : "已保存分组", stale ? "上次白名单状态" : "当前模式白名单", ...(canConfigure ? ["调整分组"] : [])], rows, "没有可配置的授权群路由")}`}
       <p class="admin-help">测试模式不外发；正式模式仍须遵守独立的规则和发送开关。保存不启用规则、不回放历史、不发送消息。</p>
       ${canConfigure ? `<footer class="admin-card-footer"><span class="muted" data-whitelist-status role="status">${groupWhitelistStatus(changes)}</span>${button(ctx, "核对后保存", "admin-group-whitelist-confirm", {className: "primary admin-desktop-write", disabled: !editable || !changes.length, disabledReason: stale ? "请先刷新群白名单" : "没有修改或正在处理请求"})}</footer>`
         : '<p class="admin-help">仅电脑端管理员可以修改分组。</p>'}` : ""}
@@ -1193,8 +1225,9 @@ function renderGlobalEmployees(ctx) {
   const statuses = {employee: "员工", non_employee: "非员工 · 商户权限另核", legacy_conflict: "旧角色冲突 · 待处理", review: "当前在群身份待核"};
   const reasons = {identity_continuity_unproven: "原角色的身份延续待核", legacy_membership_changed: "旧入群代次不匹配", roster_unavailable: "当前原生名单待核"};
   const query = store.query.trim().toLowerCase();
+  const groupLabel = (id) => list(groupWhitelistState(ctx).snapshot?.routes).find((row) => row.route.group_id === id)?.name || id;
   const rows = list(domain?.members).filter((member) => patrolSearchValue(member).includes(query)).map((member) =>
-    `<li><label class="admin-checkbox"><input type="checkbox" data-action="admin-input" data-draft="global-employee" value="${escape(ctx, member.member_id)}" ${store.selected?.has(member.member_id) ? "checked" : ""}${editable && (member.groups.length || member.employee) ? "" : " disabled"}> <span>${escape(ctx, member.nickname || "未提供昵称")} · ${escape(ctx, member.member_id)}<small class="admin-cell-meta">${escape(ctx, member.groups.join("、") || "当前不在可核实的接管群")}</small></span></label>${ctx.badge(statuses[member.status] || statuses.review, member.status === "employee" ? "brand" : "neutral")}${reasons[member.review_reason] ? `<small>${reasons[member.review_reason]}</small>` : ""}</li>`);
+    `<li><label class="admin-checkbox"><input type="checkbox" data-action="admin-input" data-draft="global-employee" value="${escape(ctx, member.member_id)}" ${store.selected?.has(member.member_id) ? "checked" : ""}${editable && (member.groups.length || member.employee) ? "" : " disabled"}> <span>${escape(ctx, member.nickname || "未提供昵称")} · ${escape(ctx, member.member_id)}<small class="admin-cell-meta">${escape(ctx, member.groups.map(groupLabel).join("、") || "当前不在可核实的接管群")}</small></span></label>${ctx.badge(statuses[member.status] || statuses.review, member.status === "employee" ? "brand" : "neutral")}${reasons[member.review_reason] ? `<small>${reasons[member.review_reason]}</small>` : ""}</li>`);
   return `<section class="card admin-policy-card admin-patrol-card" aria-label="全局员工名单"><div class="admin-card-heading"><div><h2>全局员工名单</h2><p class="muted">同一账号和绑定中的原生成员只维护一次；不会授权商户交易。</p></div>${button(ctx, "刷新全局员工", "admin-global-employees-read", {disabled: store.busy})}</div>
     ${store.feedback ? notice(ctx, store.feedback, store.stale ? "warning" : "brand") : ""}
     ${store.snapshot?.configured === false ? '<p>中台尚未启用原生群接管。</p>' : ""}
@@ -2015,6 +2048,10 @@ export async function handleAdminAction(action, element, ctx) {
     const store = groupWhitelistState(ctx);
     if (action === "admin-group-whitelist-read") await reloadGroupWhitelist(ctx, store);
     if (action === "admin-group-whitelist-confirm") confirmGroupWhitelist(ctx, store);
+    if (action === "admin-group-whitelist-picker" && canEditGroupWhitelist(ctx, store)) {
+      store.pickerOpen = !store.pickerOpen;
+      ctx.render();
+    }
     return true;
   }
   if (action === "admin-global-employees-read" || action === "admin-global-employees-save") {

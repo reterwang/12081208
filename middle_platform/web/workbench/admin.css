@@ -76,6 +76,14 @@ input.admin-toggle { appearance: none; box-sizing: border-box; width: 34px; min-
 .admin-patrol-roster .admin-checkbox { flex: 1; min-width: 0; font-size: 14px; white-space: normal; cursor: pointer; }
 .admin-patrol-roster .admin-checkbox input { flex-shrink: 0; }
 .admin-patrol-roster .admin-checkbox:has(input:disabled) { cursor: default; }
+.admin-group-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.admin-group-chip { display: inline-flex; flex-direction: column; gap: 2px; max-width: 100%; padding: 6px 12px;
+  border: 1px solid var(--border, #e0e8eb); border-radius: 999px; background: var(--panel, #f7fafb);
+  font-size: 13px; overflow-wrap: anywhere; }
+.admin-group-chip small { color: var(--muted, #657d87); font-size: 12px; }
+.admin-group-picker { margin: 12px 0; padding: 12px; border: 1px solid var(--border, #e0e8eb);
+  border-radius: 6px; background: var(--panel, #f7fafb); }
+.admin-group-picker .admin-patrol-roster { max-height: 360px; }
 .admin-patrol-card [role="status"]:empty, .admin-group-whitelist [role="status"]:empty { display: none; }
 .admin-wecom-rule-card { margin-top: 20px; }
 .admin-wecom-rule-form, .admin-wecom-rule-toggles { display: grid; gap: 12px; }

@@ -152,16 +152,31 @@ assert.match(panel(), /未能核实当前群白名单/);
 assert.doesNotMatch(panel(), /<select /);
 
 readOverride = () => ({...snapshot, native: true, mode: 'test', routes: [
-  {route: testRoute, name: '样本群', category: 'test', active: false, status: 'handoff_unverified', business_identity: 'sample'},
-  {route: productionRoute, name: '独立后端群', category: 'test', active: true, status: 'active', business_identity: 'requires_member_approval'},
-  {route: offRoute, name: '无后端群', category: 'test', active: false, status: 'handoff_unverified', business_identity: 'pending'},
+  {route: testRoute, name: '样本群', category: 'test', active: false, status: 'handoff_unverified', business_identity: 'sample', member_count: 11},
+  {route: productionRoute, name: '独立后端群', category: 'test', active: true, status: 'active', business_identity: 'requires_member_approval', member_count: 24},
+  {route: offRoute, name: '无后端群', category: 'test', active: false, status: 'handoff_unverified', business_identity: 'pending', member_count: 5},
 ]});
 await read();
-const row = (name) => panel().split('<tr>').find((line) => line.includes(`<strong>${name}</strong>`));
-assert.match(row('样本群'), /交接待核.*仅原群样本身份，非真实商户后端/);
-assert.match(row('独立后端群'), /已接管.*业务身份须逐人核准/);
-assert.doesNotMatch(row('独立后端群'), /商户身份后端未就绪/);
-assert.match(row('无后端群'), /交接待核.*商户身份后端未就绪/);
+assert.match(panel(), /企微群接入/);
+assert.match(panel(), /已选 3 个群/);
+assert.doesNotMatch(panel(), /<table /);
+assert.match(panel(), /样本群.*R:test-group.*交接待核.*仅原群样本身份，非真实商户后端/s);
+assert.match(panel(), /独立后端群.*已接管.*业务身份须逐人核准/s);
+assert.match(panel(), /无后端群.*交接待核.*商户身份后端未就绪/s);
+assert.match(panel(), /class="admin-group-picker" hidden/);
+const pick = (route, checked) => action('admin-input', {type: 'checkbox', checked, dataset: {draft: 'group-whitelist', routeKey: routeKey(route)}});
+await action('admin-group-whitelist-picker');
+assert.doesNotMatch(panel(), /class="admin-group-picker" hidden/);
+assert.match(panel(), /无后端群.*R:other-approved.*人数：5/s);
+await pick(offRoute, false);
+assert.match(panel(), /1 个路由的分组尚未保存/);
+await confirm();
+assert.match(modal.body, /无后端群/);
+await modal.onSubmit();
+assert.deepEqual(calls.at(-1).body.selections, [
+  {route: testRoute, category: 'test'}, {route: productionRoute, category: 'test'}, {route: offRoute, category: 'off'},
+]);
+assert.match(panel(), /已选 2 个群/);
 
 ctx.session = {...adminSession, mode: 'simulation'};
 const beforeSimulation = calls.length;

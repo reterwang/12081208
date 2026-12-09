@@ -25,6 +25,7 @@ USER_CONFIG = {
     "page_size": 100,
     "max_members": 1000,
     "timeout_seconds": 5,
+    "native_group_onboarding": True,
     "dry_run": True,
 }
 
@@ -49,6 +50,8 @@ def prepare(root, registry_db, python_executable, commit, *, write=False, option
     if (options["timeout_seconds"] <= 0 or options["cache_seconds"] < 0
             or not 1 <= options["page_size"] <= 100 or options["max_members"] < options["page_size"]):
         raise ValueError("Invalid native member query limits")
+    if type(options["native_group_onboarding"]) is not bool:
+        raise ValueError("native group onboarding requires an explicit boolean")
     root = Path(root).resolve(strict=True)
     original_file = root / "q13-inbound-runtime" / "backend.settings.json"
     original = read_object(original_file)
@@ -107,6 +110,7 @@ def prepare(root, registry_db, python_executable, commit, *, write=False, option
                             "registry_db": str(registry_db), "runtime_state_file": str(state_file),
                             "cache_seconds": options["cache_seconds"], "page_size": options["page_size"],
                             "max_members": options["max_members"], "timeout": options["timeout_seconds"]},
+        **({"native_group_onboarding": True} if options["native_group_onboarding"] else {}),
     }
     for field in ("admin_password_file", "operator_password_file", "remote_password_file", "remember_login_key_file"):
         if not Path(frontend[field]).is_file():
@@ -134,6 +138,8 @@ def main():
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=USER_CONFIG[name])
     for name in ("cache_seconds", "timeout_seconds"):
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=USER_CONFIG[name])
+    parser.add_argument("--native-group-onboarding", action=argparse.BooleanOptionalAction,
+                        default=USER_CONFIG["native_group_onboarding"])
     parser.add_argument("--write", action="store_true", default=not USER_CONFIG["dry_run"])
     options = parser.parse_args()
     try:

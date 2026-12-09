@@ -255,6 +255,142 @@ def test_s08_machine_authorization_and_exact_payload_are_independent(echo_quote)
     assert receipt["steps"]["mention"]["state"] == "submitted"
 
 
+def publish_arrival_source(quote, message, sender):
+    with quote.patch.context() as patch:
+        patch.delenv("SCRM_TRADE_INBOX_ENABLED")
+        return quote.publish(callback(message, int(quote.clock()), sender=sender, text="合成商品消息 15 Pro"))
+
+
+def arrival_request(quote, previous, module, *, message="830001", buyer="synthetic-arrival-buyer", key="a" * 64):
+    purchase_id = publish_arrival_source(quote, message, buyer)
+    return {**previous, "purpose": module.ARRIVAL_PURPOSE, "purchase_source_event_id": purchase_id,
+            "purchase_message_id": message, "purchase_sender_id": buyer, "arrival_action_key": key,
+            "quote_enabled": True, "mention_enabled": True, "mention_text": "查看到货 {原样} @普通文本"}
+
+
+def inspect_arrival(module, body, receipt):
+    payload = {field: body[field] for field in (*module.ROUTE_FIELDS, *module.ARRIVAL_FIELDS,
+                                               "source_event_id", "sender_id", "purpose")}
+    return payload | {"action_key": receipt["action_key"], "quoted_message_id": body["message_id"]}
+
+
+@pytest.mark.parametrize("competition", [None, "legacy", "arrival"])
+def test_arrival_echo_checks_indistinguishable_started_references_across_all_purposes(echo_quote, competition):
+    quote, previous = echo_quote
+    module = sys.modules["scrm_wecom_test_quote"]
+    quote.patch.setenv(module.ARRIVAL_ENABLED, "true")
+    executor = quote.scrm.wecom_test_quote_executor()
+    authorization = "Bearer " + TOKEN
+    body = arrival_request(quote, previous, module)
+    if competition:
+        other = previous if competition == "legacy" else arrival_request(
+            quote, previous, module, message="830002", buyer="synthetic-other-buyer", key="b" * 64)
+        assert executor.send(other, authorization)["state"] == "unknown"
+        quote.commands.clear()
+
+    def respond(command):
+        if command["type"] == 11068:
+            persist_echo(quote, echo_event(quote, body))
+
+    quote.on_response = respond
+    receipt = executor.send(body, authorization)
+    assert receipt["action_key"] == module.ARRIVAL_PREFIX + body["arrival_action_key"]
+    assert receipt["quoted_message_id"] == previous["message_id"] and receipt["sender_id"] == previous["sender_id"]
+    assert receipt["mention_member_ids"] == [body["purchase_sender_id"]]
+    assert receipt["arrival_quote_local_echo_confirmed"] is (competition is None)
+    assert receipt["state"] == ("unknown" if competition else "submitted")
+    commands = [11035, 11068] + ([] if competition else [11069])
+    assert [command["type"] for command in quote.commands] == commands
+    if not competition:
+        assert quote.commands[-1]["data"]["at_list"] == [body["purchase_sender_id"]]
+    assert executor.send({**body, "expires_at": body["expires_at"] + 1}, authorization) == receipt
+    with pytest.raises(module.ChannelExecutionError) as conflict:
+        executor.send({**body, "purchase_sender_id": "unrelated-buyer"}, authorization)
+    assert conflict.value.code == "wecom_test_quote_identity_conflict"
+    inspect = inspect_arrival(module, body, receipt)
+    executor.lease_authorized = lambda: False
+    before = deepcopy(quote.case.rows("middle_platform_outbound"))
+    result = executor.inspect(inspect, authorization)
+    assert result["state"] == receipt["state"] and result["expires_at"] == body["expires_at"]
+    assert ("local_echo" in result) is (competition is None)
+    for invalid in ({**inspect, "purpose": "unknown"}, {**inspect, "purchase_sender_id": previous["sender_id"]},
+                    {**inspect, "sender_id": body["purchase_sender_id"]}, {**inspect, "arrival_action_key": "c" * 64}):
+        with pytest.raises(module.ChannelExecutionError):
+            executor.inspect(invalid, authorization)
+    assert [command["type"] for command in quote.commands] == commands
+    assert quote.case.rows("middle_platform_outbound") == before
+
+
+@pytest.mark.parametrize("problem", [None, "buyer_raw", "seller_raw", "wrong_buyer", "before_start", "recovery"])
+def test_arrival_mention_only_requires_two_live_unmodified_accepted_sources(echo_quote, problem):
+    quote, previous = echo_quote
+    module = sys.modules["scrm_wecom_test_quote"]
+    body = {**arrival_request(quote, previous, module), "quote_enabled": False, "text": ""}
+    authorization = "Bearer " + TOKEN
+    executor = quote.scrm.wecom_test_quote_executor()
+    with pytest.raises(module.ChannelExecutionError) as disabled:
+        executor.send(body, authorization)
+    assert disabled.value.code == "wecom_test_arrival_disabled"
+    quote.patch.setenv(module.ARRIVAL_ENABLED, "true")
+    if problem in ("buyer_raw", "seller_raw"):
+        update(quote, "UPDATE messages SET raw_json=json_set(raw_json,'$.data.content','changed') WHERE message_id=?",
+               (body["purchase_message_id"] if problem == "buyer_raw" else body["message_id"],))
+    elif problem == "wrong_buyer":
+        body["purchase_sender_id"] = previous["sender_id"]
+    elif problem == "before_start":
+        cutoff = quote.clock()
+        quote.clock.advance(1)
+        body.update(message_id="830003", sender_id="fresh-seller",
+                    source_event_id=publish_arrival_source(quote, "830003", "fresh-seller"))
+        executor.cutoff = lambda: cutoff
+    elif problem == "recovery":
+        update(quote, "UPDATE middle_platform_source_outbox SET payload_json=json_set(payload_json,'$.delivery_mode','recovery') WHERE event_id=?",
+               (body["purchase_source_event_id"],))
+    if problem:
+        with pytest.raises(module.ChannelExecutionError):
+            executor.send(body, authorization)
+        assert not quote.commands and not quote.case.rows("middle_platform_outbound")
+    else:
+        receipt = executor.send(body, authorization)
+        assert [command["type"] for command in quote.commands] == [11035, 11069]
+        assert quote.commands[-1]["data"]["at_list"] == [body["purchase_sender_id"]]
+        assert receipt["steps"]["quote"]["reason"] == "configured_disabled"
+        assert receipt["steps"]["mention"]["state"] == "submitted"
+
+
+@pytest.mark.parametrize("change", ["client", "lease", "purchase_pending", "seller_pending", "expiry"])
+def test_arrival_rechecks_both_sources_and_session_after_quote_submission(echo_quote, change):
+    quote, previous = echo_quote
+    module = sys.modules["scrm_wecom_test_quote"]
+    body = arrival_request(quote, previous, module)
+    quote.patch.setenv(module.ARRIVAL_ENABLED, "true")
+    executor = quote.scrm.wecom_test_quote_executor()
+    authorization = "Bearer " + TOKEN
+    quote.quote_response = {"type": 11068, "code": 200, "client": CLIENT}
+
+    def respond(command):
+        if command["type"] != 11068:
+            return
+        if change == "lease":
+            quote.patch.setattr(quote.scrm.AUTH_CONTROLLER, "device_lease_authorized", lambda: False)
+        elif change == "client":
+            quote.update_client(client_id=CLIENT + 1)
+        elif change == "expiry":
+            quote.clock.advance(60)
+        else:
+            field = "source_event_id" if change == "seller_pending" else "purchase_source_event_id"
+            update(quote, "UPDATE middle_platform_source_outbox SET status='pending' WHERE event_id=?", (body[field],))
+
+    quote.on_response = respond
+    receipt = executor.send(body, authorization)
+    assert receipt["state"] == "partial"
+    assert receipt["steps"]["quote"]["state"] == "submitted"
+    assert receipt["steps"]["mention"]["state"] == "blocked"
+    inspect = executor.inspect(inspect_arrival(module, body, receipt), authorization)
+    assert inspect["steps"] == receipt["steps"] and inspect["expires_at"] == body["expires_at"]
+    assert [command["type"] for command in quote.commands] == [11035, 11068]
+
+
 @pytest.mark.parametrize("problem", [
     "group", "sender", "receiver", "client", "target", "missing_target", "ambiguous_target", "body",
     "content", "history", "replay", "recovery", "event_type", "personal", "direction", "is_self",

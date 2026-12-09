@@ -12,12 +12,24 @@ from tests.test_workbench_wecom_group_replies import replies
 from tests.test_workbench_wecom_group_rules import case, enable, offline, partial, purchase, records, run, settings, write
 
 
-def setup(case, hour=2, minute=0, buyers=("buyer",)):
+def configure(case, quote=True, mention=True, **copy):
+    config = case.service.reply_configuration
+    scenario = "purchase_arrival"
+    previous = config.snapshot(scenario)["global"]
+    return config.save({"scenario": scenario, "route": None, "expected_version": previous["version"],
+        "expected_global_version": previous["version"], "modes": {},
+        "values": {**previous["values"], "quote_enabled": quote, "mention_enabled": mention, **copy}},
+        {"role": "admin", "id": "fixture"})
+
+
+def setup(case, hour=2, minute=0, buyers=("buyer",), *, quote=True, mention=False):
     case.clock.now = datetime(2026, 11, 13, hour, minute, tzinfo=timezone.utc).timestamp()
     enable(case)
     enable(case, rule="purchase_followup")
+    configure(case, quote, mention)
+    case.capabilities.append("native_mention")
     case.roster[:] = [{"merchant_id": buyer, "member_id": buyer, "current": True,
-                       "verified": True, "mentionable": True} for buyer in buyers]
+                       "verified": True, "mentionable": True} for buyer in (*buyers, "seller")]
     purchases = [purchase(case, f"求购合成手机 {buyer}", sender=buyer, quantity=2) for buyer in buyers]
     run(case, 300)
     assert all(records(case)[buy["event_id"]]["state"] == "empty" for buy in purchases)
@@ -29,24 +41,61 @@ def review(case, buy):
     return records(case)[buy["event_id"]]["arrival_push"]
 
 
+@pytest.mark.parametrize("quote,mention,missing", [(True, True, None), (True, False, None), (False, True, None),
+    (False, False, None), (False, True, "seller"), (False, True, "buyer"), (True, False, "seller"), (True, False, "buyer")])
+def test_arrival_segments_require_both_current_roster_identities(replies, quote, mention, missing):
+    case = replies
+    buy, = setup(case, quote=quote, mention=mention)
+    if missing:
+        case.roster[:] = [member for member in case.roster if member["member_id"] != missing]
+    post = admit(case, advance=10)
+    result = review(case, buy)
+    expected = [] if missing else [operation for operation, enabled in (("native_quote", quote), ("native_mention", mention)) if enabled]
+    assert [action["operation"] for action in case.channel.calls] == expected
+    for action in case.channel.calls:
+        assert action["quote"]["message_id"] == post["message_id"] and action["quote"]["sender_id"] == post["sender_id"]
+        assert action["mention_member_ids"] == ([buy["sender_id"]] if action["operation"] == "native_mention" else [])
+    assert result["status"] == ("submitted" if expected else "not_sent")
+    for name, enabled in (("quote", quote), ("mention", mention)):
+        assert result["steps"][name]["state"] == ("submitted" if enabled and not missing else "not_sent")
+        if not enabled:
+            assert result["steps"][name]["reason"] == "configured_disabled"
+
+
+def test_explicit_failed_quote_stops_native_mention(replies):
+    buy, = setup(replies, mention=True)
+    replies.channel.respond = lambda action: {"action": action, "status": "failed", "receipt_id": "offline:failed"}
+    admit(replies, advance=10)
+    assert [action["operation"] for action in replies.channel.calls] == ["native_quote"]
+    assert review(replies, buy)["steps"]["mention"]["state"] == "not_sent"
+
+
 def test_same_day_arrival_targets_each_buyer_once(replies):
     case = replies
-    purchases = setup(case, buyers=("buyer", "buyer-two"))
+    purchases = setup(case, buyers=("buyer", "buyer-two"), mention=True)
     post = admit(case, "  合规新货\nhttps://short.example/phone  ", advance=10)
-    assert {tuple(action["mention_member_ids"]) for action in case.channel.calls} == {("buyer",), ("buyer-two",)}
+    assert {tuple(action["mention_member_ids"]) for action in case.channel.calls} == {(), ("buyer",), ("buyer-two",)}
+    assert [action["operation"] for action in case.channel.calls] == ["native_quote", "native_mention"] * 2
     for action in case.channel.calls:
-        assert action["route"] == case.route and action["operation"] == "native_mention_and_quote"
+        assert action["route"] == case.route and action["quote"]["sender_id"] == "seller"
         assert action["quote"]["message_id"] == post["message_id"]
         assert action["quote"]["text"] == post["content"]["text"]
         assert "https://" not in action["text"]
+    parents = []
     for buy in purchases:
         result = review(case, buy)
         assert result["trigger"]["event_id"] == post["event_id"] and result["empty"]["state"] == "empty"
         assert result["actions"][0]["status"] == "submitted"
+        key = result["actions"][0]["action_key"]
+        parents.append(key)
+        assert result["reply_plan"]["mention_target"] == buy["sender_id"]
+        assert {action["action_key"] for action in case.channel.calls if action["action_key"].startswith(key)} == {
+            key + ":quote", key + ":mention"}
+    assert len(set(parents)) == 2
     case.start(reminders=False)
     assert case.ingest(post)["status"] == "duplicate"
     run(case, 31)
-    assert len(case.channel.calls) == 2 and not suggestions(case) and not case.messenger.sends
+    assert len(case.channel.calls) == 4 and not suggestions(case) and not case.messenger.sends
 
 
 def test_morning_silence_wakes_once_at_open(replies):
@@ -58,14 +107,17 @@ def test_morning_silence_wakes_once_at_open(replies):
     due = datetime(2026, 11, 13, 1, tzinfo=timezone.utc).timestamp()
     assert result["due_at"] == due
     assert any(datetime.fromisoformat(item["at"]).timestamp() == due for item in run(case)["later"])
+    configure(case, True, True, quote_text="热保存不改历史")
     case.start(reminders=False)
     case.clock.now = due
     run(case)
     run(case)
     assert len(case.channel.calls) == 1 and case.channel.calls[0]["quote"]["event_id"] == post["event_id"]
+    assert case.channel.calls[0]["text"] == result["reply_plan"]["quote_text"]
+    assert review(case, buy)["reply_plan"] == result["reply_plan"]
 
 
-def test_recovered_arrival_does_not_push_even_if_later_recheck_can_quote_a_fresh_post(replies):
+def test_recovered_arrival_cannot_switch_to_a_fresh_post(replies):
     case = replies
     buy, = setup(case, 0, 30)
     recovered = admit(case, advance=10, delivery_mode="recovery")
@@ -76,7 +128,7 @@ def test_recovered_arrival_does_not_push_even_if_later_recheck_can_quote_a_fresh
     run(case)
     result = review(case, buy)
     assert result["trigger"]["event_id"] == recovered["event_id"]
-    assert fresh["message_id"] in {item["quoted_message_id"] for item in result["actions"]}
+    assert result["reply_plan"]["quote_target"]["message_id"] == recovered["message_id"] != fresh["message_id"]
     assert all((item["status"], item["reason"]) == ("not_sent", "wecom_recovery_no_send") for item in result["actions"])
     assert not case.channel.calls
 
@@ -97,7 +149,7 @@ def test_same_day_stock_released_after_midnight_only_suggests(replies, late_disc
 
 
 @pytest.mark.parametrize("ordered", [True, False])
-def test_batch_proves_first_arrival_and_quotes_latest_distinct_three(replies, ordered):
+def test_batch_proves_first_arrival_and_quotes_only_that_post(replies, ordered):
     case = replies
     buy, = setup(case)
     evidence, rules = case.service.group_product_posts.evidence, case.service.group_rules
@@ -127,7 +179,7 @@ def test_batch_proves_first_arrival_and_quotes_latest_distinct_three(replies, or
         return
     result = review(case, buy)
     assert result["trigger"]["event_id"] == posts[0]["event_id"]
-    expected = [posts[index] for index in (4, 2, 1)]
+    expected = posts[:1]
     assert [act["quote"]["event_id"] for act in case.channel.calls] == [post["event_id"] for post in expected]
     assert [act["quote"]["text"] for act in case.channel.calls] == [post["content"]["text"] for post in expected]
 
@@ -155,7 +207,7 @@ def test_waiting_is_canceled_if_other_qualification_fails(replies, change):
     elif change == "identity":
         case.roster.append({**case.roster[0], "member_id": "duplicate"})
     elif change == "capability":
-        case.capabilities = ["native_quote"]
+        case.capabilities = ["native_mention_and_quote"]
     elif change == "activation":
         enable(case, rule="purchase_followup", enabled=False)
         enable(case, rule="purchase_followup")
@@ -186,7 +238,7 @@ def test_invalid_channel_does_not_enter_silent_wait(replies):
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_indeterminate_arrival_attempt_survives_restart(replies, interrupted):
     case = replies
-    buy, = setup(case)
+    buy, = setup(case, mention=True)
     case.clock.advance(10)
     post = offer(case)
     case.ingest(post)
@@ -209,6 +261,7 @@ def test_indeterminate_arrival_attempt_survives_restart(replies, interrupted):
     assert len(case.channel.calls) == 1
     action, = review(case, buy)["actions"]
     assert action["status"] == "unknown" and "receipt_id" not in action
+    assert action["steps"]["mention"]["state"] == "not_sent"
 
 
 def test_old_transition_is_not_backfilled_after_upgrade(replies, monkeypatch):

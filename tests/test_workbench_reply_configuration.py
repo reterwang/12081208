@@ -43,7 +43,7 @@ def application(case, tmp_path, monkeypatch, request):
     return create_app(tmp_path / "configuration-ui", users=USERS, mode="connected", runtime=runtime)
 
 
-@pytest.mark.parametrize("scenario", ["purchase_first_matched", "purchase_first_empty", "new_seller_exposure"])
+@pytest.mark.parametrize("scenario", ["purchase_first_matched", "purchase_first_empty", "new_seller_exposure", "purchase_arrival"])
 def test_purchase_copy_sources_restore_backup_and_check_both_versions(application, case, scenario):
     admin = application.test_client()
     headers = login(admin, "reply_admin")
@@ -108,7 +108,7 @@ def test_connected_save_returns_only_the_structured_purchase_validation_error(ca
 
 
 @pytest.mark.parametrize("role", ["admin", "reply_admin"])
-@pytest.mark.parametrize("scenario", ["publication_link_missing", "independent_advertisement", "new_seller_exposure"])
+@pytest.mark.parametrize("scenario", ["publication_link_missing", "independent_advertisement", "new_seller_exposure", "purchase_arrival"])
 def test_authorized_editor_saves_and_reads_through_the_real_runtime_roles(application, case, role, scenario):
     client = application.test_client()
     headers = login(client, role)
@@ -174,6 +174,9 @@ def test_reply_editor_uses_an_empty_configuration_shell_and_cannot_change_busine
     assert client.get("/api/workbench/wecom-group-rules").status_code == 403
     draft = edit(case.service.reply_configuration, case.route)
     assert client.post(PATH + "/preview", headers=headers, json={**draft, "preview_event_id": "historical"}).status_code == 403
+    draft = edit(case.service.reply_configuration, case.route, scenario="purchase_arrival")
+    assert "arrival_push_records" not in state.json
+    assert client.post(PATH + "/preview", headers=headers, json={**draft, "preview_event_id": "0" * 64}).status_code == 403
 
 
 def test_preview_event_id_cannot_replace_exact_route_or_appear_in_a_save(application, case):

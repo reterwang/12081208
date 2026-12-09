@@ -77,7 +77,7 @@ class WeComGroupArrivals:
         if post["short_link"] in other_links:
             return
         for row in self.store.list(self.rules.decision_kind):
-            if (row["state"] != "empty" or row["reason"] != "complete_group_post_check"
+            if (row["state"] != "empty" or row["reason"] != self.rules.arrival_empty_reason
                     or any(row.get(field) != value for field, value in route.items())
                     or not start < row["occurred_at"] <= row["decided_at"] < post["occurred_at"]):
                 continue
@@ -93,14 +93,15 @@ class WeComGroupArrivals:
             source = self.store.event_record(row["event_id"])["payload"]
             transition["purchase"]["text"] = source["content"].get("text", "")
             args = (row, row["filters"], row["quantity"])
-            if self.rules._lookup(*args, links=other_links)[:2] != ("empty", "complete_group_post_check"):
+            without = self.rules._lookup(*args, links=other_links)[:2]
+            if without != ("empty", self.rules.arrival_empty_reason):
                 continue
             state, reason, matches = self.rules._lookup(*args, links=visible_links)
             if state != "matched" or len(matches) != 1 or matches[0]["event_id"] != post["event_id"]:
                 continue
             transition = {**transition, "id": identifier, "match": matches[0],
                 "state": state, "reason": reason, "checked_at": now,
-                "without_arrival": {"state": "empty", "reason": "complete_group_post_check", "checked_at": now}}
+                "without_arrival": {"state": without[0], "reason": without[1], "checked_at": now}}
             transition = self.trade.group_arrival_push.capture(transition, activation, expires)
             transition = self.store.put(self.transition_kind, identifier, transition, expected_version=0)
             if _day(post["occurred_at"]) > _day(row["occurred_at"]):
@@ -112,7 +113,8 @@ class WeComGroupArrivals:
 
     def _still_matched(self, transition):
         empty, match, purchase = (transition[field] for field in ("empty", "match", "purchase"))
-        state, _, matches = self.rules._lookup(purchase, empty["filters"], empty["quantity"], links={match["short_link"]})
+        state, _, matches = self.rules._lookup({**purchase, "merchant_id": empty["merchant_id"]},
+                                              empty["filters"], empty["quantity"], links={match["short_link"]})
         return state == "matched" and any((item["event_id"], item["product_id"]) == (match["event_id"], match["product_id"])
                                           for item in matches)
 

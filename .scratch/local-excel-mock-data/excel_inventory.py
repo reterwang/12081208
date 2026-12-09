@@ -277,6 +277,8 @@ class ExcelMessageSupplies(GroupMessageSupplies):
 
 
 class ExcelSupplyRules(LocalSampleRules):
+    arrival_empty_reason = "checked_group_message_supplies"
+
     def _lookup(self, row, filters, quantity, *, links=None):
         if _coordinates(row) != self.backend.route or quantity is not None and (type(quantity) is not int or quantity <= 0):
             return "unknown", "excel_supply_route_or_quantity_unverified", []

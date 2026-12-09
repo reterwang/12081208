@@ -227,7 +227,7 @@ def save_configured_purchase(harness, branch, quote_enabled, mention_enabled, *,
     return path, headers, {**draft, "expected_version": response.json["routes"][0]["version"]}
 
 
-def install_synthetic_native_quote(harness, directory, *, seller=False):
+def install_synthetic_native_quote(harness, directory, *, seller=False, arrival=False):
     source = Path(__file__).resolve().parents[2] / "integrations" / "scrm106"
     harness.patch.syspath_prepend(str(source))
     from scrm_middle_platform import ensure_middle_platform_schema
@@ -249,7 +249,7 @@ def install_synthetic_native_quote(harness, directory, *, seller=False):
     client_file = write_json(directory / "synthetic-scrm-client.json", {"binding_id": binding, "weling_user_id": account,
         "online": True, "client_id": client, "updated_at": start})
     key_file = directory / "synthetic-scrm-quote.key"
-    if seller:
+    if seller or arrival:
         key_file = Path(harness.deployment["config"]["local_reply"]["quote_key_file"])
     else:
         key_file.write_text("synthetic-executor-quote-key-" * 3, encoding="ascii")
@@ -262,6 +262,8 @@ def install_synthetic_native_quote(harness, directory, *, seller=False):
         "MIDDLE_PLATFORM_WECOM_TEST_QUOTE_KEY_FILE": str(key_file)}
     if seller:
         environment["MIDDLE_PLATFORM_WECOM_TEST_NEW_SELLER_ENABLED"] = "true"
+    if arrival:
+        environment["MIDDLE_PLATFORM_WECOM_TEST_ARRIVAL_ENABLED"] = "true"
     calls = []
 
     def vendor(client_id, kind, data, *, verify):
@@ -298,7 +300,7 @@ def install_synthetic_native_quote(harness, directory, *, seller=False):
                 account, binding, group, message, json.dumps(event), at, at, at, at))
 
     endpoint = harness.service.test_purchase_quotes.endpoint
-    if seller:
+    if seller or arrival:
         harness.patch.setattr(endpoint, "request", ENDPOINT_REQUEST.__get__(endpoint, JsonEndpoint))
         harness.patch.setattr(endpoint, "transport", request)
     else:

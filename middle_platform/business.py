@@ -22,9 +22,10 @@ from .posting_roster import PostingRoster
 from .store import TradeConflict, TradeStore, encode
 from .seller import SELLER_REASONS
 from .wecom_group_arrival_push import WeComGroupArrivalPush
+from .wecom_group_arrivals import WeComGroupArrivals
 from .wecom_group_outbound import WeComGroupOutbound
 from .wecom_group_replies import WeComGroupReplies
-from .wecom_group_rules import WeComGroupRules, _coordinates
+from .wecom_group_rules import WeComGroupRules, _coordinates, route_key
 from .wecom_group_whitelist import WeComGroupWhitelist, wecom_group_route_file_reader
 from .wecom_new_seller import WeComNewSeller
 from .wecom_reply_configuration import WeComReplyConfiguration
@@ -459,7 +460,9 @@ class TradeService:
                 self.store.put("batch", batch["id"], {**batch, "state": "blocked"})
             return
         direct_seller = self.message_supplies.handles(batch)
-        self.group_product_posts.collect(batch, member)
+        defer_arrivals = direct_seller and self.group_arrival_push.local is not None
+        admitted = (self.group_product_posts.collect(batch, member, defer_arrivals=True) if defer_arrivals
+                    else self.group_product_posts.collect(batch, member))
         seller = batch["recognition"].get("seller_intake") or {}
         if seller and seller.get("status") != "not_seller":
             reasons = list(seller.get("reasons", []))
@@ -510,7 +513,26 @@ class TradeService:
                     self.store.finish_event(key, intent, {"review_required": True})
                 else:
                     self.store.finish_event(key, intent, {"processed": True})
-        self.store.put("batch", batch["id"], {**self.store.get("batch", batch["id"]), "state": "processed"})
+        if defer_arrivals:
+            with self.store.transaction():
+                current = self.store.get("batch", batch["id"])
+                revision = batch.get("recognition_revision", 0)
+                if (current["state"] != "processing" or current.get("recognition_revision", 0) != revision
+                        or current.get("human_paused") or current.get("wecom_epoch") != batch.get("wecom_epoch")):
+                    return
+                if not self.group_work_current(current):
+                    self._cancel_group_batch(current)
+                    return
+                sells = [(index, intent) for index, intent in enumerate(batch["recognition"]["intents"])
+                         if isinstance(intent, dict) and intent.get("intent") == "sell"]
+                self.store.put("batch", current["id"], {**current, "state": "processed"})
+                if admitted and sells and all(
+                        (receipt := self.store.event_record(f"intent:{batch['id']}:{revision}:{index}"))
+                        and receipt["payload"] == intent and receipt["result"] == {"processed": True}
+                        for index, intent in sells):
+                    WeComGroupArrivals(self).observe_batch(admitted)
+        else:
+            self.store.put("batch", batch["id"], {**self.store.get("batch", batch["id"]), "state": "processed"})
         if batch.get("prior_recognition"):
             for issue in self.store.list("issue"):
                 if (issue.get("kind") == "batch" and issue.get("subject_id") == batch["id"] and issue.get("state") == "open"
@@ -1887,9 +1909,19 @@ class TradeService:
         with self.store.transaction():
             seller_records = [{"route": route, "records": records} for route in self.group_rules.routes.values()
                               if (records := self.new_seller.snapshot(route))]
+            routes = self.group_rules.routes
+            arrival_records = {}
+            for decision in reversed(self.store.list(self.group_rules.decision_kind)) if routes else ():
+                route = _coordinates(decision)
+                key = route_key(route)
+                if routes.get(key) == route and len(arrival_records.get(key, ())) < 50:
+                    if result := self.group_arrival_push.snapshot(decision):
+                        arrival_records.setdefault(key, []).append(result)
+            arrivals = [record for records in arrival_records.values() for record in records]
         return {"scope": self.store.scope, "demands": self.store.list("demand"), "publications": self.store.list("publication"),
                 "group_product_posts": self.group_product_posts.list(),
                 **({"new_seller_records": seller_records} if seller_records else {}),
+                **({"arrival_push_records": arrivals} if arrivals else {}),
                 "batches": self.store.list("batch"), "issues": self.store.list("issue"),
                 "actions": [self.posting.action_view(action) for action in self.store.actions()],
                 "posting_compliance": self.posting.state(),

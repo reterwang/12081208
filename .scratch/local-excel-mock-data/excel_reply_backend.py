@@ -9,6 +9,7 @@ import threading
 import local_reply_backend
 from middle_platform import server
 from middle_platform.contracts import IntegrationUnavailable
+from middle_platform.recognition import CatalogTradeRecognizer
 from sample_inventory import LocalSampleInventoryBackend
 from excel_inventory import (EXCEL_SOURCE, ExcelInventory, ExcelMessageSupplies, ExcelPostingProductLinks,
                              ExcelSupplyRules, USER_CONFIG as EXCEL_CONFIG)
@@ -51,7 +52,10 @@ class ExcelIdentityBackend(LocalSampleInventoryBackend):
                 "product_count": len(snapshot["products"]) if snapshot else None, "inventory_available": snapshot is not None}
 
 
-def create_app(filename, *, excel_config=None, members_reader=None, recognizer=None, start_worker=True):
+def create_app(filename, *, excel_config=None, members_reader=None, recognizer=None, start_worker=True,
+               purchase_arrival_enabled=False):
+    if type(purchase_arrival_enabled) is not bool:
+        raise ValueError("local purchase arrival requires an explicit boolean")
     config, inventory = validate_config(filename, excel_config or Path(filename).with_name("excel-source.json"))
     application = local_reply_backend.create_app(filename, members_reader=members_reader,
         recognizer=recognizer, start_worker=False)
@@ -64,6 +68,15 @@ def create_app(filename, *, excel_config=None, members_reader=None, recognizer=N
     service.group_rules = ExcelSupplyRules(service, backend)
     service.message_supplies = ExcelMessageSupplies(service, inventory,
         pending_batch_eligible=application.extensions["local_sample_runner"].eligible)
+    if purchase_arrival_enabled:
+        from local_arrival_push import LocalArrivalPush
+
+        if recognizer is None:
+            purchase = service.recognizer
+            service.recognizer = CatalogTradeRecognizer(purchase.endpoint, purchase.model, purchase.catalog,
+                max_calls=purchase.max_calls, max_tokens=purchase.max_tokens)
+        service.group_rules.available_rules += ("purchase_followup",)
+        service.group_arrival_push.local = LocalArrivalPush(service)
     if getattr(service, "local_test_patrol", None):
         service.posting.publication.reader = ExcelPostingProductLinks(service, inventory, config["route"])
     if getattr(service.recognizer, "direct_seller_supply", False) is not True:

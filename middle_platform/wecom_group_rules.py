@@ -329,7 +329,7 @@ class WeComGroupRules:
 
     def _member(self, event, merchant=None):
         try:
-            member = self.trade._resolve(event["sender_id"], event["group_id"])
+            member = self.trade._resolve(event["sender_id"], event["group_id"], event=event)
         except EVIDENCE_ERRORS:
             return None
         if (member.get("member_role") not in ("merchant", "buyer") or member.get("membership_state") == "left"

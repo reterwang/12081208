@@ -320,6 +320,19 @@ class WorkbenchRemoteRuntime:
     def confirm_posting_roster(self, payload, operator):
         return self._request("PUT", "/wecom-patrol-members", _payload(payload, operator))
 
+    def wecom_global_employees(self, operator):
+        _operator(operator)
+        try:
+            return self._request("GET", "/wecom-global-employees", object_path=True)
+        except KeyError:
+            return {"configured": False, "available": False, "domains": []}
+
+    def save_wecom_global_employees(self, payload, operator):
+        actor = _operator(operator)
+        if actor["role"] != "admin":
+            raise PermissionError("a local workbench administrator is required")
+        return self._request("PUT", "/wecom-global-employees", _payload(payload, actor))
+
     def group_sends(self, operator):
         actor = _operator(operator)
         query = urllib.parse.urlencode({"operator_id": actor["id"], "operator_role": actor["role"]})

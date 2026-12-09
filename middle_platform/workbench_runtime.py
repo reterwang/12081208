@@ -368,10 +368,17 @@ class WorkbenchRuntime:
 
     def wecom_group_whitelist(self, operator):
         require_operator(operator)
-        return self.service.group_whitelist.snapshot()
+        return self.service.wecom_group_status(self.service.group_whitelist.snapshot())
 
     def save_wecom_group_whitelist(self, payload, operator):
-        return self.service.group_whitelist.save(payload, require_operator(operator, admin=True))
+        return self.service.wecom_group_status(self.service.group_whitelist.save(payload, require_operator(operator, admin=True)))
+
+    def wecom_global_employees(self, operator):
+        require_operator(operator)
+        return self.service.posting.roster.global_snapshot()
+
+    def save_wecom_global_employees(self, payload, operator):
+        return self.service.posting.roster.save_global(payload, require_operator(operator, admin=True))
 
     def posting_roster(self, operator, group_id=None):
         require_operator(operator)

@@ -296,3 +296,13 @@ Sol另独立读取准确源push [48206174128](https://github.com/reterwang/12081
 原只读Task task_9f2f7176751f／Dispatch ctx_4befcbeab18d已succeeded／settled，实际Worker Run仍run_2e917e7d019c。laptop32自身无引用完整SHA fetch成功，双父c0／eb8、treeaafe3e4、七协调差量与其余325对象及09 Comments原字节保全均一致；原HEADeb8／分支／干净树／11引用／origin全不变。Sol以自身原合法live caller／runtime／Run另独立GET准确push48213648498 attempt1 run／四job及完整ZIP，completed/success：Ubuntu workbench1014/0/0/0（147995890751）、Ubuntu core1427/0/1/0（147995890709）、Windows workbench1014/0/0/0（147995890332）、Windows core1427/0/1/0（147995890820），顺序passed／failed／skipped／cancelled。四片实际完整782f5ad／四根／原矩阵保持，core skip按准确源码及环境归因未设AUTOLOOP_TEST_REPO真实队列条件，-q仅汇总、非逐条理由或已执行。
 
 09功能、保留源历史集成、准确完整push CI及执行机自身可取性分别签收；释放09实施锁，唯一Sol持main整合锁，11不得提前开工。正式总分支／pull head仍782f5ad，实时main8f33868，PR13仍open／未merged／dirty且准确head无pull_request run。按新增有限授权先保全当前精确四协调文档再正常merge准确main，保留两方历史与行为；必要native身份／库存群隔离／第二群组合及配置消费者回归、最终精确head完整四片CI均通过后才PR13普通合main。未合／未部署／未启用能力或真实外发，07阻塞与14有限推进界线不变。
+
+## 27. main差量语义整合与组合回归
+
+Sol先以0335a99c4eec30b3afccb735c8df34994b0128ee保全09最终签收和新增有限授权，按完整SHA仅对象取得实时main8f33868c8e575fbe4ebdfa99bdf3c34a4be73c80，再正常no-ff merge而非重写历史。五处冲突逐段保留两方意图：主群巡检／新卖家／到货及冻结配置消费者，与main原生目录／全局员工／epoch／启动时点／独立批准／第二群运行器并存；管理员、CSRF、CAS及reply_admin窄权限均保留。第二群只获得本群批次处理，不继承主群样本、引用或发送权限；多机型查询逐分支透传精确group_id并使用独立非sample后端。GroupMessageSupplies发布前以本意图对应的精确原event复核native身份，不放宽_resolve或任取批首消息。
+
+新增组合回归覆盖native批准商户direct-seller以及员工／未批准／退休epoch零业务，多帖发布的精确event接线，第二群单／多机型与缺独立平台的拒绝路径、实际独立商品及非sample来源隔离。现有main第二群SCRM纵向和PR全部测试函数／断言保留，未改工作流、矩阵或四根。额外只读双亲语义审查未见确证P1/P2，不代算测试。
+
+最终源码执行Python3.12.13、Node24.15.0，完整命令：`python -m pytest -q tests/test_group_message_supplies.py tests/test_purchase_model_options.py tests/test_workbench_group_whitelist_ui.py tests/test_workbench_wecom_group_whitelist.py tests/test_workbench_reply_configuration.py tests/test_group_posting_compliance.py tests/test_configured_patrol_outbound.py .scratch/workbench-main-switch/test_main_backend.py .scratch/workbench-main-switch/test_local_reply_backend.py .scratch/workbench-main-switch/test_wecom_members.py --tb=short -ra --durations=10`，结果360 passed／0 failed／0 skipped／0 cancelled，364.85s；双node --check、Python AST、无冲突标记和git diff --check均通过。前置新增夹具试跑曾因CSV production禁区、重复roster关键字、缺complete／模型规范名、实际入站单帖隔离和发布幂等内额外同源复核出现失败，仅修新增合成夹具／断言后完整重跑，不改生产校验、期限或旧门禁，不累计重复覆盖；最初原native定向13 passed保留。
+
+当前准备完成merge提交并非force推回同一总分支，PR13仍未合；必须核新准确完整head四片CI后才按期望head受控普通合并。旧782成功不代算新head；main合并后另核准确main CI及laptop32自身可取性，再派11。07真实事实方法、14有限验收及全部运行实例／真实外发禁区保持。

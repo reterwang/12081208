@@ -94,6 +94,42 @@ class WeComMembersTests(unittest.TestCase):
         self.assertTrue(all(command["getData"] is True and command["client"] == 1
                             for command in self.provider.commands))
 
+    def test_native_group_directory_is_complete_read_only_and_bound(self):
+        rooms = [{"conversation_id": group, "nickname": name, **count} for group, name, count in (
+            (ROUTE["group_id"], "Original", {"total": 3}), ("R:second", "Second", {}),
+            ("R:third", "Third", {"total": "12"}))]
+        calls = []
+        incomplete = False
+
+        def post(endpoint, payload, timeout):
+            calls.append(payload["type"])
+            if payload["type"] != 11038:
+                return self.provider.post(endpoint, payload, timeout)
+            page, size = payload["data"]["page_num"], payload["data"]["page_size"]
+            return {"code": 200, "type": 11038, "client": 1, "data": {"total_page": 2, "total": len(rooms),
+                "page_num": page, "page_size": size, "room_list": [] if incomplete and page == 2 else rooms[(page-1)*size:page*size]}}
+
+        reader = self.reader(native_groups=True)
+        reader.post = post
+        directory = reader.group_directory()
+        assert [row["member_count"] for row in directory] == [3, None, 12]
+        assert len({row["binding_revision"] for row in directory}) == 1
+        assert all(row["route"]["account_id"] == ROUTE["account_id"] for row in directory)
+        assert calls == [11035, 11038, 11038, 11035]
+        assert reader(ROUTE)["binding_revision"] == directory[0]["binding_revision"]
+        incomplete = True
+        with self.assertRaises(MembersUnavailable):
+            reader.group_directory()
+        incomplete = False
+        self.state["weling_user_id"] = "unknown-account"
+        with self.assertRaises(MembersUnavailable):
+            reader.group_directory()
+        self.state["weling_user_id"] = ROUTE["account_id"]
+        self.registered["version"] += 1
+        updated = reader.group_directory()[0]
+        assert updated["binding_revision"] != directory[0]["binding_revision"]
+        assert updated["identity_revision"] == directory[0]["identity_revision"]
+
     def test_default_does_not_cache_confirmation_reads(self):
         reader = self.reader()
         reader(ROUTE)

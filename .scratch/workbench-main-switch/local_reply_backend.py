@@ -126,14 +126,18 @@ class FreshPurchaseRunner:
         self.configuration = configuration
         self.started_at = self.service.test_purchase_quotes.started_at
         self.route = self.service.backend.route
+        self.native_runner = application.extensions.get("native_group_runner")
         previous = self.manager.action_allowed
 
         def allowed(action):
             if action["kind"] in ("posting_check", "posting_reminder"):
                 return self.patrol_action_allowed(action) and previous(action)
-            return (action["kind"] == "batch_work"
-                    and self.eligible(self.service.store.get("batch", action["payload"]["batch_id"]))
-                    and previous(action))
+            if action["kind"] != "batch_work":
+                return False
+            batch = self.service.store.get("batch", action["payload"]["batch_id"])
+            if self.native_runner and batch and batch["group_id"] != self.route["group_id"]:
+                return self.native_runner.action_allowed(action)
+            return self.eligible(batch) and previous(action)
 
         self.service.store.action_guard = allowed
 
@@ -199,7 +203,8 @@ class FreshPurchaseRunner:
                 if not action:
                     continue
                 try:
-                    member = service.backend.resolve_member(batch["sender_id"], batch["group_id"])
+                    member = (service._resolve(batch["sender_id"], batch["group_id"], event=batch["events"][0])
+                              if self.native_runner else service.backend.resolve_member(batch["sender_id"], batch["group_id"]))
                     if member.get("approved") is not True:
                         store.put("batch", batch["id"], {**batch, "state": "processed",
                             "recognition": {"intents": [], "purchase_intake": {"status": "no_draft",
@@ -219,13 +224,15 @@ class FreshPurchaseRunner:
                 service.posting.run(maintenance=False, action_filter=self.patrol_action_allowed)
             service.group_rules.run()
             service.test_purchase_quotes.run()
+            if self.native_runner:
+                processed += self.native_runner.run(excluded_group=self.route["group_id"])["processed"]
         service.new_seller.run()
         if service.group_arrival_push.local is not None:
             service.group_arrival_push.run()
         return {"outcome": "done" if processed else "nothing", "summary": f"已处理 {processed} 个新测试群批次；样本查货与引用回执见群规则"}
 
 
-def create_app(filename, *, members_reader=None, recognizer=None, start_worker=True,
+def create_app(filename, *, members_reader=None, recognizer=None, start_worker=True, group_directory=None,
                new_seller_exposure_enabled=False, new_seller_reader=None, group_product_reader=None):
     from sample_inventory import LocalSampleInventoryBackend, LocalSampleRules
 
@@ -237,12 +244,15 @@ def create_app(filename, *, members_reader=None, recognizer=None, start_worker=T
 
         reader = WeComMembers(config["members_options"])
         members_reader = lambda route: reader(route, force_refresh=True)
-    application = main_backend.create_app(filename, members_reader=members_reader)
+        if config["native"]:
+            group_directory = reader.group_directory
+    application = main_backend.create_app(filename, members_reader=members_reader, group_directory=group_directory, start_worker=False)
     service = application.extensions["trade_service"]
     manager = application.extensions["workbench_bridge"]
     reply = config["reply"]
     service.backend = LocalSampleInventoryBackend(reply["inventory_file"], reply["inventory_sha256"],
-                                                 config["route"], config["roles"], members_reader)
+                                                 config["route"], config["roles"], members_reader,
+                                                 other_groups=service.backend if config["native"] else None)
     service.group_rules = LocalSampleRules(service, service.backend)
     service.test_purchase_quotes = LocalSampleQuotes(service, reply)
     service.group_product_posts.test_route = config["route"]

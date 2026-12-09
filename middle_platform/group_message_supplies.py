@@ -51,13 +51,13 @@ class GroupMessageSupplies:
         return True
 
     def publish(self, intent, batch, key):
-        member = self.trade._resolve(batch["sender_id"], batch["group_id"])
-        if member["merchant_id"] != batch["merchant_id"] or not self.accepts(batch, member):
-            raise IntegrationUnavailable("商品帖的原消息或商家身份尚未核实")
         event_id, = intent["source_message_ids"]
         event = next((item for item in batch["events"] if item["event_id"] == event_id), None)
         if event is None or intent["source_links"] != extract_source_links(event["content"]["text"]):
             raise ValueError("货源必须绑定本批原消息与原文链接")
+        member = self.trade._resolve(batch["sender_id"], batch["group_id"], event=event)
+        if member["merchant_id"] != batch["merchant_id"] or not self.accepts(batch, member):
+            raise IntegrationUnavailable("商品帖的原消息或商家身份尚未核实")
         index = int(key.rsplit(":", 1)[1])
         slot = sum(item.get("intent") == "sell" and item.get("source_message_ids") == [event_id]
                    for item in batch["recognition"]["intents"][:index])

@@ -52,7 +52,8 @@ class GroupProductPosts:
         if not self.trade.group_whitelist.managed:
             return True
         source = self.store.event_record(original["event_id"])
-        return bool(source and self.trade.wecom_source_current(source["payload"]))
+        return bool(source and self.trade.wecom_source_current(source["payload"])
+                    and (not self.trade.group_whitelist.native or self.trade._wecom_approved(source["payload"])))
 
     def _accepted(self, event, batch_id, coordinates):
         if (event.get("scope") != self.store.scope or any(event.get(key) != value for key, value in coordinates.items())

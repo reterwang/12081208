@@ -1,4 +1,4 @@
-"""Read one authorized WeCom group's current native members without SCRM writes."""
+"""Read bound native WeCom directories without SCRM writes."""
 from __future__ import annotations
 
 import argparse
@@ -25,6 +25,8 @@ USER_CONFIG = {
     "cache_seconds": 0,
     "page_size": 100,
     "max_members": 1000,
+    "max_groups": 256,
+    "native_groups": False,
     "timeout": 5,
     "min_join_time": 946684800,
     "read": False,
@@ -131,6 +133,9 @@ class WeComMembers:
         if (type(self.page_size) is not int or not 1 <= self.page_size <= 1000
                 or type(self.max_members) is not int or not 1 <= self.max_members <= 1000):
             raise ValueError("page size and member limit must be between 1 and 1000")
+        self.native_groups, self.max_groups = settings["native_groups"], settings["max_groups"]
+        if type(self.native_groups) is not bool or type(self.max_groups) is not int or not 1 <= self.max_groups <= 256:
+            raise ValueError("invalid native group directory configuration")
         self.cache_seconds, self.timeout = settings["cache_seconds"], settings["timeout"]
         if (isinstance(self.cache_seconds, bool) or not isinstance(self.cache_seconds, (int, float))
                 or not math.isfinite(self.cache_seconds) or not 0 <= self.cache_seconds <= 10
@@ -183,14 +188,18 @@ class WeComMembers:
         if self._command(11035, {}).get("user_id") != self.route["account_id"]:
             raise MembersUnavailable("native account identity changed")
 
-    def _members(self):
+    @staticmethod
+    def _identity_revision(binding):
+        return hashlib.sha256(json.dumps(binding[:4]).encode("utf-8")).hexdigest()
+
+    def _members(self, route):
         members = {}
         pagination, totals, page_num = None, None, 1
         while True:
-            data = self._command(11040, {"conversation_id": self.route["group_id"],
+            data = self._command(11040, {"conversation_id": route["group_id"],
                                          "page_num": page_num, "page_size": self.page_size})
             echoed_group = data.get("conversation_id")
-            if ("conversation_id" in data and echoed_group != self.route["group_id"]
+            if ("conversation_id" in data and echoed_group != route["group_id"]
                     or _integer(data.get("page_num"), 1) != page_num
                     or _integer(data.get("page_size"), 1) != self.page_size):
                 raise MembersUnavailable("native roster pagination is invalid")
@@ -205,7 +214,7 @@ class WeComMembers:
             if mode == "totals":
                 total = _integer(data.get("total"))
                 page_count = _integer(data.get("total_page"))
-                if (echoed_group != self.route["group_id"] or total > self.max_members
+                if (echoed_group != route["group_id"] or total > self.max_members
                         or (total > 0 and page_count != (total + self.page_size - 1) // self.page_size)
                         or (total == 0 and page_count not in (0, 1))):
                     raise MembersUnavailable("native roster pagination is invalid")
@@ -222,7 +231,7 @@ class WeComMembers:
             else:
                 more = data.get("has_more")
                 if (type(more) is not bool or (more and len(current) != self.page_size)
-                        or (not current and echoed_group != self.route["group_id"])):
+                        or (not current and echoed_group != route["group_id"])):
                     raise MembersUnavailable("native roster completeness is unproven")
             if len(members) + len(current) > self.max_members:
                 raise MembersUnavailable("native roster exceeds the authorized limit")
@@ -230,7 +239,7 @@ class WeComMembers:
                 if not isinstance(member, dict):
                     raise MembersUnavailable("invalid native member")
                 if ((mode == "has_more" or "conversation_id" in member)
-                        and member.get("conversation_id") != self.route["group_id"]):
+                        and member.get("conversation_id") != route["group_id"]):
                     raise MembersUnavailable("native member group is unproven")
                 identifier = member.get("user_id")
                 joined_at = member.get("join_time")
@@ -246,11 +255,12 @@ class WeComMembers:
                         raise MembersUnavailable("invalid native member display name")
                     if candidate and not nickname:
                         nickname = "".join(character for character in candidate[:200] if character.isprintable())
-                proof = json.dumps([self.route, identifier, joined_at], ensure_ascii=False,
+                proof = json.dumps([route, identifier, joined_at], ensure_ascii=False,
                                    sort_keys=True, separators=(",", ":")).encode("utf-8")
                 members[identifier] = {"member_id": identifier,
                     "membership_id": "wecom-join:" + hashlib.sha256(proof).hexdigest(),
-                    "nickname": nickname, "current": True, "verified": True}
+                    "nickname": nickname, "current": True, "verified": True,
+                    **({"joined_at": joined_at} if self.native_groups else {})}
             if not more:
                 break
             if len(members) >= self.max_members:
@@ -260,26 +270,85 @@ class WeComMembers:
             raise MembersUnavailable("native roster is incomplete")
         return [members[identifier] for identifier in sorted(members)]
 
+    def group_directory(self):
+        if not self.native_groups:
+            raise MembersUnavailable("native group directory is not configured")
+        with self._lock:
+            try:
+                before = self._binding()
+                self._verify_account()
+                proof = hashlib.sha256(json.dumps(before).encode("utf-8")).hexdigest()
+                catalog, pages, total = {}, None, None
+                page_num = 1
+                while True:
+                    data = self._command(11038, {"page_num": page_num, "page_size": self.page_size})
+                    count = _integer(data.get("total_page"))
+                    expected_total = _integer(data["total"]) if "total" in data else None
+                    rows = data.get("room_list")
+                    if ("page_num" in data and _integer(data["page_num"], 1) != page_num
+                            or "page_size" in data and _integer(data["page_size"], 1) != self.page_size
+                            or pages is not None and (count, expected_total) != (pages, total)
+                            or count > (self.max_groups + self.page_size - 1) // self.page_size
+                            or not isinstance(rows, list) or len(rows) > self.page_size
+                            or page_num < count and len(rows) != self.page_size
+                            or page_num > count and (count != 0 or rows)
+                            or count > 1 and page_num == count and not rows
+                            or len(catalog) + len(rows) > self.max_groups):
+                        raise MembersUnavailable("native group pagination is incomplete")
+                    pages, total = count, expected_total
+                    for room in rows:
+                        if not isinstance(room, dict):
+                            raise MembersUnavailable("invalid native group")
+                        group = room.get("conversation_id")
+                        if not _identifier(group) or not group.startswith("R:") or len(group) <= 2 or group in catalog:
+                            raise MembersUnavailable("invalid or duplicate native group")
+                        name = room.get("nickname") or room.get("room_name") or room.get("roomname")
+                        if name is not None and not isinstance(name, str):
+                            raise MembersUnavailable("invalid native group name")
+                        members = room.get("total")
+                        if isinstance(members, str) and members.isascii() and members.isdigit() and len(members) <= 10:
+                            members = int(members)
+                        catalog[group] = {"route": {**self.route, "group_id": group},
+                            "name": "".join(char for char in (name or "")[:200] if char.isprintable()).strip() or group[:200],
+                            "member_count": members if type(members) is int and members >= 0 else None,
+                            "binding_revision": proof, "identity_revision": self._identity_revision(before)}
+                    if page_num >= count:
+                        break
+                    page_num += 1
+                self._verify_account()
+                if (total is not None and total != len(catalog)) or self._binding() != before:
+                    raise MembersUnavailable("native groups or binding changed during directory read")
+                return list(catalog.values())
+            except MembersUnavailable:
+                raise
+            except Exception:
+                raise MembersUnavailable("native group directory is unavailable") from None
+
     def __call__(self, route, *, force_refresh=False):
         return self.read(route, force_refresh=force_refresh)
 
     def read(self, route, *, force_refresh=False):
         with self._lock:
             try:
-                if not isinstance(route, dict) or route != self.route:
+                if (not isinstance(route, dict) or route.keys() != ROUTE_FIELDS
+                        or any(route[field] != self.route[field] for field in ROUTE_FIELDS - {"group_id"})
+                        or not _identifier(route["group_id"]) or not route["group_id"].startswith("R:")
+                        or len(route["group_id"]) <= 2 or not self.native_groups and route != self.route):
                     raise MembersUnavailable("native roster route is not authorized")
                 before = self._binding()
                 if self._cache is not None and not force_refresh:
                     cached_at, cached_binding, cached = self._cache
-                    if cached_binding == before and 0 <= self.monotonic() - cached_at < self.cache_seconds:
+                    if cached_binding == before and cached["route"] == route and 0 <= self.monotonic() - cached_at < self.cache_seconds:
                         return deepcopy(cached)
                 self._cache = None
                 self._verify_account()
-                members = self._members()
+                members = self._members(route)
                 self._verify_account()
                 if self._binding() != before:
                     raise MembersUnavailable("authorized binding changed during roster read")
-                result = {"route": deepcopy(self.route), "members": members}
+                result = {"route": deepcopy(route), "members": members, **({"binding_revision":
+                    hashlib.sha256(json.dumps(before).encode("utf-8")).hexdigest(),
+                    "identity_revision": self._identity_revision(before)} if self.native_groups else {})}
                 if self.cache_seconds:
                     self._cache = (self.monotonic(), before, deepcopy(result))
                 return result
@@ -296,11 +365,11 @@ def main(argv=None):
         parser.add_argument("--" + name.replace("_", "-"))
     for name in ("endpoint", "registry_db", "runtime_state_file"):
         parser.add_argument("--" + name.replace("_", "-"))
-    for name in ("client_id", "page_size", "max_members", "min_join_time"):
+    for name in ("client_id", "page_size", "max_members", "max_groups", "min_join_time"):
         parser.add_argument("--" + name.replace("_", "-"), type=int)
     for name in ("cache_seconds", "timeout"):
         parser.add_argument("--" + name.replace("_", "-"), type=float)
-    for name in ("read", "force_refresh"):
+    for name in ("read", "force_refresh", "native_groups"):
         parser.add_argument("--" + name.replace("_", "-"), action=argparse.BooleanOptionalAction, default=None)
     arguments = vars(parser.parse_args(argv))
     options = deepcopy(USER_CONFIG)

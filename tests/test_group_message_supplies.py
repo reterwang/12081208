@@ -111,6 +111,84 @@ def test_linked_post_is_a_supply_before_inventory_check_with_original_damage_and
     assert not case.state()["issues"] and not case.messenger.sends
 
 
+@pytest.mark.parametrize("identity", ["merchant", "employee", "unapproved", "retired_epoch"])
+def test_native_group_seller_supply_preserves_current_identity_and_source(case, monkeypatch, identity):
+    from middle_platform.business import TradeService
+    from tests import test_group_posting_compliance as posting
+
+    revision = "synthetic-native-binding"
+    joined_at = int(case.clock()) - 100
+
+    def members(route):
+        return {"route": route, "binding_revision": revision, "members": [
+            {"member_id": sender, "membership_id": sender + "-membership", "nickname": "合成商户",
+             "current": True, "verified": True, "joined_at": joined_at}
+            for sender in ("seller", "unapproved", ACCOUNT)]}
+
+    def native_service(*arguments, **keywords):
+        return TradeService(*arguments, **{**keywords, "native_groups": True, "posting_roster_reader": members,
+            "group_route_reader": lambda: [{"route": case.route, "name": "合成群", "binding_revision": revision}]})
+
+    monkeypatch.setattr(posting, "TradeService", native_service)
+    start(case, send_enabled=False, group_test_inventory_file=str(case.inventory_path), wecom_group_mode="test")
+    whitelist = case.service.group_whitelist
+
+    def select(category):
+        current = whitelist.snapshot()
+        whitelist.save({"expected_version": current["version"], "route_revision": current["route_revision"],
+                        "selections": [{"route": case.route, "category": category}]}, "synthetic-admin")
+
+    select("test")
+    epoch = whitelist.epoch(case.route)["id"]
+    if identity == "employee":
+        domain, = case.service.posting.roster.global_snapshot()["domains"]
+        case.service.posting.roster.save_global({"domain_id": domain["domain_id"],
+            "expected_version": domain["version"], "roster_revision": domain["roster_revision"],
+            "employee_ids": ["seller"]}, "synthetic-admin")
+    if identity == "retired_epoch":
+        select("off")
+        select("test")
+    case.clock.advance(1)
+    original = report(case, sender="unapproved" if identity == "unapproved" else "seller",
+                      wecom_onboarding_epoch=epoch)
+    supplies = case.store.list("publication")
+    if identity == "merchant":
+        supply, = supplies
+        assert supply["state"] == "reported" and supply["source"] == "group_message"
+        assert supply["event_id"] == original["event_id"] and supply["source_message_ids"] == [original["event_id"]]
+        assert supply["text"] == original["content"]["text"] and supply["source_links"] == [LINK]
+        assert supply["merchant_id"] == original["sender_id"] == "seller"
+        assert not case.state()["issues"]
+    else:
+        assert not supplies and not case.store.list("demand")
+        assert not case.store.list("group_product_post")
+    assert not case.messenger.sends and not case.channel.calls
+
+
+def test_supply_publish_rechecks_the_exact_intent_event_in_a_multi_post_batch(case, monkeypatch):
+    enable(case, enabled=False)
+    events = [case.event(sample[0] + " " + LINK, sender="seller") for sample in SAMPLES[:2]]
+    intents = [{**seller(sample, event["event_id"]), "source_links": [LINK]}
+               for sample, event in zip(SAMPLES, events)]
+    plan_sells(case, events, intents)
+    case.run()
+    publications = case.store.list("publication")
+    assert len(publications) == 2 and {row["event_id"] for row in publications} == {event["event_id"] for event in events}
+    batch, = case.store.list("batch")
+    calls = []
+    resolve = case.service._resolve
+
+    def resolve_source(sender, group, *, event=None):
+        calls.append(event)
+        return resolve(sender, group, event=event)
+
+    monkeypatch.setattr(case.service, "_resolve", resolve_source)
+    case.service.message_supplies.publish(intents[1], batch, "synthetic-intent:1")
+    assert calls and all(event == events[1] for event in calls)
+    assert case.store.list("publication") == publications
+    assert not case.messenger.sends and not case.channel.calls
+
+
 def test_linkless_seller_preserves_extraction_for_review_but_enters_neither_posts_nor_supplies(case):
     report(case, link=None)
     assert not case.state()["group_product_posts"] and not case.state()["publications"]

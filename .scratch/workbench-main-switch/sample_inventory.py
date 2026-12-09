@@ -13,7 +13,7 @@ from threading import RLock
 from types import SimpleNamespace
 
 from middle_platform.business import stable_id
-from middle_platform.contracts import IntegrationUnavailable, exact_match, validate_filters, validate_snapshot
+from middle_platform.contracts import IntegrationUnavailable, MissingTradeBackend, exact_match, validate_filters, validate_snapshot
 from middle_platform.group_product_csv import PREVIEW_NOTICE
 from middle_platform.inbound import native_reply_text_matches
 from middle_platform.posting_compliance import valid_id
@@ -39,7 +39,7 @@ SPEC_FIELDS = {"brand", "model", "memory", "capacity", "color", "condition", "pr
 
 
 class LocalSampleInventoryBackend(ScopedInventoryBackend):
-    def __init__(self, filename, expected_sha256, route, roles, current_members_reader):
+    def __init__(self, filename, expected_sha256, route, roles, current_members_reader, *, other_groups=None):
         if (not isinstance(route, dict) or set(route) != set(ROUTE_FIELDS)
                 or not all(valid_id(value) for value in route.values())
                 or not route["group_id"].startswith("R:") or len(route["group_id"]) <= 2):
@@ -60,6 +60,7 @@ class LocalSampleInventoryBackend(ScopedInventoryBackend):
         self.expected_sha256, self.route = expected_sha256, deepcopy(route)
         self.roles_dataset_id = roles["dataset_id"]
         self.current_members_reader = current_members_reader
+        self.other_groups = other_groups
         self._membership_lock = RLock()
         self._merchant_senders = {
             "q13-test-merchant-" + stable_id(route, roles["dataset_id"], sender): sender
@@ -84,7 +85,8 @@ class LocalSampleInventoryBackend(ScopedInventoryBackend):
     def _members(self):
         try:
             proof = self.current_members_reader(deepcopy(self.route))
-            if (not isinstance(proof, dict) or set(proof) != {"route", "members"}
+            if (not isinstance(proof, dict) or set(proof) not in ({"route", "members"}, {"route", "members", "binding_revision"},
+                    {"route", "members", "binding_revision", "identity_revision"})
                     or proof["route"] != self.route or not isinstance(proof["members"], list)
                     or len(proof["members"]) > USER_CONFIG["max_members"]):
                 return None
@@ -112,7 +114,18 @@ class LocalSampleInventoryBackend(ScopedInventoryBackend):
             if sender in self._revoked:
                 raise PermissionError("the startup merchant membership is no longer current")
 
+    def business_identity_capability(self, route):
+        if route == self.route:
+            return "sample"
+        if (route["group_id"] != self.group_id
+                and all(route[field] == self.route[field] for field in ("scope", "account_id", "binding_id"))
+                and self.other_groups is not None and not isinstance(self.other_groups, MissingTradeBackend)):
+            return "requires_member_approval"
+        return "pending"
+
     def resolve_member(self, wechat_id, group_id):
+        if self.other_groups is not None and group_id and group_id != self.group_id:
+            return self.other_groups.resolve_member(wechat_id, group_id)
         denied = {"approved": False, "merchant_id": "", "data_source": "sample",
                   "dataset_id": self.roles_dataset_id}
         if group_id != self.group_id or not valid_id(wechat_id):
@@ -128,6 +141,8 @@ class LocalSampleInventoryBackend(ScopedInventoryBackend):
                 "membership_verified": True, "membership_state": "joined"}
 
     def query_goods(self, viewer_id, filters, *, seller_id="", group_id=""):
+        if self.other_groups is not None and group_id and group_id != self.group_id:
+            return self.other_groups.query_goods(viewer_id, filters, seller_id=seller_id, group_id=group_id)
         if group_id not in ("", self.group_id) or seller_id != "":
             raise PermissionError("sample inventory accepts only its exact group and no seller selection")
         self._require_current_merchant(viewer_id)

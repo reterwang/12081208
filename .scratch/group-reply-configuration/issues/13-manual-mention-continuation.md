@@ -1,7 +1,7 @@
 # 13：引用已核实成功后人工只补明确未发的艾特
 
-Status: ready-for-agent
-Execution status: not-started
+Status: needs-info
+Execution status: blocked-before-implementation
 Type: task
 Blocked by: 03（分段计划、回执及公共发送合同验收通过）
 建议承担：候选 asus16 公共发送执行线，实际派工前重查，取得 UI／API／两步协调写锁。
@@ -37,3 +37,4 @@ Blocked by: 03（分段计划、回执及公共发送合同验收通过）
 ## Comments
 
 - 2026-12-08：拆分已批准，正式发布；本单 `not-started`，本轮不派 04+。最终完整 head、PR 链接、远端 ref 及 CI 结果以 PR 正文交付回执为准；Worker 开工再核实身份可取。
+- 2026-12-09：本单在准确7d独立树实际派发并完成laptop32预检，Task `task_68ca1a5c5b56`／Dispatch `ctx_85b06b95d7df`。真实Local默认当前成员刷新、批准黏性撤销及角色／epoch协调不能作纯读同步守卫；没有具完整membership代次及离群／重入／缺席失效的可信当前事实投影。Sol及独立只读轴据准确源码确认方法缺口，在改码前裁定blocked-before-implementation，不借S09许可、旧确认或query_only绕过。Worker只读收尾核原HEAD／refs／index／树／origin不变、远端交付ref不存在；无源码、测试、提交推送或交付SHA，收尾任务完成不是功能成功。14仅交[前置卡](../14-live-acceptance-cards.md)，T12未通过，旧M01／M02及unknown不续办。

@@ -1,7 +1,7 @@
 # 12：到货与普通跟进在提交前裁决同一次变化
 
-Status: ready-for-agent
-Execution status: not-started
+Status: needs-info
+Execution status: blocked-before-start
 Type: task
 Blocked by: 09、11（两个场景各自纵向路径验收且所选 PR 准确 head 已包含全部成果）
 建议承担：候选 asus16 货源变化执行线原 Worker，实际派工前重查。
@@ -36,3 +36,4 @@ Blocked by: 09、11（两个场景各自纵向路径验收且所选 PR 准确 he
 ## Comments
 
 - 2026-12-08：拆分已批准，正式发布；未启动。后续按包含全部必需成果、已验收且远端可取的 PR 准确 head 接棒。
+- 2026-12-09：11准确7d功能、最终push／PR完整CI及目标自身可取性已签收；12在派前独立方法审查中缺可信共同源mutation身份、不可复用前驱及S07触发lineage，且当前严格语义没有合法同次双合格样本。原帖ID／推荐receipt／本地token／数值／时间／hash／publication或Excel版本不得拼造共同事实；未派实施Task、无源码／测试／交付提交，不造未来optional接口冒充完成。14仅交[有限证据与阻塞矩阵](../14-offline-evidence-and-gates.md)，T10及本单全部验收继续未通过，后续成果不自动合main。

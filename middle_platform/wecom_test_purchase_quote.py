@@ -122,6 +122,9 @@ class WeComTestPurchaseQuotes:
             with self.store.transaction():
                 if self.store.get(self.kind, event_id) == entry:
                     self.store.put(self.kind, event_id, updated, expected_version=entry["_version"])
+                    frozen = self.store.get("wecom_purchase_first_local_request", event_id)
+                    if frozen:
+                        self._baseline_receipt(receipt, frozen["request"], entry, frozen["snapshot"])
 
     def _attempt(self, row):
         event_id, route = row["event_id"], _coordinates(row)
@@ -155,9 +158,10 @@ class WeComTestPurchaseQuotes:
                 "reason": reason or "test_quote_submission_unknown"}, expected_version=0)
             if reason:
                 return
+        capture = {} if self.trade.purchase_followup.local is not None and row["state"] == "matched" else None
         with self.store.transaction():
             try:
-                body, reason = self._prepare(row)
+                body, reason = self._prepare(row) if capture is None else self._prepare(row, capture=capture)
             except Exception:
                 body, reason = None, "test_quote_preflight_unavailable"
             if body is None:
@@ -165,11 +169,20 @@ class WeComTestPurchaseQuotes:
                 for step in entry["steps"].values():
                     if step["reason"] != "configured_disabled":
                         step.update(state="not_sent", reason=reason)
-            else:
+            elif capture is None:
                 self._submit(body, key, entry)
+            else:
+                self.store.put("wecom_purchase_first_local_request", event_id, {"request": body,
+                    "snapshot": capture.get("snapshot")}, expected_version=0)
+            if body is None or capture is None:
+                self.store.put(self.kind, event_id, entry, expected_version=entry["_version"])
+                return
+        receipt = self._submit(body, key, entry)
+        with self.store.transaction():
             self.store.put(self.kind, event_id, entry, expected_version=entry["_version"])
+            self._baseline_receipt(receipt, body, entry, capture.get("snapshot"))
 
-    def _prepare(self, row):
+    def _prepare(self, row, *, capture=None):
         rules = self.trade.group_rules
         due = row["occurred_at"] + rules._settings(route_key(row))["purchase_wait_minutes"] * 60
         if due != row["due_at"]:
@@ -189,6 +202,10 @@ class WeComTestPurchaseQuotes:
             return None, "test_quote_operation_unsupported"
         if reason := self._block(row, due):
             return None, reason
+        if capture is not None and len(matches) == len(preview.get("inventory_versions", [])) and all(
+                {field: match.get(field) for field in ("sku", "excel_version", "excel_sha256")} == version
+                for match, version in zip(matches, preview["inventory_versions"])):
+            capture["snapshot"] = self.trade.purchase_followup.capture(row, matches)
         options = {"mention_author": preview["operation"] == OPERATION}
         if preview.get("legacy_contract") is False:
             plan = preview["reply_plan"]
@@ -204,6 +221,33 @@ class WeComTestPurchaseQuotes:
         except Exception:
             return
         self._apply_receipt(receipt, body, key, entry)
+        return receipt
+
+    def _baseline_receipt(self, receipt, body, entry, snapshot):
+        if not snapshot:
+            return
+        from .wecom_purchase_followup import complete_submission, request_fingerprint
+
+        expected = {**{field: body[field] for field in ("scope", "binding_id", "account_id", "conversation_id",
+                    "source_event_id", "sender_id", "expires_at")}, "action_key": entry["action_key"],
+                    "quoted_message_id": body["message_id"], "request_hash": request_fingerprint(body),
+                    "operation": entry["operation"]}
+        if (not isinstance(receipt, dict) or any(receipt.get(field) != value for field, value in expected.items())
+                or type(receipt.get("expires_at")) is not int or receipt.get("receiver_visible") is not False
+                or receipt.get("recipient_read") is not False):
+            return
+        enabled = {"quote": body.get("quote_enabled", True),
+                   "mention": body.get("mention_enabled", body.get("mention_author", True))}
+        if entry["operation"] == OPERATION and receipt.get("mention_member_ids") != ([body["sender_id"]] if enabled["mention"] else []):
+            return
+        if entry["operation"] == "native_quote" and isinstance(receipt.get("steps"), dict) and set(receipt["steps"]) == {"quote"}:
+            receipt = {**receipt, "steps": {**receipt["steps"], "mention": {"command": COMMANDS["mention"],
+                "state": "not_sent", "proof_level": "none", "reason": "configured_disabled"}}}
+        submission = receipt.get("submission")
+        if receipt.get("state") == "local_echo_confirmed" and self._valid_echo(receipt.get("local_echo"), body) and isinstance(submission, dict):
+            receipt = {**receipt, **submission}
+        if complete_submission(receipt, enabled):
+            self.trade.purchase_followup.promote(snapshot, entry["action_key"])
 
     def _apply_receipt(self, receipt, body, key, entry):
         if (not isinstance(receipt, dict)

@@ -25,6 +25,7 @@ from .phone_catalog import PhoneCatalog
 from .posting_compliance import ISSUE_REASON, PostingTextClassifier
 from .recognition import CloudCustomerService, ControlledRecognizer, TradeRecognizer
 from .store import TradeConflict, TradeStore
+from .wecom_purchase_followup import VERIFY_PATH
 
 
 LOGGER = logging.getLogger(__name__)
@@ -257,6 +258,20 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
             result = service.run(body())
             queue_notifications()
         return jsonify(result)
+
+    @application.post(VERIFY_PATH)
+    def verify_purchase_followup_step():
+        consumer = getattr(service, "purchase_followup", None)
+        if consumer is None or consumer.local is None:
+            return jsonify(allowed=False, reason="purchase_followup_unavailable"), 403
+        try:
+            if not consumer.local.authenticate(request.headers.get("Authorization")):
+                return jsonify(allowed=False, reason="purchase_followup_unauthorized"), 403
+            if request.content_length is None or not 0 < request.content_length <= 16384:
+                return jsonify(allowed=False, reason="purchase_followup_invalid_request"), 400
+            return jsonify(consumer.verify_step(body()))
+        except Exception:
+            return jsonify(allowed=False, reason="purchase_followup_step_denied"), 403
 
     @application.get("/api/state")
     @require("operator")

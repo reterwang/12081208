@@ -18,10 +18,12 @@ POSTING_CORRECTION_SCENARIOS = (*PUBLICATION_SCENARIOS, ADVERTISEMENT_SCENARIO)
 PURCHASE_SCENARIOS = {"matched": "purchase_first_matched", "empty": "purchase_first_empty"}
 NEW_SELLER_SCENARIO = "new_seller_exposure"
 ARRIVAL_SCENARIO = "purchase_arrival"
+FOLLOWUP_SCENARIO = "purchase_followup"
 SCENARIO_LABELS = {SCENARIO: "商品帖缺合规链接", PROMOTION_SCENARIO: "商品帖夹带无关引流",
                    ADVERTISEMENT_SCENARIO: "独立广告或引流",
                    NEW_SELLER_SCENARIO: "新卖家曝光",
                    ARRIVAL_SCENARIO: "到货提醒",
+                   FOLLOWUP_SCENARIO: "求购后续跟进",
                    PURCHASE_SCENARIOS["matched"]: "求购首查有货",
                    PURCHASE_SCENARIOS["empty"]: "求购首查无货"}
 PURCHASE_BRANCHES = {scenario: branch for branch, scenario in PURCHASE_SCENARIOS.items()}
@@ -172,6 +174,9 @@ class WeComReplyConfiguration:
             "mention_text": DEFAULT_VALUES["mention_text"]}
         if not row and scenario == ADVERTISEMENT_SCENARIO:
             values = ADVERTISEMENT_DEFAULTS
+        if not row and scenario == FOLLOWUP_SCENARIO:
+            values = {**DEFAULT_VALUES, "quote_enabled": False, "mention_enabled": False,
+                      "quote_text": "此前推荐的货源有变动，请核对最新报价或可推荐数量。"}
         if not row and scenario == ARRIVAL_SCENARIO:
             from .wecom_group_rules import SETTINGS
 
@@ -364,7 +369,8 @@ class WeComReplyConfiguration:
             else:
                 record = self.store.get("posting_record" if correction else self.service.group_rules.decision_kind, event_id)
                 applicable = record and (scenario in ({record["reason"]} | {hit["reason"] for hit in record.get("violations", ())})
-                                         if correction else record["state"] == PURCHASE_BRANCHES[scenario])
+                                         if correction else record["state"] in {"matched", "empty"} if scenario == FOLLOWUP_SCENARIO
+                                         else record["state"] == PURCHASE_BRANCHES[scenario])
             source = self.store.event_record(event_id)
             event = source["payload"] if source and source["result"].get("accepted") is True else None
             if (not applicable or not event or (seller and record["sender_id"] != event["sender_id"])

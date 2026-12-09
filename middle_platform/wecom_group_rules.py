@@ -143,8 +143,10 @@ class WeComGroupRules:
         def review(row):
             reply = self.trade.group_replies.snapshot(row)
             arrival = self.trade.group_arrival_push.snapshot(row)
+            followup = self.trade.purchase_followup.snapshot(row)
             test_quote = self.trade.test_purchase_quotes.snapshot(row) if self.test_inventory else None
             return {**row, **({"first_reply": reply} if reply else {}), **({"arrival_push": arrival} if arrival else {}),
+                    **({"purchase_followups": followup} if followup else {}),
                     **({"test_quote_reply": test_quote} if test_quote else {})}
         defaults = self._reply_defaults()
         return {"rules": list(self.available_rules), "routes": [{"route": dict(route), **self._settings_view(key, defaults),
@@ -508,7 +510,11 @@ class WeComGroupRules:
             matches.append({**{field: post[field] for field in ("event_id", "message_id", "occurred_at", "merchant_id", "text", "short_link")},
                             "product_id": recommendation["product_id"], "reason": "exact_conditions_and_recommendable",
                             "coverage": coverage, "specification_source": evidence["source"],
-                            "specification_observed_at": evidence["observed_at"]})
+                            "specification_observed_at": evidence["observed_at"],
+                            **({"followup_stock": {"price": specs.get("price"), "quantity": specs.get("quantity"),
+                                "source": evidence["source"], "observed_at": evidence["observed_at"]}}
+                               if self.trade.purchase_followup.native_enabled and not self.test_inventory
+                               and evidence.get("complete") is True and not uncertain else {})})
         if self.test_inventory:
             latest = {}
             for post in matches:
@@ -519,11 +525,14 @@ class WeComGroupRules:
                 return "unknown", "group_product_intake_pending", []
         if uncertain and STRUCTURED_CONDITION_KEYS & filters.keys():
             return "unknown", "group_post_coverage_incomplete", []
+        if uncertain:
+            for match in matches:
+                match.pop("followup_stock", None)
         if matches:
             return "matched", "confirmed_group_posts", matches
         return ("unknown", "group_post_coverage_incomplete", []) if uncertain else ("empty", "complete_group_post_check", [])
 
-    def _current(self, row):
+    def _current(self, row, *, purchase_followup_action=None):
         try:
             key = self._authorize(_coordinates(row))
         except PermissionError:
@@ -537,7 +546,8 @@ class WeComGroupRules:
         demand = self.store.get("demand", row["demand_id"])
         original = self.store.event_record(row["event_id"])
         if (not original or not self._accepted(original["payload"]) or not self._member(original["payload"], row["merchant_id"])
-                or not demand or demand.get("state") not in ("active", "partial") or demand.get("human_paused")
+                or not demand or (demand.get("state") not in ("active", "partial")
+                    and not self.trade.purchase_followup.held(demand, purchase_followup_action)) or demand.get("human_paused")
                 or demand.get("merchant_id") != row["merchant_id"] or demand.get("group_rule_source") != row["event_id"]):
             return None, None, "purchase_source_no_longer_effective"
         filters = self._conditions(demand)

@@ -28,6 +28,7 @@ USER_CONFIG = {
     "poll_seconds": 1,
     "max_batches_per_tick": 20,
     "check": False,
+    "purchase_followup_enabled": False,
 }
 REPLY_FIELDS = {"enabled", "inventory_file", "inventory_sha256", "roles_file", "roles_sha256",
                 "quote_url", "quote_key_file", "poll_seconds", "max_batches_per_tick"}
@@ -130,6 +131,10 @@ class FreshPurchaseRunner:
         previous = self.manager.action_allowed
 
         def allowed(action):
+            from middle_platform.wecom_purchase_followup import is_followup
+
+            if is_followup(action):
+                return self.service.purchase_followup.action_allowed(action) and previous(action)
             if action["kind"] in ("posting_check", "posting_reminder"):
                 return self.patrol_action_allowed(action) and previous(action)
             if action["kind"] != "batch_work":
@@ -229,15 +234,19 @@ class FreshPurchaseRunner:
         service.new_seller.run()
         if service.group_arrival_push.local is not None:
             service.group_arrival_push.run()
+        service.purchase_followup.run()
         return {"outcome": "done" if processed else "nothing", "summary": f"已处理 {processed} 个新测试群批次；样本查货与引用回执见群规则"}
 
 
 def create_app(filename, *, members_reader=None, recognizer=None, start_worker=True, group_directory=None,
-               new_seller_exposure_enabled=False, new_seller_reader=None, group_product_reader=None):
+               new_seller_exposure_enabled=False, new_seller_reader=None, group_product_reader=None,
+               purchase_followup_enabled=False):
     from sample_inventory import LocalSampleInventoryBackend, LocalSampleRules
 
     if type(new_seller_exposure_enabled) is not bool:
         raise ValueError("local new seller exposure requires an explicit boolean")
+    if type(purchase_followup_enabled) is not bool:
+        raise ValueError("local purchase followup requires an explicit boolean")
     config = validate_config(filename)
     if members_reader is None:
         from wecom_members import WeComMembers
@@ -282,6 +291,11 @@ def create_app(filename, *, members_reader=None, recognizer=None, start_worker=T
             "last_error": "", "generic_reminders_effective": False,
             "blocked_by": ["generic_sender_missing"],
         }
+    if purchase_followup_enabled:
+        from local_purchase_followup import LocalPurchaseFollowup
+
+        service.group_rules.available_rules += ("purchase_followup",)
+        service.purchase_followup.local = LocalPurchaseFollowup(service)
     runner = FreshPurchaseRunner(application, reply)
     service.run = runner.run
     application.extensions.update(local_processing_hold={"active": False, "historical_processing_held": True,
@@ -321,6 +335,8 @@ def main(argv=None):
     parser.add_argument("--host", default=USER_CONFIG["host"])
     parser.add_argument("--port", type=int, default=USER_CONFIG["port"])
     parser.add_argument("--check", action="store_true", default=USER_CONFIG["check"])
+    parser.add_argument("--purchase-followup", action=argparse.BooleanOptionalAction,
+                        default=USER_CONFIG["purchase_followup_enabled"])
     arguments = parser.parse_args(argv)
     try:
         if not ipaddress.ip_address(arguments.host).is_loopback or arguments.port != 19484:
@@ -329,7 +345,7 @@ def main(argv=None):
             validate_config(arguments.config)
             print("Local sample reply configuration validated; no application or sender was started.")
             return
-        application = create_app(arguments.config)
+        application = create_app(arguments.config, purchase_followup_enabled=arguments.purchase_followup)
     except (ValueError, OSError, KeyError, TypeError, IntegrationUnavailable) as error:
         parser.error(type(error).__name__ + ": local sample reply preflight failed")
     application.run(host=arguments.host, port=arguments.port, debug=False, use_reloader=False)

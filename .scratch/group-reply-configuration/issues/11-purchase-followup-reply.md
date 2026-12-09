@@ -36,3 +36,20 @@ Blocked by: 03（共享配置与发送接缝验收通过）
 ## Comments
 
 - 2026-12-08：拆分已批准，正式发布；本单 `not-started`，本轮不派 04+。最终完整 head、PR 链接、远端 ref 及 CI 结果以 PR 正文交付回执为准；Worker 开工再核实身份可取。
+
+### 2026-12-09：laptop32 Worker 开发与离线回归
+
+- 执行身份 `ZZ-20260807WMKK\admin`，environment `125b28b5-44c1-402d-a8b1-90fc79ae363a`，repoId `50442dbd-a55f-4999-978b-ed3bb769c1a2`；Worker Run `run_2e917e7d019c`，协调 Run `run_d892ced028a8`，Task `task_f13643d16c82`，Dispatch `ctx_c0e73a16920d`。固定基线 `4f3427b1d21c8edf301d045599049ef520e4496a` / tree `a5cefa5bd1c50e9d91a207c6f2f03855db6458d7`；仅交付 `codex/group-reply-11-followup`，未开 PR、未合并。
+- 固定 Python 3.12.13、Node 24.22.3；`pip check` 和 `requirements-dev.txt` 已安装项核对通过。最终三组分别为 **624 / 493 / 445 passed**，每组均为 **0 failed / 0 skipped / 0 cancelled**。附加 API 与临时文件发布补丁用例 25 passed、0 failed / skipped / cancelled。`node --check middle_platform/web/workbench/admin.js`、`node --check middle_platform/web/workbench/app.js`、`git diff --check` 通过。
+- 早前非最终运行保留在本机临时日志：首组曾有 16 failed（15 个合成 Excel 回调用例未进入预期执行段、1 个固定导入锚点失败）；下一轮为 623 passed / 1 failed（同一导入锚点），最终只在已受发布补丁跟踪的执行器函数内引入新守卫，保留原锚点和旧断言。非最终轮与定向用例不累计入三组结果。
+- Native 验证同源 catalog 降价；Excel 验证同 SKU 在原报量内增库存，使用认证事件、真实工厂/识别器/消费者与临时 SQLite 及禁网协议替身。Excel 无可信动态降价合同，JSON links 或证据缺失时不发。并发、中断和代际变化的所有交叉排列未各自新增纵向用例，不把单机合成回归当作跨平台 CI 或 Sol 独立验收。
+- `purchase_followup` 两段及 Local/Native/SCRM 能力独立默认关闭。未使用真实货盘、群或在用数据库，未上线；技术提交不证明真实收件或已读。09/11 仲裁留 12，人工补艾特留 13，07 事实缺口未关闭。
+
+最终执行命令（未筛选根）：
+
+```sh
+python -m pytest -q .scratch/workbench-main-switch .scratch/local-excel-mock-data tests/test_group_message_supplies.py tests/test_workbench_wecom_group_rules.py tests/test_workbench_wecom_group_replies.py tests/test_workbench_wecom_group_arrivals.py tests/test_workbench_wecom_group_arrival_push.py tests/test_workbench_group_product_posts.py tests/test_workbench_group_product_evidence.py tests/test_wecom_whitelist_enforcement.py tests/test_workbench_posting_roster.py tests/test_workbench_group_whitelist_ui.py --durations=10 --tb=short -ra
+python -m pytest -q tests/test_workbench_wecom_purchase_followup.py tests/test_trade_business.py tests/test_trade_followup_clock.py tests/test_trade_demand_continuation.py tests/test_trade_demand_source_fidelity.py tests/test_trade_target_ownership.py tests/test_trade_group_priority.py tests/test_trade_reply_routing.py tests/test_purchase_model_options.py tests/test_workbench_runtime.py tests/test_workbench_controls.py tests/test_workbench_shared_controls.py tests/test_workbench_connected_api.py tests/test_wecom_reply_configuration.py tests/test_workbench_reply_configuration.py tests/test_workbench_reply_configuration_ui.py tests/test_workbench_connectivity_reply_text.py tests/test_workbench_wecom_new_seller.py --durations=10 --tb=short -ra
+python -m pytest -q tests/test_scrm_local_test_quote.py tests/test_scrm_quote_echo_sequence.py tests/test_scrm_wecom_test_correction.py tests/test_scrm_trade_inbox.py tests/test_wecom_purchase_quote_mention.py tests/test_wecom_test_purchase_quote.py tests/test_wecom_patrol_native_contract.py tests/test_configured_patrol_outbound.py integrations/scrm106/test_scrm_outbound_echo.py integrations/scrm106/test_scrm_binding_router.py integrations/scrm106/test_scrm_test_support.py --durations=10 --tb=short -ra
+python -m pytest -q tests/test_middle_platform_api.py .scratch/workbench-main-switch/test_patch_scrm_release.py::test_real_workspace_source_can_be_patched_in_temporary_files_only --tb=short -ra
+```

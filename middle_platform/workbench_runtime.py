@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from .business import BEIJING, TERMINAL, TradeService, stable_id
+from .wecom_purchase_followup import is_followup
 from .config import Settings
 from .contracts import IntegrationUnavailable
 from .posting_compliance import ISSUE_REASON
@@ -242,6 +243,8 @@ class WorkbenchTradeService(TradeService):
     def _reassess_messages(self):
         reassessed = []
         for action in self.store.due(("message",), limit=len(self.store.actions(("queued",)))):
+            if is_followup(action):
+                continue
             payload = action["payload"]
             entries = payload.get("entries", [])
             if (not entries or not self.group_action_current(action) or self._pending_input(action["merchant_id"])
@@ -705,10 +708,12 @@ class WorkbenchRuntime:
                     quiet = max(event.get("occurred_at", batch["created_at"]) for event in batch["events"]) + values["batch_seconds"]
                     self.store.put("batch", batch["id"], {**batch, "quiet_at": quiet})
                     for action in self.store.actions(("queued",)):
+                        if is_followup(action):
+                            continue
                         if action["payload"].get("batch_id") == batch["id"] or action["action_key"] == "batch:" + batch["id"]:
                             self.store.reschedule(action["action_key"], quiet)
                 for action in self.store.actions(("queued",)):
-                    if action["payload"].get("followup"):
+                    if action["payload"].get("followup") and not is_followup(action):
                         self.store.settle(action["action_key"], "cancelled", {"reason": "policy_reassessment", "synthetic": self.synthetic})
                         self.service._release_quota(action)
             self.run()
@@ -781,6 +786,8 @@ class WorkbenchRuntime:
             action = self._entity("action", identifier)
             if type(payload.get("expected_version")) is not int or payload["expected_version"] != action["_version"]:
                 raise TradeConflict("动作版本已变化，请刷新")
+            if is_followup(action):
+                return self.service.purchase_followup.inspect(action)
             if action["kind"] not in {"message", "backend"} or action["state"] not in {"submitted", "unknown", "blocked"}:
                 raise ValueError("此动作当前无需核对")
             adapter = self.service.messenger if action["kind"] == "message" else self.service.backend

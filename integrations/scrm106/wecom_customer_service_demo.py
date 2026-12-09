@@ -7124,13 +7124,22 @@ def middle_platform_executor():
 
 
 def wecom_test_quote_executor():
+    from scrm_wecom_test_quote import verify_purchase_followup_step
+
     def command(client, operation, data, *, verify):
         return wecom_test_quote_command(client, operation, data, verify=verify, lock=CONFIG_LOCK)
+
+    origin = CONFIG.get("MIDDLE_PLATFORM_URL")
+
+    def step_guard(body, key, step, data, authorization):
+        return CONFIG.get("MIDDLE_PLATFORM_URL") == origin and verify_purchase_followup_step(
+            origin, body, key, step, data, authorization)
 
     return WeComTestQuoteExecutor(db_connect, lambda: CONFIG,
                                   lease_authorized=lambda: (trade_inbox_local_quote_authorized() if trade_inbox_local_read_only()
                                                            else AUTH_CONTROLLER.enabled and AUTH_CONTROLLER.device_lease_authorized()),
-                                  cutoff=lambda: WECOM_QUOTE_SESSION.live_since, command=command, clock=now_ts)
+                                  cutoff=lambda: WECOM_QUOTE_SESSION.live_since, command=command, clock=now_ts,
+                                  step_guard=step_guard)
 
 
 def personal_directory_scope() -> tuple[str, str]:

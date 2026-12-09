@@ -36,6 +36,36 @@ def evidence(quote):
     return json.loads(row["evidence_json"])
 
 
+def test_followup_purpose_defaults_closed_and_cannot_reuse_the_legacy_key(echo_quote):
+    quote, original = echo_quote
+    module = sys.modules["scrm_wecom_test_quote"]
+    request = {**original, "purpose": module.FOLLOWUP_PURPOSE, "followup_action_id": "d" * 64, "claim": "c" * 32,
+               "quote_enabled": True, "mention_enabled": False, "mention_text": "合成备用正文"}
+    executor = quote.scrm.wecom_test_quote_executor()
+    with pytest.raises(module.ChannelExecutionError, match="wecom_test_followup_disabled"):
+        executor.send(request, "Bearer " + TOKEN)
+    quote.patch.setenv(module.FOLLOWUP_ENABLED, "true")
+    executor.step_guard = None
+    with pytest.raises(module.ChannelExecutionError, match="wecom_test_followup_disabled"):
+        executor.send(request, "Bearer " + TOKEN)
+    assert not quote.commands and not quote.case.rows("middle_platform_outbound")
+
+
+def test_first_request_metadata_does_not_change_the_legacy_hash_or_renew_expiry(echo_quote):
+    quote, body = echo_quote
+    module = sys.modules["scrm_wecom_test_quote"]
+    quote.patch.setenv(module.FOLLOWUP_ENABLED, "true")
+    executor = quote.scrm.wecom_test_quote_executor()
+    original = executor.send(body, "Bearer " + TOKEN)
+    legacy_hash = hashlib.sha256(json.dumps({field: value for field, value in body.items() if field != "expires_at"},
+                                           sort_keys=True).encode()).hexdigest()
+    assert original["request_hash"] == legacy_hash and original["expires_at"] == body["expires_at"]
+    assert original["sender_id"] == body["sender_id"]
+    duplicate = executor.send({**body, "expires_at": body["expires_at"] + 1}, "Bearer " + TOKEN)
+    assert duplicate == original
+    assert [command["type"] for command in quote.commands] == [11035, 11068]
+
+
 def echo_event(quote, body, *, message="920001", wrapped=True):
     event = callback(message, int(quote.clock()), sender=ACCOUNT, text=body["text"])
     data = event["data"]

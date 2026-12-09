@@ -1,4 +1,4 @@
-import { renderAdminPage, handleAdminAction, loadWecomReplyTemplates, saveWecomReplyTemplates, renderArrivalPush } from './admin.js';
+import { renderAdminPage, handleAdminAction, loadWecomReplyTemplates, saveWecomReplyTemplates, renderArrivalPush, renderPurchaseFollowup } from './admin.js';
 import { environmentFor } from './environment.js';
 import { renderGroupArrivals, loadGroupArrivals, followGroupArrival } from './group-arrivals.js';
 
@@ -745,6 +745,10 @@ function messageTarget(action) {
 }
 
 function renderMessageReceipt(action) {
+  if (action.payload?.category === 'purchase_followup') return renderPurchaseFollowup(context(), {
+    action_key: action.action_key, status: action.outcome?.state || action.state, reason: action.outcome?.reason,
+    reply_plan: action.payload.reply_plan, steps: action.outcome?.steps,
+  });
   const [label, tone, reason] = messageSendStatus(action);
   const [targetLabel, target] = messageTarget(action);
   const proof = action.outcome || {};
@@ -1026,6 +1030,8 @@ function renderDrawer() {
     ${kind === 'demand' ? wecomReplyPreview(subject) : ''}
     ${kind === 'demand' ? (state.arrival_push_records || []).filter(record => record.empty?.demand_id === subject.id)
       .map(record => `<section class="detail-block"><h3>到货提醒</h3>${renderArrivalPush(context(), record)}</section>`).join('') : ''}
+    ${kind === 'demand' ? (state.purchase_followup_records || []).filter(record => record.demand_id === subject.id)
+      .map(record => `<section class="detail-block"><h3>求购后续跟进</h3>${renderPurchaseFollowup(context(), record)}</section>`).join('') : ''}
     <section class="detail-block"><div class="card-header"><h2>来源与判断依据</h2><button class="text-button" data-action="trace">展开完整链路</button></div>${sourceContent(subject)}<p class="caption muted">${environment().connected ? '原中台识别与人工决定' : '有限场景规则识别'} · 已保留原文</p></section>
     ${renderSourceRecognition(subject)}
     ${kind === 'demand' ? renderDemandReceipts(subject) : ''}</div>

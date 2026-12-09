@@ -1,5 +1,6 @@
 """Service credentials must not become operator authority or leak across scopes."""
 import json
+import sqlite3
 from dataclasses import replace
 
 import pytest
@@ -10,6 +11,7 @@ from middle_platform.contracts import IntegrationUnavailable, JsonEndpoint, Miss
 from middle_platform.recognition import CloudCustomerService, ControlledRecognizer, TradeRecognizer, validate_intents
 from middle_platform.server import create_app
 from middle_platform.store import TradeStore
+from middle_platform.wecom_purchase_followup import VERIFY_PATH
 
 
 @pytest.fixture
@@ -68,6 +70,30 @@ def test_source_cannot_read_business_state_or_execute_rounds(workspace):
     assert client.post("/api/events", json=event(), headers=token(credentials, "internal")).status_code == 401
     assert client.post("/api/events", json=event()).status_code == 401
     assert client.get("/api/results/example").status_code == 401
+
+
+def test_purchase_followup_guard_is_closed_without_a_bound_adapter(workspace):
+    client, service, credentials = workspace
+    before = service.store.evidence()
+    for headers in ({}, token(credentials, "api"), token(credentials, "internal"), login(client, credentials)):
+        response = client.post(VERIFY_PATH, headers=headers, json={})
+        assert response.status_code == 403
+        assert response.json == {"allowed": False, "reason": "purchase_followup_unavailable"}
+    assert service.store.evidence() == before
+
+
+def test_purchase_followup_snapshot_never_accepts_a_write_or_inherited_transaction(workspace):
+    _, service, _ = workspace
+    store = service.store
+    with store.purchase_followup_snapshot():
+        assert store.get("demand", "guard-probe") is None
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            store.put("demand", "guard-probe", {"state": "active"})
+    with store.transaction():
+        with pytest.raises(RuntimeError, match="cannot inherit"):
+            with store.purchase_followup_snapshot():
+                pytest.fail("entered the guard inside a writable context")
+    assert store.get("demand", "guard-probe") is None
 
 
 def test_operator_decision_requires_session_csrf_and_current_version(workspace):

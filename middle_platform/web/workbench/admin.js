@@ -227,7 +227,7 @@ function ruleState(ctx) {
   return store.wecomRules;
 }
 
-const REPLY_SCENARIOS = {publication_link_missing: "商品帖缺合规链接", publication_unrelated_promotion: "商品帖夹带无关引流", independent_advertisement: "独立广告或引流", purchase_first_matched: "求购首查有货", purchase_first_empty: "求购首查无货", new_seller_exposure: "新卖家曝光", purchase_arrival: "到货提醒"};
+const REPLY_SCENARIOS = {publication_link_missing: "商品帖缺合规链接", publication_unrelated_promotion: "商品帖夹带无关引流", independent_advertisement: "独立广告或引流", purchase_first_matched: "求购首查有货", purchase_first_empty: "求购首查无货", new_seller_exposure: "新卖家曝光", purchase_arrival: "到货提醒", purchase_followup: "求购后续跟进"};
 
 function replyConfigurationState(ctx) {
   const identity = JSON.stringify([ctx.session?.operator, ctx.session?.role]);
@@ -414,12 +414,14 @@ function renderReplyConfiguration(ctx) {
   const store = replyConfigurationState(ctx), entry = replyConfigurationEntry(store), draft = replyConfigurationDraft(store);
   const readonly = !canEditReplyTemplates(ctx) || mobile(), disabled = readonly || store.busy;
   const global = store.snapshot?.global;
-  const purchase = store.snapshot?.scenario?.startsWith("purchase_first_");
+  const followup = store.snapshot?.scenario === "purchase_followup";
+  const purchase = followup || store.snapshot?.scenario?.startsWith("purchase_first_");
   const arrival = store.snapshot?.scenario === "purchase_arrival";
   const names = draft ? replyVariableNames(store, draft) : [];
   const draftAttrs = `data-action="admin-input" data-draft="reply-configuration"`;
   const previewEvents = entry?.route && ctx.session?.role !== "reply_admin" ? arrival ? list(ctx.state?.arrival_push_records)
-    .filter(record => groupSendKey(record.route) === groupSendKey(entry.route)).map(record => ({event_id: record.transition_id})) : list(ctx.state?.posting_compliance?.records)
+    .filter(record => groupSendKey(record.route) === groupSendKey(entry.route)).map(record => ({event_id: record.transition_id})) : followup
+    ? list(ctx.state?.purchase_followup_records).filter(record => groupSendKey(record.route) === groupSendKey(entry.route)) : list(ctx.state?.posting_compliance?.records)
     .filter(record => (record.reason === store.snapshot.scenario || record.violations?.some(hit => hit.reason === store.snapshot.scenario)) && record.event_id
       && ["group_id", "account_id", "binding_id"].every(field => record[field] === entry.route[field])) : [];
   const options = [{value: "", label: "通用配置"}, ...list(store.snapshot?.routes).map(item => ({value: groupSendKey(item.route),
@@ -520,15 +522,16 @@ function renderFirstReplyPlan(ctx, plan, steps) {
   if (!plan) return "";
   const seller = plan.scenario === "new_seller_exposure";
   const arrival = plan.scenario === "purchase_arrival";
+  const followup = plan.scenario === "purchase_followup";
   const sources = {legacy_global: "原全局设置", legacy_group: "原本群设置", global_default: "通用", group_override: "本群"};
   return `<details><summary>查看冻结的引用与艾特计划</summary><p>通用 v${escape(ctx, plan.config_versions?.global)} · 本群 v${escape(ctx, plan.config_versions?.group)}</p>
     ${plan.valid ? "" : `<p class="form-error">整组未发：${escape(ctx, replyConfigurationProblem(plan))}。${seller ? "资格判定仍保留" : "查货结果仍保留"}。</p>`}
     ${Object.entries({quote: "引用", mention: "艾特"}).map(([name, title]) => {
       const step = steps?.[name];
-      const label = !plan[`${name}_enabled`] ? "配置关闭" : step?.confirmation === "local_outbound_echo" ? "本机回传已核对" : (seller || arrival) && step?.state === "submitted" ? "已提交（未验证送达）" : step ? FIRST_REPLY_STATES[step.state] || step.state : "无回执";
+      const label = !plan[`${name}_enabled`] ? "配置关闭" : step?.confirmation === "local_outbound_echo" ? "本机回传已核对" : (seller || arrival || followup) && step?.state === "submitted" ? "已提交（未验证送达）" : step ? FIRST_REPLY_STATES[step.state] || step.state : "无回执";
       const target = name === "quote" ? plan.quote_target?.message_id : plan.mention_target;
       const source = sources[plan.sources?.[`${name}_text`]];
-      const scope = arrival ? `开关：${sources[plan.sources?.[`${name}_enabled`]] ?? "—"} · 正文：${source ?? "—"}` : source;
+      const scope = arrival || followup ? `开关：${sources[plan.sources?.[`${name}_enabled`]] ?? "—"} · 正文：${source ?? "—"}` : source;
       return `<div><strong>${title} · ${escape(ctx, label)}</strong><span class="admin-cell-meta">${escape(ctx, target)} · ${escape(ctx, scope)} · ${escape(ctx, step?.reason)}</span><pre class="source-quote">${escape(ctx, plan[`${name}_text`])}</pre></div>`;
     }).join("")}</details>`;
 }
@@ -573,6 +576,14 @@ export function renderArrivalPush(ctx, push) {
     ${list(push.actions).map((action) => `<div>${escape(ctx, action.product_id)}<span class="admin-cell-meta">${escape(ctx, action.receipt_id ?? action.reason)}</span></div>`).join("")}`;
 }
 
+export function renderPurchaseFollowup(ctx, record) {
+  const states = {sealed: "已封存，未发送", waiting: "等待聚合或工作窗", queued: "待提交", executing: "发送处理中",
+    submitted: "已提交（未验证送达）", partial: "部分提交，不自动续发", blocked: "未提交，不自动重试", cancelled: "已取消"};
+  return `<div><strong>${escape(ctx, states[record.status] ?? FIRST_REPLY_STATES[record.status] ?? "待核实")}</strong>
+    <span class="admin-cell-meta">${escape(ctx, record.reason)} · ${escape(ctx, record.action_key)}</span>
+    ${renderFirstReplyPlan(ctx, record.reply_plan, record.steps)}</div>`;
+}
+
 function renderWecomRules(ctx) {
   if (!["admin", "operator"].includes(ctx.session?.role)) return "";
   const store = ruleState(ctx);
@@ -590,6 +601,7 @@ function renderWecomRules(ctx) {
     list(record.matches).map((post) => `<div>${escape(ctx, post.product_id)} · ${escape(ctx, post.message_id)}<span class="admin-cell-meta">${escape(ctx, post.short_link)}</span></div>`).join("") || "—",
     record.reply_preview ? renderCsvReply(ctx, record.reply_preview, record.test_quote_reply) : renderFirstReply(ctx, record.first_reply),
     renderArrivalPush(ctx, record.arrival_push),
+    list(record.purchase_followups).map(item => renderPurchaseFollowup(ctx, item)).join("") || "—",
   ]);
   const sellerRows = list(entry?.new_seller_records).map((record) => [
     escape(ctx, record.merchant_id),
@@ -629,7 +641,7 @@ function renderWecomRules(ctx) {
         return `<div><strong>${WECOM_RULE_LABELS[rule]}</strong> · ${active?.enabled ? `已启用 · 起点 ${time(ctx, active.activated_at)}` : "已停用"}
           ${editable ? button(ctx, active?.enabled ? "停用" : "从现在启用", "admin-wecom-rules-activate", {data: {rule, enabled: String(!active?.enabled)}, disabled: busy, disabledReason: "正在处理请求"}) : ""}</div>`;
       }).join("")}</div>
-      ${table(ctx, ["原生消息 / 事件", "求购商户", "来源时间", "状态", "判定依据 / 时间", "引用回复证据", "本群匹配原帖", "首次结果回复 / 回执", "同日到货 / 回执"], rows, "该路由暂无求购规则判定")}
+      ${table(ctx, ["原生消息 / 事件", "求购商户", "来源时间", "状态", "判定依据 / 时间", "引用回复证据", "本群匹配原帖", "首次结果回复 / 回执", "同日到货 / 回执", "求购跟进 / 回执"], rows, "该路由暂无求购规则判定")}
       <h3>新卖家首台未成交提醒</h3>
       ${table(ctx, ["卖家", "首帖", "触发原帖", "北京时间自然日 / 窗口", "状态 / 未发原因", "证据缺项 / 离线回执"], sellerRows, "该路由暂无新卖家提醒记录")}` : ""}
   </section>`;

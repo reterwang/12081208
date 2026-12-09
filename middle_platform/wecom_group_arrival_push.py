@@ -118,7 +118,7 @@ class WeComGroupArrivalPush:
             return None, "purchase_or_native_reply_changed"
         return (window, expiry), None
 
-    def _verified_sources(self, transition, plan):
+    def _verified_sources(self, transition, plan, *, matched=None):
         match, empty = transition["match"], transition["empty"]
         args = {**transition["purchase"], "merchant_id": empty["merchant_id"]}, empty["filters"], empty["quantity"]
         identity = (*POST_IDENTITY, "sku", "excel_version", "excel_sha256")
@@ -139,6 +139,8 @@ class WeComGroupArrivalPush:
         if (not self.rules._member(seller, match["merchant_id"])
                 or not self.rules._member(purchase, empty["merchant_id"])):
             return None, "current_member_unverified"
+        if matched is not None:
+            matched.append(next(item for item in matches if same(item)))
         return sources, None
 
     def _native(self, transition, plan, sources, key, step):
@@ -171,7 +173,7 @@ class WeComGroupArrivalPush:
         opens, closes = self._window_bounds(transition)
         return window["allowed"] and opens <= self.trade.clock() < closes
 
-    def _prepare(self, transition, plan, key, step=None):
+    def _prepare(self, transition, plan, key, step=None, *, capture=None):
         if _day(self.trade.clock()) != _day(transition["purchase"]["occurred_at"]):
             return None, "beijing_day_ended"
         live, reason = self._live(transition)
@@ -179,7 +181,8 @@ class WeComGroupArrivalPush:
             return None, reason
         if not self._in_window(transition, live[0]) or not self._automatic(transition):
             return None, "automatic_paused_or_silent"
-        sources, reason = self._verified_sources(transition, plan)
+        matched = [] if capture is not None else None
+        sources, reason = self._verified_sources(transition, plan, matched=matched)
         if reason:
             return None, reason
         if any(is_wecom_recovery(event) for event in sources):
@@ -197,7 +200,46 @@ class WeComGroupArrivalPush:
             return None, "automatic_paused_or_silent"
         if step is None and not self.trade.clock() < action["expires_at"] <= min(live[1], self._window_bounds(transition)[1]):
             return None, "followup_expired"
+        if capture is not None:
+            row = self.store.get(self.rules.decision_kind, transition["purchase"]["event_id"])
+            capture.update(snapshot=self.trade.purchase_followup.capture(row, matched), action=action)
         return action, None
+
+    def _prepare_native_snapshot(self, transition, plan, parent, step):
+        child = parent + ":" + step
+        snapshot = {}
+        action, reason = self._prepare(transition, plan, child, step, capture=snapshot)
+        if reason:
+            return action, reason
+        kind = "wecom_purchase_arrival_recommendation_request"
+        prior = self.store.get(kind, child)
+        quote = self.store.get(kind, parent + ":quote") if step == "mention" else None
+        first = prior or quote
+        if (prior and prior["action"] != action or first and self.trade.purchase_followup.numbers(first["snapshot"])
+                != self.trade.purchase_followup.numbers(snapshot["snapshot"])):
+            return None, "arrival_request_changed"
+        if not prior:
+            self.store.put(kind, child, {**snapshot, **({"snapshot": first["snapshot"]} if first else {})}, expected_version=0)
+        return action, None
+
+    def _promote_native(self, key, plan):
+        snapshot = None
+        for segment in COMMANDS:
+            if not plan[segment + "_enabled"]:
+                continue
+            child = key + ":" + segment
+            entry = self.store.get(self.outbound.kind, child)
+            frozen = self.store.get("wecom_purchase_arrival_recommendation_request", child)
+            if not entry or not frozen or not frozen["snapshot"]:
+                return
+            action = frozen["action"]
+            if (entry["status"] != "submitted" or entry["reason"] != "offline_receipt_verified" or not entry.get("receipt_id")
+                    or entry["route"] != action["route"] or entry["operation"] != action["operation"]
+                    or entry["quoted_message_id"] != action["quote"]["message_id"]
+                    or entry["mention_member_ids"] != action["mention_member_ids"] or snapshot and snapshot != frozen["snapshot"]):
+                return
+            snapshot = frozen["snapshot"]
+        self.trade.purchase_followup.promote(snapshot, key)
 
     def _plan(self, row, transition):
         live, reason = self._live(transition)
@@ -237,8 +279,11 @@ class WeComGroupArrivalPush:
         pending = []
         for row in self.store.list(self.kind):
             if row["status"] not in ("ready", "waiting"):
+                if self.local is None and self.trade.purchase_followup.native_enabled and row["status"] == "planned":
+                    self._promote_native(row["action_key"], row["reply_plan"])
                 continue
             request = None
+            capture = {} if self.trade.purchase_followup.local is not None else None
             with self.store.transaction():
                 current = self.store.get(self.kind, row["id"])
                 if current["status"] not in ("ready", "waiting"):
@@ -250,7 +295,7 @@ class WeComGroupArrivalPush:
                     if update["status"] == "planned" and self.store.get(self.outbound.kind, key):
                         update = {"status": "not_sent", "reason": "duplicate_arrival_merchant_product"}
                     if update["status"] == "planned" and self.local is not None:
-                        request, reason = self._prepare(transition, current["reply_plan"], key)
+                        request, reason = self._prepare(transition, current["reply_plan"], key, capture=capture)
                         if reason:
                             update = {"status": "not_sent", "reason": reason}
                 except EVIDENCE_ERRORS:
@@ -263,21 +308,32 @@ class WeComGroupArrivalPush:
                         "target_event_id": transition["match"]["event_id"], "product_id": transition["match"]["product_id"]}
                     self.store.put(self.outbound.kind, key, {**identity, "status": "unknown", "reason": "attempt_not_reconciled",
                         "reserved_at": self.trade.clock(), **({"expires_at": request["expires_at"]} if request else {})}, expected_version=0)
+                    if request is not None and capture and capture["snapshot"]:
+                        self.store.put("wecom_purchase_arrival_recommendation_request", key, capture, expected_version=0)
             if update["status"] == "waiting":
                 pending.append(update["due_at"])
             elif update["status"] == "planned":
                 if request is not None:
                     result = self.local.submit(request)
-                    self.store.put(self.outbound.kind, key, {**self.store.get(self.outbound.kind, key), **result})
+                    with self.store.transaction():
+                        self.store.put(self.outbound.kind, key, {**self.store.get(self.outbound.kind, key), **result})
+                        if capture and result["status"] == "submitted" and result.get("receipt_id") == "wecom-purchase-arrival:" + key:
+                            self.trade.purchase_followup.promote(capture["snapshot"], key)
                 else:
                     plan = current["reply_plan"]
                     for step in COMMANDS:
                         if not plan[step + "_enabled"]:
                             continue
                         child = key + ":" + step
-                        result = self.outbound.attempt(child, identity, lambda: self._prepare(transition, plan, child, step))
+                        if self.trade.purchase_followup.native_enabled:
+                            result = self.outbound.attempt(child, {**identity, "track_call_boundary": True},
+                                                           lambda: self._prepare_native_snapshot(transition, plan, key, step))
+                        else:
+                            result = self.outbound.attempt(child, identity, lambda: self._prepare(transition, plan, child, step))
                         if result["status"] != "submitted":
                             break
+                    if self.trade.purchase_followup.native_enabled:
+                        self._promote_native(key, plan)
         return pending
 
     def snapshot(self, decision):

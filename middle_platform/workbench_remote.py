@@ -330,6 +330,23 @@ class WorkbenchRemoteRuntime:
             raise PermissionError("a local workbench administrator is required")
         return self._request("POST", "/group-invite-sync/run", _payload(payload, actor))
 
+    def group_invite_snapshot(self, operator):
+        actor = _operator(operator)
+        query = urllib.parse.urlencode({"operator_id": actor["id"], "operator_role": actor["role"]})
+        return self._request("GET", "/group-invite?" + query, object_path=True)
+
+    def save_group_invite_config(self, payload, operator):
+        actor = _operator(operator)
+        if actor["role"] != "admin":
+            raise PermissionError("a local workbench administrator is required")
+        return self._request("PUT", "/group-invite/settings", _payload(payload, actor))
+
+    def run_group_invite_now(self, payload, operator):
+        actor = _operator(operator)
+        if actor["role"] != "admin":
+            raise PermissionError("a local workbench administrator is required")
+        return self._request("POST", "/group-invite/run", _payload(payload, actor))
+
     def posting_roster(self, operator, group_id=None):
         _operator(operator)
         query = "" if group_id is None else "?" + urllib.parse.urlencode({"group_id": group_id})

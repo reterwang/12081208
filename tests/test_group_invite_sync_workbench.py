@@ -123,6 +123,80 @@ class GroupInviteSyncWorkbenchTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(result["error"])
 
+    def test_invite_snapshot_defaults_disabled(self):
+        snapshot = self.runtime.group_invite_snapshot(OPERATOR)
+        self.assertEqual(snapshot["version"], 1)
+        self.assertEqual(snapshot["values"],
+                         {"enabled": False, "run_limit": 20, "daily_limit": 100})
+        self.assertEqual(snapshot["daily"]["attempts"], 0)
+        self.assertEqual(snapshot["daily"]["remaining"], 100)
+        self.assertFalse(snapshot["running"])
+
+    def test_invite_save_roundtrip_conflict_and_permissions(self):
+        snapshot = self.runtime.save_group_invite_config(
+            {"enabled": True, "run_limit": 15, "daily_limit": 200,
+             "expected_version": 1, "reason": "离线验收"}, ADMIN)
+        self.assertEqual(snapshot["version"], 2)
+        self.assertTrue(snapshot["values"]["enabled"])
+        self.assertEqual(snapshot["values"]["run_limit"], 15)
+        self.assertEqual(snapshot["values"]["daily_limit"], 200)
+        self.assertEqual(len(snapshot["history"]), 1)
+        with self.assertRaises(TradeConflict):
+            self.runtime.save_group_invite_config(
+                {"enabled": False, "run_limit": 15, "daily_limit": 200,
+                 "expected_version": 1, "reason": "旧版本"}, ADMIN)
+        with self.assertRaises(PermissionError):
+            self.runtime.save_group_invite_config(
+                {"enabled": False, "run_limit": 15, "daily_limit": 200,
+                 "expected_version": 2, "reason": "越权"}, OPERATOR)
+
+    def test_invite_save_rejects_invalid_limits(self):
+        with self.assertRaises(ValueError):
+            self.runtime.save_group_invite_config(
+                {"enabled": False, "run_limit": 0, "daily_limit": 100,
+                 "expected_version": 1, "reason": "无效单次"}, ADMIN)
+        with self.assertRaises(ValueError):
+            self.runtime.save_group_invite_config(
+                {"enabled": False, "run_limit": 20, "daily_limit": 1001,
+                 "expected_version": 1, "reason": "无效每日"}, ADMIN)
+
+    def test_invite_real_run_requires_enabled_and_accounts(self):
+        with self.assertRaises(ValueError):
+            self.runtime.run_group_invite_now({}, ADMIN)
+        self.runtime.save_group_invite_config(
+            {"enabled": True, "run_limit": 20, "daily_limit": 100,
+             "expected_version": 1, "reason": "开启"}, ADMIN)
+        with self.assertRaises(ValueError):
+            self.runtime.run_group_invite_now({}, ADMIN)
+
+    def test_invite_run_records_daily_counter_and_passes_remaining(self):
+        from middle_platform import group_invite_sync
+
+        with patch.object(group_invite_sync, "execute_invite",
+                          return_value=({"invite_calls": 3, "updated": 3}, [])) as execute:
+            self.runtime._run_group_invite("离线验收")
+            self.assertEqual(execute.call_args.kwargs["max_daily_remaining"], 100)
+        snapshot = self.runtime.group_invite_snapshot(ADMIN)
+        self.assertTrue(snapshot["last_run"]["ok"])
+        self.assertEqual(snapshot["last_run"]["stats"]["invite_calls"], 3)
+        self.assertEqual(snapshot["daily"]["attempts"], 3)
+        self.assertEqual(snapshot["daily"]["remaining"], 97)
+        with patch.object(group_invite_sync, "execute_invite",
+                          return_value=({"invite_calls": 0, "updated": 0}, [])) as execute:
+            self.runtime._run_group_invite("离线验收")
+            self.assertEqual(execute.call_args.kwargs["max_daily_remaining"], 97)
+
+    def test_invite_dry_run_does_not_count_daily(self):
+        from middle_platform import group_invite_sync
+
+        with patch.object(group_invite_sync, "execute_invite",
+                          return_value=({"invite_calls": 5, "updated": 0}, [])) as execute:
+            self.runtime._run_group_invite("离线验收", dry_run=True)
+            self.assertEqual(execute.call_args.kwargs["dry_run"], True)
+        snapshot = self.runtime.group_invite_snapshot(ADMIN)
+        self.assertTrue(snapshot["last_run"]["dry_run"])
+        self.assertEqual(snapshot["daily"]["attempts"], 0)
+
 
 class GroupInviteSyncApiTests(unittest.TestCase):
     def setUp(self):
@@ -196,6 +270,43 @@ class GroupInviteSyncApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertFalse(response.json["ok"])
 
+    def test_invite_snapshot_readable_by_operator(self):
+        headers = self.login("operator")
+        response = self.client.get("/api/workbench/group-invite", headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["version"], 1)
+        self.assertIs(response.json["values"]["enabled"], False)
+
+    def test_invite_operator_cannot_save(self):
+        headers = self.login("operator")
+        response = self.client.put("/api/workbench/group-invite/settings", json={
+            "enabled": False, "run_limit": 20, "daily_limit": 100,
+            "expected_version": 1, "reason": "越权"}, headers=headers)
+        self.assertEqual(response.status_code, 403)
+
+    def test_invite_save_validates_payload(self):
+        headers = self.login()
+        response = self.client.put("/api/workbench/group-invite/settings", json={
+            "enabled": False, "run_limit": 0, "daily_limit": 100,
+            "expected_version": 1, "reason": "非法单次"}, headers=headers)
+        self.assertEqual(response.status_code, 400)
+
+    def test_invite_save_and_read_roundtrip(self):
+        headers = self.login()
+        response = self.client.put("/api/workbench/group-invite/settings", json={
+            "enabled": True, "run_limit": 15, "daily_limit": 200,
+            "expected_version": 1, "reason": "离线验收"}, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["version"], 2)
+        self.assertTrue(response.json["values"]["enabled"])
+        self.assertEqual(response.json["values"]["run_limit"], 15)
+        self.assertEqual(response.json["daily"]["remaining"], 200)
+
+    def test_invite_run_requires_enabled_configuration(self):
+        headers = self.login()
+        response = self.client.post("/api/workbench/group-invite/run", json={}, headers=headers)
+        self.assertEqual(response.status_code, 400)
+
 
 class GroupInviteSyncRemoteProxyTests(unittest.TestCase):
     """connected 模式远程代理：前端四个路由直通后端桥接的接线。"""
@@ -250,6 +361,33 @@ class GroupInviteSyncRemoteProxyTests(unittest.TestCase):
         self.runtime.run_group_invite_sync_now({}, ADMIN)
         method, path, sent = self.calls[0]
         self.assertEqual((method, path), ("POST", "/group-invite-sync/run"))
+        self.assertEqual(sent["_operator"]["role"], "admin")
+
+    def test_invite_snapshot_proxies_get_with_operator_query(self):
+        result = self.runtime.group_invite_snapshot(OPERATOR)
+        self.assertTrue(result["ok"])
+        method, path, payload = self.calls[0]
+        self.assertEqual(method, "GET")
+        self.assertIn("/group-invite?", path)
+        self.assertIn("operator_role=operator", path)
+
+    def test_invite_save_proxies_admin_payload(self):
+        payload = {"enabled": True, "expected_version": 1, "reason": "验收"}
+        self.runtime.save_group_invite_config(payload, ADMIN)
+        method, path, sent = self.calls[0]
+        self.assertEqual((method, path), ("PUT", "/group-invite/settings"))
+        self.assertEqual(sent["_operator"]["role"], "admin")
+
+    def test_invite_operator_cannot_save_or_run(self):
+        with self.assertRaises(PermissionError):
+            self.runtime.save_group_invite_config({}, OPERATOR)
+        with self.assertRaises(PermissionError):
+            self.runtime.run_group_invite_now({}, OPERATOR)
+
+    def test_invite_run_proxies_admin(self):
+        self.runtime.run_group_invite_now({}, ADMIN)
+        method, path, sent = self.calls[0]
+        self.assertEqual((method, path), ("POST", "/group-invite/run"))
         self.assertEqual(sent["_operator"]["role"], "admin")
 
 
@@ -307,6 +445,26 @@ class GroupInviteSyncConnectedApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(self.stub.calls, [])
 
+    def test_invite_routes_reach_connected_runtime(self):
+        headers = self.login("operator")
+        response = self.client.get("/api/workbench/group-invite", headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["version"], 1)
+        self.assertEqual(self.stub.calls[0][0], "invite_snapshot")
+        self.assertEqual(self.client.put("/api/workbench/group-invite/settings", json={
+            "enabled": False, "expected_version": 1, "reason": "越权"}, headers=headers).status_code, 403)
+
+    def test_invite_admin_save_and_run_reach_connected_runtime(self):
+        headers = self.login()
+        response = self.client.put("/api/workbench/group-invite/settings", json={
+            "enabled": True, "run_limit": 20, "daily_limit": 100,
+            "expected_version": 1, "reason": "验收"}, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        response = self.client.post("/api/workbench/group-invite/run", json={}, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([name for name, _operator in self.stub.calls],
+                         ["invite_save", "invite_run"])
+
 
 class _ConnectedRuntimeStub:
     mode = "connected"
@@ -331,6 +489,20 @@ class _ConnectedRuntimeStub:
     def run_group_invite_sync_now(self, payload, operator):
         self.calls.append(("run", operator))
         return {"accepted": True}
+
+    def group_invite_snapshot(self, operator):
+        self.calls.append(("invite_snapshot", operator))
+        return {"version": 1, "values": {"enabled": False, "run_limit": 20, "daily_limit": 100},
+                "history": [], "last_run": None, "running": False,
+                "daily": {"date": "2026-12-10", "attempts": 0, "limit": 100, "remaining": 100}}
+
+    def save_group_invite_config(self, payload, operator):
+        self.calls.append(("invite_save", operator))
+        return {"version": 2}
+
+    def run_group_invite_now(self, payload, operator):
+        self.calls.append(("invite_run", operator))
+        return {"accepted": True, "running": True, "dry_run": False}
 
 
 if __name__ == "__main__":

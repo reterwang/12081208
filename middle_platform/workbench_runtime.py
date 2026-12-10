@@ -328,6 +328,7 @@ class WorkbenchRuntime:
     def __init__(self, data_dir, *, initial_scenario="overview"):
         self.lock = threading.RLock()
         self._sync_running = False
+        self._invite_running = False
         self._sync_wake = threading.Event()
         self._sync_stop = threading.Event()
         self.directory = Path(data_dir).resolve()
@@ -534,6 +535,132 @@ class WorkbenchRuntime:
                 raise ValueError("请先填写微伴 Cookie")
             self._sync_wake.set()
             return {"accepted": True, "running": self._sync_running}
+
+    # ---------- 自动拉人（手动触发，独立开关） ----------
+
+    def _group_invite_config(self):
+        from .group_invite_sync import INVITE_DEFAULT_VALUES
+
+        stored = self.management.get("group_invite", "config")
+        if stored is None:
+            stored = {"version": 1, "values": copy.deepcopy(INVITE_DEFAULT_VALUES), "history": []}
+            with self.management.transaction():
+                stored = self.management.put("group_invite", "config", stored)
+        return stored
+
+    def _group_invite_day_state(self):
+        """今日（北京时间）拉人计数与剩余名额快照。"""
+        today = datetime.now(BEIJING).strftime("%Y-%m-%d")
+        day = self.management.get("group_invite", "day")
+        if day is None or day.get("date") != today:
+            day = {"date": today, "attempts": 0}
+        daily_limit = int(self._group_invite_config()["values"].get("daily_limit") or 100)
+        attempts = int(day.get("attempts") or 0)
+        return {"date": today, "attempts": attempts, "limit": daily_limit,
+                "remaining": max(0, daily_limit - attempts)}
+
+    def group_invite_snapshot(self, operator):
+        require_operator(operator)
+        with self.lock:
+            stored = self._group_invite_config()
+            last = self.management.get("group_invite", "last_run")
+            return {"version": stored["version"], "values": dict(stored["values"]),
+                    "history": stored.get("history") or [], "last_run": last,
+                    "running": self._invite_running, "daily": self._group_invite_day_state()}
+
+    def save_group_invite_config(self, payload, operator):
+        from .group_invite_sync import INVITE_CONFIG_FIELDS, validate_invite_values
+
+        actor = require_operator(operator, admin=True)
+        require_object(payload)
+        if not set(payload) <= {*INVITE_CONFIG_FIELDS, "expected_version", "reason"}:
+            raise ValueError("自动拉人配置字段无效")
+        reason = require_reason(payload)
+        expected = payload.get("expected_version")
+        if type(expected) is not int or expected < 1:
+            raise ValueError("缺少配置版本")
+        with self.lock, self.management.transaction():
+            stored = self._group_invite_config()
+            if expected != stored["version"]:
+                raise TradeConflict("自动拉人配置已更新，请刷新后重试")
+            values = validate_invite_values(
+                {key: value for key, value in payload.items() if key in INVITE_CONFIG_FIELDS})
+            history = [*(stored.get("history") or []), {
+                "version": stored["version"] + 1, "before": dict(stored["values"]),
+                "after": dict(values), "reason": reason, "operator": actor, "at": time.time()}]
+            self.management.put("group_invite", "config",
+                                {"version": stored["version"] + 1, "values": values,
+                                 "history": history},
+                                expected_version=stored["_version"])
+            self._audit("group_invite_config_changed", actor,
+                        {"version": stored["version"] + 1}, management=True)
+        return self.group_invite_snapshot(operator)
+
+    def run_group_invite_now(self, payload, operator):
+        require_operator(operator, admin=True)
+        if not isinstance(payload, dict) or not set(payload) <= {"dry_run"}:
+            raise ValueError("立即拉人不接受额外参数")
+        if "dry_run" in payload and type(payload["dry_run"]) is not bool:
+            raise ValueError("dry_run 须为布尔值")
+        dry_run = payload.get("dry_run") is True
+        with self.lock:
+            invite = self._group_invite_config()
+            if not dry_run and invite["values"].get("enabled") is not True:
+                raise ValueError("请先开启自动拉人并保存配置")
+            sync_values = self._group_invite_sync_config()["values"]
+            if not dry_run and not sync_values.get("accounts"):
+                raise ValueError("请先在群邀请同步中配置并保存 WeLing 账号组")
+            if self._invite_running:
+                raise ValueError("拉人任务正在执行中，请稍后查看结果")
+            threading.Thread(target=self._run_group_invite,
+                             args=("手动触发", dry_run),
+                             name="group-invite-run", daemon=True).start()
+            return {"accepted": True, "running": True, "dry_run": dry_run}
+
+    def _run_group_invite(self, trigger, dry_run=False):
+        with self.lock:
+            if self._invite_running:
+                return
+            self._invite_running = True
+        try:
+            with self.lock:
+                invite_values = self._group_invite_config()["values"]
+                sync_values = self._group_invite_sync_config()["values"]
+                day = self._group_invite_day_state()
+                remaining = day["remaining"] if not dry_run else int(invite_values.get("run_limit") or 20)
+            from .group_invite_sync import execute_invite
+
+            started = time.time()
+            lines: list[str] = []
+            try:
+                stats, run_lines = execute_invite(
+                    invite_values, sync_values, dry_run=dry_run,
+                    max_daily_remaining=remaining)
+                lines.extend(run_lines)
+                attempts = int(stats.get("invite_calls") or 0) if not dry_run else 0
+                result = {"ok": True, "trigger": trigger, "dry_run": dry_run,
+                          "started_at": started, "finished_at": time.time(),
+                          "stats": stats, "lines": lines[-50:], "error": ""}
+            except Exception as exc:
+                attempts = 0
+                result = {"ok": False, "trigger": trigger, "dry_run": dry_run,
+                          "started_at": started, "finished_at": time.time(),
+                          "stats": None, "lines": lines[-50:],
+                          "error": f"{type(exc).__name__}: {exc}"}
+            with self.lock, self.management.transaction():
+                if attempts and not dry_run:
+                    today = datetime.now(BEIJING).strftime("%Y-%m-%d")
+                    day = self.management.get("group_invite", "day")
+                    if day is None or day.get("date") != today:
+                        day = {"date": today, "attempts": 0}
+                    self.management.put(
+                        "group_invite", "day",
+                        {"date": today, "attempts": int(day.get("attempts") or 0) + attempts},
+                        expected_version=day.get("_version") if day else None)
+                self.management.put("group_invite", "last_run", result)
+        finally:
+            with self.lock:
+                self._invite_running = False
 
     def wecom_group_whitelist(self, operator):
         require_operator(operator)

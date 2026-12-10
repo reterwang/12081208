@@ -57,6 +57,7 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             source.workbench_manager = self
         self.bind(self.service)
         self._sync_running = False
+        self._invite_running = False
         self._sync_wake = threading.Event()
         self._sync_stop = threading.Event()
         self.directory = directory
@@ -707,6 +708,34 @@ def register_workbench_bridge(application, service, settings, require, body, run
         operator = actor(payload)
         with run_lock:
             return jsonify(manager.run_group_invite_sync_now(payload, operator))
+
+    @application.get(PREFIX + "/group-invite")
+    @require("operator")
+    def bridge_group_invite():
+        forwarded = None
+        if request.args:
+            fields = ("operator_id", "operator_role")
+            if set(request.args) != set(fields) or any(len(request.args.getlist(field)) != 1 for field in fields):
+                raise ValueError("one workbench operator identity is required")
+            forwarded = {"_operator": {"id": request.args["operator_id"], "role": request.args["operator_role"]}}
+        with run_lock:
+            return jsonify(manager.group_invite_snapshot(actor(forwarded)))
+
+    @application.put(PREFIX + "/group-invite/settings")
+    @require("operator")
+    def bridge_save_group_invite():
+        payload = body()
+        operator = actor(payload)
+        with run_lock:
+            return jsonify(manager.save_group_invite_config(payload, operator))
+
+    @application.post(PREFIX + "/group-invite/run")
+    @require("operator")
+    def bridge_run_group_invite():
+        payload = body()
+        operator = actor(payload)
+        with run_lock:
+            return jsonify(manager.run_group_invite_now(payload, operator))
 
     @application.get(PREFIX + "/wecom-patrol-members")
     @require("operator")

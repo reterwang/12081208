@@ -79,13 +79,13 @@ FEISHU_BASE = "https://open.feishu.cn/open-apis"
 # 与飞书表字段名保持一致；顺序无关，仅用于生成字段值。
 TEXT_FIELDS = ("微信昵称", "WeLing 微信昵称", "备注名", "群昵称", "external_userid",
                "微信 user_id", "acctid", "私聊会话ID", "来源群ID", "来源群名称",
-               "企业标签", "冲突说明", "拉人失败原因", "目标群")
+               "企业标签", "冲突说明", "拉人失败原因", "目标群", "user_id来源账号")
 SELECT_FIELDS = ("匹配状态", "拉人状态")
 MULTI_SELECT_FIELDS = ("数据来源",)
 NUMBER_FIELDS = ("WeLing client_id",)
-DATETIME_FIELDS = ("最近同步时间",)
+DATETIME_FIELDS = ("最近同步时间", "拉人时间")
 CHECKBOX_FIELDS = ("是否已退群",)
-PRESERVED_STATUS_FIELDS = ("拉人状态", "拉人失败原因", "目标群")
+PRESERVED_STATUS_FIELDS = ("拉人状态", "拉人失败原因", "目标群", "拉人时间")
 # 微伴为主表；这些字段在微伴为空时用 WeLing 侧的值补充。
 WELING_SUPPLEMENT_FIELDS = ("备注名", "群昵称")
 GROUP_CONFIG_FIELDS = ("群名称", "微伴标签名", "WeLing conversation_id", "启用", "备注")
@@ -333,6 +333,14 @@ class WeLingClient:
             page_num += 1
         return members
 
+    def invite_members(self, user_ids: list, conversation_id: str, client_id: int) -> dict:
+        """11060 邀请好友进群；返回 ExecCommand 原始响应（data.state=completed 为完成）。"""
+        ids = [str(user_id) for user_id in user_ids if str(user_id).strip()]
+        if not ids:
+            raise ValueError("11060 邀请名单不能为空")
+        return self.exec_command(11060, {
+            "user_list": ids, "conversation_id": str(conversation_id)}, client_id)
+
 
 def validate_weling_base_url(value: Any) -> str:
     text = str(value or "").strip()
@@ -536,11 +544,14 @@ class FeishuBitableClient:
             if not isinstance(result, dict) or int(result.get("code") or 0) != 0:
                 raise HttpError(f"飞书记录创建失败: {result}")
 
-    def batch_update(self, rows: list[tuple[str, dict]]) -> None:
+    def batch_update(self, rows: list[tuple[str, dict]], *, include_nulls: bool = False) -> None:
+        """批量更新；include_nulls 时 None 值显式写入 null，用于清除文本/日期等单元格。"""
         for chunk in chunks(rows, 400):
             result = self._request("POST", f"/bitable/v1/apps/{self.app_token}/tables/"
                                            f"{self.table_id}/records/batch_update",
-                                   {"records": [{"record_id": record_id, "fields": fields}
+                                   {"records": [{"record_id": record_id, "fields": {
+                                       name: value for name, value in fields.items()
+                                       if include_nulls or value is not None}}
                                                 for record_id, fields in chunk]})
             if not isinstance(result, dict) or int(result.get("code") or 0) != 0:
                 raise HttpError(f"飞书记录更新失败: {result}")
@@ -621,11 +632,11 @@ class FeishuCliBackend:
                  if cli_cell(name, value) is not None} for row in chunk]}
             self._run("+record-batch-create", payload)
 
-    def batch_update(self, rows: list[tuple[str, dict]]) -> None:
+    def batch_update(self, rows: list[tuple[str, dict]], *, include_nulls: bool = False) -> None:
         for chunk in chunks(rows, 200):
             payload = {"update_records": {
                 record_id: {name: cli_cell(name, value) for name, value in fields.items()
-                            if cli_cell(name, value) is not None}
+                            if include_nulls or cli_cell(name, value) is not None}
                 for record_id, fields in chunk}}
             self._run("+record-batch-update", payload)
 
@@ -796,6 +807,7 @@ def merge_account_rows(weibang_rows: list[dict], sources: list[dict],
                             "数据来源": sorted(set(row.get("数据来源") or []) | {kind}),
                             "匹配状态": "已匹配", "最近同步时间": now_ms,
                             "WeLing client_id": int(source["client_id"]),
+                            "user_id来源账号": source["name"],
                             "微信 user_id": candidate_id}
                 for field in WELING_SUPPLEMENT_FIELDS:
                     if not combined.get(field) and candidate.get(field):
@@ -1313,6 +1325,275 @@ def run_sync(config: dict, *, dry_run: bool | None = None, verbose: bool | None 
         feishu_main = make_feishu_backend(settings, table_id)
     return run_legacy_mode(settings, cookie, feishu_main,
                            dry_run=dry_run, verbose=verbose, reporter=report)
+
+
+INVITE_INVITE_STATUSES = ("待拉取", "失败")
+INVITE_VERIFY_STATUSES = ("待确认",)
+INVITE_GROUP_ID_PREFIX = "R:"
+
+
+def member_user_ids(members: Iterable[dict]) -> set[str]:
+    """11040 群成员里的候选 user_id 集合（兼容 uin 兜底）。"""
+    ids: set[str] = set()
+    for member in members:
+        user_id = first_text(member.get("user_id"), member.get("uin"))
+        if user_id:
+            ids.add(user_id)
+    return ids
+
+
+def invite_status_update(record: dict, status: str, reason: str, now_ms: int) -> tuple[str, dict]:
+    """构建一条主表状态回写：(record_id, 变更字段)。reason 为空表示清除失败原因。"""
+    desired = {"拉人状态": status, "拉人失败原因": reason or None}
+    if now_ms:
+        desired["拉人时间"] = now_ms
+    changes = changed_fields(record["fields"], desired, {})
+    return record["record_id"], changes
+
+
+def _safe_account(item: Any) -> dict | None:
+    try:
+        return parse_account_spec(item)
+    except ValueError:
+        return None
+
+
+def run_group_invites(config: dict, *, dry_run: bool = False, max_per_run: int = 20,
+                      max_daily_remaining: int = 100,
+                      reporter: Callable[[str], None] | None = None) -> dict:
+    """执行一次自动拉人（手动触发，不挂定时）。
+
+    目标群由飞书群配置表的 conversation_id 驱动，候选来自主表「拉人状态」为
+    待拉取/失败 且已有 微信 user_id 与 user_id来源账号 的行；调用来源账号的
+    11060 拉人，再用 11040 复核是否真的进群并回写状态（已在群/待确认/失败/
+    已在群跳过）。「待确认」行只做只读复核升级为「已在群」，不再触发拉人。
+    dry_run 只读飞书、只出选人清单，不调用 WeLing、不写表。
+    """
+    settings = {**USER_CONFIG, **{key: value for key, value in (config or {}).items()
+                                  if value is not None}}
+    report = reporter or (lambda message: None)
+    stats: dict[str, Any] = {
+        "mode": "group_invite", "dry_run": bool(dry_run),
+        "candidates": 0, "verify_candidates": 0, "invite_calls": 0,
+        "already_in_group": 0, "invited_ok": 0, "pending_confirm": 0,
+        "verified_upgraded": 0, "failed": 0, "updated": 0,
+        "plan": [], "groups": [], "errors": [],
+    }
+    app_token = first_text(settings.get("feishu_app_token"),
+                           os.environ.get(settings["feishu_app_token_env"], ""))
+    table_id = first_text(settings.get("feishu_table_id"),
+                          os.environ.get(settings["feishu_table_id_env"], ""))
+    group_table = first_text(settings.get("feishu_group_config_table_id"))
+    if not app_token or not table_id or not group_table:
+        raise ValueError("飞书主表或群配置表未配置，无法执行拉人")
+    feishu_main = make_feishu_backend(settings, table_id)
+    feishu_config_table = make_feishu_backend(settings, group_table)
+    group_configs, skipped = read_group_configs(feishu_config_table)
+    stats["errors"].extend(skipped)
+    groups: dict[str, dict] = {}
+    for entry in group_configs:
+        conv = entry["conversation_id"]
+        if not conv.startswith(INVITE_GROUP_ID_PREFIX):
+            message = f"群「{entry['群名称']}」conversation_id 未填写或无效（须为 R: 开头），跳过"
+            stats["errors"].append(message)
+            continue
+        groups[conv] = entry
+    if not groups:
+        report("群配置表中没有 conversation_id 有效的启用行")
+        return stats
+
+    records, _ = feishu_main.all_records()
+    if isinstance(feishu_main, FeishuCliBackend):
+        for record in records:
+            record["fields"] = coerce_cli_fields(record)
+    candidates: list[tuple[dict, dict, str, str]] = []
+    verify_rows: list[tuple[dict, dict, str, str]] = []
+    for record in records:
+        fields = record["fields"]
+        status = fields.get("拉人状态")
+        conv = first_text(fields.get("来源群ID"))
+        group = groups.get(conv)
+        if group is None:
+            continue
+        user_id = first_text(fields.get("微信 user_id"))
+        account_name = first_text(fields.get("user_id来源账号"))
+        if status in INVITE_INVITE_STATUSES:
+            candidates.append((record, group, account_name, user_id))
+        elif status in INVITE_VERIFY_STATUSES:
+            verify_rows.append((record, group, account_name, user_id))
+
+    configured_names: set[str] = set()
+    for item in settings.get("weiling_accounts") or []:
+        spec = _safe_account(item)
+        if spec is not None and spec["enabled"]:
+            configured_names.add(spec["name"])
+    if dry_run:
+        usable_accounts = {}
+        for item in settings.get("weiling_accounts") or []:
+            spec = _safe_account(item)
+            if spec is not None and spec["enabled"]:
+                usable_accounts[spec["name"]] = spec
+    else:
+        accounts = resolve_weling_accounts(settings)
+        for account in accounts:
+            if not account["ok"]:
+                stats["errors"].append(f"账号 {account['name']} 不可用: {account['error']}")
+        usable_accounts = {account["name"]: account for account in accounts if account["ok"]}
+
+    clients: dict[str, WeLingClient] = {}
+
+    def client_for(account: dict) -> WeLingClient:
+        if account["name"] not in clients:
+            clients[account["name"]] = WeLingClient(
+                account["base_url"], timeout=int(settings["weiling_timeout_seconds"]),
+                page_size=int(settings["weiling_page_size"]))
+        return clients[account["name"]]
+
+    member_cache: dict[tuple[str, str], set[str] | None] = {}
+
+    def members_of(conv: str, account: dict) -> set[str] | None:
+        key = (conv, account["name"])
+        if key not in member_cache:
+            try:
+                members = client_for(account).group_members(conv, account["client_id"])
+                member_cache[key] = member_user_ids(members)
+            except HttpError as exc:
+                stats["errors"].append(f"账号 {account['name']} 拉取群「{groups[conv]['群名称']}」成员失败: {exc}")
+                member_cache[key] = None
+        return member_cache[key]
+
+    seen: set[tuple[str, str, str]] = set()
+    selected: list[tuple[dict, dict, str, str]] = []
+    updates: list[tuple[str, dict]] = []
+    for record, group, account_name, user_id in candidates:
+        key = (group["conversation_id"], account_name, user_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        selected.append((record, group, account_name, user_id))
+    stats["candidates"] = len(selected)
+    verify_seen: set[tuple[str, str, str]] = set()
+    selected_verify: list[tuple[dict, dict, str, str]] = []
+    for record, group, account_name, user_id in verify_rows:
+        if not user_id:
+            continue
+        key = (group["conversation_id"], account_name, user_id)
+        if key in verify_seen:
+            continue
+        verify_seen.add(key)
+        selected_verify.append((record, group, account_name, user_id))
+    stats["verify_candidates"] = len(selected_verify)
+
+    budget = min(int(max_per_run or 0), int(max_daily_remaining or 0))
+    if budget <= 0:
+        message = f"本次无可用拉人名额（单次上限 {max_per_run}，今日剩余 {max_daily_remaining}）"
+        stats["errors"].append(message)
+        report(message)
+        return stats
+
+    now_ms = int(time.time() * 1000)
+    if dry_run:
+        planned = 0
+        for record, group, account_name, user_id in selected:
+            if not user_id:
+                state = "缺少 user_id，将标记失败"
+            elif account_name not in configured_names:
+                state = "账号未配置或缺失，将标记失败"
+            else:
+                state = "将执行 11060 拉人" if planned < budget else "超出本次名额"
+                if state == "将执行 11060 拉人":
+                    planned += 1
+            stats["plan"].append(
+                f"昵称「{first_text(record['fields'].get('微信昵称'))}」 user_id {user_id or '（缺失）'} "
+                f"· 群「{group['群名称']}」 · 账号 {account_name or '（缺失）'} · {state}")
+        for record, group, account_name, user_id in selected_verify:
+            stats["plan"].append(
+                f"昵称「{first_text(record['fields'].get('微信昵称'))}」 user_id {user_id} "
+                f"· 群「{group['群名称']}」 · 账号 {account_name or '（缺失）'} · 待确认复核（只读升级）")
+        report(f"dry-run 选人清单（共 {len(selected)} 名拉人候选，{len(selected_verify)} 名待确认复核）:")
+        for line in stats["plan"][:50]:
+            report(" - " + line)
+        return stats
+
+    stats["invite_calls"] = 0
+    pending: list[tuple[dict, dict, dict, str]] = []
+    invited_groups: set[tuple[str, str]] = set()
+    for record, group, account_name, user_id in selected:
+        if not user_id:
+            updates.append(invite_status_update(
+                record, "失败", "缺少微信 user_id，请先执行同步补全", 0))
+            stats["failed"] += 1
+            continue
+        if account_name not in configured_names:
+            updates.append(invite_status_update(
+                record, "失败", f"账号「{account_name or '未记录'}」未在 WeLing 账号组中启用", 0))
+            stats["failed"] += 1
+            continue
+        account = usable_accounts.get(account_name)
+        if account is None:
+            updates.append(invite_status_update(
+                record, "失败", f"账号「{account_name}」不可用，请先在账号组中测试连接", 0))
+            stats["failed"] += 1
+            continue
+        members = members_of(group["conversation_id"], account)
+        if members is None:
+            updates.append(invite_status_update(
+                record, "失败", "11040 拉取群成员失败，未执行拉人", now_ms))
+            stats["failed"] += 1
+            continue
+        if user_id in members:
+            updates.append(invite_status_update(record, "已在群跳过", "", now_ms))
+            stats["already_in_group"] += 1
+            continue
+        if stats["invite_calls"] >= budget:
+            stats["errors"].append("已达到本次拉人名额上限，其余候选保持待拉取，下次再执行")
+            break
+        try:
+            result = client_for(account).invite_members(
+                [user_id], group["conversation_id"], account["client_id"])
+        except (HttpError, ValueError) as exc:
+            stats["invite_calls"] += 1
+            updates.append(invite_status_update(
+                record, "失败", f"11060 拉人失败: {exc}", now_ms))
+            stats["failed"] += 1
+            continue
+        stats["invite_calls"] += 1
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        state = first_text(data.get("state"))
+        if state and state != "completed":
+            updates.append(invite_status_update(
+                record, "失败", f"11060 未完成: state={state}", now_ms))
+            stats["failed"] += 1
+            continue
+        invited_groups.add((group["conversation_id"], account_name))
+        pending.append((record, group, account, user_id))
+
+    for conv, account_name in invited_groups:
+        member_cache.pop((conv, account_name), None)
+    for record, group, account, user_id in pending:
+        members = members_of(group["conversation_id"], account)
+        if members is not None and user_id in members:
+            updates.append(invite_status_update(record, "已在群", "", now_ms))
+            stats["invited_ok"] += 1
+        else:
+            updates.append(invite_status_update(record, "待确认", "", now_ms))
+            stats["pending_confirm"] += 1
+
+    for record, group, account_name, user_id in selected_verify:
+        account = usable_accounts.get(account_name)
+        if account is None:
+            continue
+        members = members_of(group["conversation_id"], account)
+        if members is not None and user_id in members:
+            updates.append(invite_status_update(record, "已在群", "", now_ms))
+            stats["verified_upgraded"] += 1
+
+    updates = [(record_id, changes) for record_id, changes in updates if changes]
+    if updates:
+        feishu_main.batch_update(updates, include_nulls=True)
+        stats["updated"] = len(updates)
+        report(f"主表状态回写 {len(updates)} 行")
+    return stats
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -34,6 +34,15 @@ DEFAULT_VALUES = {
 CONFIG_FIELDS = frozenset(DEFAULT_VALUES)
 MAX_ACCOUNTS = 16
 
+INVITE_DEFAULT_VALUES = {
+    "enabled": False,
+    "run_limit": 20,
+    "daily_limit": 100,
+}
+INVITE_CONFIG_FIELDS = frozenset(INVITE_DEFAULT_VALUES)
+INVITE_RUN_LIMIT_RANGE = (1, 100)
+INVITE_DAILY_LIMIT_RANGE = (1, 1000)
+
 
 def cookie_masked(cookie: str) -> str:
     text = str(cookie or "")
@@ -136,4 +145,49 @@ def execute_sync(values: dict) -> tuple[dict, list[str]]:
         lines.append(str(message))
 
     stats = sync_group_members.run_sync(config, reporter=report)
+    return stats, lines
+
+
+def validate_invite_values(payload) -> dict:
+    """校验并归一化自动拉人配置（独立开关；不含账号组，账号组沿用同步配置）。"""
+    if not isinstance(payload, dict) or not set(payload) <= INVITE_CONFIG_FIELDS:
+        raise ValueError("自动拉人配置字段无效")
+    enabled = payload.get("enabled", INVITE_DEFAULT_VALUES["enabled"])
+    if type(enabled) is not bool:
+        raise ValueError("自动拉人开关须为布尔值")
+    run_limit = payload.get("run_limit", INVITE_DEFAULT_VALUES["run_limit"])
+    if type(run_limit) is not int or not INVITE_RUN_LIMIT_RANGE[0] <= run_limit <= INVITE_RUN_LIMIT_RANGE[1]:
+        raise ValueError(f"单次拉人上限须为 {INVITE_RUN_LIMIT_RANGE[0]}-{INVITE_RUN_LIMIT_RANGE[1]} 的整数")
+    daily_limit = payload.get("daily_limit", INVITE_DEFAULT_VALUES["daily_limit"])
+    if (type(daily_limit) is not int
+            or not INVITE_DAILY_LIMIT_RANGE[0] <= daily_limit <= INVITE_DAILY_LIMIT_RANGE[1]):
+        raise ValueError(f"每日拉人上限须为 {INVITE_DAILY_LIMIT_RANGE[0]}-{INVITE_DAILY_LIMIT_RANGE[1]} 的整数")
+    return {"enabled": enabled, "run_limit": run_limit, "daily_limit": daily_limit}
+
+
+def execute_invite(values: dict, sync_values: dict, *, dry_run: bool = False,
+                   max_per_run: int | None = None, max_daily_remaining: int | None = None) -> tuple[dict, list[str]]:
+    """执行一次自动拉人；返回 (统计, 过程行)。异常直接上抛，由调用方记录失败。"""
+    from integrations.group_invite_sync import sync_group_members
+
+    config = {
+        "weiling_accounts": sync_values.get("accounts") or [],
+        "feishu_app_token": SYNC_APP_TOKEN,
+        "feishu_table_id": SYNC_TABLE_ID,
+        "feishu_group_config_table_id": SYNC_GROUP_CONFIG_TABLE_ID,
+        "feishu_via": SYNC_FEISHU_VIA,
+        "group_config_mode": "on",
+        "verbose": False,
+    }
+    lines: list[str] = []
+
+    def report(message):
+        lines.append(str(message))
+
+    stats = sync_group_members.run_group_invites(
+        config, dry_run=dry_run,
+        max_per_run=int(values.get("run_limit") if max_per_run is None else max_per_run),
+        max_daily_remaining=int(values.get("daily_limit")
+                                if max_daily_remaining is None else max_daily_remaining),
+        reporter=report)
     return stats, lines

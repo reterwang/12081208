@@ -1,0 +1,1407 @@
+# -*- coding: utf-8 -*-
+"""微伴标签客户 + WeLing 群成员/好友 -> 飞书多维表格，按微信昵称关联。
+
+两种运行模式：
+
+1. 群配置表模式（默认）：读取飞书「自动拉人群配置」表（群名称 / 微伴标签名 /
+   WeLing conversation_id / 启用），逐行按微伴企业标签拉客户，再按群名称经
+   11038 自动补全 conversation_id，调用 11040 群成员（优先）与 11037 好友
+   （兜底）补充 user_id 等 WeLing 字段，合并写回主表。支持多 WeLing 账号
+   （多台电脑）：每个账号先经 11035 按绑定 user_id 探测当前 client_id，
+   同一客户被多账号命中时保留先写入的 user_id，冲突写入「冲突说明」。
+
+2. 固定群模式（旧）：--weiling-group 指定 conversation_id，不读群配置表。
+
+运行：python sync_group_members.py --once | --loop
+参数默认值见 USER_CONFIG；命令行参数覆盖默认值。
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+# ============================ 可编辑配置 ============================
+USER_CONFIG: dict[str, Any] = {
+    # --- 微伴助手（weibanzhushou.com）---
+    "weibang_cookie_env": "WB_COOKIE",
+    "weibang_cookie_file": "cookie.txt",
+    "weibang_cookie": "",             # 直接传入的 Cookie（工作台配置用），优先于 env / 文件
+    "weibang_tags": ["侠客联盟麒麟贸易群-符合标准"],  # 固定群模式默认标签；群配置表模式以表内标签为准
+    "weibang_tags_union": "or",        # or / and
+    "weibang_page_size": 500,
+    "weibang_member_limit": 0,         # 每次运行最多处理的微伴客户数，0 不限
+    "weibang_timeout_seconds": 30,
+    # --- WeLing ---
+    "weiling_base_url": "http://127.0.0.1:8060/api/client/ExecCommand",
+    "weiling_clients": [2],            # 固定群模式 / 无账号组时的 client_id 列表
+    "weiling_groups": [],              # 固定群模式 11040 群成员主关联源；有值则不再用群配置表
+    "weiling_accounts": [],            # 群配置表模式账号组：[{"name","base_url","client_id","binding_user_id","enabled"}]
+    "weiling_probe_max_clients": 16,   # 11035 探测 client 1..N 的上限
+    "weiling_probe_timeout_seconds": 5,
+    "weiling_page_size": 100,
+    "weiling_timeout_seconds": 20,
+    "weiling_nickname_fields": ["username", "realname", "nickname"],
+    # --- 飞书多维表格 ---
+    "feishu_app_id_env": "FEISHU_APP_ID",
+    "feishu_app_secret_env": "FEISHU_APP_SECRET",
+    "feishu_app_token_env": "FEISHU_APP_TOKEN",
+    "feishu_table_id_env": "FEISHU_TABLE_ID",
+    "feishu_app_token": "CynNbLb2aaxk25sDCOAcDR5bncd",
+    "feishu_table_id": "tbld2T2a85tePs4c",
+    "feishu_group_config_table_id": "tblr30zU5h5SeD4v",  # 群配置表：群名称/微伴标签名/WeLing conversation_id/启用
+    "feishu_timeout_seconds": 20,
+    "feishu_via": "cli",               # api=应用凭据直连；cli=本机 lark-cli 用户身份
+    "group_config_mode": "auto",       # on=群配置表；off=固定群；auto=有配置表且未指定固定群时用配置表
+    # --- 调度与行为 ---
+    "interval_minutes": 30,
+    "dry_run": False,
+    "verbose": False,
+}
+
+WEIBANG_BASE = "https://weibanzhushou.com/api"
+WEIBANG_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+FEISHU_BASE = "https://open.feishu.cn/open-apis"
+
+# 与飞书表字段名保持一致；顺序无关，仅用于生成字段值。
+TEXT_FIELDS = ("微信昵称", "WeLing 微信昵称", "备注名", "群昵称", "external_userid",
+               "微信 user_id", "acctid", "私聊会话ID", "来源群ID", "来源群名称",
+               "企业标签", "冲突说明", "拉人失败原因", "目标群")
+SELECT_FIELDS = ("匹配状态", "拉人状态")
+MULTI_SELECT_FIELDS = ("数据来源",)
+NUMBER_FIELDS = ("WeLing client_id",)
+DATETIME_FIELDS = ("最近同步时间",)
+CHECKBOX_FIELDS = ("是否已退群",)
+PRESERVED_STATUS_FIELDS = ("拉人状态", "拉人失败原因", "目标群")
+# 微伴为主表；这些字段在微伴为空时用 WeLing 侧的值补充。
+WELING_SUPPLEMENT_FIELDS = ("备注名", "群昵称")
+GROUP_CONFIG_FIELDS = ("群名称", "微伴标签名", "WeLing conversation_id", "启用", "备注")
+
+
+def normalize_nickname(value: Any) -> str:
+    """微信昵称规范化：全角转半角、去空白、大小写归一，用于关联键。"""
+    if value is None:
+        return ""
+    text = unicodedata.normalize("NFKC", str(value))
+    return "".join(text.split()).casefold()
+
+
+def first_text(*values: Any) -> str:
+    for value in values:
+        if value is not None:
+            text = str(value).strip()
+            if text:
+                return text
+    return ""
+
+
+def comma_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return [item.strip() for item in str(value).split(",") if item.strip()]
+
+
+class HttpError(RuntimeError):
+    def __init__(self, message: str, status: int = 0, code: Any = ""):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+def http_json(url: str, *, method: str = "GET", payload: dict | None = None,
+              headers: dict | None = None, timeout: int = 20) -> Any:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    request_headers = {"Accept": "application/json", **dict(headers or {})}
+    if body is not None:
+        request_headers["Content-Type"] = "application/json; charset=utf-8"
+    request = urllib.request.Request(url, data=body, headers=request_headers, method=method)
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read()
+            return json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:300]
+            except OSError:
+                pass
+            raise HttpError(f"HTTP {exc.code} {detail}", status=exc.code) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_error = exc
+            if attempt == 2:
+                raise HttpError(f"请求失败: {exc}", status=503) from exc
+            time.sleep(0.4 * (attempt + 1))
+    raise HttpError(f"请求失败: {last_error}", status=503)
+
+
+class WeibangClient:
+    """微伴助手（weibanzhushou.com）标签客户读取。"""
+
+    def __init__(self, cookie: str, *, timeout: int = 30, page_size: int = 500):
+        self.cookie = str(cookie or "").strip()
+        if not self.cookie:
+            raise ValueError("微伴 Cookie 未配置（--cookie / WB_COOKIE / cookie.txt）")
+        self.timeout = timeout
+        self.page_size = page_size
+
+    def _headers(self) -> dict:
+        return {
+            "User-Agent": WEIBANG_UA,
+            "Referer": "https://weibanzhushou.com/",
+            "Cookie": self.cookie,
+        }
+
+    def _get(self, path: str, params: dict | None = None) -> Any:
+        url = WEIBANG_BASE + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        return http_json(url, headers=self._headers(), timeout=self.timeout)
+
+    def _post(self, path: str, params: dict | None = None, body: dict | None = None) -> Any:
+        url = WEIBANG_BASE + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        return http_json(url, method="POST", payload=body or {}, headers=self._headers(),
+                         timeout=self.timeout)
+
+    def tag_ids(self, tags: Iterable[str]) -> list[str]:
+        wanted = {str(tag).strip() for tag in tags if str(tag).strip()}
+        if not wanted:
+            return []
+        data = self._get("/external_user_tag/list")
+        found: list[str] = []
+        for group in data.get("tag_group_list") or []:
+            for tag in group.get("tag_list") or []:
+                ext_id = str(tag.get("ext_id") or "").strip()
+                name = str(tag.get("name") or "").strip()
+                if name in wanted or ext_id in wanted:
+                    found.append(ext_id)
+        return found
+
+    def tag_customers(self, tag_ids: Iterable[str], union_type: str,
+                      member_limit: int = 0) -> list[dict]:
+        ids = [str(item) for item in tag_ids if str(item).strip()]
+        if not ids:
+            return []
+        customers: list[dict] = []
+        offset = 0
+        while True:
+            data = self._post("/external_user/list/v2", params={
+                "offset": offset, "limit": self.page_size,
+                "tags_union_type": union_type or "or",
+                "source": "customer_management", "to_hide": "true",
+                "hide_list": '["phone_number"]'}, body={"tag_list": ids})
+            if not data.get("success"):
+                raise HttpError(f"标签客户接口失败: {data}")
+            batch = data.get("external_user_list") or []
+            customers.extend(batch)
+            total = int(data.get("total_count") or 0)
+            if member_limit and len(customers) >= member_limit:
+                customers = customers[:member_limit]
+                break
+            if not batch or len(customers) >= total:
+                break
+            offset += len(batch)
+        return customers
+
+
+class WeLingClient:
+    """WeLing ExecCommand 只读调用：账号信息、群列表、外部联系人与群成员。"""
+
+    def __init__(self, base_url: str, *, timeout: int = 20, page_size: int = 100):
+        self.base_url = str(base_url or "").rstrip("/")
+        if not self.base_url:
+            raise ValueError("WeLing base_url 未配置")
+        self.timeout = timeout
+        self.page_size = page_size
+
+    def exec_command(self, command_type: int, data: dict, client_id: int) -> dict:
+        payload = {"type": command_type, "data": data, "client": int(client_id), "getData": True}
+        result = http_json(self.base_url, method="POST", payload=payload, timeout=self.timeout)
+        if not isinstance(result, dict):
+            raise HttpError("WeLing 返回格式无效", code="invalid")
+        code = result.get("code")
+        if code not in (None, 200, "200", 0, "0"):
+            raise HttpError(f"WeLing ExecCommand 失败: code={code}, message={result.get('message')}",
+                            code=code)
+        return result
+
+    def self_info(self, client_id: int) -> dict:
+        result = self.exec_command(11035, {}, client_id)
+        return result.get("data") if isinstance(result.get("data"), dict) else {}
+
+    def external_contacts(self, client_id: int) -> list[dict]:
+        contacts: list[dict] = []
+        page_num = 1
+        while True:
+            result = self.exec_command(11037, {"page_num": page_num, "page_size": self.page_size},
+                                       client_id)
+            data = result.get("data") if isinstance(result.get("data"), dict) else {}
+            batch = [contact for contact in data.get("user_list") or []
+                     if isinstance(contact, dict)]
+            contacts.extend(batch)
+            has_more = data.get("has_more")
+            if not batch or has_more is False:
+                break
+            if has_more is True:
+                page_num += 1
+                continue
+            try:
+                total_page = max(page_num, int(data.get("total_page") or page_num))
+            except (TypeError, ValueError):
+                total_page = page_num
+            if page_num >= total_page:
+                break
+            page_num += 1
+        return contacts
+
+    def room_list(self, client_id: int, *, max_pages: int = 200) -> list[dict]:
+        rooms: list[dict] = []
+        page_num = 1
+        while page_num <= max_pages:
+            result = self.exec_command(11038, {"page_num": page_num, "page_size": self.page_size},
+                                       client_id)
+            data = result.get("data") if isinstance(result.get("data"), dict) else {}
+            batch = [room for room in data.get("room_list") or [] if isinstance(room, dict)]
+            rooms.extend(batch)
+            if not data.get("has_more") or not batch:
+                break
+            page_num += 1
+        return rooms
+
+    def find_room(self, client_id: int, room_name: str) -> dict | None:
+        """按群名称（规范化后）在 11038 群列表中定位 conversation_id。"""
+        target = normalize_nickname(room_name)
+        if not target:
+            return None
+        page_num = 1
+        while page_num <= 200:
+            result = self.exec_command(11038, {"page_num": page_num, "page_size": self.page_size},
+                                       client_id)
+            data = result.get("data") if isinstance(result.get("data"), dict) else {}
+            for room in data.get("room_list") or []:
+                if not isinstance(room, dict):
+                    continue
+                for field in ("room_name", "group_name", "nickname", "name"):
+                    if normalize_nickname(room.get(field)) == target:
+                        return room
+            if not data.get("has_more"):
+                return None
+            page_num += 1
+        return None
+
+    def group_members(self, conversation_id: str, client_id: int) -> list[dict]:
+        members: list[dict] = []
+        page_num = 1
+        while True:
+            result = self.exec_command(11040, {
+                "conversation_id": str(conversation_id),
+                "page_num": page_num, "page_size": self.page_size}, client_id)
+            data = result.get("data") if isinstance(result.get("data"), dict) else {}
+            batch = [member for member in data.get("member_list") or []
+                     if isinstance(member, dict)]
+            members.extend(batch)
+            has_more = data.get("has_more")
+            if not batch or has_more is False:
+                break
+            if has_more is True:
+                page_num += 1
+                continue
+            try:
+                total_page = max(page_num, int(data.get("total_page") or page_num))
+            except (TypeError, ValueError):
+                total_page = page_num
+            if page_num >= total_page:
+                break
+            page_num += 1
+        return members
+
+
+def validate_weling_base_url(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text or len(text) > 500:
+        raise ValueError("WeLing ExecCommand 地址无效")
+    try:
+        parsed = urllib.parse.urlsplit(text)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or parsed.query or parsed.fragment or parsed.port in (None, 0)
+                or parsed.path.rstrip("/").lower() != "/api/client/execcommand"):
+            raise ValueError
+    except ValueError:
+        raise ValueError("WeLing 地址须为 http(s)://主机:端口/api/Client/ExecCommand，不含账号与查询参数") from None
+    return text
+
+
+def probe_weling_client(base_url: str, binding_user_id: Any, fallback_client_id: Any, *,
+                        max_clients: int = 16, timeout: int = 5) -> tuple[int | None, dict]:
+    """按绑定 user_id 经 11035 探测当前 client_id，client_id 漂移时自动找回。
+
+    优先尝试配置的 client_id（兜底值），再按顺序探测 1..max_clients。
+    binding_user_id 为空时返回第一个可用的 client。找不到返回 (None, {})。
+    """
+    client = WeLingClient(validate_weling_base_url(base_url), timeout=timeout, page_size=100)
+    binding = str(binding_user_id or "").strip()
+    candidates: list[int] = []
+    if fallback_client_id not in (None, ""):
+        try:
+            candidates.append(int(fallback_client_id))
+        except (TypeError, ValueError):
+            pass
+    for index in range(1, max(int(max_clients or 16), 1) + 1):
+        if index not in candidates:
+            candidates.append(index)
+    for client_id in candidates:
+        try:
+            info = client.self_info(client_id)
+        except HttpError:
+            continue
+        user_id = str(info.get("user_id") or "").strip()
+        if not user_id:
+            continue
+        if not binding or user_id == binding:
+            return client_id, info
+    return None, {}
+
+
+def parse_account_spec(value: Any) -> dict:
+    """把 name,base_url,client_id,binding_user_id 文本解析为账号配置。"""
+    if isinstance(value, dict):
+        account = dict(value)
+    elif isinstance(value, str):
+        parts = [part.strip() for part in value.split(",")]
+        if len(parts) != 4:
+            raise ValueError(f"账号参数格式无效（应为 name,base_url,client_id,binding_user_id）: {value}")
+        account = {"name": parts[0], "base_url": parts[1], "client_id": parts[2],
+                   "binding_user_id": parts[3], "enabled": True}
+    else:
+        raise ValueError("WeLing 账号参数格式无效")
+    name = str(account.get("name") or "").strip()
+    if not name or len(name) > 100:
+        raise ValueError("WeLing 账号名称须为 1-100 字符")
+    client_id = account.get("client_id")
+    try:
+        client_id = int(client_id)
+    except (TypeError, ValueError):
+        raise ValueError(f"账号 {name} 的 client_id 无效") from None
+    if not 1 <= client_id <= 9999:
+        raise ValueError(f"账号 {name} 的 client_id 无效")
+    binding = str(account.get("binding_user_id") or "").strip()
+    if binding and (not binding.isdigit() or len(binding) > 32):
+        raise ValueError(f"账号 {name} 的绑定 user_id 须为纯数字")
+    return {"name": name, "base_url": validate_weling_base_url(account.get("base_url")),
+            "client_id": client_id, "binding_user_id": binding,
+            "enabled": account.get("enabled", True) is not False}
+
+
+def resolve_weling_accounts(config: dict) -> list[dict]:
+    """把配置解析为账号列表并完成 11035 探测；探测失败按账号记错误（fail closed）。"""
+    accounts = []
+    for item in config.get("weiling_accounts") or []:
+        accounts.append(parse_account_spec(item))
+    if not accounts:
+        base_url = first_text(config.get("weiling_base_url"))
+        if base_url:
+            for client_id in comma_list(config.get("weiling_clients")):
+                accounts.append({"name": f"client {client_id}", "base_url": validate_weling_base_url(base_url),
+                                 "client_id": int(client_id), "binding_user_id": "", "enabled": True})
+    max_clients = int(config.get("weiling_probe_max_clients") or 16)
+    probe_timeout = int(config.get("weiling_probe_timeout_seconds") or 5)
+    resolved: list[dict] = []
+    for account in accounts:
+        entry = {"name": account["name"], "base_url": account["base_url"],
+                 "configured_client_id": account["client_id"],
+                 "binding_user_id": account["binding_user_id"],
+                 "enabled": account["enabled"], "client_id": None, "user_id": "",
+                 "username": "", "ok": True, "error": ""}
+        if not account["enabled"]:
+            entry["ok"] = False
+            entry["error"] = "账号已停用"
+            resolved.append(entry)
+            continue
+        try:
+            client_id, info = probe_weling_client(account["base_url"], account["binding_user_id"],
+                                                  account["client_id"], max_clients=max_clients,
+                                                  timeout=probe_timeout)
+        except (HttpError, ValueError) as exc:
+            client_id, info = None, {}
+            entry["error"] = str(exc)
+        if client_id is None:
+            entry["ok"] = False
+            if not entry["error"]:
+                if account["binding_user_id"]:
+                    entry["error"] = (f"未在 1-{max_clients} 中找到绑定 user_id（"
+                                      f"{account['binding_user_id']}）对应的 client，账号身份可能已变化")
+                else:
+                    entry["error"] = f"未在 1-{max_clients} 中找到可用 client"
+        else:
+            entry["client_id"] = client_id
+            entry["user_id"] = first_text(info.get("user_id"))
+            entry["username"] = first_text(info.get("username"), info.get("name"))
+        resolved.append(entry)
+    return resolved
+
+
+class FeishuBitableClient:
+    """飞书多维表格读写（租户 token），需要应用具备 bitable 记录读写权限。"""
+
+    def __init__(self, app_id: str, app_secret: str, app_token: str, table_id: str, *,
+                 timeout: int = 20):
+        self.app_id = str(app_id or "").strip()
+        self.app_secret = str(app_secret or "").strip()
+        self.app_token = str(app_token or "").strip()
+        self.table_id = str(table_id or "").strip()
+        self.timeout = timeout
+        self._token = ""
+        self._token_expires_at = 0.0
+        if not self.app_id or not self.app_secret:
+            raise ValueError("飞书应用凭据未配置（FEISHU_APP_ID / FEISHU_APP_SECRET）")
+        if not self.app_token or not self.table_id:
+            raise ValueError("飞书多维表格未配置（FEISHU_APP_TOKEN / FEISHU_TABLE_ID）")
+
+    def _token_request(self) -> str:
+        if self._token and self._token_expires_at > time.time() + 60:
+            return self._token
+        payload = http_json(
+            FEISHU_BASE + "/auth/v3/tenant_access_token/internal",
+            method="POST",
+            payload={"app_id": self.app_id, "app_secret": self.app_secret},
+            timeout=self.timeout)
+        if not isinstance(payload, dict) or int(payload.get("code") or 0) != 0:
+            raise HttpError(f"飞书 token 获取失败: {payload}", code=payload.get("code") if isinstance(payload, dict) else "")
+        self._token = str(payload["tenant_access_token"])
+        self._token_expires_at = time.time() + max(60, int(payload.get("expire") or 7200) - 300)
+        return self._token
+
+    def _request(self, method: str, path: str, payload: dict | None = None) -> Any:
+        url = FEISHU_BASE + path
+        headers = {"Authorization": "Bearer " + self._token_request()}
+        return http_json(url, method=method, payload=payload, headers=headers, timeout=self.timeout)
+
+    def all_records(self) -> tuple[list[dict], dict[str, str]]:
+        """返回 (records, {字段ID: 字段名})，records 的 fields 用字段名索引。"""
+        field_names: dict[str, str] = {}
+        page_token = ""
+        while True:
+            suffix = "&page_token=" + urllib.parse.quote(page_token) if page_token else ""
+            result = self._request("GET", f"/bitable/v1/apps/{self.app_token}/tables/"
+                                          f"{self.table_id}/fields?page_size=100{suffix}")
+            data = result.get("data") if isinstance(result, dict) else {}
+            for item in data.get("items") or []:
+                if isinstance(item, dict):
+                    field_names[str(item.get("field_id") or "")] = str(item.get("field_name") or "")
+            if not data.get("has_more"):
+                break
+            page_token = str(data.get("page_token") or "")
+        records: list[dict] = []
+        page_token = ""
+        while True:
+            suffix = "&page_token=" + urllib.parse.quote(page_token) if page_token else ""
+            result = self._request("GET", f"/bitable/v1/apps/{self.app_token}/tables/"
+                                          f"{self.table_id}/records?page_size=500{suffix}")
+            data = result.get("data") if isinstance(result, dict) else {}
+            for item in data.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                raw = item.get("fields") or {}
+                fields = {field_names.get(key, key): value for key, value in raw.items()}
+                records.append({"record_id": str(item.get("record_id") or ""), "fields": fields})
+            if not data.get("has_more"):
+                break
+            page_token = str(data.get("page_token") or "")
+        return records, field_names
+
+    def batch_create(self, rows: list[dict]) -> None:
+        for chunk in chunks(rows, 400):
+            result = self._request("POST", f"/bitable/v1/apps/{self.app_token}/tables/"
+                                           f"{self.table_id}/records/batch_create",
+                                   {"records": [{"fields": row} for row in chunk]})
+            if not isinstance(result, dict) or int(result.get("code") or 0) != 0:
+                raise HttpError(f"飞书记录创建失败: {result}")
+
+    def batch_update(self, rows: list[tuple[str, dict]]) -> None:
+        for chunk in chunks(rows, 400):
+            result = self._request("POST", f"/bitable/v1/apps/{self.app_token}/tables/"
+                                           f"{self.table_id}/records/batch_update",
+                                   {"records": [{"record_id": record_id, "fields": fields}
+                                                for record_id, fields in chunk]})
+            if not isinstance(result, dict) or int(result.get("code") or 0) != 0:
+                raise HttpError(f"飞书记录更新失败: {result}")
+
+
+class FeishuCliBackend:
+    """通过本机 lark-cli（用户身份）读写多维表格，作为无应用凭据时的兜底。"""
+
+    def __init__(self, app_token: str, table_id: str, *, cli: str = "lark-cli",
+                 identity: str = "user", timeout: int = 120):
+        self.app_token = str(app_token or "").strip()
+        self.table_id = str(table_id or "").strip()
+        self.cli = cli
+        self.identity = identity
+        self.timeout = timeout
+        self.work_dir = str(Path(__file__).resolve().parent)
+        if not self.app_token or not self.table_id:
+            raise ValueError("飞书多维表格未配置（FEISHU_APP_TOKEN / FEISHU_TABLE_ID）")
+
+    def _run(self, command: str, payload: dict | None = None,
+             extra: list[str] | None = None) -> dict:
+        args = [self.cli, "base", command, "--base-token", self.app_token,
+                "--table-id", self.table_id, "--as", self.identity,
+                *list(extra or []), "--format", "json"]
+        use_shell = False
+        if os.name == "nt":
+            for candidate in (self.cli + ".cmd", self.cli + ".ps1", self.cli):
+                resolved = shutil.which(candidate)
+                if resolved:
+                    args[0] = resolved
+                    if resolved.lower().endswith((".cmd", ".bat")):
+                        use_shell = True
+                    elif resolved.lower().endswith(".ps1"):
+                        args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                "-File", resolved, *args[1:]]
+                    break
+        temp_file: Path | None = None
+        if payload is not None:
+            temp_file = Path(self.work_dir) / f".tmp_sync_{os.getpid()}_{int(time.time() * 1000)}.json"
+            temp_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            args.extend(["--json", "@" + os.path.relpath(str(temp_file), start=os.getcwd())])
+        try:
+            invocation = subprocess.list2cmdline(args) if use_shell else args
+            result = subprocess.run(invocation, capture_output=True, text=True, shell=use_shell,
+                                    encoding="utf-8", errors="replace", timeout=self.timeout)
+            if result.returncode != 0:
+                raise HttpError(f"lark-cli {command} 失败: {(result.stderr or '').strip()[:300]}")
+            output = json.loads(result.stdout)
+            if not output.get("ok"):
+                raise HttpError(f"lark-cli {command} 失败: {output}")
+            return output
+        finally:
+            if temp_file is not None:
+                temp_file.unlink(missing_ok=True)
+
+    def all_records(self) -> tuple[list[dict], dict[str, str]]:
+        records: list[dict] = []
+        offset = 0
+        while True:
+            output = self._run("+record-list", extra=["--offset", str(offset), "--limit", "200"])
+            data = output.get("data") or {}
+            names = data.get("fields") or []
+            matrix = data.get("data") or []
+            record_ids = data.get("record_id_list") or []
+            for index, row in enumerate(matrix):
+                fields = {name: value for name, value in zip(names, row) if value is not None}
+                records.append({"record_id": str(record_ids[index]) if index < len(record_ids) else "",
+                                "fields": fields})
+            if not data.get("has_more") or not matrix:
+                break
+            offset += len(matrix)
+        return records, {}
+
+    def batch_create(self, rows: list[dict]) -> None:
+        for chunk in chunks(rows, 200):
+            payload = {"create_records": [
+                {name: cli_cell(name, value) for name, value in row.items()
+                 if cli_cell(name, value) is not None} for row in chunk]}
+            self._run("+record-batch-create", payload)
+
+    def batch_update(self, rows: list[tuple[str, dict]]) -> None:
+        for chunk in chunks(rows, 200):
+            payload = {"update_records": {
+                record_id: {name: cli_cell(name, value) for name, value in fields.items()
+                            if cli_cell(name, value) is not None}
+                for record_id, fields in chunk}}
+            self._run("+record-batch-update", payload)
+
+
+def chunks(items: list, size: int) -> Iterable[list]:
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
+# ---------------------------- 行构建与关联 ----------------------------
+
+def weibang_tag_row(customer: dict) -> dict | None:
+    """把微伴企业标签客户转成主表行（数据来源 微伴标签）。"""
+    nickname = first_text(customer.get("name"))
+    if not normalize_nickname(nickname):
+        return None
+    relation = customer.get("staff_relation") or {}
+    return {
+        "微信昵称": nickname,
+        "备注名": first_text(relation.get("remark") if isinstance(relation, dict) else ""),
+        "数据来源": ["微伴标签"],
+    }
+
+
+def weling_contact_row(contact: dict, client_id: int, nickname_fields: Iterable[str]) -> dict | None:
+    nickname = first_text(*(contact.get(field) for field in nickname_fields))
+    if not normalize_nickname(nickname):
+        return None
+    return {
+        "微信昵称": nickname,
+        "WeLing 微信昵称": nickname,
+        "WeLing client_id": int(client_id),
+        "微信 user_id": first_text(contact.get("user_id"), contact.get("uin")),
+        "acctid": first_text(contact.get("acctid")),
+        "私聊会话ID": first_text(contact.get("conversation_id")),
+        "备注名": first_text(contact.get("remark"), contact.get("nickname")),
+        "数据来源": ["WeLing好友"],
+    }
+
+
+def weling_room_member_row(member: dict, client_id: int,
+                           nickname_fields: Iterable[str]) -> dict | None:
+    """把 WeLing 11040 群成员转成补充行（数据来源 WeLing群成员）。"""
+    nickname = first_text(*(member.get(field) for field in nickname_fields))
+    if not normalize_nickname(nickname):
+        return None
+    return {
+        "微信昵称": nickname,
+        "WeLing 微信昵称": nickname,
+        "WeLing client_id": int(client_id),
+        "微信 user_id": first_text(member.get("user_id"), member.get("uin")),
+        "acctid": first_text(member.get("acctid")),
+        "备注名": first_text(member.get("remark")),
+        "群昵称": first_text(member.get("room_nickname")),
+        "数据来源": ["WeLing群成员"],
+    }
+
+
+def row_match_keys(row: dict) -> set[str]:
+    """行的候选关联键：微信昵称、备注名、群昵称的规范化值。"""
+    return {key for key in (normalize_nickname(row.get(field))
+                            for field in ("微信昵称", "备注名", "群昵称")) if key}
+
+
+def row_key(nickname: str, group_id: str, client_id: int | None = None, tag: str | None = None) -> str:
+    """主表行键。tag 非空时按「标签 + 群」区分（群配置表模式），否则兼容旧键。"""
+    if tag:
+        source = f"weibang:tag={normalize_nickname(tag)}"
+        if first_text(group_id):
+            source += f"|group={first_text(group_id)}"
+    else:
+        source = f"weibang:{first_text(group_id)}" if first_text(group_id) else "weibang:tag"
+    return f"{normalize_nickname(nickname)}|{source}"
+
+
+def merge_rows(weibang_rows: list[dict], weling_rows: list[dict], room_rows: list[dict],
+               nickname_fields: Iterable[str], now_ms: int) -> list[dict]:
+    """按规范化昵称/备注名/群昵称把 WeLing 信息并入微伴主表行（单账号，固定群模式）。
+
+    优先用 WeLing 群成员（11040，含 user_id）关联；群成员匹配不到时回退到
+    WeLing 好友（11037）。输出只有微伴主表行，WeLing 侧不单独成行。
+    """
+    merged: list[dict] = []
+    for row in weibang_rows:
+        member_keys = row_match_keys(row)
+        room_hits = [member for member in room_rows
+                     if row_match_keys(member) & member_keys]
+        friends = [friend for friend in weling_rows
+                   if row_match_keys(friend) & member_keys]
+        combined = {**row, "最近同步时间": now_ms}
+        if len(room_hits) == 1:
+            member = room_hits[0]
+            sources = set(row["数据来源"]) | {"WeLing群成员"}
+            notes = []
+            if len(friends) == 1:
+                if first_text(friends[0].get("微信 user_id")) == first_text(member.get("微信 user_id")):
+                    sources.add("WeLing好友")
+                else:
+                    notes.append(f"好友列表同名 user_id（{first_text(friends[0].get('微信 user_id'))}）"
+                                 "与群成员不一致，已按群成员填充")
+            elif len(friends) > 1:
+                ids = "、".join(first_text(friend.get("微信 user_id")) for friend in friends)
+                notes.append(f"好友列表存在 {len(friends)} 个相同微信昵称（{ids}），已按群成员填充")
+            combined = {**member, **row, "数据来源": sorted(sources),
+                        "匹配状态": "已匹配", "最近同步时间": now_ms}
+            for field in WELING_SUPPLEMENT_FIELDS:
+                if not combined.get(field) and member.get(field):
+                    combined[field] = member[field]
+            if notes:
+                combined["冲突说明"] = "；".join(notes)
+        elif len(room_hits) > 1:
+            combined["匹配状态"] = "冲突"
+            ids = "、".join(first_text(member.get("微信 user_id")) for member in room_hits)
+            combined["冲突说明"] = f"WeLing 群成员列表存在 {len(room_hits)} 个相同微信昵称（{ids}）"
+        elif len(friends) == 1:
+            friend = friends[0]
+            combined = {**friend, **row, "数据来源": sorted(set(row["数据来源"]) | {"WeLing好友"}),
+                        "匹配状态": "已匹配", "最近同步时间": now_ms}
+            for field in WELING_SUPPLEMENT_FIELDS:
+                if not combined.get(field) and friend.get(field):
+                    combined[field] = friend[field]
+        elif len(friends) > 1:
+            combined["匹配状态"] = "冲突"
+            ids = "、".join(first_text(friend.get("微信 user_id")) for friend in friends)
+            combined["冲突说明"] = f"WeLing 好友列表存在 {len(friends)} 个相同微信昵称（{ids}）"
+        else:
+            combined["匹配状态"] = "待匹配"
+        merged.append(combined)
+    return merged
+
+
+def merge_account_rows(weibang_rows: list[dict], sources: list[dict],
+                       nickname_fields: Iterable[str], now_ms: int) -> list[dict]:
+    """多 WeLing 账号合并（群配置表模式）。
+
+    sources 按账号顺序给出：[{"client_id","name","friends","room"}]；同一客户被多个
+    账号命中时保留先写入账号的 user_id，不一致的记入「冲突说明」。单账号内仍优先
+    群成员（11040），好友（11037）兜底。
+    """
+    merged: list[dict] = []
+    for row in weibang_rows:
+        row_keys = row_match_keys(row)
+        combined = {**row, "最近同步时间": now_ms}
+        adopted = first_text(combined.get("微信 user_id"))
+        notes: list[str] = []
+        for source in sources:
+            room_hits = [member for member in source["room"]
+                         if row_match_keys(member) & row_keys]
+            friend_hits = [friend for friend in source["friends"]
+                           if row_match_keys(friend) & row_keys]
+            if len(room_hits) > 1:
+                ids = "、".join(first_text(member.get("微信 user_id")) for member in room_hits)
+                notes.append(f"账号 {source['name']} 群成员存在 {len(room_hits)} 个相同微信昵称（{ids}）")
+            if len(friend_hits) > 1:
+                ids = "、".join(first_text(friend.get("微信 user_id")) for friend in friend_hits)
+                notes.append(f"账号 {source['name']} 好友存在 {len(friend_hits)} 个相同微信昵称（{ids}）")
+            candidate = room_hits[0] if len(room_hits) == 1 else friend_hits[0] if len(friend_hits) == 1 else None
+            kind = "WeLing群成员" if len(room_hits) == 1 else "WeLing好友" if len(friend_hits) == 1 else ""
+            if candidate is None:
+                continue
+            candidate_id = first_text(candidate.get("微信 user_id"), candidate.get("uin"))
+            if not candidate_id:
+                notes.append(f"账号 {source['name']} 命中微信昵称但未返回 user_id")
+                continue
+            if not adopted:
+                adopted = candidate_id
+                combined = {**candidate, **row,
+                            "数据来源": sorted(set(row.get("数据来源") or []) | {kind}),
+                            "匹配状态": "已匹配", "最近同步时间": now_ms,
+                            "WeLing client_id": int(source["client_id"]),
+                            "微信 user_id": candidate_id}
+                for field in WELING_SUPPLEMENT_FIELDS:
+                    if not combined.get(field) and candidate.get(field):
+                        combined[field] = candidate[field]
+                if len(room_hits) == 1 and len(friend_hits) == 1:
+                    friend_id = first_text(friend_hits[0].get("微信 user_id"))
+                    if friend_id == candidate_id:
+                        combined["数据来源"] = sorted(set(combined["数据来源"]) | {"WeLing好友"})
+                    else:
+                        notes.append(f"账号 {source['name']} 好友同名 user_id（{friend_id}）"
+                                     "与群成员不一致，已按群成员填充")
+            elif adopted == candidate_id:
+                combined["数据来源"] = sorted(set(combined.get("数据来源") or []) | {kind})
+                combined["匹配状态"] = "已匹配"
+                if len(room_hits) == 1 and len(friend_hits) == 1:
+                    if first_text(friend_hits[0].get("微信 user_id")) == candidate_id:
+                        combined["数据来源"] = sorted(set(combined["数据来源"]) | {"WeLing好友"})
+            else:
+                notes.append(f"账号 {source['name']} 的 user_id（{candidate_id}）与已写入（{adopted}）"
+                             "不一致，保留先写入的")
+        if not adopted:
+            combined["匹配状态"] = "冲突" if notes else "待匹配"
+        if notes:
+            combined["冲突说明"] = "；".join(dict.fromkeys(notes))
+        merged.append(combined)
+    return merged
+
+
+def cell_value(name: str, value: Any, field_types: dict[str, int]) -> Any | None:
+    if name in DATETIME_FIELDS:
+        return value if isinstance(value, int) else None
+    if name in NUMBER_FIELDS:
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    if name in CHECKBOX_FIELDS:
+        return bool(value)
+    if name in MULTI_SELECT_FIELDS:
+        return [str(item) for item in value if str(item).strip()] if value else None
+    if value in (None, ""):
+        return None
+    if name in SELECT_FIELDS:
+        return str(value)
+    return str(value)
+
+
+def cli_cell(name: str, value: Any) -> Any | None:
+    """lark-cli 写入用的 CellValue 格式。"""
+    if name in DATETIME_FIELDS:
+        if isinstance(value, int):
+            return datetime.datetime.fromtimestamp(value / 1000).strftime("%Y-%m-%d %H:%M")
+        return None
+    if name in NUMBER_FIELDS:
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    if name in CHECKBOX_FIELDS:
+        return bool(value)
+    if name in MULTI_SELECT_FIELDS:
+        return [str(item) for item in value if str(item).strip()] if value else None
+    if name in SELECT_FIELDS:
+        return [str(value)]
+    if value in (None, ""):
+        return None
+    return str(value)
+
+
+def coerce_read_value(name: str, value: Any) -> Any:
+    """把 lark-cli 读回的字符串值转成与内部表示一致，便于 diff。"""
+    if name in SELECT_FIELDS and isinstance(value, list):
+        return value[0] if value else None
+    if name in MULTI_SELECT_FIELDS and isinstance(value, str):
+        return [value]
+    if name in DATETIME_FIELDS and isinstance(value, str):
+        for pattern in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                return int(datetime.datetime.strptime(value.strip(), pattern).timestamp() * 1000)
+            except ValueError:
+                continue
+        try:
+            return int(datetime.datetime.fromisoformat(value.strip()).timestamp() * 1000)
+        except ValueError:
+            pass
+        return None
+    if name in NUMBER_FIELDS and isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return value
+    if name in CHECKBOX_FIELDS and isinstance(value, str):
+        return value.strip().lower() in ("true", "1")
+    return value
+
+
+def changed_fields(existing: dict, desired: dict, field_types: dict[str, int]) -> dict:
+    changes: dict[str, Any] = {}
+    for name, value in desired.items():
+        new_value = cell_value(name, value, field_types)
+        old_value = cell_value(name, existing.get(name), field_types)
+        if (name in DATETIME_FIELDS and isinstance(old_value, int) and isinstance(new_value, int)
+                and old_value // 60000 == new_value // 60000):
+            continue
+        if old_value != new_value:
+            changes[name] = new_value
+    return changes
+
+
+def coerce_cli_fields(record: dict) -> dict:
+    return {name: coerce_read_value(name, value) for name, value in record["fields"].items()}
+
+
+def build_existing_index(existing_records: list[dict], *, config_mode: bool) -> tuple[dict, dict]:
+    """主表已有行索引：config_mode 时 (标签+群主键 -> 行, 旧裸键 -> 行)，否则裸键 -> 行。"""
+    index: dict[str, dict] = {}
+    fallback: dict[str, dict] = {}
+    for record in existing_records:
+        fields = record["fields"]
+        nickname = first_text(fields.get("微信昵称"))
+        if not nickname:
+            continue
+        bare_key = row_key(nickname, "", None)
+        if config_mode:
+            group_id = first_text(fields.get("来源群ID"))
+            tag = first_text(fields.get("企业标签"))
+            client_id = fields.get("WeLing client_id")
+            if tag or group_id:
+                key = row_key(nickname, group_id, client_id if isinstance(client_id, int) else None, tag)
+                index.setdefault(key, record)
+            else:
+                fallback.setdefault(bare_key, record)
+        else:
+            fallback.setdefault(bare_key, record)
+    return index, fallback
+
+
+def desired_row_fields(row: dict, field_types: dict[str, int]) -> dict:
+    desired = {name: value for name, value in row.items()
+               if cell_value(name, value, field_types) is not None}
+    if ("拉人状态" not in desired and row.get("匹配状态") == "已匹配"
+            and any("微伴" in str(source) for source in (row.get("数据来源") or []))):
+        desired["拉人状态"] = "待拉取"
+    return desired
+
+
+def apply_main_table(feishu_main, rows: list[dict], *, config_mode: bool, stats: dict,
+                     dry_run: bool, verbose: bool, reporter: Callable[[str], None]) -> None:
+    """按行键幂等写主表：config_mode 先按「标签+群」主键找，再回退旧裸键（一次性迁移）。"""
+    existing_records, _ = feishu_main.all_records()
+    if isinstance(feishu_main, FeishuCliBackend):
+        for record in existing_records:
+            record["fields"] = coerce_cli_fields(record)
+    index, fallback = build_existing_index(existing_records, config_mode=config_mode)
+    field_types: dict[str, int] = {}
+    creates: list[dict] = []
+    updates: list[tuple[str, dict]] = []
+    for row in rows:
+        desired = desired_row_fields(row, field_types)
+        if config_mode:
+            key = row_key(row["微信昵称"], first_text(row.get("来源群ID")),
+                          row.get("WeLing client_id"), first_text(row.get("企业标签")))
+            record = index.get(key) or fallback.get(row_key(row["微信昵称"], "", None))
+        else:
+            key = row_key(row["微信昵称"], first_text(row.get("来源群ID")), row.get("WeLing client_id"))
+            record = fallback.get(key)
+        if record is None:
+            creates.append(desired)
+            stats["created"] += 1
+            continue
+        changes = changed_fields(record["fields"], desired, field_types)
+        for field in PRESERVED_STATUS_FIELDS:
+            changes.pop(field, None)
+        changes.pop("最近同步时间", None)
+        if not changes:
+            stats["unchanged"] += 1
+            continue
+        now_ms = desired.get("最近同步时间")
+        if isinstance(now_ms, int):
+            changes["最近同步时间"] = now_ms
+        updates.append((record["record_id"], changes))
+        stats["updated"] += 1
+    if verbose:
+        reporter(f"计划写入: 新增 {stats['created']} 行，更新 {stats['updated']} 行，"
+                 f"无变化 {stats['unchanged']} 行")
+    if dry_run:
+        reporter("dry-run：跳过飞书主表写入")
+        return
+    if creates:
+        feishu_main.batch_create(creates)
+    if updates:
+        feishu_main.batch_update(updates)
+
+
+def load_weibang_cookie(direct: Any, config: dict) -> str:
+    if direct and str(direct).strip():
+        return str(direct).strip()
+    cookie = os.environ.get(config["weibang_cookie_env"], "")
+    if cookie.strip():
+        return cookie
+    path = config["weibang_cookie_file"]
+    if path:
+        candidates = [Path(__file__).resolve().parent / path, Path(path)]
+        for candidate in candidates:
+            if candidate.is_file():
+                with open(candidate, "r", encoding="utf-8") as handle:
+                    line = handle.readline().strip()
+                if line:
+                    return line
+    return ""
+
+
+def empty_stats() -> dict:
+    return {"weibang_customers": 0, "weling_contacts": 0, "weling_room_members": 0,
+            "rows": 0, "matched": 0, "conflict": 0, "unmatched": 0,
+            "created": 0, "updated": 0, "unchanged": 0,
+            "skipped_empty_nickname": 0, "skipped_duplicate_nickname": 0,
+            "accounts": [], "groups": [], "errors": []}
+
+
+def count_rows(stats: dict, rows: list[dict]) -> None:
+    stats["rows"] += len(rows)
+    for row in rows:
+        state = row.get("匹配状态")
+        if state == "已匹配":
+            stats["matched"] += 1
+        elif state == "冲突":
+            stats["conflict"] += 1
+        else:
+            stats["unmatched"] += 1
+
+
+def read_group_configs(feishu_config_table) -> tuple[list[dict], list[str]]:
+    """读取群配置表启用行；返回 (行列表, 跳过说明)。"""
+    records, _ = feishu_config_table.all_records()
+    if isinstance(feishu_config_table, FeishuCliBackend):
+        for record in records:
+            record["fields"] = coerce_cli_fields(record)
+    rows: list[dict] = []
+    skipped: list[str] = []
+    for record in records:
+        fields = record["fields"]
+        enabled = fields.get("启用")
+        if isinstance(enabled, str):
+            enabled = enabled.strip().lower() in ("true", "1")
+        name = first_text(fields.get("群名称"))
+        tag = first_text(fields.get("微伴标签名"))
+        conv = first_text(fields.get("WeLing conversation_id"))
+        if enabled is not True:
+            skipped.append(f"群配置「{name or conv or '未命名'}」已停用，跳过")
+            continue
+        if not tag:
+            skipped.append(f"群配置「{name or conv or '未命名'}」缺少微伴标签名，跳过")
+            continue
+        if not name and not conv:
+            skipped.append(f"群配置（标签 {tag}）群名称与 conversation_id 均为空，跳过")
+            continue
+        rows.append({"record_id": record["record_id"], "群名称": name,
+                     "微伴标签名": tag, "conversation_id": conv})
+    return rows, skipped
+
+
+def run_config_mode(config: dict, cookie: str, feishu_main, feishu_config_table, *,
+                    dry_run: bool, verbose: bool, reporter: Callable[[str], None]) -> dict:
+    stats = empty_stats()
+    stats["mode"] = "group_config"
+    accounts = resolve_weling_accounts(config)
+    stats["accounts"] = [{key: account[key] for key in
+                          ("name", "base_url", "configured_client_id", "binding_user_id",
+                           "client_id", "user_id", "username", "ok", "error")} for account in accounts]
+    usable = [account for account in accounts if account["ok"]]
+    if not usable:
+        detail = "；".join(f"{account['name']}: {account['error']}" for account in accounts)
+        raise ValueError(f"没有可用的 WeLing 账号：{detail}")
+    group_configs, skipped = read_group_configs(feishu_config_table)
+    stats["errors"].extend(skipped)
+    if not group_configs:
+        reporter("群配置表中没有可用的启用行")
+        return stats
+
+    now_ms = int(time.time() * 1000)
+    member_limit = int(config["weibang_member_limit"] or 0)
+    weibang = WeibangClient(cookie, timeout=int(config["weibang_timeout_seconds"]),
+                            page_size=int(config["weibang_page_size"]))
+    nickname_fields = config["weiling_nickname_fields"]
+    account_clients = [(account, WeLingClient(
+        account["base_url"], timeout=int(config["weiling_timeout_seconds"]),
+        page_size=int(config["weiling_page_size"]))) for account in usable]
+    tag_cache: dict[str, list[dict]] = {}
+    all_rows: list[dict] = []
+    conversation_updates: list[tuple[str, dict]] = []
+
+    for entry in group_configs:
+        tag = entry["微伴标签名"]
+        conv = entry["conversation_id"]
+        group_entry = {"群名称": entry["群名称"], "微伴标签名": tag,
+                       "conversation_id": conv, "resolved_conversation_id": False,
+                       "ok": True, "error": "", "matched": 0, "conflict": 0, "unmatched": 0}
+        if not conv:
+            for account, client in account_clients:
+                try:
+                    room = client.find_room(account["client_id"], entry["群名称"])
+                except HttpError as exc:
+                    group_entry["error"] = f"账号 {account['name']} 查询群列表失败: {exc}"
+                    continue
+                if room:
+                    conv = first_text(room.get("conversation_id"))
+                    group_entry["resolved_conversation_id"] = True
+                    reporter(f"群「{entry['群名称']}」经账号 {account['name']} 自动识别 "
+                             f"conversation_id={conv}")
+                    break
+            if not conv:
+                group_entry["ok"] = False
+                group_entry["error"] = (f"未在任何已启用 WeLing 账号的群列表中找到群「{entry['群名称']}」，"
+                                        "请先填写 conversation_id 或在该群所在账号的电脑上运行")
+                stats["groups"].append(group_entry)
+                stats["errors"].append(f"群「{entry['群名称']}」: {group_entry['error']}")
+                continue
+            conversation_updates.append((entry["record_id"], {"WeLing conversation_id": conv}))
+        group_entry["conversation_id"] = conv
+        if tag not in tag_cache:
+            tag_ids = weibang.tag_ids([tag])
+            if not tag_ids:
+                group_entry["ok"] = False
+                group_entry["error"] = f"微伴标签未找到: {tag}"
+                stats["groups"].append(group_entry)
+                stats["errors"].append(f"群「{entry['群名称']}」: {group_entry['error']}")
+                continue
+            rows: list[dict] = []
+            seen: set[str] = set()
+            for customer in weibang.tag_customers(tag_ids, config["weibang_tags_union"],
+                                                  member_limit=member_limit):
+                stats["weibang_customers"] += 1
+                row = weibang_tag_row(customer)
+                if row is None:
+                    stats["skipped_empty_nickname"] += 1
+                    continue
+                key = normalize_nickname(row["微信昵称"])
+                if key in seen:
+                    stats["skipped_duplicate_nickname"] += 1
+                    continue
+                seen.add(key)
+                rows.append(row)
+            tag_cache[tag] = rows
+        weibang_rows = [{**row, "企业标签": tag, "来源群ID": conv, "来源群名称": entry["群名称"]}
+                        for row in tag_cache[tag]]
+        sources: list[dict] = []
+        for account, client in account_clients:
+            friends: list[dict] = []
+            room: list[dict] = []
+            try:
+                for contact in client.external_contacts(account["client_id"]):
+                    stats["weling_contacts"] += 1
+                    row = weling_contact_row(contact, account["client_id"], nickname_fields)
+                    if row is None:
+                        stats["skipped_empty_nickname"] += 1
+                        continue
+                    friends.append(row)
+            except HttpError as exc:
+                stats["errors"].append(f"账号 {account['name']} 拉取好友列表失败: {exc}")
+            try:
+                for member in client.group_members(conv, account["client_id"]):
+                    stats["weling_room_members"] += 1
+                    row = weling_room_member_row(member, account["client_id"], nickname_fields)
+                    if row is None:
+                        stats["skipped_empty_nickname"] += 1
+                        continue
+                    room.append(row)
+            except HttpError as exc:
+                stats["errors"].append(f"账号 {account['name']} 拉取群「{entry['群名称']}」成员失败: {exc}")
+            sources.append({"client_id": account["client_id"], "name": account["name"],
+                            "friends": friends, "room": room})
+        merged = merge_account_rows(weibang_rows, sources, nickname_fields, now_ms)
+        for row in merged:
+            state = row.get("匹配状态")
+            if state == "已匹配":
+                group_entry["matched"] += 1
+            elif state == "冲突":
+                group_entry["conflict"] += 1
+            else:
+                group_entry["unmatched"] += 1
+        stats["groups"].append(group_entry)
+        all_rows.extend(merged)
+
+    count_rows(stats, all_rows)
+    if verbose:
+        preview = all_rows[:20]
+        reporter(f"合并 {len(all_rows)} 行（仅显示前 {len(preview)} 行）:")
+        for row in preview:
+            reporter(" - " + str(row.get("微信昵称")) + " | " + str(row.get("匹配状态"))
+                     + " | 群:" + first_text(row.get("来源群名称"), row.get("来源群ID"))
+                     + " | WeLing:" + first_text(row.get("微信 user_id")))
+    if dry_run:
+        reporter("dry-run：跳过飞书群配置表与主表写入")
+        return stats
+    if conversation_updates:
+        feishu_config_table.batch_update(conversation_updates)
+    if all_rows:
+        apply_main_table(feishu_main, all_rows, config_mode=True, stats=stats,
+                         dry_run=False, verbose=verbose, reporter=reporter)
+    return stats
+
+
+def run_legacy_mode(config: dict, cookie: str, feishu_main, *, dry_run: bool,
+                    verbose: bool, reporter: Callable[[str], None]) -> dict:
+    """固定群模式：与旧版行为一致，--weiling-group 指定群、按昵称关联。"""
+    stats = empty_stats()
+    stats["mode"] = "legacy"
+    now_ms = int(time.time() * 1000)
+    member_limit = int(config["weibang_member_limit"] or 0)
+
+    weibang_rows: list[dict] = []
+    weling_rows: list[dict] = []
+    room_rows: list[dict] = []
+
+    weibang = WeibangClient(cookie, timeout=int(config["weibang_timeout_seconds"]),
+                            page_size=int(config["weibang_page_size"]))
+    tags = comma_list(config["weibang_tags"])
+    if not tags:
+        raise ValueError("微伴企业标签未配置（--tags / USER_CONFIG weibang_tags）")
+    tag_ids = weibang.tag_ids(tags)
+    if not tag_ids:
+        raise ValueError(f"微伴标签未找到: {tags}")
+    seen_nicknames: set[str] = set()
+    for customer in weibang.tag_customers(tag_ids, config["weibang_tags_union"],
+                                          member_limit=member_limit):
+        stats["weibang_customers"] += 1
+        row = weibang_tag_row(customer)
+        if row is None:
+            stats["skipped_empty_nickname"] += 1
+            continue
+        nickname_key = normalize_nickname(row["微信昵称"])
+        if nickname_key in seen_nicknames:
+            stats["skipped_duplicate_nickname"] += 1
+            continue
+        seen_nicknames.add(nickname_key)
+        weibang_rows.append(row)
+
+    weling = WeLingClient(config["weiling_base_url"],
+                          timeout=int(config["weiling_timeout_seconds"]),
+                          page_size=int(config["weiling_page_size"]))
+    clients = comma_list(config["weiling_clients"])
+    for client_id in clients:
+        client_id = int(client_id)
+        for contact in weling.external_contacts(client_id):
+            stats["weling_contacts"] += 1
+            row = weling_contact_row(contact, client_id, config["weiling_nickname_fields"])
+            if row is None:
+                stats["skipped_empty_nickname"] += 1
+                continue
+            weling_rows.append(row)
+        for conversation_id in comma_list(config["weiling_groups"]):
+            for member in weling.group_members(str(conversation_id), client_id):
+                stats["weling_room_members"] += 1
+                row = weling_room_member_row(member, client_id, config["weiling_nickname_fields"])
+                if row is None:
+                    stats["skipped_empty_nickname"] += 1
+                    continue
+                room_rows.append(row)
+
+    rows = merge_rows(weibang_rows, weling_rows, room_rows,
+                      config["weiling_nickname_fields"], now_ms)
+    count_rows(stats, rows)
+    if dry_run:
+        preview = rows[:20]
+        reporter(f"dry-run 预览 {len(rows)} 行（仅显示前 {len(preview)} 行）:")
+        for row in preview:
+            reporter(" - " + str(row.get("微信昵称")) + " | " + str(row.get("匹配状态"))
+                     + " | 群:" + first_text(row.get("来源群名称"), row.get("来源群ID"))
+                     + " | WeLing:" + first_text(row.get("微信 user_id")))
+        return stats
+    if feishu_main is None:
+        raise ValueError("飞书多维表格未配置（FEISHU_APP_TOKEN / FEISHU_TABLE_ID）")
+    apply_main_table(feishu_main, rows, config_mode=False, stats=stats,
+                     dry_run=False, verbose=verbose, reporter=reporter)
+    return stats
+
+
+def make_feishu_backend(config: dict, table_id: str):
+    feishu_via = (config.get("feishu_via") or "api").strip().lower()
+    app_token = first_text(config.get("feishu_app_token"),
+                           os.environ.get(config["feishu_app_token_env"], ""))
+    if feishu_via == "cli":
+        return FeishuCliBackend(app_token, table_id)
+    return FeishuBitableClient(
+        os.environ.get(config["feishu_app_id_env"], ""),
+        os.environ.get(config["feishu_app_secret_env"], ""),
+        app_token, table_id, timeout=int(config["feishu_timeout_seconds"]))
+
+
+def run_sync(config: dict, *, dry_run: bool | None = None, verbose: bool | None = None,
+             reporter: Callable[[str], None] | None = None) -> dict:
+    """执行一次同步；config 覆盖 USER_CONFIG。返回统计字典（含 accounts/groups/errors）。"""
+    settings = {**USER_CONFIG, **{key: value for key, value in (config or {}).items() if value is not None}}
+    if dry_run is None:
+        dry_run = bool(settings.get("dry_run"))
+    if verbose is None:
+        verbose = bool(settings.get("verbose"))
+    report = reporter or (lambda message: None)
+    cookie = load_weibang_cookie(settings.get("weibang_cookie"), settings)
+    if not cookie:
+        raise ValueError("微伴 Cookie 未配置（weibang_cookie / WB_COOKIE / cookie.txt）")
+    app_token = first_text(settings.get("feishu_app_token"),
+                           os.environ.get(settings["feishu_app_token_env"], ""))
+    table_id = first_text(settings.get("feishu_table_id"),
+                          os.environ.get(settings["feishu_table_id_env"], ""))
+    group_table = first_text(settings.get("feishu_group_config_table_id"))
+    mode = (settings.get("group_config_mode") or "auto").strip().lower()
+    if mode not in {"on", "off", "auto"}:
+        raise ValueError("group_config_mode 须为 on / off / auto")
+    use_config_table = (mode == "on" or (mode == "auto" and group_table
+                                         and not comma_list(settings.get("weiling_groups"))))
+    if use_config_table:
+        if not app_token or not table_id or not group_table:
+            raise ValueError("飞书主表或群配置表未配置")
+        return run_config_mode(settings, cookie, make_feishu_backend(settings, table_id),
+                               make_feishu_backend(settings, group_table),
+                               dry_run=dry_run, verbose=verbose, reporter=report)
+    feishu_main = None
+    if app_token and table_id:
+        feishu_main = make_feishu_backend(settings, table_id)
+    return run_legacy_mode(settings, cookie, feishu_main,
+                           dry_run=dry_run, verbose=verbose, reporter=report)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="微伴标签客户 + WeLing -> 飞书多维表格（微信昵称关联）")
+    parser.add_argument("--cookie", help="微伴会话 Cookie（覆盖 WB_COOKIE / cookie.txt）")
+    parser.add_argument("--tags", help="微伴企业标签名或标签 ext_id，逗号分隔（固定群模式）")
+    parser.add_argument("--tags-union", choices=["or", "and", "not_or"], help="标签关系（默认 or）")
+    parser.add_argument("--weiling-base-url", help="WeLing ExecCommand 地址")
+    parser.add_argument("--weiling-client", dest="weiling_clients", action="append", type=int,
+                        help="WeLing client_id，可重复（固定群模式）")
+    parser.add_argument("--weiling-group", dest="weiling_groups", action="append",
+                        help="固定群 conversation_id（R:xxx），提供后不再读群配置表")
+    parser.add_argument("--account", dest="weiling_accounts", action="append",
+                        help="WeLing 账号组：name,base_url,client_id,binding_user_id，可重复")
+    parser.add_argument("--app-token", help="飞书多维表格 app_token")
+    parser.add_argument("--table-id", help="飞书数据表 table_id")
+    parser.add_argument("--group-config-table-id", help="飞书群配置表 table_id")
+    parser.add_argument("--feishu-via", choices=["api", "cli"], default=None,
+                        help="飞书写入方式：api=应用凭据直连；cli=本机 lark-cli 用户身份")
+    parser.add_argument("--group-config", dest="group_config_mode", action="store_const", const="on",
+                        help="强制使用群配置表模式")
+    parser.add_argument("--no-group-config", dest="group_config_mode", action="store_const", const="off",
+                        help="强制使用固定群模式")
+    parser.add_argument("--member-limit", type=int, help="每次最多处理的微伴客户数，0 不限")
+    parser.add_argument("--interval-minutes", type=int, help="循环模式间隔（分钟）")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="只跑一次（默认）")
+    mode.add_argument("--loop", action="store_true", help="按间隔循环运行")
+    parser.add_argument("--dry-run", action="store_true", help="只拉取与计算，不写飞书")
+    parser.add_argument("--verbose", action="store_true")
+    return parser
+
+
+def config_from_args(args: argparse.Namespace) -> dict:
+    config = dict(USER_CONFIG)
+    for key in ("weibang_cookie", "weibang_tags", "weibang_tags_union", "weiling_base_url",
+                "weiling_clients", "weiling_groups", "weiling_accounts", "feishu_app_token",
+                "feishu_table_id", "feishu_group_config_table_id", "feishu_via",
+                "group_config_mode"):
+        value = getattr(args, key, None)
+        if value is not None:
+            config[key] = value
+    if args.tags is not None:
+        config["weibang_tags"] = comma_list(args.tags)
+    if args.cookie:
+        config["weibang_cookie"] = args.cookie
+    if args.member_limit is not None:
+        config["weibang_member_limit"] = args.member_limit
+    if args.interval_minutes is not None:
+        config["interval_minutes"] = args.interval_minutes
+    config["dry_run"] = config["dry_run"] or args.dry_run
+    config["verbose"] = config["verbose"] or args.verbose
+    return config
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    config = config_from_args(args)
+    try:
+        while True:
+            started = time.time()
+            stats = run_sync(config, dry_run=config["dry_run"], verbose=config["verbose"],
+                             reporter=print)
+            write_summary = ("（dry-run，未写表）" if config["dry_run"]
+                             else f"，新增 {stats['created']}，更新 {stats['updated']}，无变化 {stats['unchanged']}")
+            print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 模式 {stats.get('mode', '-')}，"
+                  f"微伴标签客户 {stats['weibang_customers']}，"
+                  f"WeLing 好友 {stats['weling_contacts']}，"
+                  f"WeLing 群成员 {stats['weling_room_members']}，"
+                  f"合并 {stats['rows']} 行"
+                  f"（已匹配 {stats['matched']}，冲突 {stats['conflict']}，待匹配 {stats['unmatched']}）"
+                  + write_summary)
+            for group in stats.get("groups") or []:
+                if not group.get("ok"):
+                    print(f"  群「{group.get('群名称') or group.get('微伴标签名')}」跳过: {group.get('error')}")
+            for account in stats.get("accounts") or []:
+                if not account.get("ok"):
+                    print(f"  账号 {account.get('name')} 不可用: {account.get('error')}")
+            if args.loop:
+                interval = int(config["interval_minutes"] or 30)
+                elapsed = time.time() - started
+                time.sleep(max(0, interval * 60 - elapsed))
+            else:
+                break
+    except (HttpError, ValueError, KeyError) as exc:
+        print(f"运行失败: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

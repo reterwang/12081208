@@ -1,0 +1,175 @@
+# 订单核对单一路径 + 群拉人自动化
+
+Status: needs-info
+
+## 背景
+
+基线 `origin/main` = `03f100ef1fc190747a01687cf03d4115b7a3c7a4`，分支
+`codex/order-check-and-group-invite`，工作树
+`C:/Users/admin/.codex/worktrees/group-ops-order-invite`。需求确认后再实现。
+
+1. 货源逻辑收敛：保留小程序订单状态核对，去掉群内扣一参与货源核对；
+   扣一只做信息统计。
+2. 小程序订单核对改为查询智联 Doris 表；订单与群内商品帖的映射关系待确认。
+3. 新增群拉人：自动化策略增加前端配置，数据来自飞书多维表格，调用 WeLing
+   拉人进群，拉取后回传状态。
+
+## 现状证据
+
+- 扣一认领：`middle_platform/group_product_evidence.py`
+  `observe_claims`（`group_product_claims`，source=wecom_native_quote）。
+  `_states` 中 `claims_complete` 参与 recommendable 判定缺口，
+  `first_sale` 把扣一当作成交证据。
+- 货源自动结束：`middle_platform/group_message_supplies.py`
+  `_reconcile_claims` 把匹配的货源 `publication` 置为 `completed`
+  （end_reason=native_quote_claim）。
+- 订单证据：`GroupProductEvidence.recheck(event_id, reader=...)` 消费
+  外部订单快照（orders/availability/original_status/orders_complete）；
+  模块注明默认没有安装真实 reader，接入点是
+  `Trade(group_product_reader=...)`。
+- 消费方：`middle_platform/wecom_group_rules.py` 的 04/08 规则用
+  `recheck(...)["recommendation"]` 判定可推荐与成交。
+- WeLing 拉人：`integrations/scrm106/wecom_customer_service_demo.py`
+  `proactive_group_invite`，端点 `/api/proactive-groups/invite`，
+  命令 11060 `{"user_list":[user_id],"conversation_id":group_id}`；
+  校验群白名单、每日额度、dry-run、已入群跳过；>40 人需对方确认。
+- 飞书多维表格客户端已存在：`integrations/scrm106/scrm_high_intent_adapters.py`
+  `FeishuBaseClient`（tenant_access_token + bitable 记录/字段/批量读写），
+  供高意向加人流水线使用。
+- Doris SQL 模式已存在：`integrations/scrm106/scrm_proactive_pipeline.py`
+  使用 `chx_doris_db_global.hdp_ubu_zhuanzhuan_dw_hero_free_sale_order_full_1d`
+  等表（buyer_uid/order_status/order_pay_time），凭据由桌面端窄适配器提供。
+- 工作台「自动化策略」页面：`middle_platform/web/workbench/admin.js`
+  `renderPolicies`/`renderWecomRules`（群回复配置与企微授权群规则）。
+
+## 待确认清单
+
+### 一、货源逻辑（去扣一核对）
+
+- Q1 扣一退出核对的边界：recommendation 不再要求 `claims_complete`；
+  `first_sale` 只认订单 shipment，不认扣一；货源事项是否也不再因扣一
+  自动 `completed`（`_reconcile_claims` 停用或改为仅统计）。
+- Q2 扣一统计口径：继续按现状记录（引用原帖、同群、卖家/买家校验），
+  展示位置沿用货源详情还是新增统计视图。
+- Q3 历史与运行中数据：不重放旧消息；已有 claims/已结束货源保留只读。
+
+### 二、小程序订单 Doris 核对
+
+- Q4 映射关系：商品帖短链/商品ID 到 Doris 订单表的连接键
+  （commodity_id / seller_uid / 链接内商品ID？）。
+- Q5 表与状态：智联小程序订单的具体库表，是否复用 hero 自由销售订单表族；
+  订单状态到 pending_shipment/shipped/cancelled/refunded 的映射，
+  availability 与 original_status 的来源。
+- Q6 访问通道与凭据：One-Service 只读 SQL 还是直连 Doris 网关；
+  运行端谁提供凭据窄适配器（仓库不留凭据）。
+- Q7 新鲜度与失败语义：观测窗口、轮询间隔、查不全即待核不报无货；
+  查不到对应商品/链接时的处理（沿用等待上架流程？）。
+
+### 三、自动拉人
+
+- Q8 配置位置与执行方：工作台「自动化策略」新增配置、由工作台调 SCRM
+  `/api/proactive-groups/invite`，还是 SCRM 端自建配置与调度。
+- Q9 多维表格：app_token/table_id、字段映射（用户标识、目标群、
+  状态回写字段）、使用的飞书应用凭据。
+- Q10 用户标识解析：表格里放备注名/手机号/wxid？现有
+  `resolve_external_contact_by_alias` 按备注名匹配外部联系人；
+  匹配不到或多人匹配时的处理。
+- Q11 调度与限额：定时轮询间隔、每行顺序、每日额度、dry-run、
+  待确认（>40 人）是否算完成、失败重试策略。
+- Q12 回传状态：写回多维表格的状态枚举与失败原因；是否同时保留本地
+  proactive_actions 日志（现有接口已记录）。
+- Q13 多账号与群白名单：client_id 的选取方式；目标群是否必须在现有
+  group_whitelist 内。
+
+## Comments
+
+2026-12-10：工作树与基线已建；调研完成，等待需求确认后再实现。
+
+2026-12-10：按确认先实现「自动拉人」数据底座。
+- 飞书知识库 space `7654558810425609440` 下新建节点「自动拉人」
+  （wiki/ZVSIw5qPHivdfmkXUmQcG7Tsnh2），其中多维表格「自动拉人群成员映射」
+  app_token `CynNbLb2aaxk25sDCOAcDR5bncd`、表 `tbld2T2a85tePs4c`（30 字段）。
+- 自动化程序：`integrations/group_invite_sync/sync_group_members.py`
+  （微伴群成员/标签客户 + WeLing 11037/11040 -> 按规范化微信昵称关联 ->
+  飞书表新增/更新；拉人状态字段保留不覆盖）。README 含调度说明；
+  测试 `tests/test_group_invite_sync.py` 8 例通过。
+- 首次实拉：微伴 111测试群 24 人为准主表，WeLing client 2（127.0.0.1:8060）
+  好友 19 人仅补充字段不单独成行；表内 24 行（已匹配 2、冲突 1、待匹配 21）。
+  无飞书应用凭据时用 `--feishu-via cli`（lark-cli 用户身份写表）。
+- 待补齐：微伴 Cookie、飞书应用凭据（并把应用加为表协作者）、
+  WeLing 主机连通、实际群/标签选择；拉人执行与状态回写为下一步。
+
+2026-12-10：按确认改用 WeLing 11040 群成员作为 user_id 关联主来源。
+- `--weiling-group R:10865124043838999`（111测试群，WeLing 11038 会话
+  群聊列表中定位）。11040 返回的 24 名群成员按规范化微信昵称与微伴 24 行
+  一一对应，`微信 user_id` 全部补齐（企微 1688 段 + 个微 7881 段）。
+- 11037 好友降级为兜底：仅当群成员匹配不到时用；群成员与好友同 id 时
+  数据来源同时记 `WeLing群成员`/`WeLing好友`，id 不一致时写冲突说明
+  （马鹏飞：群成员 7881300758995704 vs 好友 1688857632727171；汪威：
+  好友列表有 2 个同名）。数据来源字段新增选项 `WeLing群成员`。
+- 飞书表当前 24 行全部「已匹配」，user_id 24/24；重复运行 0 更新
+  （修复 ISO 时间读回与最近同步时间抖动）。
+- 测试 `tests/test_group_invite_sync.py` 16 例通过。仍未提交、未部署、
+  未执行真实拉人；拉人状态枚举/回写与 30 分钟调度为下一步。
+
+2026-12-10：按确认精简飞书表字段并补充两个字段。
+- 新增微伴侧 `external_userid`（取成员 `ext_id`，企微外部联系人ID）；
+  新增 `WeLing 微信昵称` 独立列，标注 WeLing 来源昵称，与微伴主表
+  `微信昵称` 分开，避免后续匹配混淆。
+- 删除 13 个非必要字段：所在企业/unionid/性别/邀请人/入群方式/加入时间/
+  群内发言次数/最后发言时间/企业标签/手机号/好友添加时间/成员类型/
+  外部联系人类型。表从 30 字段精简为 19 字段。
+- 24 行全部写入 `external_userid` 与 `WeLing 微信昵称`；重复运行 0 更新。
+  测试 17 例通过；仍未提交、未部署、未执行真实拉人。
+
+2026-12-10：按确认改为「企业标签」拉取微伴客户（不再按固定群拉群成员）。
+- 标签：`侠客联盟麒麟贸易群-符合标准`（ext_id
+  `etgizUDQAA7fjtrmjEcTVEzoknkYn5zQ`），344 名客户，昵称无重复。
+- 脚本改为仅标签路径（移除群列表/群成员调用）；行键改为稳定的
+  `微信昵称|weibang:tag`；external_userid 不再写入（字段保留，后续从
+  其他地方拉取）。
+- 旧 24 行「微伴群成员」数据已从飞书表删除；写入 344 行标签客户，
+  备注名来自 staff_relation.remark（如「首群-xxx」）。
+- WeLing 侧照常执行：本机 client 2（汪威）11037 好友仅 19 人、11040
+  群成员仅 111测试群 24 人，与 344 标签客户 0 交集 → 全部「待匹配」，
+  user_id 暂无法补齐（目标好友在正在跑货源的企微账号上，未接入）。
+  已修正 11037/11040 分页：实际返回无 total/total_page，改为按
+  `has_more` 翻页。
+- 测试 18 例通过；未提交、未部署、未执行真实拉人。
+
+2026-12-10：同步接入工作台「自动化策略」（数据同步闭环，不拉人）。
+- 飞书新增「自动拉人群配置」表 `tblr30zU5h5SeD4v`（群名称/微伴标签名/
+  WeLing conversation_id/启用/备注），主表新增 `企业标签` 字段；已插入
+  行「侠客联盟麒麟贸易群 / 侠客联盟麒麟贸易群-符合标准 / 启用」。
+- 脚本升级 `integrations/group_invite_sync/sync_group_members.py`：
+  群配置表模式为默认（逐行按标签拉微伴客户、11038 按群名自动回填
+  conversation_id、11040 主关联 + 11037 兜底）；多 WeLing 账号组按
+  11035 探测绑定 user_id 找回漂移 client_id，同人多账号命中保留先写入
+  user_id；主表行键改为「昵称+标签+来源群ID」，旧裸键行一次性迁移；
+  固定群模式 `--weiling-group` 保留。
+- 工作台接入：`middle_platform/group_invite_sync.py`（配置校验/账号探测/
+  执行封装）+ `workbench_runtime.py`（配置快照/保存/测试/立即执行 +
+  进程内 daemon 调度线程，按 interval_minutes 定时跑）+ `workbench_api.py`
+  四个路由（GET 快照 / PUT 设置 admin / POST 测试连接 / POST 立即执行
+  admin；connected 模式返回 501）；`admin.js` 自动化策略页新增
+  「群邀请同步（数据底座）」卡片（独立开关、间隔、微伴 Cookie、
+  账号组增删与测试连接、最近执行结果；操作端仅桌面 admin）。
+- 实机验证：账号探测 client 2=汪威、测试连接 ok；调度线程自动触发一次，
+  群「侠客联盟麒麟贸易群」不在本机账号群列表 → 按设计跳过并记原因，
+  主表 344 行零写入；111测试群 dry-run 全链路（342 标签客户 + 19 好友 +
+  24 群成员合并）正常。
+- 测试：`tests/test_group_invite_sync.py` 29 例、
+  `tests/test_group_invite_sync_workbench.py` 18 例全过。仍未提交、
+  未部署、未执行真实拉人；拉人执行（11060）与状态回写为下一步。
+
+2026-12-10：hotfix 回流 origin/main，工作树同步新基线。
+- 受管工作台运行快照 source_commit=2fa184fd（origin 分支
+  codex/hotfix-client-refresh-manager-stop，比原 main 03f100ef 多
+  client_id 漂移自动恢复 + 管理器停止修复等 5 提交）。
+- 经 PR #18（CI 8 job 全绿）以 merge commit 合回 origin/main，
+  新 main=3b8d01119b03e9ddcc86f8baa684c7fd04067745；
+  PR #17（内容为 #18 提交子集）已关闭。
+- 本工作树分支 codex/order-check-and-group-invite 无自身提交，
+  已 fast-forward 至 3b8d011，本地改动原样保留；组合测试
+  168 passed + 113 subtests 全绿（群邀请同步 + 工作台 + scrm106
+  热修回归）。仍未提交/未部署/未真实拉人。

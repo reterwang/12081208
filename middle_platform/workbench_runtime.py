@@ -6,6 +6,7 @@ import json
 import math
 import re
 import threading
+import time
 import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -326,6 +327,9 @@ class WorkbenchRuntime:
 
     def __init__(self, data_dir, *, initial_scenario="overview"):
         self.lock = threading.RLock()
+        self._sync_running = False
+        self._sync_wake = threading.Event()
+        self._sync_stop = threading.Event()
         self.directory = Path(data_dir).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.management = TradeStore(self.directory / "management.sqlite3", "workbench-management")
@@ -339,6 +343,9 @@ class WorkbenchRuntime:
             self._load(current["run_id"])
         else:
             self.reset(initial_scenario, {"id": "system", "role": "admin"})
+        self._sync_thread = threading.Thread(target=self._group_invite_sync_loop,
+                                             name="group-invite-sync", daemon=True)
+        self._sync_thread.start()
 
     def policy(self):
         return self.management.get("policy", "current")
@@ -365,6 +372,168 @@ class WorkbenchRuntime:
 
     def activate_wecom_group_rule(self, payload, operator):
         return self.service.group_rules.activate(payload, require_operator(operator, admin=True))
+
+    # ---------- 群邀请同步（自动拉人数据底座） ----------
+
+    def _group_invite_sync_config(self):
+        from .group_invite_sync import DEFAULT_VALUES
+
+        stored = self.management.get("group_invite_sync", "config")
+        if stored is None:
+            stored = {"version": 1, "values": copy.deepcopy(DEFAULT_VALUES), "history": []}
+            with self.management.transaction():
+                self.management.put("group_invite_sync", "config", stored)
+        return stored
+
+    def _group_invite_sync_next_run_at(self):
+        """启用状态下下一次应执行的 Unix 秒；未启用或异常返回 None。"""
+        try:
+            with self.lock:
+                stored = self._group_invite_sync_config()
+                if stored.get("values", {}).get("enabled") is not True:
+                    return None
+                last = self.management.get("group_invite_sync", "last_run")
+                interval = max(5, int(stored["values"].get("interval_minutes") or 30)) * 60
+                base = float(last["finished_at"]) if last and last.get("finished_at") else 0.0
+                return base + interval
+        except Exception:
+            return None
+
+    def _group_invite_sync_loop(self):
+        while not self._sync_stop.is_set():
+            next_at = self._group_invite_sync_next_run_at()
+            if self._sync_wake.wait(0):
+                self._sync_wake.clear()
+                if next_at is not None:
+                    try:
+                        self._run_group_invite_sync("手动触发")
+                    except Exception:
+                        pass
+                    continue
+            if next_at is None:
+                wait = 30.0
+            else:
+                wait = min(30.0, max(0.0, next_at - time.time()))
+            fired = self._sync_wake.wait(wait)
+            if self._sync_stop.is_set():
+                break
+            if fired:
+                self._sync_wake.clear()
+                if next_at is not None:
+                    try:
+                        self._run_group_invite_sync("手动触发")
+                    except Exception:
+                        pass
+            elif next_at is not None and wait == 0.0:
+                try:
+                    self._run_group_invite_sync("定时触发")
+                except Exception:
+                    pass
+
+    def close(self):
+        """停止后台同步线程；测试与进程退出时释放数据文件。"""
+        self._sync_stop.set()
+        self._sync_wake.set()
+        thread = getattr(self, "_sync_thread", None)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5)
+
+    def _run_group_invite_sync(self, trigger):
+        with self.lock:
+            if self._sync_running:
+                return
+            self._sync_running = True
+        try:
+            with self.lock:
+                values = self._group_invite_sync_config()["values"]
+            from .group_invite_sync import execute_sync
+
+            started = time.time()
+            lines: list[str] = []
+            try:
+                stats, run_lines = execute_sync(values)
+                lines.extend(run_lines)
+                result = {"ok": True, "trigger": trigger, "started_at": started,
+                          "finished_at": time.time(), "stats": stats,
+                          "lines": lines[-50:], "error": ""}
+            except Exception as exc:
+                result = {"ok": False, "trigger": trigger, "started_at": started,
+                          "finished_at": time.time(), "stats": None,
+                          "lines": lines[-50:], "error": f"{type(exc).__name__}: {exc}"}
+            with self.lock, self.management.transaction():
+                self.management.put("group_invite_sync", "last_run", result)
+        finally:
+            with self.lock:
+                self._sync_running = False
+
+    def group_invite_sync_snapshot(self, operator):
+        require_operator(operator)
+        from .group_invite_sync import cookie_masked
+
+        with self.lock:
+            stored = self._group_invite_sync_config()
+            last = self.management.get("group_invite_sync", "last_run")
+            values = dict(stored["values"])
+            cookie = values.get("weibang_cookie") or ""
+            values["weibang_cookie"] = ""
+            return {"version": stored["version"], "values": values,
+                    "cookie_set": bool(cookie), "cookie_masked": cookie_masked(cookie),
+                    "history": stored.get("history") or [], "last_run": last,
+                    "running": self._sync_running,
+                    "next_run_at": self._group_invite_sync_next_run_at()}
+
+    def save_group_invite_sync_config(self, payload, operator):
+        from .group_invite_sync import CONFIG_FIELDS, cookie_masked, validate_values
+
+        actor = require_operator(operator, admin=True)
+        require_object(payload)
+        if not set(payload) <= {*CONFIG_FIELDS, "expected_version", "reason"}:
+            raise ValueError("群邀请同步配置字段无效")
+        reason = require_reason(payload)
+        expected = payload.get("expected_version")
+        if type(expected) is not int or expected < 1:
+            raise ValueError("缺少配置版本")
+        with self.lock, self.management.transaction():
+            stored = self._group_invite_sync_config()
+            if expected != stored["version"]:
+                raise TradeConflict("群邀请同步配置已更新，请刷新后重试")
+            values = validate_values({key: value for key, value in payload.items() if key in CONFIG_FIELDS},
+                                     keep_cookie=stored["values"].get("weibang_cookie") or "")
+            before = dict(stored["values"])
+            before["weibang_cookie"] = cookie_masked(before.get("weibang_cookie") or "")
+            after = dict(values)
+            after["weibang_cookie"] = cookie_masked(after.get("weibang_cookie") or "")
+            history = [*(stored.get("history") or []), {
+                "version": stored["version"] + 1, "before": before, "after": after,
+                "reason": reason, "operator": actor, "at": time.time()}]
+            self.management.put("group_invite_sync", "config",
+                                {"version": stored["version"] + 1, "values": values, "history": history},
+                                expected_version=stored["_version"])
+            self._audit("group_invite_sync_config_changed", actor,
+                        {"version": stored["version"] + 1}, management=True)
+        self._sync_wake.set()
+        return self.group_invite_sync_snapshot(operator)
+
+    def test_group_invite_sync_account(self, payload, operator):
+        require_operator(operator)
+        from .group_invite_sync import test_account
+
+        if not isinstance(payload, dict) or "_operator" in payload:
+            raise ValueError("测试参数无效")
+        return test_account(payload)
+
+    def run_group_invite_sync_now(self, payload, operator):
+        require_operator(operator, admin=True)
+        if not isinstance(payload, dict) or payload:
+            raise ValueError("立即执行不接受额外参数")
+        with self.lock:
+            stored = self._group_invite_sync_config()
+            if stored["values"].get("enabled") is not True:
+                raise ValueError("请先开启同步并保存配置")
+            if not stored["values"].get("weibang_cookie"):
+                raise ValueError("请先填写微伴 Cookie")
+            self._sync_wake.set()
+            return {"accepted": True, "running": self._sync_running}
 
     def wecom_group_whitelist(self, operator):
         require_operator(operator)

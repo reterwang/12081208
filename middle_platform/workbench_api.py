@@ -496,6 +496,39 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
             raise ValueError("operator identity must come from the local session")
         return call_runtime("activate_wecom_group_rule", payload, current_operator())
 
+    @application.get("/api/workbench/group-invite-sync")
+    @require()
+    def group_invite_sync():
+        operator = current_operator()
+        authorize_operator(operator)
+        return call_runtime("group_invite_sync_snapshot", operator)
+
+    @application.put("/api/workbench/group-invite-sync/settings")
+    @require("admin")
+    def save_group_invite_sync():
+        payload = body()
+        if "_operator" in payload:
+            raise ValueError("operator identity must come from the local session")
+        return call_runtime("save_group_invite_sync_config", payload, current_operator())
+
+    @application.post("/api/workbench/group-invite-sync/test-account")
+    @require()
+    def test_group_invite_sync_account():
+        operator = current_operator()
+        authorize_operator(operator)
+        payload = body()
+        if "_operator" in payload:
+            raise ValueError("operator identity must come from the local session")
+        return call_runtime("test_group_invite_sync_account", payload, operator)
+
+    @application.post("/api/workbench/group-invite-sync/run")
+    @require("admin")
+    def run_group_invite_sync():
+        payload = body()
+        if "_operator" in payload:
+            raise ValueError("operator identity must come from the local session")
+        return call_runtime("run_group_invite_sync_now", payload, current_operator())
+
     @application.get("/api/workbench/wecom-group-whitelist")
     @require()
     def wecom_group_whitelist():

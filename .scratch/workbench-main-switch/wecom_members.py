@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
 import hashlib
 import ipaddress
 import json
 import math
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -22,6 +24,9 @@ USER_CONFIG = {
     "client_id": 1,
     "registry_db": "",
     "runtime_state_file": "",
+    "max_client_id": 10,
+    "probe_workers": 4,
+    "probe_ttl_seconds": 60.0,
     "cache_seconds": 0,
     "page_size": 100,
     "max_members": 1000,
@@ -109,10 +114,112 @@ def post_command(endpoint, payload, timeout):
     return json.loads(raw.decode("utf-8-sig"))
 
 
+_PROBE_SUCCESS_CODES = (None, "", 0, "0", 200, "200")
+
+
+def probe_live_clients(endpoint, account_id, timeout, *, max_client_id=10, workers=4, post=None):
+    """Return the live Client ID that currently owns ``account_id``, or ``None``.
+
+    Weiling reassigns Client IDs on every login, so only the stable ``user_id``
+    can identify the bound account.  ``11035`` answers for one client at a
+    time (``code=200`` with the account payload while logged in, an error
+    otherwise), so the live directory is a bounded probe of Client IDs 1..N.
+    """
+    post = post or post_command
+    limit = int(max_client_id)
+    if limit < 1:
+        raise MembersUnavailable("native client probe limit is invalid")
+
+    def read(client_id):
+        try:
+            response = post(endpoint, {"client": int(client_id), "type": 11035,
+                                       "data": {}, "getData": True}, timeout)
+        except Exception as exc:
+            if isinstance(exc, MembersUnavailable):
+                raise
+            return None
+        if not isinstance(response, dict) or response.get("code") not in _PROBE_SUCCESS_CODES:
+            return None
+        data = response.get("data")
+        if not isinstance(data, dict):
+            return None
+        user_id = str(data.get("user_id") or "").strip()
+        return user_id or None
+
+    matches = []
+    reachable = False
+    with ThreadPoolExecutor(max_workers=max(1, min(int(workers), limit))) as pool:
+        for client_id, user_id in enumerate(pool.map(read, range(1, limit + 1)), start=1):
+            if user_id is not None:
+                reachable = True
+            if user_id == account_id:
+                matches.append(client_id)
+    if len(matches) == 1:
+        return matches[0]
+    if not reachable:
+        raise MembersUnavailable("native V0 directory is unreachable")
+    return None
+
+
+def refresh_registry_client(registry_db, registered, live_client, timeout):
+    """Repoint the binding's Client ID without touching its stable identity.
+
+    Only ``client_id``/``version`` are updated and only while the row keeps
+    the same binding, active state, and ``weling_user_id``.  The unique
+    ``(weling_id, client_id)`` index is checked first so another binding can
+    never have its route stolen by this refresh.
+    """
+    database = Path(registry_db).resolve(strict=True)
+    connection = sqlite3.connect(database, timeout=timeout)
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT binding_id,weling_id,weling_user_id,client_id,state,version FROM bindings WHERE binding_id=?",
+            (registered["binding_id"],),
+        ).fetchone()
+        if (row is None or row["binding_id"] != registered["binding_id"] or row["state"] != "active"
+                or row["weling_user_id"] != registered["weling_user_id"]):
+            raise MembersUnavailable("authorized binding changed during client refresh")
+        if str(row["client_id"]) == str(live_client):
+            return {**registered, "client_id": str(live_client)}
+        occupied = connection.execute(
+            "SELECT binding_id FROM bindings WHERE weling_id=? AND client_id=? AND binding_id<>?",
+            (registered["weling_id"], str(live_client), registered["binding_id"]),
+        ).fetchone()
+        if occupied:
+            raise MembersUnavailable("live client index is owned by another binding")
+        connection.execute(
+            "UPDATE bindings SET client_id=?,version=version+1,updated_at=unixepoch() WHERE binding_id=?",
+            (str(live_client), registered["binding_id"]),
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+    return {**registered, "client_id": str(live_client),
+            "version": int(registered.get("version") or 0) + 1}
+
+
+def write_runtime_client(runtime_state_file, state, live_client):
+    """Publish the live Client ID to the per-instance runtime state file."""
+    path = Path(runtime_state_file).resolve()
+    updated = dict(state)
+    updated.update({"client_id": str(live_client), "online": True, "updated_at": int(time.time())})
+    temporary = path.with_name(path.name + ".refresh.tmp")
+    temporary.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
+    return updated
+
+
 class WeComMembers:
     """Callable posting_roster_reader; failures never return a prior roster."""
 
     def __init__(self, options, *, post=None, registry_reader=None, state_reader=None,
+                 registry_writer=None, state_writer=None,
                  clock=time.time, monotonic=time.monotonic):
         settings = {**USER_CONFIG, **deepcopy(options)}
         route = settings["route"]
@@ -157,12 +264,23 @@ class WeComMembers:
         self.min_join_time = settings["min_join_time"]
         if type(self.min_join_time) is not int or self.min_join_time < 946684800:
             raise ValueError("join-time lower bound must be a plausible Unix timestamp")
+        self.max_client_id, self.probe_workers = settings["max_client_id"], settings["probe_workers"]
+        if type(self.max_client_id) is not int or not 1 <= self.max_client_id <= 256 \
+                or type(self.probe_workers) is not int or not 1 <= self.probe_workers <= 8:
+            raise ValueError("client probe limit and worker count must be small positive integers")
+        self.probe_ttl_seconds = settings["probe_ttl_seconds"]
+        if (isinstance(self.probe_ttl_seconds, bool) or not isinstance(self.probe_ttl_seconds, (int, float))
+                or not math.isfinite(self.probe_ttl_seconds) or not 0 <= self.probe_ttl_seconds <= 300):
+            raise ValueError("client probe cache must be between 0 and 300 seconds")
         self.post = post or post_command
         self.registry_reader = registry_reader or read_registry
         self.state_reader = state_reader or read_runtime_state
+        self.registry_writer = registry_writer or refresh_registry_client
+        self.state_writer = state_writer or write_runtime_client
         self.clock, self.monotonic = clock, monotonic
         self._lock = threading.Lock()
         self._cache = None
+        self._live_client_cache = None
 
     def _binding(self):
         registered = self.registry_reader(self.registry_db, self.route["binding_id"], self.timeout)
@@ -170,15 +288,45 @@ class WeComMembers:
         if (not isinstance(registered, dict) or not isinstance(state, dict)
                 or registered.get("binding_id") != self.route["binding_id"] or registered.get("state") != "active"
                 or registered.get("weling_user_id") != self.route["account_id"]
-                or registered.get("endpoint") != self.endpoint or _client(registered.get("client_id")) != self.client_id
+                or registered.get("endpoint") != self.endpoint
                 or state.get("binding_id") != self.route["binding_id"] or state.get("online") is not True
                 or state.get("weling_user_id") != self.route["account_id"]
-                or _client(state.get("client_id")) != self.client_id
                 or not _identifier(registered.get("weling_id")) or not _identifier(registered.get("instance_id"))):
             raise MembersUnavailable("authorized binding or runtime identity changed")
         version = _integer(registered.get("version"), 1)
+        live_client = self._live_client()
+        if (_client(registered.get("client_id")) != live_client
+                or _client(state.get("client_id")) != live_client):
+            registered, state = self.registry_writer(
+                self.registry_db, registered, live_client, self.timeout), self.state_writer(
+                self.runtime_state_file, state, live_client)
+            if (not isinstance(registered, dict) or not isinstance(state, dict)
+                    or registered.get("binding_id") != self.route["binding_id"]
+                    or registered.get("state") != "active"
+                    or registered.get("weling_user_id") != self.route["account_id"]
+                    or _client(registered.get("client_id")) != live_client
+                    or _client(state.get("client_id")) != live_client
+                    or state.get("binding_id") != self.route["binding_id"]
+                    or state.get("online") is not True
+                    or state.get("weling_user_id") != self.route["account_id"]):
+                raise MembersUnavailable("authorized binding or runtime identity changed")
+            version = _integer(registered.get("version"), 1)
+        self.client_id = live_client
         return (registered["binding_id"], registered["instance_id"], registered["weling_id"],
                 registered["weling_user_id"], self.client_id, version, registered["state"], registered["endpoint"])
+
+    def _live_client(self):
+        if self._live_client_cache is not None:
+            probed_at, probed = self._live_client_cache
+            if 0 <= self.monotonic() - probed_at < self.probe_ttl_seconds:
+                return probed
+        probed = probe_live_clients(self.endpoint, self.route["account_id"], self.timeout,
+                                    max_client_id=self.max_client_id, workers=self.probe_workers,
+                                    post=self.post)
+        self._live_client_cache = (self.monotonic(), probed)
+        if probed is None:
+            raise MembersUnavailable("native account is not in the live V0 directory")
+        return probed
 
     def _command(self, command_type, data):
         response = self.post(self.endpoint, {"client": self.client_id, "type": command_type,
@@ -344,6 +492,8 @@ class WeComMembers:
                         or not _identifier(route["group_id"]) or not route["group_id"].startswith("R:")
                         or len(route["group_id"]) <= 2 or not self.native_groups and route != self.route):
                     raise MembersUnavailable("native roster route is not authorized")
+                if force_refresh:
+                    self._live_client_cache = None
                 before = self._binding()
                 if self._cache is not None and not force_refresh:
                     cached_at, cached_binding, cached = self._cache

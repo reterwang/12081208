@@ -228,30 +228,42 @@ class InstanceRuntime:
         if not row:
             raise RegistryError(ErrorCode.NOT_FOUND, "instance not found")
         saved = self._saved_config(Path(row["base_dir"]).resolve())
-        expected_executable = expected_executable or str(saved.get("process_executable") or "")
-        m = self.manifest(instance_id)
+        guard = expected_executable or str(saved.get("process_executable") or "")
+        m = self._manifest_from_row(row)
         proc = self._processes.get(instance_id)
+        stopped = True
         if proc is not None and proc.poll() is None:
             if os.name == "nt":
-                self._terminate_process_tree(proc.pid, expected_executable or None)
+                stopped = self._terminate_process_tree(proc.pid, guard or None)
             else:
                 proc.terminate()
-                try: proc.wait(timeout=self.terminate_timeout)
-                except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                try:
+                    proc.wait(timeout=self.terminate_timeout)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                stopped = proc.poll() is not None
         elif m.pid_path.exists():
             try:
                 pid = int(m.pid_path.read_text(encoding="ascii").strip())
                 if self._pid_alive(pid):
-                    if os.name == "nt" and expected_executable:
-                        self._terminate_process_tree(pid, expected_executable)
+                    if os.name == "nt" and guard:
+                        stopped = self._terminate_process_tree(pid, guard)
                     else:
                         os.kill(pid, signal.SIGTERM)
-                        self._wait_for_exit(pid)
+                        stopped = self._wait_for_exit(pid)
             except (OSError, ValueError):
                 pass
+        if not stopped:
+            raise RegistryError(
+                ErrorCode.INVALID_STATE,
+                "SCRM 进程与登记的启动程序不一致，已拒绝停止；请确认安装目录或手动关闭该进程后重试",
+            )
         self._processes.pop(instance_id, None)
-        if m.pid_path.exists(): m.pid_path.unlink()
-        with self.registry.connect() as c: c.execute("UPDATE scrm_instances SET status='stopped' WHERE instance_id=?", (instance_id,))
+        if m.pid_path.exists():
+            m.pid_path.unlink()
+        with self.registry.connect() as c:
+            c.execute("UPDATE scrm_instances SET status='stopped' WHERE instance_id=?", (instance_id,))
         return self.health(instance_id)
 
     def resume(self, instance_id: str, command: Sequence[str], **kwargs) -> dict:

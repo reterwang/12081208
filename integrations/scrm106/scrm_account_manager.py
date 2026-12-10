@@ -1826,10 +1826,7 @@ class AccountManager:
 
     def stop(self, binding_id: str) -> dict:
         account = self._account(binding_id)
-        result = self.runtime.stop(
-            account["principal_id"], binding_id,
-            expected_executable=str(self._scrm_command()[0]),
-        )
+        result = self.runtime.stop(account["principal_id"], binding_id)
         process = self._weling_processes.pop(binding_id, None)
         if process is not None and process.poll() is None:
             process.terminate()
@@ -2191,10 +2188,7 @@ def show_manager(manager: AccountManager, *, initialize_wecom: bool = True) -> i
             parent=root, default=messagebox.NO,
         ):
             return
-        return manager.runtime.stop(
-            account["principal_id"], binding_id,
-            expected_executable=str(manager.install_dir / USER_CONFIG["scrm_executable"]),
-        )
+        return manager.runtime.stop(account["principal_id"], binding_id)
 
     ttk.Button(toolbar, text="启动微灵", command=start_weling_instance).pack(side="left")
     ttk.Button(toolbar, text="新建账户", command=add_account).pack(side="left", padx=(8, 0))

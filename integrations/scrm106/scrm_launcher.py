@@ -78,8 +78,7 @@ def main(argv=None) -> int:
             stopped = []
             for account in manager.list_accounts():
                 if manager.runtime.processes.health(account["instance_id"])["alive"]:
-                    manager.runtime.stop(account["principal_id"], account["binding_id"],
-                                         expected_executable=str(root / USER_CONFIG["scrm_executable"]))
+                    manager.runtime.stop(account["principal_id"], account["binding_id"])
                     stopped.append(account["instance_id"])
             report = {"stopped_instances": stopped, "count": len(stopped)}
         if args.report_file:

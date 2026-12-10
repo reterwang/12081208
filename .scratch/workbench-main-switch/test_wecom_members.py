@@ -1,5 +1,6 @@
 from copy import deepcopy
 from contextlib import closing
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -16,6 +17,12 @@ ROUTE = {"scope": "synthetic-scope", "account_id": "synthetic-account",
          "binding_id": "synthetic-binding", "group_id": "R:synthetic-group"}
 ENDPOINT = "http://127.0.0.1:8060/api/client/ExecCommand"
 NOW = 1800000000
+
+
+def route_revision(route):
+    payload = json.dumps([route["account_id"], route["binding_id"], route["group_id"]],
+                         ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 class SyntheticProvider:
@@ -113,10 +120,13 @@ class WeComMembersTests(unittest.TestCase):
         reader.post = post
         directory = reader.group_directory()
         assert [row["member_count"] for row in directory] == [3, None, 12]
-        assert len({row["binding_revision"] for row in directory}) == 1
+        assert [row["binding_revision"] for row in directory] == [route_revision(row["route"]) for row in directory]
+        assert len({row["binding_revision"] for row in directory}) == len(rooms)
         assert all(row["route"]["account_id"] == ROUTE["account_id"] for row in directory)
         assert calls == [11035, 11038, 11038, 11035]
+        assert reader(ROUTE)["binding_revision"] == route_revision(ROUTE)
         assert reader(ROUTE)["binding_revision"] == directory[0]["binding_revision"]
+        assert reader(ROUTE)["identity_revision"] == directory[0]["identity_revision"]
         incomplete = True
         with self.assertRaises(MembersUnavailable):
             reader.group_directory()
@@ -127,7 +137,7 @@ class WeComMembersTests(unittest.TestCase):
         self.state["weling_user_id"] = ROUTE["account_id"]
         self.registered["version"] += 1
         updated = reader.group_directory()[0]
-        assert updated["binding_revision"] != directory[0]["binding_revision"]
+        assert updated["binding_revision"] == directory[0]["binding_revision"]
         assert updated["identity_revision"] == directory[0]["identity_revision"]
 
     def test_default_does_not_cache_confirmation_reads(self):

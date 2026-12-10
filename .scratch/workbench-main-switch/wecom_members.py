@@ -37,6 +37,12 @@ ROUTE_FIELDS = {"scope", "account_id", "binding_id", "group_id"}
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
+def _route_revision(route):
+    payload = json.dumps([route["account_id"], route["binding_id"], route["group_id"]],
+                         ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 class MembersUnavailable(Exception):
     """The complete, current, correctly bound native roster could not be proven."""
 
@@ -188,10 +194,6 @@ class WeComMembers:
         if self._command(11035, {}).get("user_id") != self.route["account_id"]:
             raise MembersUnavailable("native account identity changed")
 
-    @staticmethod
-    def _identity_revision(binding):
-        return hashlib.sha256(json.dumps(binding[:4]).encode("utf-8")).hexdigest()
-
     def _members(self, route):
         members = {}
         pagination, totals, page_num = None, None, 1
@@ -277,7 +279,6 @@ class WeComMembers:
             try:
                 before = self._binding()
                 self._verify_account()
-                proof = hashlib.sha256(json.dumps(before).encode("utf-8")).hexdigest()
                 catalog, pages, total = {}, None, None
                 page_num = 1
                 while True:
@@ -308,10 +309,11 @@ class WeComMembers:
                         members = room.get("total")
                         if isinstance(members, str) and members.isascii() and members.isdigit() and len(members) <= 10:
                             members = int(members)
+                        revision = _route_revision({**self.route, "group_id": group})
                         catalog[group] = {"route": {**self.route, "group_id": group},
                             "name": "".join(char for char in (name or "")[:200] if char.isprintable()).strip() or group[:200],
                             "member_count": members if type(members) is int and members >= 0 else None,
-                            "binding_revision": proof, "identity_revision": self._identity_revision(before)}
+                            "binding_revision": revision, "identity_revision": revision}
                     if page_num >= count:
                         break
                     page_num += 1
@@ -346,9 +348,9 @@ class WeComMembers:
                 self._verify_account()
                 if self._binding() != before:
                     raise MembersUnavailable("authorized binding changed during roster read")
-                result = {"route": deepcopy(route), "members": members, **({"binding_revision":
-                    hashlib.sha256(json.dumps(before).encode("utf-8")).hexdigest(),
-                    "identity_revision": self._identity_revision(before)} if self.native_groups else {})}
+                result = {"route": deepcopy(route), "members": members,
+                          **({"binding_revision": _route_revision(route), "identity_revision": _route_revision(route)}
+                             if self.native_groups else {})}
                 if self.cache_seconds:
                     self._cache = (self.monotonic(), before, deepcopy(result))
                 return result

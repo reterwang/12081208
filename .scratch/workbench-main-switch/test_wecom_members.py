@@ -25,6 +25,12 @@ def route_revision(route):
     return hashlib.sha256(payload).hexdigest()
 
 
+def identity_revision(route):
+    payload = json.dumps([route["account_id"], route["binding_id"]],
+                         ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 class SyntheticProvider:
     def __init__(self):
         self.members = [{"user_id": "member-" + str(number), "join_time": 1700000000 + number,
@@ -122,10 +128,12 @@ class WeComMembersTests(unittest.TestCase):
         assert [row["member_count"] for row in directory] == [3, None, 12]
         assert [row["binding_revision"] for row in directory] == [route_revision(row["route"]) for row in directory]
         assert len({row["binding_revision"] for row in directory}) == len(rooms)
+        assert len({row["identity_revision"] for row in directory}) == 1
         assert all(row["route"]["account_id"] == ROUTE["account_id"] for row in directory)
         assert calls == [11035, 11038, 11038, 11035]
         assert reader(ROUTE)["binding_revision"] == route_revision(ROUTE)
         assert reader(ROUTE)["binding_revision"] == directory[0]["binding_revision"]
+        assert reader(ROUTE)["identity_revision"] == identity_revision(ROUTE)
         assert reader(ROUTE)["identity_revision"] == directory[0]["identity_revision"]
         incomplete = True
         with self.assertRaises(MembersUnavailable):

@@ -43,6 +43,12 @@ def _route_revision(route):
     return hashlib.sha256(payload).hexdigest()
 
 
+def _identity_revision(route):
+    payload = json.dumps([route["account_id"], route["binding_id"]],
+                         ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 class MembersUnavailable(Exception):
     """The complete, current, correctly bound native roster could not be proven."""
 
@@ -309,11 +315,12 @@ class WeComMembers:
                         members = room.get("total")
                         if isinstance(members, str) and members.isascii() and members.isdigit() and len(members) <= 10:
                             members = int(members)
-                        revision = _route_revision({**self.route, "group_id": group})
-                        catalog[group] = {"route": {**self.route, "group_id": group},
+                        room_route = {**self.route, "group_id": group}
+                        catalog[group] = {"route": room_route,
                             "name": "".join(char for char in (name or "")[:200] if char.isprintable()).strip() or group[:200],
                             "member_count": members if type(members) is int and members >= 0 else None,
-                            "binding_revision": revision, "identity_revision": revision}
+                            "binding_revision": _route_revision(room_route),
+                            "identity_revision": _identity_revision(room_route)}
                     if page_num >= count:
                         break
                     page_num += 1
@@ -349,7 +356,7 @@ class WeComMembers:
                 if self._binding() != before:
                     raise MembersUnavailable("authorized binding changed during roster read")
                 result = {"route": deepcopy(route), "members": members,
-                          **({"binding_revision": _route_revision(route), "identity_revision": _route_revision(route)}
+                          **({"binding_revision": _route_revision(route), "identity_revision": _identity_revision(route)}
                              if self.native_groups else {})}
                 if self.cache_seconds:
                     self._cache = (self.monotonic(), before, deepcopy(result))

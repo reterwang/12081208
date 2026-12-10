@@ -173,3 +173,26 @@ Status: needs-info
   已 fast-forward 至 3b8d011，本地改动原样保留；组合测试
   168 passed + 113 subtests 全绿（群邀请同步 + 工作台 + scrm106
   热修回归）。仍未提交/未部署/未真实拉人。
+
+2026-12-10：热修快速通道部署 + 受管工作台重启（connected 链路补齐）。
+- 补齐 connected 链路：workbench_api 移除 4 处 simulation-only 501 门禁；
+  workbench_remote 增加 4 个代理方法；workbench_bridge 注册 4 条桥接路由并
+  在后端 MiddlePlatformWorkbench 启动群邀请同步 daemon 线程；新增
+  connected 代理/API 测试（330 相关用例全绿）。
+- 分支推送：codex/order-check-and-group-invite @
+  bd8603f3e8edcf301a2f6c358a7d58835a464f1e；origin 门禁 fetch 通过。
+- 受管实例 in-place 更新：新快照 source-bd8603f3e8ed，zip sha256
+  EFA10375C8E1A0D6A655EF09BB7B3C5ACD98EB0765A0D8869BF0F6C1CA960F20；
+  deployment.json 更新 source_directory/source_commit/snapshot_archive_sha256，
+  旧文件备份 main-runtime/restart-backups/hotfix-bd8603f-20261210-200918/。
+- 串行重启：backend PID 71628（19484）、frontend PID 60720（19483），
+  healthz 双通过；重启前新快照 backend/ui --check 均通过。
+- 现场验收（真实链路，只读+表零写入）：管理端登录后群邀请同步 snapshot 正常
+  （不再 501）；test-account 实测 WeLing ok（client 2=汪威、
+  user_id=1688856455833132）；启用配置并手动触发一次：ok=true、rows=0，
+  群「侠客联盟麒麟贸易群」不在本机账号群列表 → 按设计跳过并记原因；
+  下一次定时执行已排（30 分钟）。白名单接口 121 群、version 9 可读，
+  与重启前一致。
+- 全量离线测试 2265 通过、2 跳过、1 失败（integrations/scrm106/
+  test_instance_registry.py::test_AC05_db_probe，本机环境问题且与本轮改动
+  无关，独立复现）。未执行真实拉人（11060）、未做飞书写入。

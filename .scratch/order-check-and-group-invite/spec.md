@@ -196,3 +196,19 @@ Status: needs-info
 - 全量离线测试 2265 通过、2 跳过、1 失败（integrations/scrm106/
   test_instance_registry.py::test_AC05_db_probe，本机环境问题且与本轮改动
   无关，独立复现）。未执行真实拉人（11060）、未做飞书写入。
+
+2026-12-10：修复 connected 模式前端卡片不显示，二次热修部署。
+- admin.js 两处 ctx.session?.mode === "connected" 门禁移除（卡片渲染
+  renderGroupInviteSync 与动作分发 useGroupInviteSync），connected 模式
+  下卡片与操作恢复可用；node --check 通过。
+- 分支推送 codex/order-check-and-group-invite @
+  f2a63e5cb1e6627c4d01e9997ed4952416317808；origin 门禁通过。
+- 受管实例 in-place 更新：新快照 source-f2a63e5cb1e6，zip sha256
+  415C513A5230345F4162C53C031B427F7919815DD87FAFF7780FA0431C464F75；
+  deployment.json 更新三项，旧文件备份 main-runtime/restart-backups/
+  hotfix-f2a63e5-20261210-201855/。
+- 串行重启 backend PID 21960（19484）/ frontend PID 9424（19483），
+  healthz 双通过；重启前 backend/ui --check 均通过。
+- 验收：19483 下发 admin.js 已含「群邀请同步（数据底座）」卡片且
+  connected 门禁清零；管理端登录后 snapshot 正常，重启前保存的配置
+  （enabled=true、Cookie、账号组）与 last_run 完整保留。

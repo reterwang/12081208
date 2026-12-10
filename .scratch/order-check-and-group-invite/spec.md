@@ -212,3 +212,31 @@ Status: needs-info
 - 验收：19483 下发 admin.js 已含「群邀请同步（数据底座）」卡片且
   connected 门禁清零；管理端登录后 snapshot 正常，重启前保存的配置
   （enabled=true、Cookie、账号组）与 last_run 完整保留。
+
+2026-12-10：自动拉人（手动触发）功能落地并热修部署。
+- 同步核心：主表新增 user_id来源账号 / 拉人时间 字段（飞书 schema 已同步
+  创建，拉人状态选项更新为 待拉取/已在群/待确认/失败/已在群跳过）；
+  merge_account_rows 记录补数账号；拉人时间/状态在同步时保留不被覆盖。
+- 拉人执行器 run_group_invites：读群配置表（conversation_id 须 R: 开头，
+  否则 fail-closed 跳过）+ 主表「待拉取/失败」候选（待确认只做只读复核
+  升级），按来源账号调 11060，11040 复核后回写状态与拉人时间；单次/每日
+  上限（默认 20/100），干跑只出选人清单、不调用 WeLing、不写表。
+- 工作台接入：独立开关（默认关）+ 单次/每日上限 + 立即拉人 + 干跑选人 +
+  最近执行展示；API/远端代理/桥接 3 组路由补齐，connected 链路直通。
+- 离线测试：新增 tests/test_group_invite_executor.py 与工作台/API/代理/
+  connected 用例；相关 51 例全绿，全仓 2170 通过、2 跳过（除已知无关的
+  test_AC05_db_probe 外无失败）。
+- 分支推送 codex/order-check-and-group-invite @
+  3c6dd720389b511a713d2b13d51d5e3f7a0b80f9；origin 门禁 fetch 通过。
+- 受管实例 in-place 更新：新快照 source-3c6dd720389b，zip sha256
+  C86745C9C8C67165190A9E7FEB3E654031FB8D8BA67353355CB79F96EEE2F656；
+  deployment.json 更新三项，旧文件备份 main-runtime/restart-backups/
+  hotfix-3c6dd72-20261210-213739/。
+- 串行重启 backend PID 75084（19484）/ frontend PID 32416（19483），
+  healthz 双通过；重启前 backend/ui --check 均通过。
+- 现场验收（真实链路，只读）：19483 下发 admin.js 已含「自动拉人（手动
+  执行）」卡片；管理端登录后 group-invite snapshot 正常（默认关、20/100）；
+  干跑选人真实执行 ok=true：0 候选，按设计提示「侠客联盟麒麟贸易群」
+  conversation_id 未填写（须 R: 开头）；群邀请同步配置（版本/账号/Cookie/
+  下次执行）重启后完整保留。未执行真实 11060 拉人，111测试群试拉等用户
+  后续授权；侠客汇真群未触碰。

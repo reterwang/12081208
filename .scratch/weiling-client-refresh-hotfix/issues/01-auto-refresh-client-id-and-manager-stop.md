@@ -51,7 +51,8 @@ client_id 漂移后自动刷新，且刷新不能改写稳定身份、不能劫�
   原生群目录适配器）应用同样的漂移自愈补丁（导入 `probe_live_clients` /
   `refresh_registry_client` / `write_runtime_client`，`_binding` 漂移自愈 + 探测
   缓存）。若后续重新部署覆盖该文件，需重新应用此补丁或改用库内
-  `WeComMembers.group_directory()`。
+  `WeComMembers.group_directory()`。补丁后文件 SHA256
+  `5FA5C98AAA1D206737AE88360CC07F329BC785851969EBA9B81573BCBE171125`。
 - 串行重启完成：backend PID 38248（19484），frontend PID 55628（19483），
   两处 `/healthz` 均 ok；`running.json` 记录 source_commit `2fa184fd3fba...`。
 - 现场验收（只读）：probe 实测 live client=2 与 registry/state 一致（零写入）；
@@ -59,6 +60,12 @@ client_id 漂移后自动刷新，且刷新不能改写稳定身份、不能劫�
   全局员工 API 返回成员昵称（如 侠客汇-售后顾问-南廷、万紫微）。
 - 管理器（18079）与 Weiling（8060）本轮未重启、未触碰；管理器进程需重启后才会
   加载新的停止逻辑。
+- 运行中管理器实际加载 `企微全自动化运营-scrm系统新\scrm106`（未入库运行时
+  目录）：同一停止修复已同步应用到 `scrm_instance_runtime.py` /
+  `scrm_account_manager.py` / `scrm_launcher.py` 并通过 `py_compile`；
+  运行时 `scrm_instance_runtime.py` SHA256
+  `4C6697BDA78AA9198C9D07FD9040CB37935821A1CC8CA2C397321AA64B4B93A2`。
+  管理器进程需重启后才会加载该修复。
 - 未改任何群选择、成员角色或消息；未发消息。
 
 ## Comments

@@ -1,5 +1,6 @@
 from copy import deepcopy
 from contextlib import closing
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -18,10 +19,24 @@ ENDPOINT = "http://127.0.0.1:8060/api/client/ExecCommand"
 NOW = 1800000000
 
 
+def route_revision(route):
+    payload = json.dumps([route["account_id"], route["binding_id"], route["group_id"]],
+                         ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def identity_revision(route):
+    payload = json.dumps([route["account_id"], route["binding_id"]],
+                         ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 class SyntheticProvider:
     def __init__(self):
         self.members = [{"user_id": "member-" + str(number), "join_time": 1700000000 + number,
                          "room_nickname": "Member " + str(number)} for number in range(3)]
+        self.live_client = 1
+        self.live_user_id = ROUTE["account_id"]
         self.commands = []
         self.hook = None
         self.failure = False
@@ -31,11 +46,14 @@ class SyntheticProvider:
             raise TimeoutError("synthetic private detail must not escape")
         self.commands.append(deepcopy(payload))
         if payload["type"] == 11035:
-            response = {"type": 11035, "data": {"user_id": ROUTE["account_id"]}}
+            if payload["client"] != self.live_client or self.live_client is None:
+                return {"code": 403, "type": 11035, "data": {}}
+            response = {"code": 200, "type": 11035, "client": payload["client"],
+                        "data": {"user_id": self.live_user_id}}
         else:
             page = payload["data"]["page_num"]
             size = payload["data"]["page_size"]
-            response = {"code": 200, "type": 11040, "client": 1, "data": {
+            response = {"code": 200, "type": 11040, "client": payload["client"], "data": {
                 "conversation_id": ROUTE["group_id"], "page_num": page, "page_size": size,
                 "total": len(self.members), "total_page": (len(self.members) + size - 1) // size,
                 "member_list": deepcopy(self.members[(page - 1) * size:page * size])}}
@@ -51,7 +69,7 @@ class WeComMembersTests(unittest.TestCase):
         root = Path(self.temporary.name)
         self.options = {"route": ROUTE, "endpoint": ENDPOINT, "client_id": 1,
                         "registry_db": root / "registry.db", "runtime_state_file": root / "state.json",
-                        "page_size": 2}
+                        "page_size": 2, "max_client_id": 1, "probe_workers": 1}
         self.registered = {"binding_id": ROUTE["binding_id"], "instance_id": "synthetic-instance",
                            "weling_id": "synthetic-provider", "weling_user_id": ROUTE["account_id"],
                            "state": "active", "client_id": "1", "endpoint": ENDPOINT, "version": 1}
@@ -59,12 +77,30 @@ class WeComMembersTests(unittest.TestCase):
                       "client_id": "1", "online": True}
         self.provider = SyntheticProvider()
         self.monotonic = 100.0
+        self.registry_writes = 0
+        self.state_writes = 0
 
     def reader(self, **options):
         return WeComMembers({**self.options, **options}, post=self.provider.post,
                             registry_reader=lambda *_arguments: deepcopy(self.registered),
                             state_reader=lambda *_arguments: deepcopy(self.state),
+                            registry_writer=self.write_registered,
+                            state_writer=self.write_state,
                             clock=lambda: NOW, monotonic=lambda: self.monotonic)
+
+    def write_registered(self, registry_db, registered, live_client, timeout):
+        self.registry_writes += 1
+        previous = str(registered.get("client_id") or "")
+        if previous != str(live_client):
+            self.registered["client_id"] = str(live_client)
+            self.registered["version"] = int(registered.get("version") or 0) + 1
+        return deepcopy(self.registered)
+
+    def write_state(self, runtime_state_file, state, live_client):
+        self.state_writes += 1
+        self.state.update(client_id=str(live_client), online=True,
+                          updated_at=len(self.provider.commands))
+        return deepcopy(self.state)
 
     def assert_unavailable(self, reader=None):
         with self.assertRaises(MembersUnavailable):
@@ -90,7 +126,7 @@ class WeComMembersTests(unittest.TestCase):
         self.assertTrue(all(member["current"] is True and member["verified"] is True
                             for member in proof["members"]))
         self.assertEqual([command["type"] for command in self.provider.commands],
-                         [11035, 11040, 11040, 11035])
+                         [11035, 11035, 11040, 11040, 11035])
         self.assertTrue(all(command["getData"] is True and command["client"] == 1
                             for command in self.provider.commands))
 
@@ -113,10 +149,15 @@ class WeComMembersTests(unittest.TestCase):
         reader.post = post
         directory = reader.group_directory()
         assert [row["member_count"] for row in directory] == [3, None, 12]
-        assert len({row["binding_revision"] for row in directory}) == 1
+        assert [row["binding_revision"] for row in directory] == [route_revision(row["route"]) for row in directory]
+        assert len({row["binding_revision"] for row in directory}) == len(rooms)
+        assert len({row["identity_revision"] for row in directory}) == 1
         assert all(row["route"]["account_id"] == ROUTE["account_id"] for row in directory)
-        assert calls == [11035, 11038, 11038, 11035]
+        assert calls == [11035, 11035, 11038, 11038, 11035]
+        assert reader(ROUTE)["binding_revision"] == route_revision(ROUTE)
         assert reader(ROUTE)["binding_revision"] == directory[0]["binding_revision"]
+        assert reader(ROUTE)["identity_revision"] == identity_revision(ROUTE)
+        assert reader(ROUTE)["identity_revision"] == directory[0]["identity_revision"]
         incomplete = True
         with self.assertRaises(MembersUnavailable):
             reader.group_directory()
@@ -127,14 +168,14 @@ class WeComMembersTests(unittest.TestCase):
         self.state["weling_user_id"] = ROUTE["account_id"]
         self.registered["version"] += 1
         updated = reader.group_directory()[0]
-        assert updated["binding_revision"] != directory[0]["binding_revision"]
+        assert updated["binding_revision"] == directory[0]["binding_revision"]
         assert updated["identity_revision"] == directory[0]["identity_revision"]
 
     def test_default_does_not_cache_confirmation_reads(self):
         reader = self.reader()
         reader(ROUTE)
         reader(ROUTE)
-        self.assertEqual(len(self.provider.commands), 8)
+        self.assertEqual(len(self.provider.commands), 9)
         self.assertEqual(USER_CONFIG["cache_seconds"], 0)
 
     def test_same_membership_is_stable_and_rejoin_changes_it(self):
@@ -167,7 +208,7 @@ class WeComMembersTests(unittest.TestCase):
 
     def test_registry_binding_state_endpoint_client_and_account_are_required(self):
         mutations = {"state": "paused", "binding_id": "other-binding", "weling_user_id": "other-account",
-                     "client_id": "2", "endpoint": "http://127.0.0.1:8061/api/client/ExecCommand",
+                     "endpoint": "http://127.0.0.1:8061/api/client/ExecCommand",
                      "weling_id": "", "instance_id": "", "version": 0}
         for field, value in mutations.items():
             with self.subTest(field=field):
@@ -179,7 +220,7 @@ class WeComMembersTests(unittest.TestCase):
 
     def test_runtime_identity_required_even_when_registry_matches(self):
         for field, value in (("online", False), ("binding_id", "other-binding"),
-                             ("weling_user_id", "other-account"), ("client_id", "2")):
+                             ("weling_user_id", "other-account")):
             with self.subTest(field=field):
                 previous = self.state[field]
                 self.state[field] = value
@@ -214,13 +255,74 @@ class WeComMembersTests(unittest.TestCase):
             if payload["type"] == 11040:
                 self.state["client_id"] = "2"
         self.provider.hook = change_client
-        self.assert_unavailable()
+        self.assertEqual(len(self.reader()(ROUTE)["members"]), 3)
+        self.assertEqual(self.state["client_id"], "1")
 
     def test_metadata_only_runtime_refresh_does_not_change_identity(self):
         def refresh_timestamp(payload, response):
             self.state["updated_at"] = len(self.provider.commands)
         self.provider.hook = refresh_timestamp
         self.assertEqual(len(self.reader()(ROUTE)["members"]), 3)
+
+    def test_live_client_reassignment_refreshes_registry_and_runtime_state(self):
+        reader = self.reader(max_client_id=3)
+        self.provider.live_client = 2
+        self.assertEqual(len(reader(ROUTE)["members"]), 3)
+        self.assertEqual(self.registered["client_id"], "2")
+        self.assertEqual(self.registered["version"], 2)
+        self.assertEqual(self.state["client_id"], "2")
+        member_commands = [command for command in self.provider.commands if command["type"] == 11040]
+        self.assertTrue(all(command["client"] == 2 for command in member_commands))
+        self.assertGreater(self.registry_writes, 0)
+        self.assertGreater(self.state_writes, 0)
+
+    def test_stale_configured_client_adopts_persisted_live_client_without_writes(self):
+        self.registered["client_id"] = "2"
+        self.state["client_id"] = "2"
+        self.provider.live_client = 2
+        reader = self.reader(client_id=1, max_client_id=3)
+        self.assertEqual(len(reader(ROUTE)["members"]), 3)
+        self.assertEqual(self.registry_writes, 0)
+        self.assertEqual(self.state_writes, 0)
+        self.assertEqual(self.registered["version"], 1)
+        member_commands = [command for command in self.provider.commands if command["type"] == 11040]
+        self.assertTrue(all(command["client"] == 2 for command in member_commands))
+
+    def test_absent_live_account_fails_closed_without_writes(self):
+        reader = self.reader(max_client_id=3)
+        self.provider.live_client = None
+        self.assert_unavailable(reader)
+        self.assertEqual(self.registry_writes, 0)
+        self.assertEqual(self.state_writes, 0)
+        self.assertEqual(self.registered["client_id"], "1")
+        self.assertEqual(self.state["client_id"], "1")
+
+    def test_ambiguous_live_directory_fails_closed_without_writes(self):
+        reader = self.reader(max_client_id=3)
+        previous = self.provider.post
+        def duplicated(endpoint, payload, timeout):
+            if payload["type"] == 11035 and payload["client"] in (1, 2):
+                return {"code": 200, "type": 11035, "data": {"user_id": ROUTE["account_id"]}}
+            return previous(endpoint, payload, timeout)
+        reader.post = duplicated
+        self.assert_unavailable(reader)
+        self.assertEqual(self.registry_writes, 0)
+        self.assertEqual(self.state_writes, 0)
+
+    def test_unreachable_live_directory_fails_closed_without_writes(self):
+        reader = self.reader(max_client_id=3)
+        self.provider.failure = True
+        self.assert_unavailable(reader)
+        self.assertEqual(self.registry_writes, 0)
+        self.assertEqual(self.state_writes, 0)
+
+    def test_drift_heals_even_when_config_and_persisted_state_disagree(self):
+        reader = self.reader(client_id=3, max_client_id=3)
+        self.provider.live_client = 2
+        self.assertEqual(len(reader(ROUTE)["members"]), 3)
+        self.assertEqual(self.registered["client_id"], "2")
+        self.assertEqual(self.state["client_id"], "2")
+        self.assertEqual(self.registered["version"], 2)
 
     def test_incomplete_or_inconsistent_pagination_is_unavailable(self):
         mutations = (("page_num", 2), ("page_size", 100), ("total", 1001), ("total_page", 1),
@@ -299,19 +401,19 @@ class WeComMembersTests(unittest.TestCase):
         first = reader(ROUTE)
         first["members"].clear()
         self.assertEqual(len(reader(ROUTE)["members"]), 3)
-        self.assertEqual(len(self.provider.commands), 4)
+        self.assertEqual(len(self.provider.commands), 5)
         self.provider.members.pop()
         self.assertEqual(len(reader.read(ROUTE, force_refresh=True)["members"]), 2)
-        self.assertEqual(len(self.provider.commands), 7)
+        self.assertEqual(len(self.provider.commands), 9)
         self.monotonic += 10
         self.assertEqual(len(reader(ROUTE)["members"]), 2)
-        self.assertEqual(len(self.provider.commands), 10)
+        self.assertEqual(len(self.provider.commands), 12)
 
     def test_failed_refresh_never_returns_cached_success(self):
         reader = self.reader(cache_seconds=10)
         reader(ROUTE)
         self.provider.failure = True
-        with self.assertRaisesRegex(MembersUnavailable, "^current native roster is unavailable$"):
+        with self.assertRaisesRegex(MembersUnavailable, "^native V0 directory is unreachable$"):
             reader.read(ROUTE, force_refresh=True)
         self.assert_unavailable(reader)
         self.provider.failure = False
@@ -333,7 +435,7 @@ class WeComMembersTests(unittest.TestCase):
             results = list(workers.map(reader, [deepcopy(ROUTE) for number in range(8)]))
         self.assertEqual(len(results), 8)
         self.assertEqual([command["type"] for command in self.provider.commands],
-                         [11035, 11040, 11040, 11035] * 8)
+                         [11035] + [11035, 11040, 11040, 11035] * 8)
 
     def test_invalid_configuration_stops_without_network(self):
         for name, value in (("endpoint", "http://example.com:8060/api/client/ExecCommand"),
@@ -341,7 +443,9 @@ class WeComMembersTests(unittest.TestCase):
                             ("endpoint", "http://user:secret@127.0.0.1:8060/api/client/ExecCommand"),
                             ("client_id", True), ("page_size", 0), ("max_members", 1001),
                             ("cache_seconds", 11), ("cache_seconds", float("nan")),
-                            ("timeout", 0), ("registry_db", ""), ("min_join_time", 1)):
+                            ("timeout", 0), ("registry_db", ""), ("min_join_time", 1),
+                            ("max_client_id", 0), ("probe_workers", 9),
+                            ("probe_ttl_seconds", 301)):
             with self.subTest(name=name, value=value):
                 with self.assertRaises(ValueError):
                     self.reader(**{name: value})
@@ -389,7 +493,7 @@ class WeComMembersTests(unittest.TestCase):
         proof = self.reader()(ROUTE)
         self.assertEqual(len(proof["members"]), 3)
         self.assertEqual([command["type"] for command in self.provider.commands],
-                         [11035, 11040, 11040, 11035])
+                         [11035, 11035, 11040, 11040, 11035])
 
     def test_has_more_single_page_and_native_name_fields(self):
         self.provider.members = self.provider.members[:2]
@@ -401,7 +505,7 @@ class WeComMembersTests(unittest.TestCase):
         proof = self.reader()(ROUTE)
         self.assertEqual([member["nickname"] for member in proof["members"]],
                          ["Native name", "Native group nickname"])
-        self.assertEqual(len(self.provider.commands), 3)
+        self.assertEqual(len(self.provider.commands), 4)
 
     def test_has_more_requires_each_member_to_echo_exact_native_group(self):
         for group in (None, "", "R:other-group"):
@@ -440,7 +544,8 @@ class WeComMembersTests(unittest.TestCase):
     def test_has_more_true_cannot_read_past_member_limit(self):
         self.provider.hook = self.native_has_more
         self.assert_unavailable(self.reader(max_members=2))
-        self.assertEqual([command["type"] for command in self.provider.commands], [11035, 11040])
+        self.assertEqual([command["type"] for command in self.provider.commands],
+                         [11035, 11035, 11040])
 
     def test_empty_has_more_roster_requires_root_group_proof(self):
         self.provider.members = []

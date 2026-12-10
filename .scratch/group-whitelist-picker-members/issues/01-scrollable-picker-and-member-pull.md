@@ -29,3 +29,12 @@ Owner: Sol
 ## Comments
 
 - 2026-12-09：只读排查确认 121 个候选群、2 个已选群；旧版 main-runtime 适配器与新快照契约不一致导致全局员工不可用且昵称为空。热修分支 `codex/hotfix-whitelist-picker-members` 基于 origin/main `4f3427b1d21c8edf301d045599049ef520e4496a` 建立。
+
+## Deployment receipt 2026-12-09
+
+- Branch pushed: `codex/hotfix-whitelist-picker-members` @ `d76edc34f8bd9246f7188e5b97fc956ba2b4f5bb`; PR #16 merged to main, merge commit `03f100ef1fc190747a01687cf03d4115b7a3c7a4` (repo moved to reterwang/12081208; local remotes updated).
+- Managed instance updated in place (Packages root `TradeWorkbench-main-5dc19ea-19483`): new snapshot `source-d76edc34f8bd` + zip sha256 `41c1a63720d55b89e11f9afa4529695cbcaa23bb26f43209beb592984e644a33`; `main-runtime/wecom_members.py` replaced with snapshot adapter (22220 B); `deployment.json` updated (source_directory/source_commit/snapshot_archive_sha256 + `members_options.native_groups: true`). Old files backed up under `main-runtime/restart-backups/hotfix-d76edc3-*/`.
+- Preflight `excel_reply_backend.py --check` and `local_admin_ui.py --check` passed with the venv Python 3.12 interpreter. Serial restart done: backend PID 27312 (19484), UI PID 25604 (19483); both `/healthz` ok; `running.json` updated. Manager 18079 and Weiling 8060 untouched.
+- Verified new frontend served (`/workbench-assets/admin.js` contains picker/chips), whitelist API returns saved state unchanged (version 6; 测试群 test + 111测试群 pending). Global employees endpoint now `configured=true`; live group/member reads currently blocked by Weiling 8060 returning `403 企微 Loader 未加载` (operator had exited Weiling) — full group list and member nicknames will appear after logging back into Weiling; no workbench restart needed.
+- No group selections, member roles, or messages were changed by this deployment.
+

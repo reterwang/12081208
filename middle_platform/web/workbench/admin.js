@@ -719,7 +719,7 @@ async function useWecomRules(ctx, action, element) {
 }
 
 function renderGroupInviteSync(ctx) {
-  if (!["admin", "operator"].includes(ctx.session?.role) || ctx.session?.mode === "connected") return "";
+  if (!["admin", "operator"].includes(ctx.session?.role)) return "";
   const store = groupInviteSyncState(ctx);
   const editable = admin(ctx) && !mobile();
   const busy = groupInviteSyncBusy(store);
@@ -786,7 +786,7 @@ function renderGroupInviteSync(ctx) {
 
 async function useGroupInviteSync(ctx, action, element) {
   const store = groupInviteSyncState(ctx);
-  if (!["admin", "operator"].includes(ctx.session?.role) || ctx.session?.mode === "connected") return;
+  if (!["admin", "operator"].includes(ctx.session?.role)) return;
   if (action === "admin-group-invite-sync-read") {
     if (store.busy) return;
     store.busy = true;

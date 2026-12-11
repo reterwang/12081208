@@ -189,3 +189,69 @@ def test_delayed_duplicate_target_must_match_seller_and_exact_channel(tray):
     assert {post["message_id"]: post["occurred_at"] for post in posts(tray)} == {
         item["message_id"]: item["occurred_at"] for item in (independent, other_seller)
     }
+
+
+def test_multi_product_message_splits_into_one_candidate_per_link(tray):
+    first = "https://short.example/phone-1"
+    second = "https://short.example/phone-2"
+    text = f"出售 iPhone 15 Pro 256G，2800 元 {first}\n\n出售 iPhone 16 Pro 512G，4500 元 {second}"
+    event = tray.event(text, sender="seller")
+    tray.recognizer.plans[text] = [{"intent": "sell", "filters": {"model": "iPhone 15 Pro"},
+        "source_message_ids": [event["event_id"]], "source_links": [first, second],
+        "product_ids": ["phone-1", "phone-2"]}]
+    assert tray.ingest(event)["batch_id"]
+    tray.run()
+    admitted = sorted(posts(tray), key=lambda post: post["slot_index"])
+    assert len(admitted) == 2
+    assert [post["event_id"] for post in admitted] == [
+        event["event_id"] + ":slot-1", event["event_id"] + ":slot-2"]
+    assert [post["short_link"] for post in admitted] == [first, second]
+    assert [post["product_ids"] for post in admitted] == [["phone-1"], ["phone-2"]]
+    assert [post["source_event_id"] for post in admitted] == [event["event_id"]] * 2
+    assert [post["slot_index"] for post in admitted] == [1, 2]
+    assert all(post["state"] == "candidate" for post in admitted)
+    assert [post["text"] for post in admitted] == [
+        f"出售 iPhone 15 Pro 256G，2800 元 {first}",
+        f"出售 iPhone 16 Pro 512G，4500 元 {second}",
+    ]
+    assert not tray.messenger.sends
+
+
+def test_multi_product_split_keeps_per_slot_evidence_and_restart(tray):
+    first = "https://short.example/phone-1"
+    second = "https://short.example/phone-2"
+    text = f"换电芯 13 {first}\n\n全原 14 {second}"
+    event = tray.event(text, sender="seller")
+    tray.recognizer.plans[text] = [{"intent": "sell",
+        "source_message_ids": [event["event_id"]], "source_links": [first, second]}]
+    assert tray.ingest(event)["status"] == "accepted"
+    tray.run()
+    admitted = posts(tray)
+    assert len(admitted) == 2
+    tray.clock.advance(2 * 86400)
+    start(tray)
+    assert posts(tray) == admitted
+
+
+def test_message_without_link_is_one_whole_slot(tray):
+    text = "出售 iPhone 15 Pro 256G，2800 元，无链接"
+    event = tray.event(text, sender="seller")
+    tray.recognizer.plans[text] = [{"intent": "sell",
+        "source_message_ids": [event["event_id"]], "source_links": []}]
+    assert tray.ingest(event)["batch_id"]
+    tray.run()
+    original, = posts(tray)
+    assert original["event_id"] == event["event_id"]
+    assert original["short_link"] == ""
+    assert original["slot_index"] == 1 and original["slot_count"] == 1
+    assert original["text"] == text
+
+
+def test_ambiguous_product_count_goes_to_manual_review_not_silently_dropped(tray):
+    text = f"两个商品 {LINK}"
+    event = offer(tray, text)
+    tray.recognizer.plans[text][0]["product_ids"] = ["phone-1", "phone-2"]
+    assert tray.ingest(event)["batch_id"]
+    tray.run()
+    assert posts(tray) == []
+    assert [issue["reason"] for issue in tray.state()["issues"]] == ["product_slot_parse_review"]

@@ -76,7 +76,7 @@ def source_message_evidence(messages):
     return evidence
 
 
-def select_source_references(intent, sources, *, allow_fallback):
+def select_source_references(intent, sources, *, allow_fallback, allow_no_link=False):
     links = intent.get("source_links", [])
     message_ids = intent.get("source_message_ids", [])
     for values, maximum in ((links, 65536), (message_ids, 200)):
@@ -88,7 +88,9 @@ def select_source_references(intent, sources, *, allow_fallback):
     if allow_fallback and len(all_links) == 1:
         links = links or all_links
         message_ids = message_ids or [source["message_id"] for source in sources]
-    if not links:
+    if allow_no_link and not links:
+        message_ids = message_ids or [source["message_id"] for source in sources]
+    if not links and not allow_no_link:
         raise ValueError("publication requires a source link")
     if not message_ids or not set(message_ids).issubset({source["message_id"] for source in sources}):
         raise ValueError("publication requires explicit original message identities")

@@ -1,9 +1,38 @@
 """Source-bound WeCom product candidates, independent of inventory and delivery."""
 
+import re
+
 from .group_product_evidence import GroupProductEvidence
 from .inbound import extract_source_links, select_source_references, source_message_evidence
 from .posting_compliance import valid_id, wecom_event_id
 from .wecom_group_arrivals import WeComGroupArrivals
+
+
+def product_slots(text):
+    """Split one product message by its ``#小程序://`` anchors; one link is one slot."""
+    if not isinstance(text, str):
+        raise ValueError("source message text must be a string")
+    links = extract_source_links(text)
+    if not links:
+        return [{"index": 1, "text": text, "link": ""}]
+    slots = []
+    position = 0
+    for index, link in enumerate(links, start=1):
+        match = re.search(re.escape(link), text[position:])
+        if match is None:
+            raise ValueError("source link is missing from the original text")
+        end = position + match.end() if index < len(links) else len(text)
+        segment = text[position:end].strip()
+        if not segment:
+            raise ValueError("product slot is empty or cannot be attributed")
+        slots.append({"index": index, "text": segment, "link": link})
+        if index < len(links):
+            position += match.end()
+    return slots
+
+
+def slot_identity(event_id, slots, slot):
+    return event_id if len(slots) == 1 else f"{event_id}:slot-{slot['index']}"
 
 
 class GroupProductPosts:
@@ -51,7 +80,7 @@ class GroupProductPosts:
     def current(self, original):
         if not self.trade.group_whitelist.managed:
             return True
-        source = self.store.event_record(original["event_id"])
+        source = self.store.event_record(original.get("source_event_id", original["event_id"]))
         return bool(source and self.trade.wecom_source_current(source["payload"])
                     and (not self.trade.group_whitelist.native or self.trade._wecom_approved(source["payload"])))
 
@@ -85,6 +114,10 @@ class GroupProductPosts:
             return False
         target_id = wecom_event_id(original["binding_id"], original["account_id"], original["group_id"], target)
         prior = self.get(target_id)
+        if prior is None:
+            prior = min((item for item in self.store.list(self.kind)
+                         if item.get("source_event_id", item["event_id"]) == target_id),
+                        key=lambda item: item["occurred_at"], default=None)
         if prior is not None:
             return self._same_earlier_seller(prior, original)
         pending = (self.store.get(self.pending_repeat_kind, target_id) or {}).get("candidates", {})
@@ -129,7 +162,8 @@ class GroupProductPosts:
         mapped = {}
         for intent in sells:
             try:
-                links, message_ids = select_source_references(intent, sources, allow_fallback=len(sells) == len(events) == 1)
+                links, message_ids = select_source_references(intent, sources,
+                    allow_fallback=len(sells) == len(events) == 1, allow_no_link=True)
             except ValueError:
                 continue
             for event_id in message_ids:
@@ -141,29 +175,44 @@ class GroupProductPosts:
             mappings = mapped.get(event_id, [])
             if self.trade.message_supplies.enabled:
                 mappings = [mapping for index, mapping in enumerate(mappings) if mapping not in mappings[:index]]
-            if len(mappings) != 1 or self.get(event_id) is not None:
+            if len(mappings) != 1:
                 continue
             links, message_ids, products = mappings[0]
             text = event["content"].get("text", "")
-            if (len(message_ids) != 1 or len(links) != 1 or extract_source_links(text) != links
-                    or not isinstance(products, list) or len(products) > 1):
+            if (len(message_ids) != 1 or extract_source_links(text) != links
+                    or not isinstance(products, list)):
                 continue
             posting = self._original(event, batch["id"], coordinates)
             if posting is None:
                 continue
             decision = self.trade.posting.check_for_intake(event)
             if decision is None or (decision.get("state"), decision.get("category")) == ("allowed", "publication"):
-                verified.append((event, posting, text, links[0]))
+                try:
+                    slots = product_slots(text)
+                except ValueError:
+                    self.trade._issue("batch", batch["id"], "product_slot_parse_review",
+                                      "商品段切分无法核对，请人工确认原帖", batch)
+                    continue
+                if len(products) not in (0, len(slots)):
+                    self.trade._issue("batch", batch["id"], "product_slot_parse_review",
+                                      "商品段与识别出的商品数量不一致，请人工确认原帖", batch)
+                    continue
+                verified.append((event, posting, slots, products))
 
         with self.store.transaction():
-            for event, posting, text, link in sorted(verified, key=lambda item: item[0]["occurred_at"]):
+            for event, posting, slots, products in sorted(verified, key=lambda item: item[0]["occurred_at"]):
                 event_id = event["event_id"]
-                if self.get(event_id) is not None:
-                    continue
-                original = {key: event[key] for key in ("event_id", "message_id", "sender_id", "occurred_at", *coordinates)}
-                original.update(merchant_id=merchant, text=text, short_link=link, state="candidate")
-                if not self._withhold_repeat(original, posting):
-                    admitted.extend(self._admit(original))
+                for slot in slots:
+                    identity = slot_identity(event_id, slots, slot)
+                    if self.get(identity) is not None:
+                        continue
+                    original = {key: event[key] for key in ("message_id", "sender_id", "occurred_at", *coordinates)}
+                    original.update(event_id=identity, source_event_id=event_id, slot_index=slot["index"],
+                                    slot_count=len(slots), merchant_id=merchant, text=slot["text"],
+                                    short_link=slot["link"], state="candidate",
+                                    product_ids=[products[slot["index"] - 1]] if products else [])
+                    if not self._withhold_repeat(original, posting):
+                        admitted.extend(self._admit(original))
             if not defer_arrivals and admitted and (rules := getattr(self.trade, "group_rules", None)) and rules.routes:
                 WeComGroupArrivals(self.trade).observe_batch(admitted)
         return admitted
@@ -181,10 +230,17 @@ class GroupProductPosts:
         coordinates = self._coordinates()
         return bool(coordinates and any(
             self._original(event, batch["id"], coordinates) is not None
-            and len(extract_source_links(event["content"].get("text", ""))) == 1
+            and any(self.get(identity) is None for identity in self._slot_identities(event))
             for batch in self.store.list("batch") if batch["group_id"] == coordinates["group_id"]
             and batch["state"] in ("waiting", "processing", "blocked") and self.trade.group_work_current(batch)
             for event in batch["events"]))
+
+    def _slot_identities(self, event):
+        try:
+            slots = product_slots(event["content"].get("text", ""))
+        except ValueError:
+            return [event["event_id"]]
+        return [slot_identity(event["event_id"], slots, slot) for slot in slots]
 
     def recheck(self, event_id, *, reader=None):
         return self.evidence.recheck(event_id, reader=reader)

@@ -63,10 +63,13 @@ class WeComNewSeller:
     def capture(self, original):
         if not self.rules.routes:
             return
-        source = self.store.event_record(original["event_id"])
+        source_event_id = original.get("source_event_id", original["event_id"])
+        source = self.store.event_record(source_event_id)
+        if source is None:
+            return
         route = _coordinates(source["payload"])
         batch = self.store.get("batch", source["result"]["batch_id"])
-        gate = (batch or {}).get("new_seller_intake", {}).get(original["event_id"])
+        gate = (batch or {}).get("new_seller_intake", {}).get(source_event_id)
         if not gate or self.rules.routes.get(route_key(route)) != route:
             return
         key = outbound_key(self.kind, route_key(route), original["event_id"])
@@ -76,7 +79,8 @@ class WeComNewSeller:
                   "silent_at_admission" if not live["in_window"] else
                   "reply_plan_missing" if "reply_plan" not in gate or "window_ends_at" not in gate else None)
         self.store.put(self.kind, key, {"route": route, "merchant_id": original["merchant_id"],
-            "sender_id": original["sender_id"], "trigger": post_reference(original), "gate": gate,
+            "sender_id": original["sender_id"], "trigger": {**post_reference(original), "event_id": source_event_id},
+            "gate": gate,
             "received_at": source["created_at"], "status": "not_sent" if reason else "ready",
             "reason": reason, "gaps": []}, expected_version=0)
 

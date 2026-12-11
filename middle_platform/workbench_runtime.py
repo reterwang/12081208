@@ -331,6 +331,8 @@ class WorkbenchRuntime:
         self._invite_running = False
         self._sync_wake = threading.Event()
         self._sync_stop = threading.Event()
+        self._invite_wake = threading.Event()
+        self._invite_stop = threading.Event()
         self.directory = Path(data_dir).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.management = TradeStore(self.directory / "management.sqlite3", "workbench-management")
@@ -347,6 +349,9 @@ class WorkbenchRuntime:
         self._sync_thread = threading.Thread(target=self._group_invite_sync_loop,
                                              name="group-invite-sync", daemon=True)
         self._sync_thread.start()
+        self._invite_thread = threading.Thread(target=self._group_invite_loop,
+                                               name="group-invite-schedule", daemon=True)
+        self._invite_thread.start()
 
     def policy(self):
         return self.management.get("policy", "current")
@@ -438,6 +443,11 @@ class WorkbenchRuntime:
         thread = getattr(self, "_sync_thread", None)
         if thread is not None and thread.is_alive():
             thread.join(timeout=5)
+        self._invite_stop.set()
+        self._invite_wake.set()
+        invite_thread = getattr(self, "_invite_thread", None)
+        if invite_thread is not None and invite_thread.is_alive():
+            invite_thread.join(timeout=5)
 
     def _run_group_invite_sync(self, trigger):
         with self.lock:
@@ -536,7 +546,7 @@ class WorkbenchRuntime:
             self._sync_wake.set()
             return {"accepted": True, "running": self._sync_running}
 
-    # ---------- 自动拉人（手动触发，独立开关） ----------
+    # ---------- 自动拉人（独立开关 + 定时触发） ----------
 
     def _group_invite_config(self):
         from .group_invite_sync import INVITE_DEFAULT_VALUES
@@ -559,6 +569,40 @@ class WorkbenchRuntime:
         return {"date": today, "attempts": attempts, "limit": daily_limit,
                 "remaining": max(0, daily_limit - attempts)}
 
+    def _group_invite_next_run_at(self):
+        """启用状态下下一次应执行的 Unix 秒；未启用或异常返回 None。"""
+        try:
+            with self.lock:
+                stored = self._group_invite_config()
+                if stored.get("values", {}).get("enabled") is not True:
+                    return None
+                last = self.management.get("group_invite", "last_run")
+                interval = max(5, int(stored["values"].get("interval_minutes") or 60)) * 60
+                base = float(last["finished_at"]) if last and last.get("finished_at") else time.time()
+                return base + interval
+        except Exception:
+            return None
+
+    def _group_invite_loop(self):
+        """自动拉人定时线程：与数据同步的调度相互独立。"""
+        while not self._invite_stop.is_set():
+            next_at = self._group_invite_next_run_at()
+            if next_at is None:
+                wait = 30.0
+            else:
+                wait = min(30.0, max(0.0, next_at - time.time()))
+            fired = self._invite_wake.wait(wait)
+            if self._invite_stop.is_set():
+                break
+            if fired:
+                self._invite_wake.clear()
+                continue
+            if next_at is not None and wait == 0.0:
+                try:
+                    self._run_group_invite("定时触发")
+                except Exception:
+                    pass
+
     def group_invite_snapshot(self, operator):
         require_operator(operator)
         with self.lock:
@@ -566,7 +610,8 @@ class WorkbenchRuntime:
             last = self.management.get("group_invite", "last_run")
             return {"version": stored["version"], "values": dict(stored["values"]),
                     "history": stored.get("history") or [], "last_run": last,
-                    "running": self._invite_running, "daily": self._group_invite_day_state()}
+                    "running": self._invite_running, "daily": self._group_invite_day_state(),
+                    "next_run_at": self._group_invite_next_run_at()}
 
     def save_group_invite_config(self, payload, operator):
         from .group_invite_sync import INVITE_CONFIG_FIELDS, validate_invite_values

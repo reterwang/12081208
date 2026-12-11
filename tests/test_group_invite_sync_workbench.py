@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -105,9 +106,10 @@ class GroupInviteSyncWorkbenchTests(unittest.TestCase):
         self.assertTrue(accepted["accepted"])
 
     def test_manual_run_records_failure_offline(self):
-        self.save(enabled=True)
-        self.runtime._run_group_invite_sync("离线验收")
-        snapshot = self.runtime.group_invite_sync_snapshot(ADMIN)
+        with patch.object(self.runtime, "_group_invite_sync_next_run_at", return_value=None):
+            self.save(enabled=True)
+            self.runtime._run_group_invite_sync("离线验收")
+            snapshot = self.runtime.group_invite_sync_snapshot(ADMIN)
         self.assertIsNotNone(snapshot["last_run"])
         self.assertFalse(snapshot["last_run"]["ok"])
         self.assertTrue(snapshot["last_run"]["error"])
@@ -127,30 +129,43 @@ class GroupInviteSyncWorkbenchTests(unittest.TestCase):
         snapshot = self.runtime.group_invite_snapshot(OPERATOR)
         self.assertEqual(snapshot["version"], 1)
         self.assertEqual(snapshot["values"],
-                         {"enabled": False, "run_limit": 20, "daily_limit": 100})
+                         {"enabled": False, "interval_minutes": 60,
+                          "run_limit": 20, "daily_limit": 100})
         self.assertEqual(snapshot["daily"]["attempts"], 0)
         self.assertEqual(snapshot["daily"]["remaining"], 100)
         self.assertFalse(snapshot["running"])
+        self.assertIsNone(snapshot["next_run_at"])
 
     def test_invite_save_roundtrip_conflict_and_permissions(self):
         snapshot = self.runtime.save_group_invite_config(
-            {"enabled": True, "run_limit": 15, "daily_limit": 200,
+            {"enabled": True, "interval_minutes": 90, "run_limit": 15, "daily_limit": 200,
              "expected_version": 1, "reason": "离线验收"}, ADMIN)
         self.assertEqual(snapshot["version"], 2)
         self.assertTrue(snapshot["values"]["enabled"])
+        self.assertEqual(snapshot["values"]["interval_minutes"], 90)
         self.assertEqual(snapshot["values"]["run_limit"], 15)
         self.assertEqual(snapshot["values"]["daily_limit"], 200)
         self.assertEqual(len(snapshot["history"]), 1)
+        self.assertIsNotNone(snapshot["next_run_at"])
+        self.assertAlmostEqual(snapshot["next_run_at"], time.time() + 90 * 60, delta=10)
         with self.assertRaises(TradeConflict):
             self.runtime.save_group_invite_config(
-                {"enabled": False, "run_limit": 15, "daily_limit": 200,
+                {"enabled": False, "interval_minutes": 90, "run_limit": 15, "daily_limit": 200,
                  "expected_version": 1, "reason": "旧版本"}, ADMIN)
         with self.assertRaises(PermissionError):
             self.runtime.save_group_invite_config(
-                {"enabled": False, "run_limit": 15, "daily_limit": 200,
+                {"enabled": False, "interval_minutes": 90, "run_limit": 15, "daily_limit": 200,
                  "expected_version": 2, "reason": "越权"}, OPERATOR)
 
     def test_invite_save_rejects_invalid_limits(self):
+        with self.assertRaises(ValueError):
+            self.runtime.save_group_invite_config(
+                {"enabled": False, "interval_minutes": 4, "run_limit": 20, "daily_limit": 100,
+                 "expected_version": 1, "reason": "无效间隔"}, ADMIN)
+        with self.assertRaises(ValueError):
+            self.runtime.save_group_invite_config(
+                {"enabled": False, "interval_minutes": 1441, "run_limit": 20, "daily_limit": 100,
+                 "expected_version": 1, "reason": "无效间隔"}, ADMIN)
         with self.assertRaises(ValueError):
             self.runtime.save_group_invite_config(
                 {"enabled": False, "run_limit": 0, "daily_limit": 100,
@@ -164,7 +179,7 @@ class GroupInviteSyncWorkbenchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.runtime.run_group_invite_now({}, ADMIN)
         self.runtime.save_group_invite_config(
-            {"enabled": True, "run_limit": 20, "daily_limit": 100,
+            {"enabled": True, "interval_minutes": 30, "run_limit": 20, "daily_limit": 100,
              "expected_version": 1, "reason": "开启"}, ADMIN)
         with self.assertRaises(ValueError):
             self.runtime.run_group_invite_now({}, ADMIN)
@@ -181,6 +196,7 @@ class GroupInviteSyncWorkbenchTests(unittest.TestCase):
         self.assertEqual(snapshot["last_run"]["stats"]["invite_calls"], 3)
         self.assertEqual(snapshot["daily"]["attempts"], 3)
         self.assertEqual(snapshot["daily"]["remaining"], 97)
+        self.assertIsNone(snapshot["next_run_at"])
         with patch.object(group_invite_sync, "execute_invite",
                           return_value=({"invite_calls": 0, "updated": 0}, [])) as execute:
             self.runtime._run_group_invite("离线验收")
@@ -196,6 +212,20 @@ class GroupInviteSyncWorkbenchTests(unittest.TestCase):
         snapshot = self.runtime.group_invite_snapshot(ADMIN)
         self.assertTrue(snapshot["last_run"]["dry_run"])
         self.assertEqual(snapshot["daily"]["attempts"], 0)
+
+    def test_invite_scheduled_trigger_records_and_advances_next_run(self):
+        from middle_platform import group_invite_sync
+
+        self.runtime.save_group_invite_config(
+            {"enabled": True, "interval_minutes": 60, "run_limit": 20, "daily_limit": 100,
+             "expected_version": 1, "reason": "开启定时"}, ADMIN)
+        with patch.object(group_invite_sync, "execute_invite",
+                          return_value=({"invite_calls": 1, "updated": 1}, [])):
+            self.runtime._run_group_invite("定时触发")
+        snapshot = self.runtime.group_invite_snapshot(ADMIN)
+        self.assertEqual(snapshot["last_run"]["trigger"], "定时触发")
+        expected = float(snapshot["last_run"]["finished_at"]) + 60 * 60
+        self.assertAlmostEqual(snapshot["next_run_at"], expected, delta=10)
 
 
 class GroupInviteSyncApiTests(unittest.TestCase):

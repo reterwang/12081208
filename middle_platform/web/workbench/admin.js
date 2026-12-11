@@ -280,6 +280,7 @@ function applyGroupInvite(store, snapshot) {
   store.snapshot = snapshot;
   store.draft = {
     enabled: snapshot.values?.enabled === true,
+    interval_minutes: snapshot.values?.interval_minutes ?? 60,
     run_limit: snapshot.values?.run_limit ?? 20,
     daily_limit: snapshot.values?.daily_limit ?? 100,
     reason: "",
@@ -955,20 +956,23 @@ function renderGroupInvite(ctx) {
     ${runIssues.length ? `<div class="admin-history">${runIssues.slice(0, 8).map((issue) => `<p>${escape(ctx, issue)}</p>`).join("")}${runIssues.length > 8 ? `<p>另有 ${runIssues.length - 8} 条，见执行日志。</p>` : ""}</div>` : ""}
   </section>` : "";
   const dailyText = `今日已用 ${daily.attempts ?? 0} / ${daily.limit ?? 100}${snapshot?.running ? " · 正在执行" : ""}`;
+  const nextRun = snapshot?.next_run_at ? `<span class="muted">下次定时：${time(ctx, snapshot.next_run_at)}</span>` : "";
+  const footerText = [nextRun, dailyText].filter(Boolean).join(" · ");
   return `<section class="card admin-policy-card admin-group-invite-sync-card" aria-labelledby="group-invite-title">
-    <div class="admin-card-heading"><div><h2 id="group-invite-title">自动拉人（手动执行）</h2><p class="muted">独立开关，不做定时执行。按主表「待拉取/失败」行调用来源账号 11060 拉进群配置表对应群，并用 11040 复核后回写状态。</p></div>
+    <div class="admin-card-heading"><div><h2 id="group-invite-title">自动拉人（定时 + 手动）</h2><p class="muted">独立开关与间隔，和数据同步分开调度。按主表「待拉取/失败」行调用来源账号 11060 拉进群配置表对应群，并用 11040 复核后回写状态。</p></div>
     ${button(ctx, snapshot ? "刷新状态" : "读取配置", "admin-group-invite-read", {disabled: busy, disabledReason: "正在处理请求"})}</div>
     ${store.error ? notice(ctx, store.error, "warning") : ""}
     ${conflict ? notice(ctx, "配置已有更新，本次未保存。草稿已保留；请刷新载入最新版本。", "warning") : ""}
     ${snapshot && !draft ? notice(ctx, "配置读取失败，请刷新重试。", "warning") : ""}
     ${!snapshot ? notice(ctx, "账号组沿用上方「群邀请同步」的 WeLing 账号；候选行需先由同步补全微信 user_id 与 user_id来源账号。", "brand") : ""}
     ${draft ? `<form class="admin-group-invite-sync-form" data-admin-form="group-invite">
-      <div class="admin-automation-toggle"><div><label for="admin-group-invite-enabled">自动拉人开关</label><p class="muted">开启后允许「立即拉人」真实调用 WeLing；关闭时仍可干跑选人。</p></div><label class="admin-toggle-label"><input id="admin-group-invite-enabled" class="admin-toggle" name="enabled" type="checkbox" data-action="admin-input" data-draft="group-invite"${draft.enabled ? " checked" : ""}${disabled ? " disabled" : ""}><span>${draft.enabled ? "启用" : "停用"}</span></label></div>
+      <div class="admin-automation-toggle"><div><label for="admin-group-invite-enabled">自动拉人开关</label><p class="muted">开启后按下方间隔自动拉人；关闭后仍可干跑选人与手动拉人。</p></div><label class="admin-toggle-label"><input id="admin-group-invite-enabled" class="admin-toggle" name="enabled" type="checkbox" data-action="admin-input" data-draft="group-invite"${draft.enabled ? " checked" : ""}${disabled ? " disabled" : ""}><span>${draft.enabled ? "启用" : "停用"}</span></label></div>
       <div class="admin-field-grid">
+        ${field(ctx, "拉人间隔", "interval_minutes", draft.interval_minutes, {type: "number", required: true, min: 5, max: 1440, step: 1, unit: "分钟", disabled, draft: "group-invite", hint: "独立于数据同步的定时节奏；到点自动执行一轮拉人，仍受单次/每日上限约束。"})}
         ${field(ctx, "单次上限", "run_limit", draft.run_limit, {type: "number", required: true, min: 1, max: 100, step: 1, unit: "人", disabled, draft: "group-invite", hint: "每次手动执行最多发起的 11060 拉人次数。"})}
         ${field(ctx, "每日上限", "daily_limit", draft.daily_limit, {type: "number", required: true, min: 1, max: 1000, step: 1, unit: "人", disabled, draft: "group-invite", hint: "按北京时间自然日累计 11060 调用次数，超限后当日不再拉人。"})}
       </div>
-      <footer class="admin-card-footer"><span class="muted">${dailyText}</span><div class="actions">${editable ? button(ctx, "干跑选人", "admin-group-invite-dry-run", {className: "secondary admin-desktop-write", disabled: busy || !snapshot, disabledReason: busy ? "正在处理请求" : "请先读取配置"}) : ""}${editable ? button(ctx, "立即拉人", "admin-group-invite-run", {className: "secondary admin-warning-text admin-desktop-write", disabled: busy || conflict || !snapshot || !draft.enabled, disabledReason: busy ? "正在处理请求" : conflict ? "请载入最新版本" : "请先保存并启用配置"}) : ""}${editable ? button(ctx, "保存配置", "admin-group-invite-save", {className: "primary admin-desktop-write", disabled: busy || conflict, disabledReason: busy ? "正在处理请求" : conflict ? "请载入最新版本" : "正在处理请求"}) : ""}</div></footer>
+      <footer class="admin-card-footer"><span class="muted">${footerText}</span><div class="actions">${editable ? button(ctx, "干跑选人", "admin-group-invite-dry-run", {className: "secondary admin-desktop-write", disabled: busy || !snapshot, disabledReason: busy ? "正在处理请求" : "请先读取配置"}) : ""}${editable ? button(ctx, "立即拉人", "admin-group-invite-run", {className: "secondary admin-warning-text admin-desktop-write", disabled: busy || conflict || !snapshot || !draft.enabled, disabledReason: busy ? "正在处理请求" : conflict ? "请载入最新版本" : "请先保存并启用配置"}) : ""}${editable ? button(ctx, "保存配置", "admin-group-invite-save", {className: "primary admin-desktop-write", disabled: busy || conflict, disabledReason: busy ? "正在处理请求" : conflict ? "请载入最新版本" : "正在处理请求"}) : ""}</div></footer>
     </form>${runBlock}` : ""}
   </section>`;
 }
@@ -1003,6 +1007,7 @@ async function useGroupInvite(ctx, action, element) {
     try {
       const body = {
         enabled: draft.enabled === true,
+        interval_minutes: Number(draft.interval_minutes),
         run_limit: Number(draft.run_limit),
         daily_limit: Number(draft.daily_limit),
         expected_version: store.version,

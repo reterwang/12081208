@@ -388,6 +388,19 @@ class CatalogTradeRecognizer(CatalogPurchaseTradeRecognizer):
         except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
             seller = {"intents": [], "seller_intake": {"status": "unavailable", "model": self.model,
                 "catalog_sha256": self.catalog.sha256, "intents": [], "reasons": ["model_unavailable"]}}
+        covered = {tuple(intent["source_links"]) for intent in seller["intents"]}
+        lifted = []
+        for message in messages:
+            links = extract_source_links(message.get("text", ""))
+            if len(links) < 2 or tuple(links) in covered:
+                continue
+            lifted.append({"intent": "sell", "brand_source": "catalog",
+                           "source_message_ids": [message.get("message_id")],
+                           "source_links": links, "catalog_model_id": "", "filters": {}})
+        if lifted:
+            seller["intents"] = [*seller["intents"], *lifted]
+            seller["seller_intake"] = {**seller["seller_intake"], "status": "recognized", "reasons": [],
+                                       "intents": [*seller["seller_intake"]["intents"], *lifted]}
         return {**purchase, **seller}
 
 

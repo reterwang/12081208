@@ -49,11 +49,14 @@ def parse_sandbox_product_reference(reference, scope):
     return product_ids
 
 
+SOURCE_LINK = re.compile(r"(?:https?://|(?:#小程序|weixin)://)[^\s<>\"'，。；！？（）]+", re.IGNORECASE)
+
+
 def extract_source_links(text):
     if not isinstance(text, str):
         raise ValueError("source message text must be a string")
     return list(dict.fromkeys(match.rstrip(".,;:!?，。；：！？）)]}>") for match in
-                             re.findall(r"https?://[^\s<>\"'，。；！？（）]+", text, flags=re.IGNORECASE)))
+                             SOURCE_LINK.findall(text)))
 
 
 def native_reply_text_matches(text, reply, original):

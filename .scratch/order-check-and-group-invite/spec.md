@@ -362,3 +362,16 @@ Status: needs-info
 - 代码：sync_group_members.py USER_CONFIG 增 internal_employee_nicknames
   （含「侠客联盟.交易顾问」别名），每轮自动维护成员身份与邀请人类型；
   离线测试 94 passed。
+
+2026-12-11：实况表内部员工名单热修部署。
+- 分支推送 codex/hotfix-roster-internal-members @
+  26996d2c164e2a7e5873f1bef82b7651e2d3b67c；origin 门禁 fetch 通过。
+- 受管实例 in-place 更新：新快照 source-26996d2c164e，zip sha256
+  A4F38F48E6608602F8C5623FA85EE8B710D83D2740154D6D72F4842880E04951；
+  deployment.json 更新三项，旧文件备份 main-runtime/restart-backups/
+  hotfix-26996d2c164e-20261211-183729/。
+- 串行重启 backend PID 66796（19484）/ frontend PID 62908（19483），
+  healthz 双通过；重启前新快照 backend/ui --check、node --check 均通过。
+- 验收：running.json source_commit=26996d2c164e；healthz 双 ok；
+  下一轮数据同步起按 internal_employee_nicknames 自动维护成员身份与
+  邀请人类型（数据侧已手工回填：21 内部员工 / 338 内部邀请 / 10 群成员）。

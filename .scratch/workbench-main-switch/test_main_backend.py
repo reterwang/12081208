@@ -45,7 +45,7 @@ def deployment(tmp_path, monkeypatch):
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", forbidden)
 
     def guarded_start(thread, *args, **kwargs):
-        if thread.name != "group-invite-sync":
+        if thread.name not in ("group-invite-sync", "group-invite-schedule"):
             forbidden()
         return None
 
@@ -329,34 +329,21 @@ def test_ingress_retains_main_auth_probe_and_exact_route(deployment):
 def test_ingress_admits_whitelisted_second_group_and_injects_epoch(deployment, monkeypatch):
     route = deployment["route"]
     second = {**route, "group_id": "R:second-native"}
-
-    class StubGroupDirectory:
-        def __init__(self, options):
-            self.options = options
-
-        def read(self):
-            return [{"route": second, "name": "Synthetic second group",
-                     "binding_revision": "second-binding-proof", "identity_revision": "second-identity-proof"}]
-
-    monkeypatch.setattr(backend, "WeComGroupDirectory", StubGroupDirectory)
-    deployment["config"]["members_options"] = {**deployment["config"]["members_options"],
-        "endpoint": "http://127.0.0.1:8060/api/client/ExecCommand", "client_id": 1,
-        "registry_db": str(Path(deployment["directory"]) / "registry.db"),
-        "runtime_state_file": str(Path(deployment["directory"]) / "runtime-client.json")}
-    deployment["config"]["native_directory"] = {"enabled": True, "page_size": 100, "max_rooms": 255,
-                                                 "timeout": 15, "intake_bridge": True}
+    catalog = [{"route": route, "name": "Synthetic authorized group"},
+               {"route": second, "name": "Synthetic second group"}]
+    deployment["config"]["group_routes_file"] = write_json(Path(deployment["directory"]) / "routes-two.json", catalog)
     write_json(Path(deployment["file"]), deployment["config"])
     now = int(time.time())
     monkeypatch.setattr(time, "time", lambda: now)
 
     def members(target):
         if target == route:
-            proof, identity = backend._directory_proof(route), backend._directory_identity(route)
+            membership = "membership-original"
         else:
             assert target == second
-            proof, identity = "second-binding-proof", "second-identity-proof"
-        return {"route": target, "binding_revision": proof, "identity_revision": identity, "members": [
-            {"member_id": "sender-original", "membership_id": "membership-" + target["group_id"],
+            membership = "membership-second"
+        return {"route": target, "members": [
+            {"member_id": "sender-original", "membership_id": membership,
              "nickname": "Synthetic member", "current": True, "verified": True, "joined_at": now - 100}]}
 
     application = backend.create_app(deployment["file"], members_reader=members)

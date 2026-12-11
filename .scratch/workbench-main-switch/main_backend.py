@@ -25,7 +25,7 @@ from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.inbound import SCRM_HANDOFF_PROBE, SCRM_ONBOARDING_PROBE
 from middle_platform.posting_compliance import valid_id, wecom_event_id
 from middle_platform.wecom_group_whitelist import (
-    ROUTE_FIELDS, WeComGroupWhitelist, wecom_group_route_file_reader,
+    ROUTE_FIELDS, WeComGroupWhitelist, route_key, wecom_group_route_file_reader,
 )
 from middle_platform.workbench_runtime import DEFAULT_POLICIES
 
@@ -80,9 +80,10 @@ def _route_reader(filename, route):
 
     def limited():
         catalog = read()
-        if (not isinstance(catalog, list) or len(catalog) != 1 or not isinstance(catalog[0], dict)
-                or catalog[0].get("route") != route):
-            raise ValueError("only the original authorized route may appear in the catalog")
+        if (not isinstance(catalog, list) or len(catalog) < 1 or not isinstance(catalog[0], dict)
+                or catalog[0].get("route") != route
+                or any(not isinstance(item, dict) or "route" not in item for item in catalog)):
+            raise ValueError("the original authorized route must appear first in the group catalog")
         return catalog
 
     return limited
@@ -136,8 +137,8 @@ def validate_config(config_file=None):
     probe.mode, probe.reader = "test", reader
     probe.store = type("Scope", (), {"scope": settings.scope})()
     entries = probe._catalog()
-    if entries is None or len(entries) != 1 or catalog[0]["route"] != route:
-        raise ValueError("only the original authorized route may appear in the catalog")
+    if entries is None or route_key(route) not in entries or catalog[0]["route"] != route:
+        raise ValueError("the original authorized route must appear first in the approved catalog")
     options = deployment["members_options"]
     if not isinstance(options, dict) or options.get("route") != route:
         raise ValueError("member source must match the original route")
@@ -186,8 +187,10 @@ def create_app(config_file=None, *, members_reader=None, group_directory=None, s
     })
     snapshot = service.group_whitelist.snapshot() if not native else None
     if snapshot is not None and snapshot["version"] == 0:
+        selections = [{"route": row["route"], "category": "test" if row["route"] == route else "off"}
+                      for row in snapshot["routes"]]
         service.group_whitelist.save({"expected_version": snapshot["version"],
-            "route_revision": snapshot["route_revision"], "selections": [{"route": route, "category": "test"}]},
+            "route_revision": snapshot["route_revision"], "selections": selections},
             "authorized-local-main-switch")
 
     @application.before_request

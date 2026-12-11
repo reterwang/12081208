@@ -65,6 +65,15 @@ USER_CONFIG: dict[str, Any] = {
     "feishu_roster_table_id": "tblyQGCaaHwFqQZO",  # 群成员实况表：11040 实测在群名单与对账
     "feishu_roster_table_id_env": "FEISHU_ROSTER_TABLE_ID",
     "roster_absence_rounds": 3,       # 连续缺席多少轮成功扫描才判定已退群
+    # 内部员工名单（微信昵称精确匹配，含 WeLing 群内昵称别名）；
+    # 实况表「成员身份」与「邀请人类型」据此判定，名单内成员的 user_id 视为内部账号。
+    "internal_employee_nicknames": [
+        "侠客联盟·资源顾问-大麦", "侠客联盟·资源顾问-小麦", "侠客联盟-群规助手",
+        "侠客联盟-AI小助手", "boni", "V", "王伟 侠客汇", "佳什么丽", "18",
+        "武月", "liber", "金丽华", "tameless-水木", "🥥", "马鹏飞", "果果",
+        "福尔摩思雨", "。。。。。。", "lizhi", "Stan", "紫微",
+        "侠客联盟.交易顾问",
+    ],
     "feishu_timeout_seconds": 20,
     "feishu_via": "cli",               # api=应用凭据直连；cli=本机 lark-cli 用户身份
     "group_config_mode": "auto",       # on=群配置表；off=固定群；auto=有配置表且未指定固定群时用配置表
@@ -1136,12 +1145,23 @@ def roster_key(conv: str, user_id: str) -> tuple[str, str]:
 
 
 def roster_member_row(member: dict, group: dict, account_name: str, *,
-                      internal_user_ids: set[str], now_ms: int) -> dict | None:
-    """把 11040 原始群成员转成实况表行；无 user_id 无法锚定返回 None。"""
+                      internal_user_ids: set[str],
+                      internal_nicknames: set[str] | None = None,
+                      now_ms: int) -> dict | None:
+    """把 11040 原始群成员转成实况表行；无 user_id 无法锚定返回 None。
+
+    成员身份按微信昵称/群内昵称精确命中内部名单判定；邀请人类型按
+    internal_user_ids（含本轮名单内成员的 user_id）判定。
+    """
     user_id = first_text(member.get("user_id"), member.get("uin"))
     if not user_id:
         return None
     nickname = first_text(*(member.get(field) for field in ("username", "realname", "nickname")))
+    room_nickname = first_text(member.get("room_nickname"))
+    internal_nicknames = internal_nicknames or set()
+    is_internal = bool(
+        (nickname and nickname in internal_nicknames)
+        or (room_nickname and room_nickname in internal_nicknames))
     inviter = first_text(member.get("invite_user_id"))
     if inviter:
         inviter_type = "内部员工" if inviter in internal_user_ids else "群成员"
@@ -1157,12 +1177,13 @@ def roster_member_row(member: dict, group: dict, account_name: str, *,
     return {
         "微信昵称": nickname or "未设置昵称",
         "微信 user_id": user_id,
-        "WeLing 群内昵称": first_text(member.get("room_nickname")),
+        "WeLing 群内昵称": room_nickname,
         "来源群ID": group["conversation_id"],
         "群名称": group["群名称"],
         "入群时间": join_ms,
         "邀请人 user_id": inviter,
         "邀请人类型": inviter_type,
+        "成员身份": "内部员工" if is_internal else "商户",
         "入群来源类型": first_text(member.get("join_scene")),
         "在群状态": "在群",
         "首次发现时间": now_ms,
@@ -1195,7 +1216,8 @@ def internal_user_ids_for(entry: dict, accounts: list[dict]) -> set[str]:
 
 def run_roster_phase(feishu_roster, feishu_main, group_sources: list[tuple[dict, list[dict]]], *,
                      absence_rounds: int = 3, dry_run: bool = False, verbose: bool = False,
-                     reporter: Callable[[str], None] | None = None) -> dict:
+                     reporter: Callable[[str], None] | None = None,
+                     internal_nicknames: set[str] | None = None) -> dict:
     """11040 实测群名单写入「群成员实况」并与成员映射双向对账。
 
     group_sources: [(群配置含 conversation_id/群名称/internal_user_ids,
@@ -1234,11 +1256,21 @@ def run_roster_phase(feishu_roster, feishu_main, group_sources: list[tuple[dict,
             ok_names.add(source["name"])
             for member in source.get("room_raw") or []:
                 row = roster_member_row(member, group, source["name"],
-                                        internal_user_ids=internal_ids, now_ms=now_ms)
+                                        internal_user_ids=internal_ids,
+                                        internal_nicknames=internal_nicknames,
+                                        now_ms=now_ms)
                 if row is None:
                     stats["skipped_no_user_id"] += 1
                     continue
                 fresh.setdefault(row["微信 user_id"], row)
+        # 名单内成员自身的 user_id 也计入内部账号，用于邀请人类型判定
+        for row in fresh.values():
+            if row.get("成员身份") == "内部员工":
+                internal_ids.add(row["微信 user_id"])
+        for row in fresh.values():
+            inviter = row.get("邀请人 user_id")
+            row["邀请人类型"] = ("内部员工" if inviter and inviter in internal_ids
+                                 else "群成员" if inviter else "未知")
         fresh_by_group[conv] = fresh
         scanning_accounts[conv] = ok_names
 
@@ -1267,9 +1299,14 @@ def run_roster_phase(feishu_roster, feishu_main, group_sources: list[tuple[dict,
                         and fresh_row["微信昵称"] != "未设置昵称":
                     changes["微信昵称"] = fresh_row["微信昵称"]
                 for fill in ("WeLing 群内昵称", "入群时间", "邀请人 user_id",
-                             "邀请人类型", "入群来源类型"):
+                             "入群来源类型"):
                     if not first_text(fields.get(fill)) and fresh_row.get(fill):
                         changes[fill] = fresh_row[fill]
+                if fresh_row.get("邀请人 user_id") \
+                        and first_text(fields.get("邀请人类型")) != fresh_row.get("邀请人类型"):
+                    changes["邀请人类型"] = fresh_row["邀请人类型"]
+                if first_text(fields.get("成员身份")) != fresh_row.get("成员身份"):
+                    changes["成员身份"] = fresh_row["成员身份"]
                 if not fields.get("是否管理员") and fresh_row.get("是否管理员"):
                     changes["是否管理员"] = True
                 changes["最近在群时间"] = now_ms
@@ -1579,6 +1616,7 @@ def run_config_mode(config: dict, cookie: str, feishu_main, feishu_config_table,
             stats["roster"] = run_roster_phase(
                 feishu_roster, feishu_main, group_sources,
                 absence_rounds=int(config.get("roster_absence_rounds") or 3),
+                internal_nicknames=set(config.get("internal_employee_nicknames") or []),
                 dry_run=True, verbose=verbose, reporter=reporter)
         return stats
     if conversation_updates:
@@ -1590,6 +1628,7 @@ def run_config_mode(config: dict, cookie: str, feishu_main, feishu_config_table,
         stats["roster"] = run_roster_phase(
             feishu_roster, feishu_main, group_sources,
             absence_rounds=int(config.get("roster_absence_rounds") or 3),
+            internal_nicknames=set(config.get("internal_employee_nicknames") or []),
             dry_run=False, verbose=verbose, reporter=reporter)
     return stats
 

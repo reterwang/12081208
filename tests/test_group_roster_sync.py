@@ -75,6 +75,7 @@ class RosterRowTests(unittest.TestCase):
         self.assertEqual(row["在群状态"], "在群")
         self.assertEqual(row["缺席轮数"], 0)
         self.assertEqual(row["核实账号"], "大麦")
+        self.assertEqual(row["成员身份"], "商户")
 
     def test_inviter_types(self):
         group = group_source(internal={"1688"})
@@ -86,6 +87,22 @@ class RosterRowTests(unittest.TestCase):
             core.roster_member_row(member("u1", "甲"),
                                    group, "大麦", internal_user_ids=group["internal_user_ids"],
                                    now_ms=1000)["邀请人类型"], "未知")
+
+    def test_member_identity_from_nicknames(self):
+        group = group_source()
+        nicknames = {"张三", "侠客联盟.交易顾问"}
+        self.assertEqual(core.roster_member_row(
+            member("u1", "张三"), group, "大麦",
+            internal_user_ids=group["internal_user_ids"],
+            internal_nicknames=nicknames, now_ms=1000)["成员身份"], "内部员工")
+        self.assertEqual(core.roster_member_row(
+            member("u2", "李四", room_nickname="侠客联盟.交易顾问"), group, "大麦",
+            internal_user_ids=group["internal_user_ids"],
+            internal_nicknames=nicknames, now_ms=1000)["成员身份"], "内部员工")
+        self.assertEqual(core.roster_member_row(
+            member("u3", "王五"), group, "大麦",
+            internal_user_ids=group["internal_user_ids"],
+            internal_nicknames=nicknames, now_ms=1000)["成员身份"], "商户")
 
     def test_join_time_string_and_missing(self):
         group = group_source()
@@ -117,6 +134,41 @@ class RosterRowTests(unittest.TestCase):
 
 
 class RosterPhaseTests(unittest.TestCase):
+    def test_internal_nicknames_expand_inviter_ids(self):
+        roster = SyntheticFeishu()
+        main = SyntheticFeishu()
+        group = group_source()
+        sources = [source("大麦", [member("u1", "boni"),
+                                   member("u2", "张三", inviter="u1"),
+                                   member("u3", "李四", inviter="u9")])]
+        core.run_roster_phase(roster, main, [(group, sources)], absence_rounds=3,
+                              internal_nicknames={"boni"})
+        rows = {row["fields"]["微信 user_id"]: row["fields"] for row in roster.rows}
+        self.assertEqual(rows["u1"]["成员身份"], "内部员工")
+        self.assertEqual(rows["u1"]["邀请人类型"], "未知")
+        self.assertEqual(rows["u2"]["成员身份"], "商户")
+        self.assertEqual(rows["u2"]["邀请人类型"], "内部员工")
+        self.assertEqual(rows["u3"]["成员身份"], "商户")
+        self.assertEqual(rows["u3"]["邀请人类型"], "群成员")
+
+    def test_recompute_inviter_type_when_list_changes(self):
+        roster = SyntheticFeishu([
+            {"record_id": "rec1", "fields": {
+                "微信昵称": "张三", "微信 user_id": "u2", "来源群ID": "R:123",
+                "群名称": "测试群", "在群状态": "在群", "缺席轮数": 0,
+                "核实账号": "大麦", "最近核实账号": "大麦",
+                "邀请人 user_id": "u1", "邀请人类型": "群成员",
+                "成员身份": "商户"}}])
+        main = SyntheticFeishu()
+        group = group_source()
+        sources = [source("大麦", [member("u1", "boni"),
+                                   member("u2", "张三", inviter="u1")])]
+        core.run_roster_phase(roster, main, [(group, sources)], absence_rounds=3,
+                              internal_nicknames={"boni"})
+        row = next(r for r in roster.rows if r["fields"]["微信 user_id"] == "u2")["fields"]
+        self.assertEqual(row["邀请人类型"], "内部员工")
+        self.assertEqual(row["成员身份"], "商户")
+
     def test_lifecycle_create_absence_rejoin(self):
         roster = SyntheticFeishu()
         main = SyntheticFeishu()

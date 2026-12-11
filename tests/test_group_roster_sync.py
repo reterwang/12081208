@@ -186,6 +186,14 @@ class RosterPhaseTests(unittest.TestCase):
         self.assertEqual(row["核实账号"], "大麦")
         self.assertEqual(row["WeLing 群内昵称"], "群昵称A")
 
+    def test_internal_ids_merge_account_probes(self):
+        entry = {"internal_user_ids": {"1688extra"}}
+        accounts = [{"name": "大麦", "ok": True, "user_id": "1688damai"},
+                    {"name": "小麦", "ok": True, "user_id": "1688xiaomai"},
+                    {"name": "离线机", "ok": False, "user_id": "1688offline"}]
+        ids = core.internal_user_ids_for(entry, accounts)
+        self.assertEqual(ids, {"1688extra", "1688damai", "1688xiaomai"})
+
 
 class ReconciliationTests(unittest.TestCase):
     def test_reconcile_links_and_status(self):

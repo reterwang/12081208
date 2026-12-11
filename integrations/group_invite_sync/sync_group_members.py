@@ -1184,6 +1184,15 @@ def roster_existing_index(records: list[dict]) -> dict[tuple[str, str], dict]:
     return index
 
 
+def internal_user_ids_for(entry: dict, accounts: list[dict]) -> set[str]:
+    """内部账号 user_id 集合：群配置表清单 + WeLing 账号组自身探测到的 user_id。"""
+    ids = set(entry.get("internal_user_ids") or set())
+    for account in accounts:
+        if account.get("ok") and account.get("user_id"):
+            ids.add(str(account["user_id"]))
+    return ids
+
+
 def run_roster_phase(feishu_roster, feishu_main, group_sources: list[tuple[dict, list[dict]]], *,
                      absence_rounds: int = 3, dry_run: bool = False, verbose: bool = False,
                      reporter: Callable[[str], None] | None = None) -> dict:
@@ -1491,7 +1500,9 @@ def run_config_mode(config: dict, cookie: str, feishu_main, feishu_config_table,
             room_ok = bool(room_raw)
             roster_sources.append({"name": account["name"], "room_raw": room_raw,
                                    "room_ok": room_ok})
-        group_sources.append(({**entry, "conversation_id": conv}, roster_sources))
+        group_sources.append(({**entry, "conversation_id": conv,
+                               "internal_user_ids": internal_user_ids_for(entry, usable)},
+                              roster_sources))
         if tag not in tag_cache:
             tag_ids = weibang.tag_ids([tag])
             if not tag_ids:

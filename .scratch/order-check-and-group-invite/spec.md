@@ -281,3 +281,21 @@ Status: needs-info
   （version 14）；定时开关关闭，不再自动执行。
 - 待确认 95 行待对方进群后，由后续任意一轮执行（手动或重新开启
   定时）11040 复核升级为「已在群」。
+
+2026-12-11：修复 connected 模式未启动自动拉人定时线程，四次热修部署。
+- 根因：MiddlePlatformWorkbench（受管实例 connected 后端）的 __init__
+  只启动 group-invite-sync 线程，未初始化/启动 group-invite-schedule
+  线程；定时开关在受管实例上从未真正调度。
+- 修复：__init__ 增加 _invite_wake/_invite_stop 并启动 _invite_thread
+  （与模拟模式 WorkbenchRuntime 一致）。相关测试 144 passed。
+- 分支推送 codex/hotfix-group-invite-schedule @
+  2bbf3f7b08e907e3d2e86670578bdc778f5bcddd；origin 门禁 fetch 通过。
+- 受管实例 in-place 更新：新快照 source-2bbf3f7b08e9，zip sha256
+  21B0726054F6A25B49DD63BA442ABFAF5F1CD5A2AF3DD7F59233806219694800；
+  旧文件备份 main-runtime/restart-backups/
+  hotfix-2bbf3f7b08e9-20261211-132026/。
+- 串行重启 backend PID 55664（19484）/ frontend PID 69996（19483），
+  healthz 双通过。重启后自动拉人定时立即触发一轮（定时触发，
+  calls=0、candidates=0），复核升级 41 个待确认 → 已在群；
+  next_run_at 5 分钟后。飞书主表当前：已在群 238、待确认 54、
+  已在群跳过 1。

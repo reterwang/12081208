@@ -32,6 +32,7 @@ const GROUP_INVITE_SYNC_ACCOUNT_FIELDS = {name: "名称", base_url: "WeLing 地�
 const GROUP_INVITE_PATH = "/api/workbench/group-invite";
 const GROUP_INVITE_FIELDS = {interval_minutes: "拉人间隔", run_limit: "单次上限", daily_limit: "每日上限"};
 const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_followup: "同日到货推送与跨日跟进建议（离线）", new_seller: "新卖家首台未成交提醒（离线）"};
+const ALLIANCE_CHECK_LABELS = {matched: "有匹配", empty: "无匹配", partial: "部分覆盖", unavailable: "回查不可用"};
 const WECOM_RULE_FIELDS = {purchase_wait_minutes: "求购等待（分钟）", followup_hours: "跟进建议时限（小时）",
   new_seller_gap_days: "新卖家间隔（自然日）", new_seller_last_day: "新卖家最晚日（含）",
   work_start: "北京时间开始（HH:MM）", work_end: "北京时间结束（HH:MM）"};
@@ -656,6 +657,7 @@ function renderWecomRules(ctx) {
     list(record.matches).map((post) => `<div>${escape(ctx, post.product_id)} · ${escape(ctx, post.message_id)}<span class="admin-cell-meta">${escape(ctx, post.short_link)}</span></div>`).join("") || "—",
     record.reply_preview ? renderCsvReply(ctx, record.reply_preview, record.test_quote_reply) : renderFirstReply(ctx, record.first_reply),
     renderArrivalPush(ctx, record.arrival_push),
+    renderAllianceCheck(ctx, record.alliance_check),
   ]);
   const sellerRows = list(entry?.new_seller_records).map((record) => [
     escape(ctx, record.merchant_id),
@@ -679,6 +681,7 @@ function renderWecomRules(ctx) {
       ? "当前只查本群 CSV 样本库存。首查规则启用后，符合条件的新求购会按下方设置引用回复，可选随后单独 @ 求购人。"
       : "当前只查本群 CSV 样本库存。结果引用求购原消息，只有工作台预览，不发送。") : ""}
     ${entry?.inventory_source === "group_message" ? notice(ctx, "当前只匹配本群商品帖形成的商家自报货源，不查询其他库存；请核对原帖和实时可售情况。自动回复仍须满足现有启用设置及发送门禁。") : ""}
+    ${store.snapshot?.alliance_onsale?.enabled ? notice(ctx, `联盟在架回查：本地镜像 ${escape(ctx, String(store.snapshot.alliance_onsale.pool?.total_rows ?? 0))} 条 · ${store.snapshot.alliance_onsale.pool?.available ? "已导出" : "导出异常"} · ${store.snapshot.alliance_onsale.pool?.complete ? "覆盖完整" : "覆盖不完整"}${store.snapshot.alliance_onsale.pool?.last_error ? ` · ${escape(ctx, store.snapshot.alliance_onsale.pool.last_error)}` : ""}。外发受群「外发」开关与求购工作时间约束。`) : ""}
     ${entry ? `${select(ctx, "授权路由", "rule_route", options, store.route, `data-action="admin-input" data-draft="wecom-rules"${busy ? " disabled" : ""}`)}
       <form class="admin-wecom-rule-form">
         <div class="admin-field-grid">${Object.entries(WECOM_RULE_FIELDS).map(([name, label]) => field(ctx, label, name, store.draft[name], {type: name.startsWith("work_") ? "text" : "number", required: true, min: name.startsWith("work_") ? undefined : 1, disabled, draft: "wecom-rules"})).join("")}</div>
@@ -695,10 +698,17 @@ function renderWecomRules(ctx) {
         return `<div><strong>${WECOM_RULE_LABELS[rule]}</strong> · ${active?.enabled ? `已启用 · 起点 ${time(ctx, active.activated_at)}` : "已停用"}
           ${editable ? button(ctx, active?.enabled ? "停用" : "从现在启用", "admin-wecom-rules-activate", {data: {rule, enabled: String(!active?.enabled)}, disabled: busy, disabledReason: "正在处理请求"}) : ""}</div>`;
       }).join("")}</div>
-      ${table(ctx, ["原生消息 / 事件", "求购商户", "来源时间", "状态", "判定依据 / 时间", "引用回复证据", "本群匹配原帖", "首次结果回复 / 回执", "同日到货 / 回执"], rows, "该路由暂无求购规则判定")}
+      ${table(ctx, ["原生消息 / 事件", "求购商户", "来源时间", "状态", "判定依据 / 时间", "引用回复证据", "本群匹配原帖", "首次结果回复 / 回执", "同日到货 / 回执", "联盟在架回查 / AI 推荐"], rows, "该路由暂无求购规则判定")}
       <h3>新卖家首台未成交提醒</h3>
       ${table(ctx, ["卖家", "首帖", "触发原帖", "北京时间自然日 / 窗口", "状态 / 未发原因", "证据缺项 / 离线回执"], sellerRows, "该路由暂无新卖家提醒记录")}` : ""}
   </section>`;
+}
+
+function renderAllianceCheck(ctx, check) {
+  if (!check) return "—";
+  const candidates = list(check.candidates).map((candidate) =>
+    `<div>${escape(ctx, candidate.id)} · ${escape(ctx, candidate.title)}<span class="admin-cell-meta">¥${escape(ctx, String(candidate.price))}</span></div>`).join("");
+  return `${escape(ctx, ALLIANCE_CHECK_LABELS[check.state] ?? check.state)}<span class="admin-cell-meta">${time(ctx, check.checked_at)}</span>${candidates || "—"}${check.recommendation?.text ? `<span class="admin-cell-meta">${escape(ctx, check.recommendation.text)}</span>` : ""}`;
 }
 
 async function useWecomRules(ctx, action, element) {

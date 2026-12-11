@@ -9,6 +9,8 @@ import threading
 
 import local_reply_backend
 from middle_platform import server
+from middle_platform.alliance_onsale import AllianceOnsalePool
+from middle_platform.alliance_recall import AllianceDemandRecall
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.doris_supply import DATASET_ID, DorisClient, DorisSupplyBackend
 from middle_platform.group_message_supplies import GroupMessageSupplies
@@ -32,6 +34,7 @@ USER_CONFIG = {
 
 DORIS_CONFIG_FIELDS = {"enabled", "host", "port", "user", "password", "database"}
 BRIDGE_CONFIG_FIELDS = {"aes_key"}
+ALLIANCE_CONFIG_FIELDS = {"enabled", "refresh_seconds", "db_file"}
 
 
 def doris_settings(deployment):
@@ -52,6 +55,27 @@ def doris_settings(deployment):
         raise ValueError("invalid Doris or supply bridge settings")
     return {"enabled": True, "conn": {field: doris[field] for field in ("host", "port", "user", "password", "database")},
             "aes_key": bridge["aes_key"].lower()}
+
+
+def alliance_settings(deployment, config_path):
+    """Optional local on-sale mirror; requires the Doris source to be enabled."""
+    alliance = deployment.get("alliance_onsale")
+    if alliance is None:
+        return {"enabled": False}
+    if (not isinstance(alliance, dict) or set(alliance) != ALLIANCE_CONFIG_FIELDS
+            or type(alliance.get("enabled")) is not bool):
+        raise ValueError("alliance_onsale settings require enabled, refresh_seconds and db_file")
+    if not alliance["enabled"]:
+        return {"enabled": False}
+    refresh = alliance.get("refresh_seconds", 600)
+    if type(refresh) is not int or not 120 <= refresh <= 86400:
+        raise ValueError("alliance_onsale refresh_seconds must be between 120 and 86400")
+    db_file = alliance.get("db_file") or str(Path(config_path).with_name("alliance-onsale.sqlite3"))
+    if not isinstance(db_file, str) or not db_file or not Path(db_file).is_absolute():
+        raise ValueError("alliance_onsale db_file must be an absolute path")
+    if not deployment.get("doris"):
+        raise ValueError("alliance_onsale requires the doris source settings")
+    return {"enabled": True, "refresh_seconds": refresh, "db_file": db_file}
 
 
 def validate_config(filename, excel_config=None):
@@ -125,7 +149,7 @@ class DorisIdentityBackend(ExcelIdentityBackend):
 class MultigroupSupplyRunner:
     """Process fresh batches from every whitelisted group and maintain supply checks."""
 
-    def __init__(self, application, service, manager, supply, started_at, *, limit=20, repair_seconds=86400):
+    def __init__(self, application, service, manager, supply, started_at, *, limit=20, repair_seconds=86400, alliance=None):
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("invalid multigroup batch limit")
         if type(repair_seconds) is not int or not 3600 <= repair_seconds <= 7 * 86400:
@@ -137,7 +161,9 @@ class MultigroupSupplyRunner:
         self.started_at = started_at
         self.limit = limit
         self.repair_seconds = repair_seconds
+        self.alliance = alliance
         self.next_repair_at = 0
+        self.next_alliance_refresh_at = 0
 
     @property
     def store(self):
@@ -181,6 +207,21 @@ class MultigroupSupplyRunner:
                     store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"])
                 processed += 1
             service.group_product_posts.maintain()
+            if self.alliance is not None:
+                try:
+                    if service.clock() >= self.next_alliance_refresh_at:
+                        self.alliance.pool.refresh()
+                        self.next_alliance_refresh_at = service.clock() + self.alliance.pool.refresh_seconds
+                except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
+                    self.next_alliance_refresh_at = service.clock() + 120
+                try:
+                    self.alliance.refresh_active()
+                except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
+                    pass
+                try:
+                    self.alliance.send_due()
+                except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
+                    pass
             if service.clock() >= self.next_repair_at:
                 for group_id in self._managed_production_groups():
                     try:
@@ -201,6 +242,8 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
 
         reader = WeComMembers(config["members_options"])
         members_reader = lambda route: reader(route, force_refresh=True)
+    deployment = json.loads(Path(filename).read_text(encoding="utf-8-sig"))
+    alliance = alliance_settings(deployment, filename)
     application = local_reply_backend.create_app(filename, members_reader=members_reader,
                                                  recognizer=recognizer, start_worker=False)
     service = application.extensions["trade_service"]
@@ -221,15 +264,27 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
         member_reader=backend.member_rows, directory_reader=directory_reader)
     backend.supply_backend = DorisSupplyBackend(client, bridge, service.clock,
         catalog=getattr(service.recognizer, "catalog", None), whitelist=service.group_whitelist)
+    if alliance["enabled"]:
+        pool = AllianceOnsalePool(alliance["db_file"], client, service.clock,
+            catalog=getattr(service.recognizer, "catalog", None),
+            endpoint=getattr(service.recognizer, "endpoint", None),
+            model=getattr(service.recognizer, "model", "") or "",
+            refresh_seconds=alliance["refresh_seconds"])
+        service.alliance_recall = AllianceDemandRecall(service, pool,
+            endpoint=getattr(service.recognizer, "endpoint", None),
+            model=getattr(service.recognizer, "model", "") or "")
     service.backend = backend
     service.recognizer.direct_seller_supply = False
     service.message_supplies = GroupMessageSupplies(service)
-    runner = MultigroupSupplyRunner(application, service, manager, backend.supply_backend, service.posting.started_at)
+    runner = MultigroupSupplyRunner(application, service, manager, backend.supply_backend, service.posting.started_at,
+                                    alliance=service.alliance_recall)
     service.run = runner.run
     application.extensions.update(local_doris_source={"enabled": True, "inventory_source": "doris_alliance",
         "data_source": "doris", "dataset_id": DATASET_ID, "match_from": "bridged_merchant_uid",
         "recheck_before_reply": False, "historical_processing_held": True,
         "pending_batch_scope": "fresh_whitelisted_groups", "bridge": "decrypted_nickname_exact_match"})
+    application.extensions["alliance_onsale"] = (service.alliance_recall.status()
+                                                  if service.alliance_recall else {"enabled": False})
 
     @application.after_request
     def doris_health(response):
@@ -237,7 +292,8 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
 
         if request.path == "/healthz" and response.status_code == 200 and response.is_json:
             response.set_data(application.json.dumps({**response.get_json(),
-                "local_doris_source": application.extensions["local_doris_source"]}))
+                "local_doris_source": application.extensions["local_doris_source"],
+                "alliance_onsale": application.extensions["alliance_onsale"]}))
         return response
 
     stop = application.extensions["local_sample_stop"]

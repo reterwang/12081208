@@ -144,10 +144,15 @@ class WeComGroupRules:
             reply = self.trade.group_replies.snapshot(row)
             arrival = self.trade.group_arrival_push.snapshot(row)
             test_quote = self.trade.test_purchase_quotes.snapshot(row) if self.test_inventory else None
+            alliance = getattr(self.trade, "alliance_recall", None)
+            alliance_check = alliance.record(row["demand_id"]) if alliance is not None else None
             return {**row, **({"first_reply": reply} if reply else {}), **({"arrival_push": arrival} if arrival else {}),
-                    **({"test_quote_reply": test_quote} if test_quote else {})}
+                    **({"test_quote_reply": test_quote} if test_quote else {}),
+                    **({"alliance_check": alliance_check} if alliance_check else {})}
         defaults = self._reply_defaults()
-        return {"rules": list(self.available_rules), "routes": [{"route": dict(route), **self._settings_view(key, defaults),
+        alliance = getattr(self.trade, "alliance_recall", None)
+        return {"rules": list(self.available_rules), **({"alliance_onsale": alliance.status()} if alliance is not None else {}),
+                 "routes": [{"route": dict(route), **self._settings_view(key, defaults),
                  **({"inventory_source": "group_message" if self.trade.message_supplies.enabled else TEST_INVENTORY_SOURCE,
                      "test_quote_configured": bool(self.test_inventory and self.trade.test_purchase_quotes.configured)}
                     if self.test_inventory or self.trade.message_supplies.enabled else {}),

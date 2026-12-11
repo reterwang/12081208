@@ -103,7 +103,7 @@ class PostingHarness:
         category, evidence = result
         return {"category": category, "evidence": evidence}
 
-    def start(self, *, enabled=True, reminders=True, native_advertisement=False, **overrides):
+    def start(self, *, enabled=True, reminders=True, native_advertisement=False, group_route_reader=None, **overrides):
         posting = {"posting_compliance_enabled": enabled, "posting_reminders_enabled": reminders}
         if enabled:
             posting.update(posting_group_id=GROUP, posting_binding_id=BINDING, posting_account_id=ACCOUNT)
@@ -111,7 +111,8 @@ class PostingHarness:
         self.started_at = int(self.clock())
         service = TradeService(self.store, self.backend, self.messenger, self.recognizer, settings,
                                clock=self.clock, posting_classifier=self.classify, posting_outbound=self.channel,
-                               posting_roster_reader=self.roster if native_advertisement else None)
+                               posting_roster_reader=self.roster if native_advertisement else None,
+                               group_route_reader=group_route_reader)
         self.service = service
         if native_advertisement:
             roster = service.posting.roster

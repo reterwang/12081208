@@ -10,6 +10,7 @@ import local_reply_backend
 from middle_platform import server
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.recognition import CatalogTradeRecognizer
+from middle_platform.posting_compliance import valid_id
 from sample_inventory import LocalSampleInventoryBackend
 from excel_inventory import (EXCEL_SOURCE, ExcelInventory, ExcelMessageSupplies, ExcelPostingProductLinks,
                              ExcelSupplyRules, USER_CONFIG as EXCEL_CONFIG)
@@ -39,6 +40,22 @@ def validate_config(filename, excel_config):
 
 
 class ExcelIdentityBackend(LocalSampleInventoryBackend):
+    def resolve_member(self, wechat_id, group_id):
+        if group_id == self.group_id or not self._whitelist_group_active(group_id):
+            return super().resolve_member(wechat_id, group_id)
+        denied = {"approved": False, "merchant_id": "", "data_source": "sample",
+                  "dataset_id": self.roles_dataset_id}
+        if not valid_id(wechat_id):
+            return denied
+        merchant = self._sender_merchants.get(wechat_id)
+        if merchant is None:
+            merchant = "native-merchant:" + group_id + ":" + wechat_id
+        return {**denied, "approved": True, "merchant_id": merchant, "member_role": "merchant",
+                "membership_state": "joined"}
+
+    def _whitelist_group_active(self, group_id):
+        return self.group_whitelist.permit({**self.route, "group_id": group_id})
+
     def query_goods(self, viewer_id, filters, *, seller_id="", group_id=""):
         self._require_current_merchant(viewer_id)
         raise IntegrationUnavailable("本测试只从本群已登记货源匹配，不直接查询旧JSON或整张Excel")
@@ -64,6 +81,7 @@ def create_app(filename, *, excel_config=None, members_reader=None, recognizer=N
     backend = object.__new__(ExcelIdentityBackend)
     backend.__dict__.update(previous_backend.__dict__)
     backend.excel_inventory = inventory
+    backend.group_whitelist = service.group_whitelist
     service.backend = backend
     service.group_rules = ExcelSupplyRules(service, backend)
     service.message_supplies = ExcelMessageSupplies(service, inventory,

@@ -653,6 +653,33 @@ def test_health_is_explicit_and_direct_old_json_inventory_is_unavailable(excel):
     assert before == {name: rows(excel.deployment["directory"] / name) for name in before}
 
 
+def test_excel_identity_falls_back_for_whitelisted_second_groups_without_touching_roles(excel):
+    excel.start()
+    service = excel.service
+    backend = service.backend
+    route = excel.route
+    second = {**route, "group_id": "R:second-native"}
+    service.group_whitelist.reader = lambda: [{"route": dict(route), "name": "Original group"},
+                                              {"route": dict(second), "name": "Second group"}]
+    snapshot = service.group_whitelist.snapshot()
+    service.group_whitelist.save({"expected_version": snapshot["version"],
+        "route_revision": snapshot["route_revision"],
+        "selections": [{"route": route, "category": "test"}, {"route": second, "category": "test"}]},
+        "synthetic-admin")
+    assert service.group_whitelist.permit(second)
+
+    original = backend.resolve_member("sender-original", route["group_id"])
+    assert original["approved"] is True and original["merchant_id"].startswith("q13-test-merchant-")
+    mapped = backend.resolve_member("second-merchant", second["group_id"])
+    assert mapped["approved"] is True and mapped["merchant_id"].startswith("q13-test-merchant-")
+    fallback = backend.resolve_member("unknown-sender", second["group_id"])
+    assert fallback["approved"] is True
+    assert fallback["merchant_id"] == "native-merchant:R:second-native:unknown-sender"
+    assert (fallback["member_role"], fallback["membership_state"]) == ("merchant", "joined")
+    assert backend.resolve_member("unknown-sender", "R:unselected")["approved"] is False
+    assert backend.resolve_member("second-merchant", route["group_id"])["approved"] is True
+
+
 def test_patrol_accepts_known_excel_test_link_without_promoting_its_authority(excel):
     excel.enable_patrol()
     event = excel.post()

@@ -307,6 +307,20 @@ def test_managed_a_page_reads_original_clock_quote_and_scoped_media(inbox, tmp_p
     save_image.assert_called_once_with("inbox-image")
 
 
+def test_wecom_ingress_accepts_comma_separated_group_list_and_still_excludes_others(inbox):
+    case, patch, _ = inbox
+    scrm = case.scrm
+    patch.setitem(scrm.CONFIG, "MIDDLE_PLATFORM_WECOM_GROUP", GROUP + ",R:second-native")
+    sent_at = case.start + 1
+    second = callback("multi-group-second", sent_at, conversation="R:second-native", text="收一台 iPhone 15 Pro")
+    assert case.submit(second) == (200, b"ok")
+    rows = case.rows("middle_platform_source_outbox")
+    assert len(rows) == 1 and json.loads(rows[0]["payload_json"])["conversation_id"] == "R:second-native"
+    outside = callback("multi-group-outside", sent_at + 1, conversation="R:outside", text="收一台 iPhone 15 Pro")
+    assert case.submit(outside) == (200, b"ok")
+    assert len(case.rows("middle_platform_source_outbox")) == 1
+
+
 def test_manual_reply_uses_only_bound_group_and_separates_partial_outcomes(inbox):
     case, patch, probe = inbox
     scrm = case.scrm

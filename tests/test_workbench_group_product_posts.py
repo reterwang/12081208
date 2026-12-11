@@ -34,6 +34,50 @@ def posts(harness):
     return harness.state()["group_product_posts"]
 
 
+def test_managed_whitelist_admits_second_group_without_test_route_binding(tray):
+    original = tray.route
+    second = {**original, "group_id": "R:managed-second"}
+    tray.start(enabled=True, reminders=False, wecom_group_mode="test",
+               group_route_reader=lambda: [{"route": dict(original), "name": "Original group"},
+                                           {"route": dict(second), "name": "Second group"}])
+    whitelist = tray.service.group_whitelist
+    snapshot = whitelist.snapshot()
+    whitelist.save({"expected_version": snapshot["version"], "route_revision": snapshot["route_revision"],
+                    "selections": [{"route": original, "category": "test"},
+                                   {"route": second, "category": "test"}]}, "synthetic-admin")
+    assert whitelist.epoch(second) is not None and whitelist.permit(second)
+    assert tray.service.group_product_posts.test_route is None
+
+    tray.clock.advance(2)
+    event = offer(tray, group=second["group_id"], binding=second["binding_id"], account=second["account_id"])
+    assert tray.ingest(event)["batch_id"]
+    tray.run()
+    admitted, = posts(tray)
+    assert (admitted["group_id"], admitted["merchant_id"], admitted["state"]) == (
+        second["group_id"], "seller", "candidate")
+
+
+def test_managed_whitelist_still_rejects_unselected_or_original_route_posts(tray):
+    original = tray.route
+    second, unselected = ({**original, "group_id": group} for group in ("R:managed-second", "R:unselected"))
+    tray.start(enabled=True, reminders=False, wecom_group_mode="test",
+               group_route_reader=lambda: [{"route": dict(original), "name": "Original group"},
+                                           {"route": dict(second), "name": "Second group"},
+                                           {"route": dict(unselected), "name": "Unselected group"}])
+    whitelist = tray.service.group_whitelist
+    snapshot = whitelist.snapshot()
+    whitelist.save({"expected_version": snapshot["version"], "route_revision": snapshot["route_revision"],
+                    "selections": [{"route": original, "category": "test"},
+                                   {"route": second, "category": "test"},
+                                   {"route": unselected, "category": "off"}]}, "synthetic-admin")
+    tray.clock.advance(2)
+    for target in (unselected, {**second, "group_id": "R:unlisted"}):
+        tray.ingest(offer(tray, f"unselected {target['group_id']}: " + TEXT,
+                          group=target["group_id"], binding=target["binding_id"], account=target["account_id"]))
+        tray.run()
+    assert posts(tray) == []
+
+
 def test_authorized_post_keeps_original_evidence_after_day_change_and_restart(tray):
     event = offer(tray)
     assert tray.ingest(event)["status"] == "accepted"

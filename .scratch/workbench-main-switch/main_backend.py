@@ -210,12 +210,22 @@ def create_app(config_file=None, *, members_reader=None, group_directory=None, s
                     or type(event.get("occurred_at")) is not int or not 0 < event["occurred_at"] <= time.time() + 5):
                 raise PermissionError("native onboarding requires exact original inbound evidence")
             return None
-        if (not isinstance(event, dict) or any(event.get(field) != value for field, value in route.items())
+        if (not isinstance(event, dict) or event.get("scope") != route["scope"]
                 or event.get("type") != "wechat.message" or event.get("direction") != "in"
-                or event.get("conversation_id") != route["group_id"]
                 or type(event.get("occurred_at")) not in (int, float)
-                or not config["start_at"] < event["occurred_at"] <= time.time() + 5):
+                or not math.isfinite(event["occurred_at"])):
             raise PermissionError("inbound event is outside the original authorized route or activation period")
+        event_route = {field: event.get(field) for field in ROUTE_FIELDS}
+        if event_route == route:
+            if not config["start_at"] < event["occurred_at"] <= time.time() + 5:
+                raise PermissionError("inbound event is outside the original authorized route or activation period")
+            epoch = service.group_whitelist.epoch(route)
+        else:
+            epoch = service.group_whitelist.epoch(event_route)
+            if epoch is None or not event["occurred_at"] > epoch["started_at"]:
+                raise PermissionError("inbound event is outside the whitelisted group activation period")
+        if epoch is not None:
+            event["wecom_onboarding_epoch"] = epoch["id"]
         return None
 
     if native:

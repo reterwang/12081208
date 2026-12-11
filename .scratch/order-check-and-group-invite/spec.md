@@ -236,3 +236,19 @@ Status: needs-info
   「下次定时」；管理端 group-invite snapshot 返回 next_run_at 字段
   （当前未启用 → null），group-invite-sync 独立调度继续（interval 10，
   next_run_at 已排）。未开启自动拉人、未调用 11060。
+
+2026-12-11：修复「拉人间隔」无法配置，二次热修部署。
+- 根因：admin.js GROUP_INVITE_FIELDS 白名单漏了 interval_minutes，
+  updateDraft 不更新草稿，保存始终发默认 60（现场历史 v3-v7 均 60）。
+- 修复：GROUP_INVITE_FIELDS 增加 interval_minutes: "拉人间隔"（1 行）。
+- 分支推送 codex/hotfix-group-invite-schedule @
+  cc32e19f0f1b7b20632ebeef807c58ac11646857；origin 门禁 fetch 通过。
+- 受管实例 in-place 更新：新快照 source-cc32e19f0f1b，zip sha256
+  936ADCAD6D38515B87F60FC76EC9DF7E7DE330658326213E2A44005881BD27F7；
+  旧文件备份 main-runtime/restart-backups/
+  hotfix-cc32e19f0f1b-20261211-122206/。
+- 串行重启 backend PID 16300（19484）/ frontend PID 63828（19483），
+  healthz 双通过；重启前 backend/ui --check、node --check 均通过。
+- 验收：19483 下发 admin.js 含修复后的 GROUP_INVITE_FIELDS；管理 API
+  PUT settings interval_minutes=5 保存成功（version 8，enabled=false），
+  后端 5-1440 校验通过。未开启自动拉人、未调用 11060。

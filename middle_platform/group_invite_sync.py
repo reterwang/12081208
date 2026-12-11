@@ -23,6 +23,7 @@ from integrations.group_invite_sync.sync_group_members import (  # noqa: E402
 SYNC_APP_TOKEN = "CynNbLb2aaxk25sDCOAcDR5bncd"
 SYNC_TABLE_ID = "tbld2T2a85tePs4c"
 SYNC_GROUP_CONFIG_TABLE_ID = "tblr30zU5h5SeD4v"
+SYNC_ROSTER_TABLE_ID = "tblyQGCaaHwFqQZO"
 SYNC_FEISHU_VIA = "cli"
 
 DEFAULT_VALUES = {
@@ -36,10 +37,12 @@ MAX_ACCOUNTS = 16
 
 INVITE_DEFAULT_VALUES = {
     "enabled": False,
+    "interval_minutes": 60,
     "run_limit": 20,
     "daily_limit": 100,
 }
 INVITE_CONFIG_FIELDS = frozenset(INVITE_DEFAULT_VALUES)
+INVITE_INTERVAL_RANGE = (5, 1440)
 INVITE_RUN_LIMIT_RANGE = (1, 100)
 INVITE_DAILY_LIMIT_RANGE = (1, 1000)
 
@@ -135,6 +138,7 @@ def execute_sync(values: dict) -> tuple[dict, list[str]]:
         "feishu_app_token": SYNC_APP_TOKEN,
         "feishu_table_id": SYNC_TABLE_ID,
         "feishu_group_config_table_id": SYNC_GROUP_CONFIG_TABLE_ID,
+        "feishu_roster_table_id": SYNC_ROSTER_TABLE_ID,
         "feishu_via": SYNC_FEISHU_VIA,
         "group_config_mode": "on",
         "verbose": False,
@@ -149,12 +153,15 @@ def execute_sync(values: dict) -> tuple[dict, list[str]]:
 
 
 def validate_invite_values(payload) -> dict:
-    """校验并归一化自动拉人配置（独立开关；不含账号组，账号组沿用同步配置）。"""
+    """校验并归一化自动拉人配置（独立开关与间隔；账号组沿用同步配置）。"""
     if not isinstance(payload, dict) or not set(payload) <= INVITE_CONFIG_FIELDS:
         raise ValueError("自动拉人配置字段无效")
     enabled = payload.get("enabled", INVITE_DEFAULT_VALUES["enabled"])
     if type(enabled) is not bool:
         raise ValueError("自动拉人开关须为布尔值")
+    interval = payload.get("interval_minutes", INVITE_DEFAULT_VALUES["interval_minutes"])
+    if type(interval) is not int or not INVITE_INTERVAL_RANGE[0] <= interval <= INVITE_INTERVAL_RANGE[1]:
+        raise ValueError(f"拉人间隔须为 {INVITE_INTERVAL_RANGE[0]}-{INVITE_INTERVAL_RANGE[1]} 分钟的整数")
     run_limit = payload.get("run_limit", INVITE_DEFAULT_VALUES["run_limit"])
     if type(run_limit) is not int or not INVITE_RUN_LIMIT_RANGE[0] <= run_limit <= INVITE_RUN_LIMIT_RANGE[1]:
         raise ValueError(f"单次拉人上限须为 {INVITE_RUN_LIMIT_RANGE[0]}-{INVITE_RUN_LIMIT_RANGE[1]} 的整数")
@@ -162,7 +169,8 @@ def validate_invite_values(payload) -> dict:
     if (type(daily_limit) is not int
             or not INVITE_DAILY_LIMIT_RANGE[0] <= daily_limit <= INVITE_DAILY_LIMIT_RANGE[1]):
         raise ValueError(f"每日拉人上限须为 {INVITE_DAILY_LIMIT_RANGE[0]}-{INVITE_DAILY_LIMIT_RANGE[1]} 的整数")
-    return {"enabled": enabled, "run_limit": run_limit, "daily_limit": daily_limit}
+    return {"enabled": enabled, "interval_minutes": interval,
+            "run_limit": run_limit, "daily_limit": daily_limit}
 
 
 def execute_invite(values: dict, sync_values: dict, *, dry_run: bool = False,

@@ -240,3 +240,112 @@ Status: needs-info
   conversation_id 未填写（须 R: 开头）；群邀请同步配置（版本/账号/Cookie/
   下次执行）重启后完整保留。未执行真实 11060 拉人，111测试群试拉等用户
   后续授权；侠客汇真群未触碰。
+
+2026-12-11：自动拉人独立定时调度（与数据同步分开）热修部署。
+- 后端 group_invite 配置新增 interval_minutes（默认 60，范围 5-1440）；
+  WorkbenchRuntime 新增 group-invite-schedule 独立 daemon 线程
+  （_group_invite_loop），按间隔触发 _run_group_invite("定时触发")，
+  与群邀请同步的 group-invite-sync 线程互不影响；snapshot 增加
+  next_run_at；close() 停线程并 join。
+- 前端「自动拉人」卡片改为「定时 + 手动」，新增「拉人间隔」输入，
+  footer 显示「下次定时 · 今日已用」；保存 payload 带 interval_minutes。
+- 测试 tests/test_group_invite_sync_workbench.py 更新默认值/校验/定时触发
+  用例，并修复 test_manual_run_records_failure_offline 竞态（save 移入
+  patch 上下文）；目标套件 3 连跑 44 passed，相邻 63 passed。
+- 分支推送 codex/hotfix-group-invite-schedule @
+  4bcebd14a372c34dc08a08f1ddacb247baaecbd1；origin 门禁 fetch 通过。
+- 受管实例 in-place 更新：新快照 source-4bcebd14a372，zip sha256
+  E1B450FE414D2412492A4A68090026D913351A229B61FF6D5F504F9295025767；
+  deployment.json 更新三项，旧文件备份 main-runtime/restart-backups/
+  hotfix-4bcebd14a372-20261211-115606/。
+- 串行重启 backend PID 26920（19484）/ frontend PID 29752（19483），
+  healthz 双通过；重启前新快照 backend/ui --check、node --check 均通过。
+- 验收：19483 下发 admin.js 含「自动拉人（定时 + 手动）」「拉人间隔」
+  「下次定时」；管理端 group-invite snapshot 返回 next_run_at 字段
+  （当前未启用 → null），group-invite-sync 独立调度继续（interval 10，
+  next_run_at 已排）。未开启自动拉人、未调用 11060。
+
+2026-12-11：修复「拉人间隔」无法配置，二次热修部署。
+- 根因：admin.js GROUP_INVITE_FIELDS 白名单漏了 interval_minutes，
+  updateDraft 不更新草稿，保存始终发默认 60（现场历史 v3-v7 均 60）。
+- 修复：GROUP_INVITE_FIELDS 增加 interval_minutes: "拉人间隔"（1 行）。
+- 分支推送 codex/hotfix-group-invite-schedule @
+  cc32e19f0f1b7b20632ebeef807c58ac11646857；origin 门禁 fetch 通过。
+- 受管实例 in-place 更新：新快照 source-cc32e19f0f1b，zip sha256
+  936ADCAD6D38515B87F60FC76EC9DF7E7DE330658326213E2A44005881BD27F7；
+  旧文件备份 main-runtime/restart-backups/
+  hotfix-cc32e19f0f1b-20261211-122206/。
+- 串行重启 backend PID 16300（19484）/ frontend PID 63828（19483），
+  healthz 双通过；重启前 backend/ui --check、node --check 均通过。
+- 验收：19483 下发 admin.js 含修复后的 GROUP_INVITE_FIELDS；管理 API
+  PUT settings interval_minutes=5 保存成功（version 8，enabled=false），
+  后端 5-1440 校验通过。未开启自动拉人、未调用 11060。
+
+2026-12-11：首次真实拉人执行 + 开关按钮渲染修复，三次热修部署。
+- 真实执行（手动触发，用户授权）：配置 enabled=true、间隔 5 分钟、
+  单次 30、每日 500。11060 调用 30/30（全为 大麦 行），11040 复核
+  26 人已在群、4 人待确认、失败 0；每日计数 30/500，下一轮定时已排。
+  本机汪威仍不可用（client 探测失败），未影响本轮。
+- 前端修复：自动拉人/群邀请同步开关切换后 ctx.render()，使
+  「立即拉人 / 立即执行一次」按钮状态即时更新（此前需保存或刷新）。
+- 分支推送 codex/hotfix-group-invite-schedule @
+  b54092377522617878ec64c5dc29e10ec7916547；origin 门禁 fetch 通过。
+- 受管实例 in-place 更新：新快照 source-b54092377522，zip sha256
+  639EA2C49B7C8326265D95E5F5D24064187A927B5FAA8843A7590140918E95AB；
+  旧文件备份 main-runtime/restart-backups/
+  hotfix-b54092377522-20261211-123519/。
+- 串行重启 backend PID 20560（19484）/ frontend PID 70984（19483），
+  healthz 双通过；重启后配置、last_run、每日计数与定时节点均保留。
+
+2026-12-11：临时接管批量拉人执行完毕（含侧边会话补写的 75 行）。
+- 接管方式：开关保持开启但间隔临时调为 1440 分钟（不自动跑），
+  单次上限临时 20，由本机驱动器逐批手动触发；批间休息 40 秒
+  （约 1.5 分钟一批）控制频率。
+- 执行结果：候选 75 全部拉完，11060 调用 74 次（20+20+20+14），
+  失败 0；今日累计 292/500。飞书主表 293 行最终状态：已在群 197、
+  待确认 95、已在群跳过 1，无待拉取/失败/空状态。
+  本机汪威账号仍不可用（11035 探测失败），全部走大麦/小麦。
+- 配置已恢复：enabled=false、间隔 5 分钟、单次 30、每日 500
+  （version 14）；定时开关关闭，不再自动执行。
+- 待确认 95 行待对方进群后，由后续任意一轮执行（手动或重新开启
+  定时）11040 复核升级为「已在群」。
+
+2026-12-11：修复 connected 模式未启动自动拉人定时线程，四次热修部署。
+- 根因：MiddlePlatformWorkbench（受管实例 connected 后端）的 __init__
+  只启动 group-invite-sync 线程，未初始化/启动 group-invite-schedule
+  线程；定时开关在受管实例上从未真正调度。
+- 修复：__init__ 增加 _invite_wake/_invite_stop 并启动 _invite_thread
+  （与模拟模式 WorkbenchRuntime 一致）。相关测试 144 passed。
+- 分支推送 codex/hotfix-group-invite-schedule @
+  2bbf3f7b08e907e3d2e86670578bdc778f5bcddd；origin 门禁 fetch 通过。
+- 受管实例 in-place 更新：新快照 source-2bbf3f7b08e9，zip sha256
+  21B0726054F6A25B49DD63BA442ABFAF5F1CD5A2AF3DD7F59233806219694800；
+  旧文件备份 main-runtime/restart-backups/
+  hotfix-2bbf3f7b08e9-20261211-132026/。
+- 串行重启 backend PID 55664（19484）/ frontend PID 69996（19483），
+  healthz 双通过。重启后自动拉人定时立即触发一轮（定时触发，
+  calls=0、candidates=0），复核升级 41 个待确认 → 已在群；
+  next_run_at 5 分钟后。飞书主表当前：已在群 238、待确认 54、
+  已在群跳过 1。
+
+2026-12-11：新增「群成员实况」表同步（11040 实测名单 + 连续3轮退群 + 双向对账）。
+- 飞书：新建表「群成员实况」tblyQGCaaHwFqQZO（18 字段：身份/群归属/入群事实/
+  在群状态/核验元数据/对账），补「缺席轮数」；成员映射补反向 link「实况关联」；
+  群配置表补「内部账号 user_id」补充清单列（账号组内账号自动识别，无需重复填写）。
+- 逻辑：每轮数据同步复用 11040 全量结果写实况表（多账号并集、先写入优先）；
+  同一账号连续 3 轮成功扫描缺席才标「已退群」，账号离线/空名单不计轮，扫到即清零；
+  与成员映射双向对账：在群升级「已在群」、已退群勾「是否已退群」、
+  无匹配标「拉人表外成员」，两侧互写 link。邀请人类型自动比对账号组探测 user_id。
+- 验证：tests/test_group_roster_sync.py 10 个离线单测 + 既有 53 通过；
+  真实飞书写入冒烟（探针行已删）；lark-cli 返回结构探测（record_id_list，临时表已删）。
+- 分支推送 codex/hotfix-group-invite-schedule @
+  95e9f14（实况同步主体）+ d869db8（内部账号自动识别）；origin 门禁 fetch 通过。
+- 受管实例 in-place 更新：新快照 source-d869db82b427，zip sha256
+  53CBF7FA7215A1DDD9AEBEA9D2833C29AD8B30E2A49018B0FE3EBA0310502AD6；
+  旧文件备份 main-runtime/restart-backups/hotfix-d869db82b427-*/。
+- 串行重启 backend PID 62268（19484）/ frontend PID 11112（19483），
+  healthz 双通过；重启前 backend/ui --check、node --check 均通过。
+- 现场验收：重启后数据同步自动触发首轮实况同步：实况表 309 行全「在群」，
+  对账 276 已关联 / 33 拉人表外成员；邀请人类型 内部员工 288 / 群成员 21；
+  成员映射「已在群」238→276、待确认 54→27，276 行写入「实况关联」。
+  未手动触发拉人；自动拉人开关保持关闭。

@@ -60,10 +60,15 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         self._invite_running = False
         self._sync_wake = threading.Event()
         self._sync_stop = threading.Event()
+        self._invite_wake = threading.Event()
+        self._invite_stop = threading.Event()
         self.directory = directory
         self._sync_thread = threading.Thread(target=self._group_invite_sync_loop,
                                              name="group-invite-sync", daemon=True)
         self._sync_thread.start()
+        self._invite_thread = threading.Thread(target=self._group_invite_loop,
+                                               name="group-invite-schedule", daemon=True)
+        self._invite_thread.start()
 
     @property
     def service(self):

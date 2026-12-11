@@ -1930,7 +1930,8 @@ def run_group_invites(config: dict, *, dry_run: bool = False, max_per_run: int =
     目标群由飞书群配置表的 conversation_id 驱动，候选来自主表「拉人状态」为
     待拉取/失败 且已有 微信 user_id 与 user_id来源账号 的行；调用来源账号的
     11060 拉人，再用 11040 复核是否真的进群并回写状态（已在群/待确认/失败/
-    已在群跳过）。「待确认」行只做只读复核升级为「已在群」，不再触发拉人。
+    已在群跳过）。「是否已退群」勾选的行不参与拉人（违规被踢/主动退群不再
+    自动拉回）；「待确认」行只做只读复核升级为「已在群」，不再触发拉人。
     dry_run 只读飞书、只出选人清单，不调用 WeLing、不写表。
     """
     settings = {**USER_CONFIG, **{key: value for key, value in (config or {}).items()
@@ -1939,6 +1940,7 @@ def run_group_invites(config: dict, *, dry_run: bool = False, max_per_run: int =
     stats: dict[str, Any] = {
         "mode": "group_invite", "dry_run": bool(dry_run),
         "candidates": 0, "verify_candidates": 0, "invite_calls": 0,
+        "skipped_retired": 0,
         "already_in_group": 0, "invited_ok": 0, "pending_confirm": 0,
         "verified_upgraded": 0, "failed": 0, "updated": 0,
         "plan": [], "groups": [], "errors": [],
@@ -1984,6 +1986,9 @@ def run_group_invites(config: dict, *, dry_run: bool = False, max_per_run: int =
         user_id = first_text(fields.get("微信 user_id"))
         account_name = first_text(fields.get("user_id来源账号"))
         if status in INVITE_INVITE_STATUSES:
+            if fields.get("是否已退群"):
+                stats["skipped_retired"] += 1
+                continue
             candidates.append((record, group, account_name, user_id))
         elif status in INVITE_VERIFY_STATUSES:
             verify_rows.append((record, group, account_name, user_id))
@@ -2076,7 +2081,9 @@ def run_group_invites(config: dict, *, dry_run: bool = False, max_per_run: int =
             stats["plan"].append(
                 f"昵称「{first_text(record['fields'].get('微信昵称'))}」 user_id {user_id} "
                 f"· 群「{group['群名称']}」 · 账号 {account_name or '（缺失）'} · 待确认复核（只读升级）")
-        report(f"dry-run 选人清单（共 {len(selected)} 名拉人候选，{len(selected_verify)} 名待确认复核）:")
+        report(f"dry-run 选人清单（共 {len(selected)} 名拉人候选，"
+               f"{stats['skipped_retired']} 名已退群跳过，"
+               f"{len(selected_verify)} 名待确认复核）:")
         for line in stats["plan"][:50]:
             report(" - " + line)
         return stats
@@ -2159,6 +2166,8 @@ def run_group_invites(config: dict, *, dry_run: bool = False, max_per_run: int =
         feishu_main.batch_update(updates, include_nulls=True)
         stats["updated"] = len(updates)
         report(f"主表状态回写 {len(updates)} 行")
+    if stats["skipped_retired"]:
+        report(f"已退群跳过 {stats['skipped_retired']} 名（不执行 11060）")
     return stats
 
 

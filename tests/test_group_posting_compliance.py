@@ -473,6 +473,19 @@ def test_unrostered_intake_does_not_restart_incomplete_checks(posting, state):
     assert posting.classified == [] and not posting.store.list("posting_record")
 
 
+@pytest.mark.parametrize("state", ["cancelled", "blocked"])
+def test_roster_check_without_source_verdict_keeps_intake_unblocked(posting, state):
+    posting.start(native_advertisement=True)
+    text = PUBLICATION
+    posting.classifications[text] = ("publication", "出售")
+    event = posting.event(text)
+    posting.ingest(event)
+    key = "posting-check:" + event["event_id"]
+    posting.store.settle(key, state, {"reason": "posting_activation_changed"})
+    assert posting.service.posting.check_for_intake(event) is None
+    assert not posting.store.list("posting_record")
+
+
 def test_historical_non_trade_record_and_unknown_reminder_stay_unchanged(posting):
     posting.start()
     event = posting.event(LEGACY_SAMPLE)

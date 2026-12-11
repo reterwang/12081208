@@ -430,6 +430,8 @@ class GroupPostingCompliance:
         record = self.store.get("posting_record", identifier)
         if record:
             return record
+        if action["state"] in {"queued", "executing"}:
+            return None
         return None if action["state"] in {"cancelled", "blocked"} else {}
 
     def _receipt(self, action, event, outcome):

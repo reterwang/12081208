@@ -486,6 +486,25 @@ def test_roster_check_without_source_verdict_keeps_intake_unblocked(posting, sta
     assert not posting.store.list("posting_record")
 
 
+@pytest.mark.parametrize("state", ["queued", "executing"])
+def test_roster_check_still_pending_keeps_intake_unblocked_without_classification(posting, state):
+    posting.start(native_advertisement=True)
+    text = PUBLICATION
+    posting.classifications[text] = ("publication", "出售")
+    event = posting.event(text)
+    posting.ingest(event)
+    key = "posting-check:" + event["event_id"]
+    if state == "queued":
+        posting.store.action_guard = lambda action: action["kind"] != "posting_check"
+    else:
+        assert posting.store.claim(key)
+    assert posting.service.posting.check_for_intake(event) is None
+    assert posting.service.posting.check_for_intake(event) is None
+    action = posting.store.action(key)
+    assert action["state"] == state
+    assert posting.classified == [] and not posting.store.list("posting_record")
+
+
 def test_historical_non_trade_record_and_unknown_reminder_stay_unchanged(posting):
     posting.start()
     event = posting.event(LEGACY_SAMPLE)

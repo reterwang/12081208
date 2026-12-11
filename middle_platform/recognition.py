@@ -6,6 +6,7 @@ import json
 import math
 import re
 import unicodedata
+from copy import deepcopy
 from typing import Callable
 
 from .contracts import IntegrationUnavailable, JsonEndpoint, validate_filters, validate_snapshot
@@ -389,14 +390,26 @@ class CatalogTradeRecognizer(CatalogPurchaseTradeRecognizer):
             seller = {"intents": [], "seller_intake": {"status": "unavailable", "model": self.model,
                 "catalog_sha256": self.catalog.sha256, "intents": [], "reasons": ["model_unavailable"]}}
         covered = {tuple(intent["source_links"]) for intent in seller["intents"]}
-        lifted = []
+        lifted, retained = [], []
         for message in messages:
             links = extract_source_links(message.get("text", ""))
-            if len(links) < 2 or tuple(links) in covered:
+            if tuple(links) in covered:
+                continue
+            if len(links) == 1:
+                source_id = message.get("message_id")
+                matching = next((intent for intent in seller["seller_intake"]["intents"]
+                                 if intent.get("intent") == "sell" and intent.get("source_links") == links
+                                 and intent.get("source_message_ids") == [source_id]), None)
+                if matching is not None:
+                    retained.append(deepcopy(matching))
+                continue
+            if len(links) < 2:
                 continue
             lifted.append({"intent": "sell", "brand_source": "catalog",
                            "source_message_ids": [message.get("message_id")],
                            "source_links": links, "catalog_model_id": "", "filters": {}})
+        if retained:
+            seller["intents"] = [*seller["intents"], *retained]
         if lifted:
             seller["intents"] = [*seller["intents"], *lifted]
             seller["seller_intake"] = {**seller["seller_intake"], "status": "recognized", "reasons": [],

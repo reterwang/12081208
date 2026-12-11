@@ -62,6 +62,9 @@ USER_CONFIG: dict[str, Any] = {
     "feishu_app_token": "CynNbLb2aaxk25sDCOAcDR5bncd",
     "feishu_table_id": "tbld2T2a85tePs4c",
     "feishu_group_config_table_id": "tblr30zU5h5SeD4v",  # 群配置表：群名称/微伴标签名/WeLing conversation_id/启用
+    "feishu_roster_table_id": "tblyQGCaaHwFqQZO",  # 群成员实况表：11040 实测在群名单与对账
+    "feishu_roster_table_id_env": "FEISHU_ROSTER_TABLE_ID",
+    "roster_absence_rounds": 3,       # 连续缺席多少轮成功扫描才判定已退群
     "feishu_timeout_seconds": 20,
     "feishu_via": "cli",               # api=应用凭据直连；cli=本机 lark-cli 用户身份
     "group_config_mode": "auto",       # on=群配置表；off=固定群；auto=有配置表且未指定固定群时用配置表
@@ -80,11 +83,13 @@ FEISHU_BASE = "https://open.feishu.cn/open-apis"
 TEXT_FIELDS = ("微信昵称", "WeLing 微信昵称", "备注名", "群昵称", "external_userid",
                "微信 user_id", "acctid", "私聊会话ID", "来源群ID", "来源群名称",
                "企业标签", "冲突说明", "拉人失败原因", "目标群", "user_id来源账号")
-SELECT_FIELDS = ("匹配状态", "拉人状态")
+SELECT_FIELDS = ("匹配状态", "拉人状态", "邀请人类型", "在群状态", "对账状态")
 MULTI_SELECT_FIELDS = ("数据来源",)
-NUMBER_FIELDS = ("WeLing client_id",)
-DATETIME_FIELDS = ("最近同步时间", "拉人时间")
-CHECKBOX_FIELDS = ("是否已退群",)
+NUMBER_FIELDS = ("WeLing client_id", "缺席轮数")
+DATETIME_FIELDS = ("最近同步时间", "拉人时间", "入群时间", "首次发现时间",
+                   "最近在群时间", "离开群时间")
+CHECKBOX_FIELDS = ("是否已退群", "是否管理员")
+LINK_FIELDS = ("关联拉人记录", "实况关联")
 PRESERVED_STATUS_FIELDS = ("拉人状态", "拉人失败原因", "目标群", "拉人时间")
 # 微伴为主表；这些字段在微伴为空时用 WeLing 侧的值补充。
 WELING_SUPPLEMENT_FIELDS = ("备注名", "群昵称")
@@ -114,6 +119,34 @@ def comma_list(value: Any) -> list[str]:
     if isinstance(value, (list, tuple)):
         return [str(item).strip() for item in value if str(item).strip()]
     return [item.strip() for item in str(value).split(",") if item.strip()]
+
+
+def _link_ids(value: Any) -> list[str]:
+    """把 link 字段 CellValue 归一化成 record_id 字符串列表。"""
+    if not value:
+        return []
+    if isinstance(value, (str, int)):
+        return [str(value)]
+    ids: list[str] = []
+    items = value if isinstance(value, (list, tuple)) else ()
+    for item in items:
+        if isinstance(item, dict):
+            text = first_text(item.get("id"), item.get("record_id"))
+        else:
+            text = first_text(item)
+        if text:
+            ids.append(text)
+    return ids
+
+
+def split_id_lines(value: Any) -> set[str]:
+    """把多行/逗号分隔的 user_id 清单解析为集合。"""
+    if not value:
+        return set()
+    text = str(value)
+    for separator in (",", "，", "、", ";", "；", "\r", "\t", " "):
+        text = text.replace(separator, "\n")
+    return {part.strip() for part in text.split("\n") if part.strip()}
 
 
 class HttpError(RuntimeError):
@@ -536,13 +569,21 @@ class FeishuBitableClient:
             page_token = str(data.get("page_token") or "")
         return records, field_names
 
-    def batch_create(self, rows: list[dict]) -> None:
+    def batch_create(self, rows: list[dict]) -> list[str]:
+        record_ids: list[str] = []
         for chunk in chunks(rows, 400):
             result = self._request("POST", f"/bitable/v1/apps/{self.app_token}/tables/"
                                            f"{self.table_id}/records/batch_create",
                                    {"records": [{"fields": row} for row in chunk]})
             if not isinstance(result, dict) or int(result.get("code") or 0) != 0:
                 raise HttpError(f"飞书记录创建失败: {result}")
+            data = result.get("data") if isinstance(result, dict) else {}
+            for item in data.get("records") or []:
+                if isinstance(item, dict):
+                    record_id = first_text(item.get("record_id"), item.get("id"))
+                    if record_id:
+                        record_ids.append(record_id)
+        return record_ids
 
     def batch_update(self, rows: list[tuple[str, dict]], *, include_nulls: bool = False) -> None:
         """批量更新；include_nulls 时 None 值显式写入 null，用于清除文本/日期等单元格。"""
@@ -625,12 +666,22 @@ class FeishuCliBackend:
             offset += len(matrix)
         return records, {}
 
-    def batch_create(self, rows: list[dict]) -> None:
+    def batch_create(self, rows: list[dict]) -> list[str]:
+        record_ids: list[str] = []
         for chunk in chunks(rows, 200):
             payload = {"create_records": [
                 {name: cli_cell(name, value) for name, value in row.items()
                  if cli_cell(name, value) is not None} for row in chunk]}
-            self._run("+record-batch-create", payload)
+            output = self._run("+record-batch-create", payload)
+            data = output.get("data") or {}
+            batch_ids = [str(item) for item in (data.get("record_id_list") or [])]
+            if not batch_ids:
+                batch_ids = [first_text(item.get("record_id"), item.get("id"))
+                             for item in (data.get("records") or [])
+                             if isinstance(item, dict)
+                             and first_text(item.get("record_id"), item.get("id"))]
+            record_ids.extend(batch_ids)
+        return record_ids
 
     def batch_update(self, rows: list[tuple[str, dict]], *, include_nulls: bool = False) -> None:
         for chunk in chunks(rows, 200):
@@ -845,6 +896,9 @@ def cell_value(name: str, value: Any, field_types: dict[str, int]) -> Any | None
         return bool(value)
     if name in MULTI_SELECT_FIELDS:
         return [str(item) for item in value if str(item).strip()] if value else None
+    if name in LINK_FIELDS:
+        ids = sorted(set(_link_ids(value)))
+        return ids if ids else None
     if value in (None, ""):
         return None
     if name in SELECT_FIELDS:
@@ -864,6 +918,9 @@ def cli_cell(name: str, value: Any) -> Any | None:
         return bool(value)
     if name in MULTI_SELECT_FIELDS:
         return [str(item) for item in value if str(item).strip()] if value else None
+    if name in LINK_FIELDS:
+        ids = sorted(set(_link_ids(value)))
+        return [{"id": item} for item in ids] if ids else None
     if name in SELECT_FIELDS:
         return [str(value)]
     if value in (None, ""):
@@ -877,6 +934,8 @@ def coerce_read_value(name: str, value: Any) -> Any:
         return value[0] if value else None
     if name in MULTI_SELECT_FIELDS and isinstance(value, str):
         return [value]
+    if name in LINK_FIELDS:
+        return sorted(set(_link_ids(value)))
     if name in DATETIME_FIELDS and isinstance(value, str):
         for pattern in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
             try:
@@ -1035,7 +1094,11 @@ def count_rows(stats: dict, rows: list[dict]) -> None:
 
 
 def read_group_configs(feishu_config_table) -> tuple[list[dict], list[str]]:
-    """读取群配置表启用行；返回 (行列表, 跳过说明)。"""
+    """读取群配置表启用行；返回 (行列表, 跳过说明)。
+
+    行包含 internal_user_ids（「内部账号 user_id」清单解析后的集合），
+    用于实况表「邀请人类型」判定，不写死在代码里。
+    """
     records, _ = feishu_config_table.all_records()
     if isinstance(feishu_config_table, FeishuCliBackend):
         for record in records:
@@ -1060,11 +1123,302 @@ def read_group_configs(feishu_config_table) -> tuple[list[dict], list[str]]:
             skipped.append(f"群配置（标签 {tag}）群名称与 conversation_id 均为空，跳过")
             continue
         rows.append({"record_id": record["record_id"], "群名称": name,
-                     "微伴标签名": tag, "conversation_id": conv})
+                     "微伴标签名": tag, "conversation_id": conv,
+                     "internal_user_ids": split_id_lines(fields.get("内部账号 user_id"))})
     return rows, skipped
 
 
-def run_config_mode(config: dict, cookie: str, feishu_main, feishu_config_table, *,
+# ---------------------------- 群成员实况（11040 实测名单） ----------------------------
+
+def roster_key(conv: str, user_id: str) -> tuple[str, str]:
+    """实况表唯一键：来源群ID + 微信 user_id。"""
+    return (first_text(conv), first_text(user_id))
+
+
+def roster_member_row(member: dict, group: dict, account_name: str, *,
+                      internal_user_ids: set[str], now_ms: int) -> dict | None:
+    """把 11040 原始群成员转成实况表行；无 user_id 无法锚定返回 None。"""
+    user_id = first_text(member.get("user_id"), member.get("uin"))
+    if not user_id:
+        return None
+    nickname = first_text(*(member.get(field) for field in ("username", "realname", "nickname")))
+    inviter = first_text(member.get("invite_user_id"))
+    if inviter:
+        inviter_type = "内部员工" if inviter in internal_user_ids else "群成员"
+    else:
+        inviter_type = "未知"
+    join_time = member.get("join_time")
+    if isinstance(join_time, str) and join_time.strip().isdigit():
+        join_time = int(join_time.strip())
+    if isinstance(join_time, (int, float)) and not isinstance(join_time, bool):
+        join_ms = int(join_time) * 1000
+    else:
+        join_ms = None
+    return {
+        "微信昵称": nickname or "未设置昵称",
+        "微信 user_id": user_id,
+        "WeLing 群内昵称": first_text(member.get("room_nickname")),
+        "来源群ID": group["conversation_id"],
+        "群名称": group["群名称"],
+        "入群时间": join_ms,
+        "邀请人 user_id": inviter,
+        "邀请人类型": inviter_type,
+        "入群来源类型": first_text(member.get("join_scene")),
+        "在群状态": "在群",
+        "首次发现时间": now_ms,
+        "最近在群时间": now_ms,
+        "是否管理员": bool(member.get("is_admin")),
+        "核实账号": account_name,
+        "最近核实账号": account_name,
+        "缺席轮数": 0,
+    }
+
+
+def roster_existing_index(records: list[dict]) -> dict[tuple[str, str], dict]:
+    index: dict[tuple[str, str], dict] = {}
+    for record in records:
+        fields = record["fields"]
+        key = roster_key(fields.get("来源群ID"), fields.get("微信 user_id"))
+        if key[0] and key[1]:
+            index.setdefault(key, record)
+    return index
+
+
+def run_roster_phase(feishu_roster, feishu_main, group_sources: list[tuple[dict, list[dict]]], *,
+                     absence_rounds: int = 3, dry_run: bool = False, verbose: bool = False,
+                     reporter: Callable[[str], None] | None = None) -> dict:
+    """11040 实测群名单写入「群成员实况」并与成员映射双向对账。
+
+    group_sources: [(群配置含 conversation_id/群名称/internal_user_ids,
+                     [{"name","room_raw","room_ok"}...])]，room_ok=False 的账号
+    本轮不参与缺席计数，避免账号离线把全群误标退群。
+
+    规则：唯一键 来源群ID+微信 user_id；多账号并集先写入优先；在群状态连续
+    absence_rounds 轮成功扫描缺席才标已退群；扫到即清零并回「在群」。
+    对账：实况行与成员映射按 user_id（昵称兜底）关联，双向写 link；映射侧
+    在群的升级「已在群」，实况已退群的给映射勾「是否已退群」。
+    """
+    stats = {"created": 0, "updated": 0, "unchanged": 0, "left_group": 0,
+             "rejoined": 0, "skipped_no_user_id": 0, "reconciled": 0,
+             "linked": 0, "outside_mapping": 0, "ambiguous": 0,
+             "mapping_status_updates": 0, "errors": []}
+    report = reporter or (lambda message: None)
+    now_ms = int(time.time() * 1000)
+    threshold = max(1, int(absence_rounds or 3))
+
+    existing_records, _ = feishu_roster.all_records()
+    if isinstance(feishu_roster, FeishuCliBackend):
+        for record in existing_records:
+            record["fields"] = coerce_cli_fields(record)
+    index = roster_existing_index(existing_records)
+
+    fresh_by_group: dict[str, dict[str, dict]] = {}
+    scanning_accounts: dict[str, set[str]] = {}
+    for group, sources in group_sources:
+        conv = group["conversation_id"]
+        internal_ids = set(group.get("internal_user_ids") or set())
+        fresh: dict[str, dict] = {}
+        ok_names: set[str] = set()
+        for source in sources:
+            if not source.get("room_ok"):
+                continue
+            ok_names.add(source["name"])
+            for member in source.get("room_raw") or []:
+                row = roster_member_row(member, group, source["name"],
+                                        internal_user_ids=internal_ids, now_ms=now_ms)
+                if row is None:
+                    stats["skipped_no_user_id"] += 1
+                    continue
+                fresh.setdefault(row["微信 user_id"], row)
+        fresh_by_group[conv] = fresh
+        scanning_accounts[conv] = ok_names
+
+    creates: list[dict] = []
+    updates: list[tuple[str, dict]] = []
+    final_rows: list[dict] = []
+    created_slots: list[int] = []
+    for conv, fresh in fresh_by_group.items():
+        ok_names = scanning_accounts.get(conv, set())
+        for (key_conv, user_id), record in index.items():
+            if key_conv != conv:
+                continue
+            fields = record["fields"]
+            fresh_row = fresh.get(user_id)
+            if fresh_row is not None:
+                changes: dict[str, Any] = {}
+                if fields.get("在群状态") != "在群":
+                    if fields.get("在群状态") == "已退群":
+                        stats["rejoined"] += 1
+                    changes["在群状态"] = "在群"
+                if fields.get("缺席轮数"):
+                    changes["缺席轮数"] = 0
+                if fields.get("离开群时间"):
+                    changes["离开群时间"] = None
+                if first_text(fields.get("微信昵称")) == "未设置昵称" \
+                        and fresh_row["微信昵称"] != "未设置昵称":
+                    changes["微信昵称"] = fresh_row["微信昵称"]
+                for fill in ("WeLing 群内昵称", "入群时间", "邀请人 user_id",
+                             "邀请人类型", "入群来源类型"):
+                    if not first_text(fields.get(fill)) and fresh_row.get(fill):
+                        changes[fill] = fresh_row[fill]
+                if not fields.get("是否管理员") and fresh_row.get("是否管理员"):
+                    changes["是否管理员"] = True
+                changes["最近在群时间"] = now_ms
+                changes["最近核实账号"] = fresh_row["最近核实账号"]
+                if changes:
+                    updates.append((record["record_id"], changes))
+                    stats["updated"] += 1
+                    merged = {**fields, **changes}
+                else:
+                    stats["unchanged"] += 1
+                    merged = fields
+                final_rows.append({"record_id": record["record_id"], "fields": merged})
+                continue
+            verifier = first_text(fields.get("最近核实账号"), fields.get("核实账号"))
+            if verifier not in ok_names:
+                stats["unchanged"] += 1
+                final_rows.append({"record_id": record["record_id"], "fields": fields})
+                continue
+            absence = fields.get("缺席轮数")
+            if not isinstance(absence, int):
+                try:
+                    absence = int(absence)
+                except (TypeError, ValueError):
+                    absence = 0
+            absence += 1
+            changes = {"缺席轮数": absence}
+            if absence == 1:
+                changes["离开群时间"] = now_ms
+            if absence >= threshold and fields.get("在群状态") != "已退群":
+                changes["在群状态"] = "已退群"
+                stats["left_group"] += 1
+            updates.append((record["record_id"], changes))
+            stats["updated"] += 1
+            final_rows.append({"record_id": record["record_id"],
+                               "fields": {**fields, **changes}})
+        for user_id, fresh_row in fresh.items():
+            if (conv, user_id) in index:
+                continue
+            creates.append(fresh_row)
+            stats["created"] += 1
+            created_slots.append(len(final_rows))
+            final_rows.append({"record_id": None, "fields": fresh_row})
+
+    if dry_run:
+        report(f"群成员实况 dry-run：新增 {stats['created']}，更新 {stats['updated']}，"
+               f"无变化 {stats['unchanged']}，缺席标记退群 {stats['left_group']}，"
+               f"重新在群 {stats['rejoined']}，跳过无 user_id {stats['skipped_no_user_id']}")
+        return stats
+
+    if creates:
+        created_ids = feishu_roster.batch_create(creates)
+        for slot, record_id in zip(created_slots, created_ids):
+            if slot < len(final_rows):
+                final_rows[slot]["record_id"] = record_id
+    if updates:
+        feishu_roster.batch_update(updates, include_nulls=True)
+
+    mapping_records, _ = feishu_main.all_records()
+    if isinstance(feishu_main, FeishuCliBackend):
+        for record in mapping_records:
+            record["fields"] = coerce_cli_fields(record)
+    by_id: dict[tuple[str, str], list[dict]] = {}
+    by_nick: dict[tuple[str, str], list[dict]] = {}
+    for record in mapping_records:
+        fields = record["fields"]
+        conv = first_text(fields.get("来源群ID"))
+        nick = normalize_nickname(fields.get("微信昵称"))
+        if not conv or not nick:
+            continue
+        user_id = first_text(fields.get("微信 user_id"))
+        if user_id:
+            by_id.setdefault((conv, user_id), []).append(record)
+        else:
+            by_nick.setdefault((conv, nick), []).append(record)
+
+    roster_desired: dict[str, dict[str, Any]] = {}
+    mapping_desired: dict[str, dict[str, Any]] = {}
+    mapping_fields: dict[str, dict] = {}
+    for row in final_rows:
+        fields = row["fields"]
+        conv = fields["来源群ID"]
+        user_id = fields["微信 user_id"]
+        record_id = row["record_id"]
+        stats["reconciled"] += 1
+        matches = list(by_id.get((conv, user_id)) or [])
+        if not matches:
+            nickname_matches = by_nick.get((conv, normalize_nickname(fields.get("微信昵称")))) or []
+            if len(nickname_matches) == 1:
+                matches = nickname_matches
+            elif len(nickname_matches) > 1:
+                stats["ambiguous"] += 1
+        if not matches:
+            stats["outside_mapping"] += 1
+            if record_id:
+                desired = roster_desired.setdefault(record_id, {})
+                if fields.get("对账状态") != "拉人表外成员":
+                    desired["对账状态"] = "拉人表外成员"
+            continue
+        stats["linked"] += 1
+        if record_id:
+            desired = roster_desired.setdefault(record_id, {})
+            desired["对账状态"] = "已关联拉人记录"
+            linked_ids = set(_link_ids(fields.get("关联拉人记录")))
+            linked_ids.update(match["record_id"] for match in matches)
+            desired["关联拉人记录"] = sorted(linked_ids)
+        in_group = fields.get("在群状态") == "在群"
+        for match in matches:
+            target_id = match["record_id"]
+            mapping_fields.setdefault(target_id, match["fields"])
+            desired = mapping_desired.setdefault(target_id, {})
+            existing_ids = set(_link_ids(match["fields"].get("实况关联")))
+            if record_id:
+                existing_ids.add(record_id)
+            desired["实况关联"] = sorted(existing_ids)
+            status = match["fields"].get("拉人状态")
+            if in_group:
+                if status in ("待拉取", "失败", "待确认", "已在群跳过"):
+                    desired["拉人状态"] = "已在群"
+                    desired["拉人失败原因"] = None
+                if match["fields"].get("是否已退群"):
+                    desired["是否已退群"] = False
+            elif status == "已在群" and not match["fields"].get("是否已退群"):
+                desired["是否已退群"] = True
+
+    roster_changes: list[tuple[str, dict]] = []
+    for record_id, desired in roster_desired.items():
+        fields = next((row["fields"] for row in final_rows
+                       if row["record_id"] == record_id), None)
+        if fields is None:
+            continue
+        changes = changed_fields(fields, desired, {})
+        if changes:
+            roster_changes.append((record_id, changes))
+    mapping_changes: list[tuple[str, dict]] = []
+    for record_id, desired in mapping_desired.items():
+        changes = changed_fields(mapping_fields[record_id], desired, {})
+        if changes:
+            mapping_changes.append((record_id, changes))
+            if "拉人状态" in changes or "是否已退群" in changes:
+                stats["mapping_status_updates"] += 1
+    if roster_changes:
+        feishu_roster.batch_update(roster_changes, include_nulls=True)
+    if mapping_changes:
+        feishu_main.batch_update(mapping_changes, include_nulls=True)
+
+    report(f"群成员实况：新增 {stats['created']}，更新 {stats['updated']}，"
+           f"无变化 {stats['unchanged']}，缺席标记退群 {stats['left_group']}，"
+           f"重新在群 {stats['rejoined']}；对账 {stats['reconciled']} 行"
+           f"（关联拉人记录 {stats['linked']}，拉人表外 {stats['outside_mapping']}，"
+           f"昵称歧义 {stats['ambiguous']}，主表状态回写 {stats['mapping_status_updates']}）")
+    if verbose and stats["errors"]:
+        for message in stats["errors"]:
+            report(" - " + str(message))
+    return stats
+
+
+def run_config_mode(config: dict, cookie: str, feishu_main, feishu_config_table,
+                    feishu_roster=None, *,
                     dry_run: bool, verbose: bool, reporter: Callable[[str], None]) -> dict:
     stats = empty_stats()
     stats["mode"] = "group_config"
@@ -1093,6 +1447,7 @@ def run_config_mode(config: dict, cookie: str, feishu_main, feishu_config_table,
     tag_cache: dict[str, list[dict]] = {}
     all_rows: list[dict] = []
     conversation_updates: list[tuple[str, dict]] = []
+    group_sources: list[tuple[dict, list[dict]]] = []
 
     for entry in group_configs:
         tag = entry["微伴标签名"]
@@ -1122,6 +1477,21 @@ def run_config_mode(config: dict, cookie: str, feishu_main, feishu_config_table,
                 continue
             conversation_updates.append((entry["record_id"], {"WeLing conversation_id": conv}))
         group_entry["conversation_id"] = conv
+        roster_sources: list[dict] = []
+        for account, client in account_clients:
+            room_raw: list[dict] = []
+            try:
+                for member in client.group_members(conv, account["client_id"]):
+                    stats["weling_room_members"] += 1
+                    if isinstance(member, dict):
+                        room_raw.append(member)
+            except HttpError as exc:
+                stats["errors"].append(f"账号 {account['name']} 拉取群「{entry['群名称']}」成员失败: {exc}")
+            # 空列表视为无效扫描（账号可能不在该群），不参与实况缺席计数，防止误标退群。
+            room_ok = bool(room_raw)
+            roster_sources.append({"name": account["name"], "room_raw": room_raw,
+                                   "room_ok": room_ok})
+        group_sources.append(({**entry, "conversation_id": conv}, roster_sources))
         if tag not in tag_cache:
             tag_ids = weibang.tag_ids([tag])
             if not tag_ids:
@@ -1162,16 +1532,14 @@ def run_config_mode(config: dict, cookie: str, feishu_main, feishu_config_table,
                     friends.append(row)
             except HttpError as exc:
                 stats["errors"].append(f"账号 {account['name']} 拉取好友列表失败: {exc}")
-            try:
-                for member in client.group_members(conv, account["client_id"]):
-                    stats["weling_room_members"] += 1
-                    row = weling_room_member_row(member, account["client_id"], nickname_fields)
-                    if row is None:
-                        stats["skipped_empty_nickname"] += 1
-                        continue
-                    room.append(row)
-            except HttpError as exc:
-                stats["errors"].append(f"账号 {account['name']} 拉取群「{entry['群名称']}」成员失败: {exc}")
+            room_raw = next((source["room_raw"] for source in roster_sources
+                             if source["name"] == account["name"]), [])
+            for member in room_raw:
+                row = weling_room_member_row(member, account["client_id"], nickname_fields)
+                if row is None:
+                    stats["skipped_empty_nickname"] += 1
+                    continue
+                room.append(row)
             sources.append({"client_id": account["client_id"], "name": account["name"],
                             "friends": friends, "room": room})
         merged = merge_account_rows(weibang_rows, sources, nickname_fields, now_ms)
@@ -1196,12 +1564,22 @@ def run_config_mode(config: dict, cookie: str, feishu_main, feishu_config_table,
                      + " | WeLing:" + first_text(row.get("微信 user_id")))
     if dry_run:
         reporter("dry-run：跳过飞书群配置表与主表写入")
+        if feishu_roster is not None and group_sources:
+            stats["roster"] = run_roster_phase(
+                feishu_roster, feishu_main, group_sources,
+                absence_rounds=int(config.get("roster_absence_rounds") or 3),
+                dry_run=True, verbose=verbose, reporter=reporter)
         return stats
     if conversation_updates:
         feishu_config_table.batch_update(conversation_updates)
     if all_rows:
         apply_main_table(feishu_main, all_rows, config_mode=True, stats=stats,
                          dry_run=False, verbose=verbose, reporter=reporter)
+    if feishu_roster is not None and group_sources:
+        stats["roster"] = run_roster_phase(
+            feishu_roster, feishu_main, group_sources,
+            absence_rounds=int(config.get("roster_absence_rounds") or 3),
+            dry_run=False, verbose=verbose, reporter=reporter)
     return stats
 
 
@@ -1317,8 +1695,12 @@ def run_sync(config: dict, *, dry_run: bool | None = None, verbose: bool | None 
     if use_config_table:
         if not app_token or not table_id or not group_table:
             raise ValueError("飞书主表或群配置表未配置")
+        roster_table = first_text(settings.get("feishu_roster_table_id"),
+                                  os.environ.get(settings.get("feishu_roster_table_id_env", ""), ""))
+        feishu_roster = make_feishu_backend(settings, roster_table) if roster_table else None
         return run_config_mode(settings, cookie, make_feishu_backend(settings, table_id),
                                make_feishu_backend(settings, group_table),
+                               feishu_roster=feishu_roster,
                                dry_run=dry_run, verbose=verbose, reporter=report)
     feishu_main = None
     if app_token and table_id:

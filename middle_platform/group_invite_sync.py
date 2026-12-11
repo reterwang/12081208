@@ -23,6 +23,7 @@ from integrations.group_invite_sync.sync_group_members import (  # noqa: E402
 SYNC_APP_TOKEN = "CynNbLb2aaxk25sDCOAcDR5bncd"
 SYNC_TABLE_ID = "tbld2T2a85tePs4c"
 SYNC_GROUP_CONFIG_TABLE_ID = "tblr30zU5h5SeD4v"
+SYNC_ROSTER_TABLE_ID = "tblyQGCaaHwFqQZO"
 SYNC_FEISHU_VIA = "cli"
 
 DEFAULT_VALUES = {
@@ -137,6 +138,7 @@ def execute_sync(values: dict) -> tuple[dict, list[str]]:
         "feishu_app_token": SYNC_APP_TOKEN,
         "feishu_table_id": SYNC_TABLE_ID,
         "feishu_group_config_table_id": SYNC_GROUP_CONFIG_TABLE_ID,
+        "feishu_roster_table_id": SYNC_ROSTER_TABLE_ID,
         "feishu_via": SYNC_FEISHU_VIA,
         "group_config_mode": "on",
         "verbose": False,

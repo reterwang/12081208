@@ -30,7 +30,7 @@ const WECOM_RULE_PATH = "/api/workbench/wecom-group-rules";
 const GROUP_INVITE_SYNC_PATH = "/api/workbench/group-invite-sync";
 const GROUP_INVITE_SYNC_ACCOUNT_FIELDS = {name: "名称", base_url: "WeLing 地址", client_id: "client_id（兜底）", binding_user_id: "绑定 user_id"};
 const GROUP_INVITE_PATH = "/api/workbench/group-invite";
-const GROUP_INVITE_FIELDS = {run_limit: "单次上限", daily_limit: "每日上限"};
+const GROUP_INVITE_FIELDS = {interval_minutes: "拉人间隔", run_limit: "单次上限", daily_limit: "每日上限"};
 const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_followup: "同日到货推送与跨日跟进建议（离线）", new_seller: "新卖家首台未成交提醒（离线）"};
 const WECOM_RULE_FIELDS = {purchase_wait_minutes: "求购等待（分钟）", followup_hours: "跟进建议时限（小时）",
   new_seller_gap_days: "新卖家间隔（自然日）", new_seller_last_day: "新卖家最晚日（含）",

@@ -1,0 +1,184 @@
+[
+  {
+    "type": "text",
+    "name": "备注名"
+  },
+  {
+    "type": "text",
+    "name": "群昵称"
+  },
+  {
+    "type": "select",
+    "name": "成员类型",
+    "multiple": false,
+    "options": [
+      {
+        "name": "内部员工"
+      },
+      {
+        "name": "外部客户"
+      }
+    ]
+  },
+  {
+    "type": "select",
+    "name": "外部联系人类型",
+    "multiple": false,
+    "options": [
+      {
+        "name": "个人微信"
+      },
+      {
+        "name": "企业微信"
+      }
+    ]
+  },
+  {
+    "type": "text",
+    "name": "所在企业"
+  },
+  {
+    "type": "text",
+    "name": "手机号",
+    "style": {
+      "type": "phone"
+    }
+  },
+  {
+    "type": "text",
+    "name": "unionid"
+  },
+  {
+    "type": "text",
+    "name": "邀请人"
+  },
+  {
+    "type": "text",
+    "name": "入群方式"
+  },
+  {
+    "type": "datetime",
+    "name": "加入时间"
+  },
+  {
+    "type": "number",
+    "name": "群内发言次数"
+  },
+  {
+    "type": "datetime",
+    "name": "最后发言时间"
+  },
+  {
+    "type": "checkbox",
+    "name": "是否已退群"
+  },
+  {
+    "type": "text",
+    "name": "企业标签"
+  },
+  {
+    "type": "number",
+    "name": "WeLing client_id"
+  },
+  {
+    "type": "text",
+    "name": "微信 user_id"
+  },
+  {
+    "type": "text",
+    "name": "acctid"
+  },
+  {
+    "type": "text",
+    "name": "私聊会话ID"
+  },
+  {
+    "type": "datetime",
+    "name": "好友添加时间"
+  },
+  {
+    "type": "text",
+    "name": "性别"
+  },
+  {
+    "type": "select",
+    "name": "数据来源",
+    "multiple": true,
+    "options": [
+      {
+        "name": "微伴群成员"
+      },
+      {
+        "name": "微伴标签"
+      },
+      {
+        "name": "WeLing好友"
+      }
+    ]
+  },
+  {
+    "type": "text",
+    "name": "来源群ID"
+  },
+  {
+    "type": "text",
+    "name": "来源群名称"
+  },
+  {
+    "type": "select",
+    "name": "匹配状态",
+    "multiple": false,
+    "options": [
+      {
+        "name": "已匹配"
+      },
+      {
+        "name": "待匹配"
+      },
+      {
+        "name": "冲突"
+      }
+    ]
+  },
+  {
+    "type": "text",
+    "name": "冲突说明"
+  },
+  {
+    "type": "select",
+    "name": "拉人状态",
+    "multiple": false,
+    "options": [
+      {
+        "name": "待拉取"
+      },
+      {
+        "name": "已拉取"
+      },
+      {
+        "name": "待确认"
+      },
+      {
+        "name": "失败"
+      },
+      {
+        "name": "已入群"
+      },
+      {
+        "name": "跳过"
+      }
+    ]
+  },
+  {
+    "type": "text",
+    "name": "拉人失败原因"
+  },
+  {
+    "type": "text",
+    "name": "目标群"
+  },
+  {
+    "type": "datetime",
+    "name": "最近同步时间"
+  }
+]

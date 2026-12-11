@@ -27,6 +27,10 @@ const GLOBAL_EMPLOYEES_PATH = "/api/workbench/wecom-global-employees";
 const GROUP_WHITELIST_LABELS = {off: "不参与", test: "测试群", production: "正式群"};
 const GROUP_WHITELIST_MODES = {test: "测试模式", production: "正式模式"};
 const WECOM_RULE_PATH = "/api/workbench/wecom-group-rules";
+const GROUP_INVITE_SYNC_PATH = "/api/workbench/group-invite-sync";
+const GROUP_INVITE_SYNC_ACCOUNT_FIELDS = {name: "名称", base_url: "WeLing 地址", client_id: "client_id（兜底）", binding_user_id: "绑定 user_id"};
+const GROUP_INVITE_PATH = "/api/workbench/group-invite";
+const GROUP_INVITE_FIELDS = {run_limit: "单次上限", daily_limit: "每日上限"};
 const WECOM_RULE_LABELS = {purchase_lookup: "求购等待与查货", purchase_followup: "同日到货推送与跨日跟进建议（离线）", new_seller: "新卖家首台未成交提醒（离线）"};
 const WECOM_RULE_FIELDS = {purchase_wait_minutes: "求购等待（分钟）", followup_hours: "跟进建议时限（小时）",
   new_seller_gap_days: "新卖家间隔（自然日）", new_seller_last_day: "新卖家最晚日（含）",
@@ -225,6 +229,67 @@ function ruleState(ctx) {
   const store = ui(ctx);
   if (store.wecomRules?.key !== key) store.wecomRules = {key};
   return store.wecomRules;
+}
+
+function groupInviteSyncState(ctx) {
+  const key = JSON.stringify([ctx.session?.operator, ctx.session?.role]);
+  const store = ui(ctx);
+  if (store.groupInviteSync?.key !== key) store.groupInviteSync = {key};
+  return store.groupInviteSync;
+}
+
+function applyGroupInviteSync(store, snapshot) {
+  if (!Number.isSafeInteger(snapshot?.version) || snapshot.version < 0) {
+    throw new Error("未收到可用的群邀请同步配置版本。");
+  }
+  store.version = snapshot.version;
+  store.snapshot = snapshot;
+  store.draft = {
+    enabled: snapshot.values?.enabled === true,
+    interval_minutes: snapshot.values?.interval_minutes ?? 30,
+    cookie: "",
+    accounts: list(snapshot.values?.accounts).map((account) => ({
+      name: account.name || "",
+      base_url: account.base_url || "",
+      client_id: account.client_id ?? "",
+      binding_user_id: account.binding_user_id || "",
+      enabled: account.enabled !== false,
+    })),
+    reason: "",
+  };
+  store.conflicted = false;
+  store.dirty = false;
+}
+
+function groupInviteSyncBusy(store) {
+  return Boolean(store.busy || store.saving);
+}
+
+function groupInviteState(ctx) {
+  const key = JSON.stringify([ctx.session?.operator, ctx.session?.role]);
+  const store = ui(ctx);
+  if (store.groupInvite?.key !== key) store.groupInvite = {key};
+  return store.groupInvite;
+}
+
+function applyGroupInvite(store, snapshot) {
+  if (!Number.isSafeInteger(snapshot?.version) || snapshot.version < 0) {
+    throw new Error("未收到可用的自动拉人配置版本。");
+  }
+  store.version = snapshot.version;
+  store.snapshot = snapshot;
+  store.draft = {
+    enabled: snapshot.values?.enabled === true,
+    run_limit: snapshot.values?.run_limit ?? 20,
+    daily_limit: snapshot.values?.daily_limit ?? 100,
+    reason: "",
+  };
+  store.conflicted = false;
+  store.dirty = false;
+}
+
+function groupInviteBusy(store) {
+  return Boolean(store.busy || store.saving);
 }
 
 const REPLY_SCENARIOS = {publication_link_missing: "商品帖缺合规链接", publication_unrelated_promotion: "商品帖夹带无关引流", independent_advertisement: "独立广告或引流", purchase_first_matched: "求购首查有货", purchase_first_empty: "求购首查无货", new_seller_exposure: "新卖家曝光", purchase_arrival: "到货提醒"};
@@ -679,6 +744,301 @@ async function useWecomRules(ctx, action, element) {
   } finally {
     store.busy = false;
     ctx.render();
+  }
+}
+
+function renderGroupInviteSync(ctx) {
+  if (!["admin", "operator"].includes(ctx.session?.role)) return "";
+  const store = groupInviteSyncState(ctx);
+  const editable = admin(ctx) && !mobile();
+  const busy = groupInviteSyncBusy(store);
+  const snapshot = store.snapshot;
+  const draft = store.draft;
+  const conflict = store.conflicted || Boolean(draft && snapshot && store.version !== snapshot.version);
+  const cookieHint = snapshot?.cookie_set
+    ? `已保存 ${escape(ctx, snapshot.cookie_masked)}；留空保持不变`
+    : "未配置：先粘贴微伴 Cookie 再启用";
+  const last = snapshot?.last_run || null;
+  const runSummary = last?.ok && last.stats
+    ? `共 ${last.stats.rows ?? "?"} 行：已匹配 ${last.stats.matched ?? 0} / 冲突 ${last.stats.conflict ?? 0} / 待匹配 ${last.stats.unmatched ?? 0}；新增 ${last.stats.created ?? 0}，更新 ${last.stats.updated ?? 0}，无变化 ${last.stats.unchanged ?? 0}`
+    : "";
+  const runIssues = last?.ok && last.stats
+    ? [...list(last.stats.errors), ...list(last.stats.accounts).filter((account) => !account.ok).map((account) => `账号 ${account.name}：${account.error}`),
+       ...list(last.stats.groups).filter((group) => !group.ok).map((group) => `群「${group["群名称"] || group["微伴标签名"]}」：${group.error}`)]
+    : [];
+  const disabled = busy || !editable;
+  const draftAttributes = `data-action="admin-input" data-draft="group-invite-sync"${disabled ? " disabled" : ""}`;
+  const accountCards = draft ? draft.accounts.map((account, index) => {
+    const testResult = store.testResults?.[index];
+    const testError = store.testErrors?.[index];
+    return `<article class="admin-group-invite-account">
+      <div class="admin-card-heading"><div><h3>账号 ${index + 1}</h3><p class="muted">多台电脑各自登录企微时，分别添加一个账号；按顺序写入，先写入的 user_id 优先。</p></div>
+        <label class="admin-toggle-label"><input class="admin-toggle" name="account_${index}_enabled" type="checkbox" data-action="admin-input" data-draft="group-invite-sync"${account.enabled ? " checked" : ""}${disabled ? " disabled" : ""}><span>${account.enabled ? "启用" : "停用"}</span></label></div>
+      <div class="admin-field-grid">
+        ${field(ctx, GROUP_INVITE_SYNC_ACCOUNT_FIELDS.name, `account_${index}_name`, account.name, {required: true, maxlength: 100, disabled, draft: "group-invite-sync"})}
+        ${field(ctx, GROUP_INVITE_SYNC_ACCOUNT_FIELDS.base_url, `account_${index}_base_url`, account.base_url, {required: true, maxlength: 500, disabled, draft: "group-invite-sync"})}
+        ${field(ctx, GROUP_INVITE_SYNC_ACCOUNT_FIELDS.client_id, `account_${index}_client_id`, account.client_id, {type: "number", required: true, min: 1, max: 9999, disabled, draft: "group-invite-sync"})}
+        ${field(ctx, GROUP_INVITE_SYNC_ACCOUNT_FIELDS.binding_user_id, `account_${index}_binding_user_id`, account.binding_user_id, {maxlength: 32, disabled, draft: "group-invite-sync", hint: "填了之后每次按 11035 探测当前 client_id，漂移自动找回；留空只用上面 client_id。"})}
+      </div>
+      <div class="admin-row-actions">${editable ? button(ctx, "移除账号", "admin-group-invite-sync-remove-account", {className: "ghost admin-warning-text", disabled: busy, data: {index}}) : ""}${button(ctx, "测试连接", "admin-group-invite-sync-test", {disabled: busy, disabledReason: "正在处理请求", data: {index}})}
+        ${testResult ? `${testResult.ok ? ctx.badge(`探测成功 · client ${testResult.client_id} · ${testResult.user_id}${testResult.username ? ` · ${testResult.username}` : ""}`, "brand") : ctx.badge(testResult.error, "warning")}` : testError ? ctx.badge(testError, "warning") : ""}</div>
+    </article>`;
+  }).join("") : "";
+  const runBlock = last ? `<section class="admin-group-invite-run">
+    <div class="admin-card-heading"><div><h3>最近执行</h3><p class="muted">${escape(ctx, runSummary)}</p></div>${last.ok ? ctx.badge("成功", "brand") : ctx.badge("失败", "warning")}</div>
+    <p class="admin-help">${time(ctx, last.started_at)} · ${escape(ctx, last.trigger || "—")}${last.error ? ` · ${escape(ctx, last.error)}` : ""}</p>
+    ${runIssues.length ? `<div class="admin-history">${runIssues.slice(0, 5).map((issue) => `<p>${escape(ctx, issue)}</p>`).join("")}${runIssues.length > 5 ? `<p>另有 ${runIssues.length - 5} 条，见执行日志。</p>` : ""}</div>` : ""}
+  </section>` : "";
+  const nextRun = snapshot?.next_run_at ? `<span class="muted">下次定时：${time(ctx, snapshot.next_run_at)}${snapshot.running ? " · 正在执行" : ""}</span>` : `<span class="muted">${snapshot?.values?.enabled ? "等待执行" : "未启用"}</span>`;
+  return `<section class="card admin-policy-card admin-group-invite-sync-card" aria-labelledby="group-invite-sync-title">
+    <div class="admin-card-heading"><div><h2 id="group-invite-sync-title">群邀请同步（数据底座）</h2><p class="muted">独立开关；按间隔把微伴标签客户与 WeLing 群成员/好友按微信昵称关联写回飞书。本轮只做数据同步，不执行拉人。</p></div>
+    ${button(ctx, snapshot ? "刷新状态" : "读取配置", "admin-group-invite-sync-read", {disabled: busy, disabledReason: "正在处理请求"})}</div>
+    ${store.error ? notice(ctx, store.error, "warning") : ""}
+    ${conflict ? notice(ctx, "配置已有更新，本次未保存。草稿已保留；请刷新载入最新版本。", "warning") : ""}
+    ${snapshot && !draft ? notice(ctx, "配置读取失败，请刷新重试。", "warning") : ""}
+    ${!snapshot ? notice(ctx, "飞书群配置表维护「群名称 / 微伴标签名 / WeLing conversation_id / 启用」；程序按表内启用行逐群同步，并自动用 11038 回填 conversation_id。", "brand") : ""}
+    ${draft ? `<form class="admin-group-invite-sync-form" data-admin-form="group-invite-sync">
+      <div class="admin-automation-toggle"><div><label for="admin-group-invite-sync-enabled">自动拉人数据同步</label><p class="muted">开启后按下方间隔自动执行；关闭后停表不删数据。</p></div><label class="admin-toggle-label"><input id="admin-group-invite-sync-enabled" class="admin-toggle" name="enabled" type="checkbox" data-action="admin-input" data-draft="group-invite-sync"${draft.enabled ? " checked" : ""}${disabled ? " disabled" : ""}><span>${draft.enabled ? "启用" : "停用"}</span></label></div>
+      <div class="admin-field-grid">
+        ${field(ctx, "同步间隔", "interval_minutes", draft.interval_minutes, {type: "number", required: true, min: 5, max: 1440, step: 1, unit: "分钟", disabled, draft: "group-invite-sync", hint: "后台线程按此间隔执行；工作台关闭时同步停止。"})}
+        ${field(ctx, "微伴 Cookie", "cookie", draft.cookie, {type: "password", autocomplete: "off", maxlength: 20000, disabled, draft: "group-invite-sync", hint: cookieHint})}
+      </div>
+      <div class="admin-rule"></div>
+      <h3>WeLing 账号组</h3>
+      ${accountCards || empty(ctx, "尚未配置 WeLing 账号", "点击「新增账号」添加本机或局域网其他电脑的 WeLing ExecCommand 地址。")}
+      ${editable ? button(ctx, "新增账号", "admin-group-invite-sync-add-account", {disabled: busy, disabledReason: "正在处理请求"}) : ""}
+      <p class="admin-help">群与标签映射在飞书「自动拉人群配置」表维护；程序对每个启用行按标签拉微伴客户，再按群名称自动识别 conversation_id。</p>
+      <footer class="admin-card-footer"><span class="muted">${nextRun}</span><div class="actions">${button(ctx, "立即执行一次", "admin-group-invite-sync-run", {className: "secondary admin-desktop-write", disabled: busy || conflict || !snapshot || !draft.enabled, disabledReason: busy ? "正在处理请求" : "请先保存并启用配置"})}${editable ? button(ctx, "保存配置", "admin-group-invite-sync-save", {className: "primary admin-desktop-write", disabled: busy || conflict, disabledReason: busy ? "正在处理请求" : conflict ? "请载入最新版本" : "正在处理请求"}) : ""}</footer>
+    </form>${runBlock}` : ""}
+  </section>`;
+}
+
+async function useGroupInviteSync(ctx, action, element) {
+  const store = groupInviteSyncState(ctx);
+  if (!["admin", "operator"].includes(ctx.session?.role)) return;
+  if (action === "admin-group-invite-sync-read") {
+    if (store.busy) return;
+    store.busy = true;
+    store.error = "";
+    ctx.render();
+    try {
+      applyGroupInviteSync(store, await ctx.api(GROUP_INVITE_SYNC_PATH));
+    } catch (error) {
+      store.error = error.message || "暂时无法读取群邀请同步配置。";
+    } finally {
+      store.busy = false;
+      ctx.render();
+    }
+    return;
+  }
+  const draft = store.draft;
+  if (!draft) return;
+  if (action === "admin-group-invite-sync-test") {
+    const index = Number(element.dataset.index);
+    const account = draft.accounts[index];
+    if (!account || store.busy) return;
+    store.busy = true;
+    store.testResults ||= {};
+    store.testErrors ||= {};
+    delete store.testResults[index];
+    store.testErrors[index] = "";
+    ctx.render();
+    try {
+      store.testResults[index] = await ctx.api(GROUP_INVITE_SYNC_PATH + "/test-account", {
+        method: "POST",
+        body: {
+          name: String(account.name || "").trim(),
+          base_url: String(account.base_url || "").trim(),
+          client_id: Number(account.client_id),
+          binding_user_id: String(account.binding_user_id || "").trim(),
+          enabled: account.enabled !== false,
+        },
+      });
+    } catch (error) {
+      store.testErrors[index] = error.message || "测试失败";
+    } finally {
+      store.busy = false;
+      ctx.render();
+    }
+    return;
+  }
+  if (!admin(ctx) || mobile()) return;
+  if (action === "admin-group-invite-sync-add-account") {
+    draft.accounts.push({name: "", base_url: "http://127.0.0.1:8060/api/client/ExecCommand", client_id: "2", binding_user_id: "", enabled: true});
+    store.dirty = true;
+    ctx.render();
+    return;
+  }
+  if (action === "admin-group-invite-sync-remove-account") {
+    const index = Number(element.dataset.index);
+    if (Number.isInteger(index) && index >= 0) {
+      draft.accounts.splice(index, 1);
+      store.dirty = true;
+      ctx.render();
+    }
+    return;
+  }
+  if (action === "admin-group-invite-sync-save") {
+    const form = element.closest("form");
+    if (store.conflicted || !form?.reportValidity()) return;
+    store.busy = true;
+    store.error = "";
+    ctx.render();
+    try {
+      const body = {
+        enabled: draft.enabled === true,
+        interval_minutes: Number(draft.interval_minutes),
+        weibang_cookie: String(draft.cookie || "").trim(),
+        accounts: draft.accounts.map((account) => ({
+          name: String(account.name || "").trim(),
+          base_url: String(account.base_url || "").trim(),
+          client_id: Number(account.client_id),
+          binding_user_id: String(account.binding_user_id || "").trim(),
+          enabled: account.enabled !== false,
+        })),
+        expected_version: store.version,
+        reason: "管理员在自动化策略页调整群邀请同步配置",
+      };
+      applyGroupInviteSync(store, await ctx.api(GROUP_INVITE_SYNC_PATH + "/settings", {method: "PUT", body}));
+      ctx.toast("群邀请同步配置已保存；调度线程按新间隔执行。");
+    } catch (error) {
+      if (error.status === 409) {
+        store.conflicted = true;
+        try { applyGroupInviteSync(store, await ctx.api(GROUP_INVITE_SYNC_PATH)); } catch {}
+      } else {
+        store.error = error.message || "保存失败，请核对后重试。";
+      }
+    } finally {
+      store.busy = false;
+      ctx.render();
+    }
+    return;
+  }
+  if (action === "admin-group-invite-sync-run") {
+    if (store.busy) return;
+    store.busy = true;
+    store.error = "";
+    ctx.render();
+    try {
+      await ctx.api(GROUP_INVITE_SYNC_PATH + "/run", {method: "POST", body: {}});
+      ctx.toast("已提交执行；结果稍后显示在最近执行记录，可刷新状态查看。");
+    } catch (error) {
+      store.error = error.message || "提交执行失败。";
+    } finally {
+      store.busy = false;
+      ctx.render();
+    }
+    return;
+  }
+}
+
+function renderGroupInvite(ctx) {
+  if (!["admin", "operator"].includes(ctx.session?.role)) return "";
+  const store = groupInviteState(ctx);
+  const editable = admin(ctx) && !mobile();
+  const busy = groupInviteBusy(store);
+  const snapshot = store.snapshot;
+  const draft = store.draft;
+  const conflict = store.conflicted || Boolean(draft && snapshot && store.version !== snapshot.version);
+  const last = snapshot?.last_run || null;
+  const daily = snapshot?.daily || {};
+  const runSummary = last?.ok && last.stats
+    ? `候选 ${last.stats.candidates ?? 0}：已在群 ${last.stats.invited_ok ?? 0} / 待确认 ${last.stats.pending_confirm ?? 0} / 已在群跳过 ${last.stats.already_in_group ?? 0} / 失败 ${last.stats.failed ?? 0}；11060 调用 ${last.stats.invite_calls ?? 0}，状态回写 ${last.stats.updated ?? 0}`
+    : "";
+  const runIssues = last?.ok && last.stats
+    ? [...list(last.stats.errors), ...list(last.stats.plan)]
+    : [];
+  const disabled = busy || !editable;
+  const runBlock = last ? `<section class="admin-group-invite-run">
+    <div class="admin-card-heading"><div><h3>最近执行</h3><p class="muted">${escape(ctx, runSummary)}</p></div>${last.ok ? ctx.badge(last.dry_run ? "干跑完成" : "成功", "brand") : ctx.badge("失败", "warning")}</div>
+    <p class="admin-help">${time(ctx, last.started_at)} · ${escape(ctx, last.trigger || "—")}${last.error ? ` · ${escape(ctx, last.error)}` : ""}</p>
+    ${runIssues.length ? `<div class="admin-history">${runIssues.slice(0, 8).map((issue) => `<p>${escape(ctx, issue)}</p>`).join("")}${runIssues.length > 8 ? `<p>另有 ${runIssues.length - 8} 条，见执行日志。</p>` : ""}</div>` : ""}
+  </section>` : "";
+  const dailyText = `今日已用 ${daily.attempts ?? 0} / ${daily.limit ?? 100}${snapshot?.running ? " · 正在执行" : ""}`;
+  return `<section class="card admin-policy-card admin-group-invite-sync-card" aria-labelledby="group-invite-title">
+    <div class="admin-card-heading"><div><h2 id="group-invite-title">自动拉人（手动执行）</h2><p class="muted">独立开关，不做定时执行。按主表「待拉取/失败」行调用来源账号 11060 拉进群配置表对应群，并用 11040 复核后回写状态。</p></div>
+    ${button(ctx, snapshot ? "刷新状态" : "读取配置", "admin-group-invite-read", {disabled: busy, disabledReason: "正在处理请求"})}</div>
+    ${store.error ? notice(ctx, store.error, "warning") : ""}
+    ${conflict ? notice(ctx, "配置已有更新，本次未保存。草稿已保留；请刷新载入最新版本。", "warning") : ""}
+    ${snapshot && !draft ? notice(ctx, "配置读取失败，请刷新重试。", "warning") : ""}
+    ${!snapshot ? notice(ctx, "账号组沿用上方「群邀请同步」的 WeLing 账号；候选行需先由同步补全微信 user_id 与 user_id来源账号。", "brand") : ""}
+    ${draft ? `<form class="admin-group-invite-sync-form" data-admin-form="group-invite">
+      <div class="admin-automation-toggle"><div><label for="admin-group-invite-enabled">自动拉人开关</label><p class="muted">开启后允许「立即拉人」真实调用 WeLing；关闭时仍可干跑选人。</p></div><label class="admin-toggle-label"><input id="admin-group-invite-enabled" class="admin-toggle" name="enabled" type="checkbox" data-action="admin-input" data-draft="group-invite"${draft.enabled ? " checked" : ""}${disabled ? " disabled" : ""}><span>${draft.enabled ? "启用" : "停用"}</span></label></div>
+      <div class="admin-field-grid">
+        ${field(ctx, "单次上限", "run_limit", draft.run_limit, {type: "number", required: true, min: 1, max: 100, step: 1, unit: "人", disabled, draft: "group-invite", hint: "每次手动执行最多发起的 11060 拉人次数。"})}
+        ${field(ctx, "每日上限", "daily_limit", draft.daily_limit, {type: "number", required: true, min: 1, max: 1000, step: 1, unit: "人", disabled, draft: "group-invite", hint: "按北京时间自然日累计 11060 调用次数，超限后当日不再拉人。"})}
+      </div>
+      <footer class="admin-card-footer"><span class="muted">${dailyText}</span><div class="actions">${editable ? button(ctx, "干跑选人", "admin-group-invite-dry-run", {className: "secondary admin-desktop-write", disabled: busy || !snapshot, disabledReason: busy ? "正在处理请求" : "请先读取配置"}) : ""}${editable ? button(ctx, "立即拉人", "admin-group-invite-run", {className: "secondary admin-warning-text admin-desktop-write", disabled: busy || conflict || !snapshot || !draft.enabled, disabledReason: busy ? "正在处理请求" : conflict ? "请载入最新版本" : "请先保存并启用配置"}) : ""}${editable ? button(ctx, "保存配置", "admin-group-invite-save", {className: "primary admin-desktop-write", disabled: busy || conflict, disabledReason: busy ? "正在处理请求" : conflict ? "请载入最新版本" : "正在处理请求"}) : ""}</div></footer>
+    </form>${runBlock}` : ""}
+  </section>`;
+}
+
+async function useGroupInvite(ctx, action, element) {
+  const store = groupInviteState(ctx);
+  if (!["admin", "operator"].includes(ctx.session?.role)) return;
+  if (action === "admin-group-invite-read") {
+    if (store.busy) return;
+    store.busy = true;
+    store.error = "";
+    ctx.render();
+    try {
+      applyGroupInvite(store, await ctx.api(GROUP_INVITE_PATH));
+    } catch (error) {
+      store.error = error.message || "暂时无法读取自动拉人配置。";
+    } finally {
+      store.busy = false;
+      ctx.render();
+    }
+    return;
+  }
+  const draft = store.draft;
+  if (!draft) return;
+  if (!admin(ctx) || mobile()) return;
+  if (action === "admin-group-invite-save") {
+    const form = element.closest("form");
+    if (store.conflicted || !form?.reportValidity()) return;
+    store.busy = true;
+    store.error = "";
+    ctx.render();
+    try {
+      const body = {
+        enabled: draft.enabled === true,
+        run_limit: Number(draft.run_limit),
+        daily_limit: Number(draft.daily_limit),
+        expected_version: store.version,
+        reason: "管理员在自动化策略页调整自动拉人配置",
+      };
+      applyGroupInvite(store, await ctx.api(GROUP_INVITE_PATH + "/settings", {method: "PUT", body}));
+      ctx.toast("自动拉人配置已保存。");
+    } catch (error) {
+      if (error.status === 409) {
+        store.conflicted = true;
+        try { applyGroupInvite(store, await ctx.api(GROUP_INVITE_PATH)); } catch {}
+      } else {
+        store.error = error.message || "保存失败，请核对后重试。";
+      }
+    } finally {
+      store.busy = false;
+      ctx.render();
+    }
+    return;
+  }
+  if (action === "admin-group-invite-run" || action === "admin-group-invite-dry-run") {
+    if (store.busy) return;
+    store.busy = true;
+    store.error = "";
+    ctx.render();
+    const dry = action === "admin-group-invite-dry-run";
+    try {
+      await ctx.api(GROUP_INVITE_PATH + "/run", {method: "POST", body: {dry_run: dry}});
+      ctx.toast(dry ? "已提交干跑选人；结果稍后显示在最近执行记录。" : "已提交拉人执行；结果稍后显示在最近执行记录。");
+    } catch (error) {
+      store.error = error.message || "提交执行失败。";
+    } finally {
+      store.busy = false;
+      ctx.render();
+    }
+    return;
   }
 }
 
@@ -1537,7 +1897,7 @@ function renderSettings(ctx) {
 }
 
 export function renderAdminPage(page, ctx) {
-  const renderers = {policies: (ctx) => renderPolicies(ctx) + (ctx.session?.role === "reply_admin" ? "" : renderWecomRules(ctx)), accounts: (ctx) => renderAccounts(ctx) + renderGroupSends(ctx), simulation: renderSimulation, settings: renderSettings};
+  const renderers = {policies: (ctx) => renderPolicies(ctx) + (ctx.session?.role === "reply_admin" ? "" : renderWecomRules(ctx) + renderGroupInviteSync(ctx) + renderGroupInvite(ctx)), accounts: (ctx) => renderAccounts(ctx) + renderGroupSends(ctx), simulation: renderSimulation, settings: renderSettings};
   return renderers[page] ? `<div class="admin-page">${renderers[page](ctx)}</div>` : "";
 }
 
@@ -2013,6 +2373,40 @@ function updateDraft(ctx, element) {
       store.draft[element.name] = value;
     }
   }
+  if (element.dataset.draft === "group-invite-sync") {
+    if (!admin(ctx) || mobile()) return;
+    const store = groupInviteSyncState(ctx);
+    const draft = store.draft;
+    if (!draft || store.busy) return;
+    if (element.name.startsWith("account_")) {
+      const parts = element.name.split("_");
+      const index = Number(parts[1]);
+      const field = parts.slice(2).join("_");
+      if (!Number.isInteger(index) || !Object.hasOwn(GROUP_INVITE_SYNC_ACCOUNT_FIELDS, field) || !draft.accounts[index]) return;
+      draft.accounts[index][field] = value;
+    } else if (Object.hasOwn(draft, element.name)) {
+      draft[element.name] = value;
+    } else {
+      return;
+    }
+    store.dirty = true;
+    if (element.type === "checkbox" && element.nextElementSibling) element.nextElementSibling.textContent = value ? "启用" : "停用";
+  }
+  if (element.dataset.draft === "group-invite") {
+    if (!admin(ctx) || mobile()) return;
+    const store = groupInviteState(ctx);
+    const draft = store.draft;
+    if (!draft || store.busy) return;
+    if (Object.hasOwn(GROUP_INVITE_FIELDS, element.name)) {
+      draft[element.name] = value;
+    } else if (element.name === "enabled") {
+      draft.enabled = value;
+    } else {
+      return;
+    }
+    store.dirty = true;
+    if (element.type === "checkbox" && element.nextElementSibling) element.nextElementSibling.textContent = value ? "启用" : "停用";
+  }
   if (element.dataset.draft === "policy") {
     if (!admin(ctx) || mobile()) return;
     const policy = policyDraft(ctx);
@@ -2067,6 +2461,14 @@ export async function handleAdminAction(action, element, ctx) {
   }
   if (action.startsWith("admin-wecom-rules-")) {
     await useWecomRules(ctx, action, element);
+    return true;
+  }
+  if (action.startsWith("admin-group-invite-sync-")) {
+    await useGroupInviteSync(ctx, action, element);
+    return true;
+  }
+  if (action.startsWith("admin-group-invite-")) {
+    await useGroupInvite(ctx, action, element);
     return true;
   }
   if (action.startsWith("admin-group-send-")) {

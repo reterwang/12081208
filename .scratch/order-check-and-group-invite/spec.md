@@ -349,3 +349,29 @@ Status: needs-info
   对账 276 已关联 / 33 拉人表外成员；邀请人类型 内部员工 288 / 群成员 21；
   成员映射「已在群」238→276、待确认 54→27，276 行写入「实况关联」。
   未手动触发拉人；自动拉人开关保持关闭。
+
+2026-12-11：实况表内部员工口径落地（成员身份 + 邀请人类型按名单重算）。
+- 名单 21 人（汪威剔除）：19 个昵称精确匹配；模糊匹配 2 个——福尔摩斯雨
+  →福尔摩思雨；侠客汇-官方资源顾问→紫微（WeLing 群内昵称
+  侠客联盟.交易顾问，拉了 V 进群）。
+- 实况表新增「成员身份」字段（内部员工/商户）；348 行回填：
+  21 内部员工、327 商户。
+- 邀请人类型按内部名单重算：323/25 → 338 内部员工 / 10 群成员；
+  boni 拉的 13 人、紫微拉的 V、V 拉的 🥥、boni 拉的福尔摩思雨改判内部邀请，
+  剩余 10 行才是商户拉进来的人。
+- 代码：sync_group_members.py USER_CONFIG 增 internal_employee_nicknames
+  （含「侠客联盟.交易顾问」别名），每轮自动维护成员身份与邀请人类型；
+  离线测试 94 passed。
+
+2026-12-11：实况表内部员工名单热修部署。
+- 分支推送 codex/hotfix-roster-internal-members @
+  26996d2c164e2a7e5873f1bef82b7651e2d3b67c；origin 门禁 fetch 通过。
+- 受管实例 in-place 更新：新快照 source-26996d2c164e，zip sha256
+  A4F38F48E6608602F8C5623FA85EE8B710D83D2740154D6D72F4842880E04951；
+  deployment.json 更新三项，旧文件备份 main-runtime/restart-backups/
+  hotfix-26996d2c164e-20261211-183729/。
+- 串行重启 backend PID 66796（19484）/ frontend PID 62908（19483），
+  healthz 双通过；重启前新快照 backend/ui --check、node --check 均通过。
+- 验收：running.json source_commit=26996d2c164e；healthz 双 ok；
+  下一轮数据同步起按 internal_employee_nicknames 自动维护成员身份与
+  邀请人类型（数据侧已手工回填：21 内部员工 / 338 内部邀请 / 10 群成员）。

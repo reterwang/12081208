@@ -152,7 +152,8 @@ class DorisSupplyBackend:
             f"SELECT uid, joined_wx_nickname FROM {MEMBER_TABLE} WHERE joined_wx_nickname IS NOT NULL")
 
     def _route(self, post):
-        return {field: post[field] for field in ROUTE_FIELDS}
+        scope = post.get("scope") or getattr(getattr(self.whitelist, "store", None), "scope", "")
+        return {field: post.get(field) if field != "scope" else scope for field in ROUTE_FIELDS}
 
     def _category(self, route):
         if self.whitelist is None:

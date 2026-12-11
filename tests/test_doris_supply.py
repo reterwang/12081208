@@ -78,6 +78,18 @@ def test_supply_check_test_group_returns_no_bridge_without_queries():
     assert not bridge.resolve.called and not client.queries
 
 
+def test_supply_check_accepts_candidate_rows_without_scope_field():
+    client = QueuedClient([[], []])
+    whitelist = Mock()
+    whitelist.category.return_value = "production"
+    whitelist.store.scope = "supply-test"
+    candidate = post()
+    del candidate["scope"]
+    result = backend(client, whitelist=whitelist).supply_check(candidate)
+    assert result["status"] == "waiting_listing"
+    assert result["doris_uid"] == "100"
+
+
 def test_supply_check_unpaired_sender_returns_no_bridge():
     bridge = Mock()
     bridge.resolve.return_value = None

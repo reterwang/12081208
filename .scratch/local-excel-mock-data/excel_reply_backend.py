@@ -210,11 +210,15 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
     backend.__dict__.update(previous_backend.__dict__)
     backend.group_whitelist = service.group_whitelist
     client = DorisClient(doris["conn"])
+    def directory_reader(group_id):
+        try:
+            return {member["member_id"]: member["nickname"]
+                    for member in members_reader({**config["route"], "group_id": group_id})["members"]}
+        except Exception:
+            return {}
+
     bridge = SupplyBridge(service.store, service.clock, aes_key_hex=doris["aes_key"],
-        member_reader=backend.member_rows,
-        directory_reader=lambda group_id: {
-            member["member_id"]: member["nickname"]
-            for member in members_reader({**config["route"], "group_id": group_id})["members"]})
+        member_reader=backend.member_rows, directory_reader=directory_reader)
     backend.supply_backend = DorisSupplyBackend(client, bridge, service.clock,
         catalog=getattr(service.recognizer, "catalog", None), whitelist=service.group_whitelist)
     service.backend = backend

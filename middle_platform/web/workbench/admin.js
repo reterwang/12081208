@@ -2396,6 +2396,7 @@ function updateDraft(ctx, element) {
     }
     store.dirty = true;
     if (element.type === "checkbox" && element.nextElementSibling) element.nextElementSibling.textContent = value ? "启用" : "停用";
+    if (element.type === "checkbox") ctx.render();
   }
   if (element.dataset.draft === "group-invite") {
     if (!admin(ctx) || mobile()) return;
@@ -2411,6 +2412,7 @@ function updateDraft(ctx, element) {
     }
     store.dirty = true;
     if (element.type === "checkbox" && element.nextElementSibling) element.nextElementSibling.textContent = value ? "启用" : "停用";
+    if (element.type === "checkbox") ctx.render();
   }
   if (element.dataset.draft === "policy") {
     if (!admin(ctx) || mobile()) return;

@@ -212,3 +212,27 @@ Status: needs-info
 - 验收：19483 下发 admin.js 已含「群邀请同步（数据底座）」卡片且
   connected 门禁清零；管理端登录后 snapshot 正常，重启前保存的配置
   （enabled=true、Cookie、账号组）与 last_run 完整保留。
+
+2026-12-11：自动拉人独立定时调度（与数据同步分开）热修部署。
+- 后端 group_invite 配置新增 interval_minutes（默认 60，范围 5-1440）；
+  WorkbenchRuntime 新增 group-invite-schedule 独立 daemon 线程
+  （_group_invite_loop），按间隔触发 _run_group_invite("定时触发")，
+  与群邀请同步的 group-invite-sync 线程互不影响；snapshot 增加
+  next_run_at；close() 停线程并 join。
+- 前端「自动拉人」卡片改为「定时 + 手动」，新增「拉人间隔」输入，
+  footer 显示「下次定时 · 今日已用」；保存 payload 带 interval_minutes。
+- 测试 tests/test_group_invite_sync_workbench.py 更新默认值/校验/定时触发
+  用例，并修复 test_manual_run_records_failure_offline 竞态（save 移入
+  patch 上下文）；目标套件 3 连跑 44 passed，相邻 63 passed。
+- 分支推送 codex/hotfix-group-invite-schedule @
+  4bcebd14a372c34dc08a08f1ddacb247baaecbd1；origin 门禁 fetch 通过。
+- 受管实例 in-place 更新：新快照 source-4bcebd14a372，zip sha256
+  E1B450FE414D2412492A4A68090026D913351A229B61FF6D5F504F9295025767；
+  deployment.json 更新三项，旧文件备份 main-runtime/restart-backups/
+  hotfix-4bcebd14a372-20261211-115606/。
+- 串行重启 backend PID 26920（19484）/ frontend PID 29752（19483），
+  healthz 双通过；重启前新快照 backend/ui --check、node --check 均通过。
+- 验收：19483 下发 admin.js 含「自动拉人（定时 + 手动）」「拉人间隔」
+  「下次定时」；管理端 group-invite snapshot 返回 next_run_at 字段
+  （当前未启用 → null），group-invite-sync 独立调度继续（interval 10，
+  next_run_at 已排）。未开启自动拉人、未调用 11060。

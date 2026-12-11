@@ -64,6 +64,7 @@ USER_CONFIG: dict[str, Any] = {
     "feishu_group_config_table_id": "tblr30zU5h5SeD4v",  # 群配置表：群名称/微伴标签名/WeLing conversation_id/启用
     "feishu_roster_table_id": "tblyQGCaaHwFqQZO",  # 群成员实况表：11040 实测在群名单与对账
     "feishu_roster_table_id_env": "FEISHU_ROSTER_TABLE_ID",
+    "feishu_account_swap_table_id": "tblvfggUKwDgqtGA",  # 商户换号记录：人工填昵称，系统回填 user_id/生效时间/状态
     "roster_absence_rounds": 3,       # 连续缺席多少轮成功扫描才判定已退群
     # 内部员工名单（微信昵称精确匹配，含 WeLing 群内昵称别名）；
     # 实况表「成员身份」与「邀请人类型」据此判定，名单内成员的 user_id 视为内部账号。
@@ -92,11 +93,11 @@ FEISHU_BASE = "https://open.feishu.cn/open-apis"
 TEXT_FIELDS = ("微信昵称", "WeLing 微信昵称", "备注名", "群昵称", "external_userid",
                "微信 user_id", "acctid", "私聊会话ID", "来源群ID", "来源群名称",
                "企业标签", "冲突说明", "拉人失败原因", "目标群", "user_id来源账号")
-SELECT_FIELDS = ("匹配状态", "拉人状态", "邀请人类型", "在群状态", "对账状态")
+SELECT_FIELDS = ("匹配状态", "拉人状态", "邀请人类型", "在群状态", "对账状态", "状态")
 MULTI_SELECT_FIELDS = ("数据来源",)
 NUMBER_FIELDS = ("WeLing client_id", "缺席轮数")
 DATETIME_FIELDS = ("最近同步时间", "拉人时间", "入群时间", "首次发现时间",
-                   "最近在群时间", "离开群时间")
+                   "最近在群时间", "离开群时间", "生效时间")
 CHECKBOX_FIELDS = ("是否已退群", "是否管理员")
 LINK_FIELDS = ("关联拉人记录", "实况关联")
 PRESERVED_STATUS_FIELDS = ("拉人状态", "拉人失败原因", "目标群", "拉人时间")
@@ -1463,8 +1464,131 @@ def run_roster_phase(feishu_roster, feishu_main, group_sources: list[tuple[dict,
     return stats
 
 
+# ---------------------------- 商户换号联动 ----------------------------
+
+def swapped_away(fields: dict) -> bool:
+    """主表行是否已换号冻结（换号指向非空）。"""
+    return bool(first_text(fields.get("换号指向")))
+
+
+def run_account_swap_phase(feishu_swap, feishu_main, *, dry_run: bool = False,
+                           reporter: Callable[[str], None] | None = None) -> dict:
+    """商户换号：读「商户换号记录」，回填 user_id/生效时间/状态并联动主表。
+
+    人工只填 旧微信昵称/新微信昵称（备注选填）；系统按昵称在主表精确匹配
+    （规范化）自动回填旧/新微信 user_id。两条都匹配成功 → 状态=已生效、
+    生效时间=本轮时间（立即生效）；否则保持待确认并写匹配说明。
+
+    已生效记录联动主表：旧号行写「换号指向」（冻结，不再作为拉人候选），
+    新号行写「换号继承」，其拉人状态为空/待拉取时继承旧号状态。
+    """
+    report = reporter or (lambda message: None)
+    stats = {"resolved": 0, "pending": 0, "old_marked": 0,
+             "new_inherited": 0, "errors": []}
+    now_ms = int(time.time() * 1000)
+    swap_records, _ = feishu_swap.all_records()
+    if isinstance(feishu_swap, FeishuCliBackend):
+        for record in swap_records:
+            record["fields"] = coerce_cli_fields(record)
+    main_records, _ = feishu_main.all_records()
+    if isinstance(feishu_main, FeishuCliBackend):
+        for record in main_records:
+            record["fields"] = coerce_cli_fields(record)
+    by_uid: dict[str, dict] = {}
+    by_nick: dict[str, list[dict]] = {}
+    for record in main_records:
+        fields = record["fields"]
+        uid = first_text(fields.get("微信 user_id"))
+        if uid:
+            by_uid.setdefault(uid, record)
+        nick = normalize_nickname(first_text(fields.get("微信昵称")))
+        if nick:
+            by_nick.setdefault(nick, []).append(record)
+
+    def resolve(fields: dict, nick_name: str, uid_name: str) -> dict | None:
+        uid = first_text(fields.get(uid_name))
+        if uid and uid in by_uid:
+            return by_uid[uid]
+        nick = normalize_nickname(first_text(fields.get(nick_name)))
+        if not nick:
+            return None
+        matches = by_nick.get(nick) or []
+        return matches[0] if len(matches) == 1 else None
+
+    swap_updates: list[tuple[str, dict]] = []
+    main_updates: dict[str, dict] = {}
+    for record in swap_records:
+        fields = record["fields"]
+        old_nick = first_text(fields.get("旧微信昵称"))
+        new_nick = first_text(fields.get("新微信昵称"))
+        if not old_nick or not new_nick:
+            continue
+        old_row = resolve(fields, "旧微信昵称", "旧微信 user_id")
+        new_row = resolve(fields, "新微信昵称", "新微信 user_id")
+        old_uid = first_text(fields.get("旧微信 user_id")) or \
+            (first_text(old_row["fields"].get("微信 user_id")) if old_row else "")
+        new_uid = first_text(fields.get("新微信 user_id")) or \
+            (first_text(new_row["fields"].get("微信 user_id")) if new_row else "")
+        swap_changes: dict[str, Any] = {}
+        if old_uid and first_text(fields.get("旧微信 user_id")) != old_uid:
+            swap_changes["旧微信 user_id"] = old_uid
+        if new_uid and first_text(fields.get("新微信 user_id")) != new_uid:
+            swap_changes["新微信 user_id"] = new_uid
+        if old_row and new_row:
+            if first_text(fields.get("状态")) != "已生效":
+                swap_changes["状态"] = "已生效"
+                swap_changes["生效时间"] = now_ms
+                stats["resolved"] += 1
+            else:
+                stats["resolved"] += 1
+            note = (f"旧号已匹配「{first_text(old_row['fields'].get('微信昵称')) or old_nick}」"
+                    f"（{old_uid or '无 user_id'}），新号已匹配"
+                    f"「{first_text(new_row['fields'].get('微信昵称')) or new_nick}」"
+                    f"（{new_uid or '无 user_id'}）")
+            if first_text(fields.get("匹配说明")) != note:
+                swap_changes["匹配说明"] = note
+            old_target = f"{new_nick}#{new_uid}" if new_uid else new_nick
+            if first_text(old_row["fields"].get("换号指向")) != old_target:
+                main_updates.setdefault(old_row["record_id"], {})["换号指向"] = old_target
+                stats["old_marked"] += 1
+            new_source = f"{old_nick}#{old_uid}" if old_uid else old_nick
+            new_changes = main_updates.setdefault(new_row["record_id"], {})
+            if first_text(new_row["fields"].get("换号继承")) != new_source:
+                new_changes["换号继承"] = new_source
+                stats["new_inherited"] += 1
+            old_status = first_text(old_row["fields"].get("拉人状态"))
+            new_status = first_text(new_row["fields"].get("拉人状态"))
+            if old_status and new_status in ("", "待拉取"):
+                new_changes["拉人状态"] = old_status
+                stats["new_inherited"] += 1
+        else:
+            missing: list[str] = []
+            if not old_row:
+                missing.append(f"旧号「{old_nick}」未在主表找到唯一行")
+            if not new_row:
+                missing.append(f"新号「{new_nick}」未在主表找到唯一行")
+            note = "；".join(missing) or "待匹配"
+            if first_text(fields.get("匹配说明")) != note:
+                swap_changes["匹配说明"] = note
+            stats["pending"] += 1
+        if swap_changes:
+            swap_updates.append((record["record_id"], swap_changes))
+    if dry_run:
+        report(f"商户换号 dry-run：已生效 {stats['resolved']}，待确认 {stats['pending']}，"
+               f"旧号冻结 {stats['old_marked']}，新号继承 {stats['new_inherited']}")
+        return stats
+    if swap_updates:
+        feishu_swap.batch_update(swap_updates)
+    if main_updates:
+        feishu_main.batch_update([(record_id, changes) for record_id, changes
+                                  in main_updates.items() if changes])
+    report(f"商户换号：已生效 {stats['resolved']}，待确认 {stats['pending']}，"
+           f"旧号冻结 {stats['old_marked']}，新号继承 {stats['new_inherited']}")
+    return stats
+
+
 def run_config_mode(config: dict, cookie: str, feishu_main, feishu_config_table,
-                    feishu_roster=None, *,
+                    feishu_roster=None, feishu_swap=None, *,
                     dry_run: bool, verbose: bool, reporter: Callable[[str], None]) -> dict:
     stats = empty_stats()
     stats["mode"] = "group_config"
@@ -1612,6 +1736,9 @@ def run_config_mode(config: dict, cookie: str, feishu_main, feishu_config_table,
                      + " | WeLing:" + first_text(row.get("微信 user_id")))
     if dry_run:
         reporter("dry-run：跳过飞书群配置表与主表写入")
+        if feishu_swap is not None:
+            stats["account_swap"] = run_account_swap_phase(
+                feishu_swap, feishu_main, dry_run=True, reporter=reporter)
         if feishu_roster is not None and group_sources:
             stats["roster"] = run_roster_phase(
                 feishu_roster, feishu_main, group_sources,
@@ -1624,6 +1751,9 @@ def run_config_mode(config: dict, cookie: str, feishu_main, feishu_config_table,
     if all_rows:
         apply_main_table(feishu_main, all_rows, config_mode=True, stats=stats,
                          dry_run=False, verbose=verbose, reporter=reporter)
+    if feishu_swap is not None:
+        stats["account_swap"] = run_account_swap_phase(
+            feishu_swap, feishu_main, dry_run=False, reporter=reporter)
     if feishu_roster is not None and group_sources:
         stats["roster"] = run_roster_phase(
             feishu_roster, feishu_main, group_sources,
@@ -1748,9 +1878,11 @@ def run_sync(config: dict, *, dry_run: bool | None = None, verbose: bool | None 
         roster_table = first_text(settings.get("feishu_roster_table_id"),
                                   os.environ.get(settings.get("feishu_roster_table_id_env", ""), ""))
         feishu_roster = make_feishu_backend(settings, roster_table) if roster_table else None
+        swap_table = first_text(settings.get("feishu_account_swap_table_id"))
+        feishu_swap = make_feishu_backend(settings, swap_table) if swap_table else None
         return run_config_mode(settings, cookie, make_feishu_backend(settings, table_id),
                                make_feishu_backend(settings, group_table),
-                               feishu_roster=feishu_roster,
+                               feishu_roster=feishu_roster, feishu_swap=feishu_swap,
                                dry_run=dry_run, verbose=verbose, reporter=report)
     feishu_main = None
     if app_token and table_id:
@@ -1842,6 +1974,8 @@ def run_group_invites(config: dict, *, dry_run: bool = False, max_per_run: int =
     verify_rows: list[tuple[dict, dict, str, str]] = []
     for record in records:
         fields = record["fields"]
+        if swapped_away(fields):
+            continue
         status = fields.get("拉人状态")
         conv = first_text(fields.get("来源群ID"))
         group = groups.get(conv)

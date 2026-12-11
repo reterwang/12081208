@@ -1374,7 +1374,11 @@ const currentGroupWhitelist = (ctx, store) => canReadPatrolMembers(ctx) && envir
   && ctx.session === store.session && ctx.session.role === store.role && ctx.ui.admin?.groupWhitelist === store;
 const canEditGroupWhitelist = (ctx, store) => currentGroupWhitelist(ctx, store) && store.role === "admin"
   && !mobile() && Boolean(store.snapshot) && !store.stale && !store.busy;
-const groupWhitelistChanges = (store) => list(store.snapshot?.routes).filter((entry) => store.draft.get(groupSendKey(entry.route)) !== entry.category || entry.status === "confirmation_required");
+const groupWhitelistChanges = (store) => list(store.snapshot?.routes).filter((entry) => {
+  const draft = store.draft.get(groupSendKey(entry.route));
+  return draft?.category !== entry.category || draft?.intake !== entry.intake || draft?.outbound !== entry.outbound
+    || entry.status === "confirmation_required";
+});
 const groupWhitelistStatus = (changes) => changes.length ? `${changes.length} 个路由的分组尚未保存` : "未修改分组";
 
 function readGroupWhitelist(value) {
@@ -1387,9 +1391,10 @@ function readGroupWhitelist(value) {
     const route = patrolRoute(entry?.route);
     if (!route?.group_id.startsWith("R:") || route.group_id.length <= 2 || typeof entry.name !== "string"
         || typeof entry.category !== "string" || !Object.hasOwn(GROUP_WHITELIST_LABELS, entry.category) || typeof entry.active !== "boolean"
-        || entry.active && entry.category !== value.mode || groupIds.has(route.group_id)) return null;
+        || typeof entry.intake !== "boolean" || typeof entry.outbound !== "boolean" || groupIds.has(route.group_id)) return null;
     groupIds.add(route.group_id);
     routes.push({route, name: entry.name, category: entry.category, active: entry.active, status: entry.status,
+      intake: entry.intake, outbound: entry.outbound,
       member_count: Number.isSafeInteger(entry.member_count) && entry.member_count >= 0 ? entry.member_count : null,
       business_identity: entry.business_identity});
   }
@@ -1398,7 +1403,8 @@ function readGroupWhitelist(value) {
 
 function applyGroupWhitelist(store, snapshot) {
   store.snapshot = snapshot;
-  store.draft = new Map(list(snapshot?.routes).map(({route, category}) => [groupSendKey(route), category]));
+  store.draft = new Map(list(snapshot?.routes).map(({route, category, intake, outbound}) =>
+    [groupSendKey(route), {category, intake, outbound}]));
   store.stale = false;
 }
 
@@ -1421,10 +1427,15 @@ function renderGroupWhitelist(ctx) {
   const native = snapshot?.native === true;
   const identityNote = (identity) => ({pending: "商户身份后端未就绪", requires_member_approval: "业务身份须逐人核准",
     sample: "仅原群样本身份，非真实商户后端"}[identity] || "");
-  const rows = list(snapshot?.routes).filter(({route, name}) => `${name} ${route.group_id}`.toLowerCase().includes(query)).map(({route, name, category, active, status: state, member_count: count, business_identity: identity}) => {
+  const rows = list(snapshot?.routes).filter(({route, name}) => `${name} ${route.group_id}`.toLowerCase().includes(query)).map(({route, name, category, active, status: state, member_count: count, business_identity: identity, intake, outbound}) => {
     const key = groupSendKey(route);
-    const adjustment = native ? `<label><input type="checkbox" data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" ${store.draft.get(key) === snapshot.mode ? "checked" : ""}${editable ? "" : " disabled"}> 纳入 ${escape(ctx, route.group_id)}</label>` : select(ctx, "分组草稿", "whitelist_category", options, store.draft.get(key),
-      `data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" aria-label="调整 ${escape(ctx, route.group_id)}（${escape(ctx, route.account_id)} / ${escape(ctx, route.binding_id)}）的分组"${editable ? "" : " disabled"}`);
+    const draft = store.draft.get(key);
+    const adjustment = native ? `<label><input type="checkbox" data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" ${draft?.category === snapshot.mode ? "checked" : ""}${editable ? "" : " disabled"}> 纳入 ${escape(ctx, route.group_id)}</label>` : [
+      select(ctx, "分组草稿", "whitelist_category", options, draft?.category,
+        `data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" aria-label="调整 ${escape(ctx, route.group_id)}（${escape(ctx, route.account_id)} / ${escape(ctx, route.binding_id)}）的分组"${editable ? "" : " disabled"}`),
+      `<label class="admin-toggle-label"><input type="checkbox" name="intake" data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" aria-label="允许 ${escape(ctx, route.group_id)} 收件"${draft?.intake ? " checked" : ""}${editable ? "" : " disabled"}><span>收件</span></label>`,
+      `<label class="admin-toggle-label"><input type="checkbox" name="outbound" data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" aria-label="允许向 ${escape(ctx, route.group_id)} 外发"${draft?.outbound ? " checked" : ""}${editable ? "" : " disabled"}><span>外发</span></label>`,
+    ].join("");
     const effective = groupWhitelistEffective(state, active, native);
     const note = identityNote(identity);
     return [`<strong>${escape(ctx, name || route.group_id)}</strong>${patrolScope(ctx, route)}${native ? `<small>人数：${count ?? "未知"}</small>` : ""}`,
@@ -1432,7 +1443,7 @@ function renderGroupWhitelist(ctx) {
       ctx.badge(effective.label, effective.tone) + (note ? `<small>${note}</small>` : ""),
       ...(canConfigure ? [adjustment] : [])];
   });
-  const selected = native ? list(snapshot?.routes).filter((entry) => store.draft.get(groupSendKey(entry.route)) === snapshot.mode
+  const selected = native ? list(snapshot?.routes).filter((entry) => store.draft.get(groupSendKey(entry.route))?.category === snapshot.mode
       || entry.status === "confirmation_required") : [];
   const chips = selected.map(({route, name, active, status: state, business_identity: identity}) => {
     const effective = groupWhitelistEffective(state, active, true);
@@ -1440,12 +1451,12 @@ function renderGroupWhitelist(ctx) {
     return `<span class="admin-group-chip"><strong>${escape(ctx, name || route.group_id)}</strong><small>${escape(ctx, route.group_id)} · ${effective.label}${note ? ` · ${note}` : ""}</small></span>`;
   }).join("");
   const pickerItems = native ? list(snapshot?.routes).filter(({route, name}) => `${name} ${route.group_id}`.toLowerCase().includes(query)).sort((left, right) => {
-    const leftChecked = store.draft.get(groupSendKey(left.route)) === snapshot.mode;
-    const rightChecked = store.draft.get(groupSendKey(right.route)) === snapshot.mode;
+    const leftChecked = store.draft.get(groupSendKey(left.route))?.category === snapshot.mode;
+    const rightChecked = store.draft.get(groupSendKey(right.route))?.category === snapshot.mode;
     return Number(rightChecked) - Number(leftChecked);
   }).map(({route, name, active, status: state, member_count: count}) => {
     const key = groupSendKey(route);
-    const checked = store.draft.get(key) === snapshot.mode;
+    const checked = store.draft.get(key)?.category === snapshot.mode;
     const effective = groupWhitelistEffective(state, active, true);
     return `<li><label class="admin-checkbox"><input type="checkbox" data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" aria-label="纳入 ${escape(ctx, name || route.group_id)}（${escape(ctx, route.group_id)}）"${checked ? " checked" : ""}${editable ? "" : " disabled"}><span>${escape(ctx, name || route.group_id)}<small class="admin-cell-meta">${escape(ctx, route.group_id)} · 人数：${count ?? "未知"} · ${effective.label}</small></span></label>${ctx.badge(effective.label, effective.tone)}</li>`;
   }) : [];
@@ -1467,7 +1478,7 @@ function renderGroupWhitelist(ctx) {
       : notice(ctx, "仅连接中台时可读取群白名单；本地演练不能配置正式接入范围。")}
     ${store.pending?.length ? `<ul>${store.pending.map(({route, name}) => `<li>${escape(ctx, name)} · ${patrolScope(ctx, route)} · 已保存，目录待核</li>`).join("")}</ul>` : ""}
     ${connected && snapshot ? `${native ? nativePanel : `${table(ctx, ["已授权路由", stale ? "上次保存分组" : "已保存分组", stale ? "上次白名单状态" : "当前模式白名单", ...(canConfigure ? ["调整分组"] : [])], rows, "没有可配置的授权群路由")}`}
-      <p class="admin-help">测试模式不外发；正式模式仍须遵守独立的规则和发送开关。保存不启用规则、不回放历史、不发送消息。</p>
+      <p class="admin-help">测试群与正式群收件、外发能力一致，区别只在用途。外发默认关闭，逐群开启后仍须遵守独立的规则和发送开关。保存不启用规则、不回放历史、不发送消息。</p>
       ${canConfigure ? `<footer class="admin-card-footer"><span class="muted" data-whitelist-status role="status">${groupWhitelistStatus(changes)}</span>${button(ctx, "核对后保存", "admin-group-whitelist-confirm", {className: "primary admin-desktop-write", disabled: !editable || !changes.length, disabledReason: stale ? "请先刷新群白名单" : "没有修改或正在处理请求"})}</footer>`
         : '<p class="admin-help">仅电脑端管理员可以修改分组。</p>'}` : ""}
   </section>`;
@@ -1518,16 +1529,29 @@ function confirmGroupWhitelist(ctx, store) {
   const changes = groupWhitelistChanges(store);
   if (!changes.length) return;
   const draft = new Map(store.draft);
-  const selections = snapshot.routes.map(({route}) => ({route, category: draft.get(groupSendKey(route))}));
-  const productionChange = changes.some(({route, category}) => category === "production" || draft.get(groupSendKey(route)) === "production");
-  const rows = changes.map(({route, name, category}) => [`<strong>${escape(ctx, name || route.group_id)}</strong>${patrolScope(ctx, route)}`,
-    escape(ctx, GROUP_WHITELIST_LABELS[category]), escape(ctx, GROUP_WHITELIST_LABELS[draft.get(groupSendKey(route))])]);
+  const selections = snapshot.routes.map(({route}) => {
+    const row = draft.get(groupSendKey(route));
+    return {route, category: row.category, intake: row.intake, outbound: row.outbound};
+  });
+  const productionChange = changes.some(({route, category}) => category === "production"
+    || draft.get(groupSendKey(route))?.category === "production");
+  const outboundChange = changes.some(({route, outbound}) => outbound || draft.get(groupSendKey(route))?.outbound);
+  const label = (route) => {
+    const row = draft.get(groupSendKey(route));
+    return `${GROUP_WHITELIST_LABELS[row.category]} · ${row.intake ? "收件开" : "收件关"} · ${row.outbound ? "外发开" : "外发关"}`;
+  };
+  const rows = changes.map(({route, name, category, intake, outbound}) => [`<strong>${escape(ctx, name || route.group_id)}</strong>${patrolScope(ctx, route)}`,
+    `${GROUP_WHITELIST_LABELS[category]} · ${intake ? "收件开" : "收件关"} · ${outbound ? "外发开" : "外发关"}`,
+    label(route)]);
   ctx.openModal({title: "确认企微群白名单变更", subtitle: `当前运行模式：${GROUP_WHITELIST_MODES[snapshot.mode]}（只读）`,
-    body: `${productionChange ? notice(ctx, "本次变更涉及正式群，请逐一核对接收账号、绑定、群及作用域。", "warning") : ""}
+    body: `${productionChange ? notice(ctx, "本次变更涉及正式群，请逐一核对接收账号、绑定、群及作用域。", "warning") : ""}${outboundChange ? notice(ctx, "本次变更开启群外发开关，视为对该群外发的运营授权；发送仍受独立规则与发送开关约束。", "warning") : ""}
       ${table(ctx, ["已授权路由", "修改前", "修改后"], rows)}${notice(ctx, "仅保存分组，不开启规则、不回放历史，也不发送消息。")}`,
     footer: footer(ctx, productionChange ? "确认保存正式群变更" : "确认保存分组"), onSubmit: async () => {
       if (!canEditGroupWhitelist(ctx, store) || store.snapshot !== snapshot
-          || selections.some(({route, category}) => store.draft.get(groupSendKey(route)) !== category)) {
+          || selections.some(({route, category, intake, outbound}) => {
+            const row = store.draft.get(groupSendKey(route));
+            return row?.category !== category || row?.intake !== intake || row?.outbound !== outbound;
+          })) {
         throw new Error("白名单、分组或会话已变化，请关闭后重新核对。");
       }
       store.busy = "save";
@@ -1539,7 +1563,10 @@ function confirmGroupWhitelist(ctx, store) {
         const saved = readGroupWhitelist(await ctx.api(GROUP_WHITELIST_PATH, {method: "PUT", body}));
         if (!currentGroupWhitelist(ctx, store)) return;
         if (!saved || saved.mode !== snapshot.mode || saved.route_revision !== snapshot.route_revision || saved.version <= snapshot.version
-            || saved.routes.length !== selections.length || saved.routes.some(({route, category}) => draft.get(groupSendKey(route)) !== category)) {
+            || saved.routes.length !== selections.length || saved.routes.some(({route, category, intake, outbound}) => {
+              const row = draft.get(groupSendKey(route));
+              return row?.category !== category || row?.intake !== intake || row?.outbound !== outbound;
+            })) {
           throw new Error("unverified whitelist save");
         }
         applyGroupWhitelist(store, saved);
@@ -1561,10 +1588,23 @@ function confirmGroupWhitelist(ctx, store) {
 function updateGroupWhitelistDraft(ctx, element, value) {
   if (!canReadPatrolMembers(ctx)) return;
   const store = groupWhitelistState(ctx);
-  if (typeof value === "boolean" && store.snapshot?.native) value = value ? store.snapshot.mode : "off";
   const key = element.dataset.routeKey;
-  if (!canEditGroupWhitelist(ctx, store) || typeof value !== "string" || !Object.hasOwn(GROUP_WHITELIST_LABELS, value) || !store.draft.has(key)) return;
-  store.draft.set(key, value);
+  if (!canEditGroupWhitelist(ctx, store) || !store.draft.has(key)) return;
+  const draft = { ...store.draft.get(key) };
+  if (typeof value === "boolean") {
+    if (element.name === "intake" || element.name === "outbound") {
+      draft[element.name] = value;
+    } else if (store.snapshot?.native) {
+      draft.category = value ? store.snapshot.mode : "off";
+    } else {
+      return;
+    }
+  } else if (typeof value === "string" && Object.hasOwn(GROUP_WHITELIST_LABELS, value)) {
+    draft.category = value;
+  } else {
+    return;
+  }
+  store.draft.set(key, draft);
   const changes = groupWhitelistChanges(store);
   const panel = element.closest?.(".admin-group-whitelist");
   const status = panel?.querySelector("[data-whitelist-status]");

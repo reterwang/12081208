@@ -15,9 +15,9 @@ const unapproved = {...testRoute, group_id: 'R:unapproved-observation'};
 const routeKey = ({scope, account_id, binding_id, group_id}) => JSON.stringify([scope, account_id, binding_id, group_id]);
 const adminSession = {role: 'admin', mode: 'connected', authenticated: true};
 let snapshot = {available: true, mode: 'test', version: 3, route_revision: 'trusted-routes-v1', routes: [
-  {route: testRoute, name: '<测试名单>', category: 'test', active: true},
-  {route: productionRoute, name: '<正式名单>', category: 'off', active: false},
-  {route: offRoute, name: '另一候选群', category: 'off', active: false},
+  {route: testRoute, name: '<测试名单>', category: 'test', active: true, intake: true, outbound: false},
+  {route: productionRoute, name: '<正式名单>', category: 'off', active: false, intake: true, outbound: false},
+  {route: offRoute, name: '另一候选群', category: 'off', active: false, intake: true, outbound: false},
 ]};
 const calls = [];
 let modal;
@@ -32,10 +32,11 @@ const ctx = {session: adminSession, ui: {}, state: {directory: {groups: [{id: un
     if (!options) return readOverride ? readOverride() : snapshot;
     assert.equal(options.method, 'PUT');
     if (saveOverride) return saveOverride(options.body);
-    const next = new Map(options.body.selections.map(({route, category}) => [routeKey(route), category]));
+    const next = new Map(options.body.selections.map(({route, category, intake, outbound}) =>
+      [routeKey(route), {category, intake, outbound}]));
     snapshot = {...snapshot, version: snapshot.version + 1, routes: snapshot.routes.map((entry) => {
-      const category = next.get(routeKey(entry.route));
-      return {...entry, category, active: category === snapshot.mode};
+      const draft = next.get(routeKey(entry.route));
+      return {...entry, ...draft, active: draft.category === snapshot.mode};
     })};
     return snapshot;
   }};
@@ -45,6 +46,7 @@ const action = (name, element = {}) => handleAdminAction(name, {dataset: {}, ...
 const read = () => action('admin-group-whitelist-read');
 const confirm = () => action('admin-group-whitelist-confirm');
 const select = (route, value) => action('admin-input', {dataset: {draft: 'group-whitelist', routeKey: routeKey(route)}, value});
+const toggle = (route, name, checked) => action('admin-input', {type: 'checkbox', name, checked, dataset: {draft: 'group-whitelist', routeKey: routeKey(route)}});
 
 assert.match(render(), /企微群白名单.*巡查员工名单/s);
 assert.match(panel(), /尚未读取群白名单/);
@@ -54,8 +56,8 @@ assert.equal(calls.length, 1);
 assert.match(panel(), /当前运行模式：测试模式（只读）/);
 assert.match(panel(), /&lt;测试名单&gt;.*绑定 binding-test.*在白名单内/s);
 assert.match(panel(), /&lt;正式名单&gt;.*绑定 binding-production.*不参与/s);
-assert.doesNotMatch(panel(), /R:unapproved-observation|<input/);
-assert.match(panel(), /测试模式不外发/);
+assert.doesNotMatch(panel(), /R:unapproved-observation/);
+assert.match(panel(), /外发默认关闭/);
 assert.match(panel(), /不启用规则、不回放历史、不发送消息/);
 assert.equal((panel().match(/<select /g) || []).length, 3);
 await select(unapproved, 'production');
@@ -80,11 +82,19 @@ await select(productionRoute, 'production');
 await confirm();
 await modal.onSubmit();
 assert.deepEqual(calls[1].body, {expected_version: 3, route_revision: 'trusted-routes-v1', selections: [
-  {route: testRoute, category: 'test'}, {route: productionRoute, category: 'production'}, {route: offRoute, category: 'off'},
+  {route: testRoute, category: 'test', intake: true, outbound: false},
+  {route: productionRoute, category: 'production', intake: true, outbound: false},
+  {route: offRoute, category: 'off', intake: true, outbound: false},
 ]});
 assert.match(panel(), /已核实群分组保存结果/);
 assert.match(panel(), /当前运行模式：测试模式（只读）/);
 assert.match(panel(), /&lt;正式名单&gt;[^]*?<td>正式群<\/td><td>不参与<\/td>/);
+
+await toggle(productionRoute, 'outbound', true);
+await confirm();
+assert.match(modal.body, /开启群外发开关/);
+ctx.closeModal();
+await toggle(productionRoute, 'outbound', false);
 
 await select(testRoute, 'off');
 await read();
@@ -152,9 +162,9 @@ assert.match(panel(), /未能核实当前群白名单/);
 assert.doesNotMatch(panel(), /<select /);
 
 readOverride = () => ({...snapshot, native: true, mode: 'test', routes: [
-  {route: testRoute, name: '样本群', category: 'test', active: false, status: 'handoff_unverified', business_identity: 'sample', member_count: 11},
-  {route: productionRoute, name: '独立后端群', category: 'test', active: true, status: 'active', business_identity: 'requires_member_approval', member_count: 24},
-  {route: offRoute, name: '无后端群', category: 'test', active: false, status: 'handoff_unverified', business_identity: 'pending', member_count: 5},
+  {route: testRoute, name: '样本群', category: 'test', active: false, status: 'handoff_unverified', business_identity: 'sample', member_count: 11, intake: true, outbound: false},
+  {route: productionRoute, name: '独立后端群', category: 'test', active: true, status: 'active', business_identity: 'requires_member_approval', member_count: 24, intake: true, outbound: false},
+  {route: offRoute, name: '无后端群', category: 'test', active: false, status: 'handoff_unverified', business_identity: 'pending', member_count: 5, intake: true, outbound: false},
 ]});
 await read();
 assert.match(panel(), /企微群接入/);
@@ -174,7 +184,9 @@ await confirm();
 assert.match(modal.body, /无后端群/);
 await modal.onSubmit();
 assert.deepEqual(calls.at(-1).body.selections, [
-  {route: testRoute, category: 'test'}, {route: productionRoute, category: 'test'}, {route: offRoute, category: 'off'},
+  {route: testRoute, category: 'test', intake: true, outbound: false},
+  {route: productionRoute, category: 'test', intake: true, outbound: false},
+  {route: offRoute, category: 'off', intake: true, outbound: false},
 ]);
 assert.match(panel(), /已选 2 个群/);
 

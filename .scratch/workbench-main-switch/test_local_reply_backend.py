@@ -154,11 +154,17 @@ class ReplyHarness:
             "state": "submitted", "proof_level": "submission"}
 
     def event(self, message, *, sender="sender-original", text=BUY_TEXT, occurred_at=None, **markers):
-        return {**self.route, "type": "wechat.message", "direction": "in",
+        event = {**self.route, "type": "wechat.message", "direction": "in",
             "conversation_id": self.route["group_id"], "sender_id": sender, "message_id": message,
             "occurred_at": self.clock() if occurred_at is None else occurred_at,
             "event_id": wecom_event_id(self.route["binding_id"], self.route["account_id"], self.route["group_id"], message),
             "content": {"text": text, "media": [], "wecom_posting": {"quote_status": "none"}}, **markers}
+        service = getattr(self, "service", None)
+        if service is not None:
+            epoch = service.group_whitelist.epoch(self.route)
+            if epoch is not None:
+                event["wecom_onboarding_epoch"] = epoch["id"]
+        return event
 
     def ingest(self, event):
         token = Path(self.deployment["settings"].api_key_file).read_text(encoding="utf-8")

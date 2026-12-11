@@ -229,8 +229,9 @@ def test_connected_managed_roster_requires_an_active_exact_group_and_current_epo
 
     def read(coordinates):
         reads.append(coordinates)
-        assert coordinates in (first, second)
-        member_id = EMPLOYEE if coordinates == first else "second-employee"
+        assert coordinates in (first, second, excluded)
+        member_id = {first["group_id"]: EMPLOYEE, second["group_id"]: "second-employee",
+                     excluded["group_id"]: "test-employee"}[coordinates["group_id"]]
         return {"route": coordinates, "members": [member(member_id, "first-membership")]}
 
     original.service.posting.roster = PostingRoster(original.service, read)
@@ -247,9 +248,9 @@ def test_connected_managed_roster_requires_an_active_exact_group_and_current_epo
     set_selection("production")
     unselected = client.get(PATH).json
     assert not unselected["available"] and unselected["route"] is None and unselected["members"] == []
-    assert {entry["route"]["group_id"] for entry in unselected["routes"]} == {first["group_id"], second["group_id"]}
-    for group_id in (excluded["group_id"], "R:missing-patrol"):
-        assert client.get(PATH, query_string={"group_id": group_id}).json == unselected
+    assert {entry["route"]["group_id"] for entry in unselected["routes"]} == {
+        first["group_id"], second["group_id"], excluded["group_id"]}
+    assert client.get(PATH, query_string={"group_id": "R:missing-patrol"}).json == unselected
     assert reads == []
 
     def selected(coordinates):
@@ -259,13 +260,15 @@ def test_connected_managed_roster_requires_an_active_exact_group_and_current_epo
 
     first_snapshot = selected(first)
     second_snapshot = selected(second)
-    assert reads == [first, second]
+    excluded_snapshot = selected(excluded)
+    assert reads == [first, second, excluded]
     assert first_snapshot["members"][0]["member_id"] == EMPLOYEE
     assert second_snapshot["members"][0]["member_id"] == "second-employee"
+    assert excluded_snapshot["members"][0]["member_id"] == "test-employee"
     draft = confirmation(first_snapshot, [EMPLOYEE])
     assert client.put(PATH, json={**draft, "route": {**first, "binding_id": second["binding_id"]}},
                       headers=csrf).status_code == 403
-    assert reads == [first, second]
+    assert reads == [first, second, excluded]
 
     set_selection("off")
     assert not client.get(PATH, query_string={"group_id": first["group_id"]}).json["available"]

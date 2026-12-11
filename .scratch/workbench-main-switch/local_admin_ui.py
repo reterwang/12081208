@@ -130,7 +130,7 @@ def create_app(config_file=None, *, port=None, runtime=None):
                     '["group-test-csv", "sample-miniapp-json"].includes(entry?.inventory_source)')
                 source = source.replace("本群 CSV 样本库存", "本机模拟小程序样本库存")
                 source = source.replace(
-                    "测试模式不外发；正式模式仍须遵守独立的规则和发送开关。保存不启用规则、不回放历史、不发送消息。",
+                    "测试群与正式群收件、外发能力一致，区别只在用途。外发默认关闭，逐群开启后仍须遵守独立的规则和发送开关。保存不启用规则、不回放历史、不发送消息。",
                     "测试模式已启用本机样本求购原生引用回复；其他外发保持关闭。保存分组不启用规则、不回放历史、不发送消息。")
                 response.direct_passthrough = False
                 response.set_data(source)

@@ -241,7 +241,8 @@ def test_whitelist_single_test_route_and_roster_unconfirmed(deployment):
     assert snapshot["available"] and snapshot["mode"] == "test"
     assert len(snapshot["routes"]) == 1
     assert snapshot["routes"][0] == {"route": deployment["route"], "name": "Synthetic authorized group",
-                                      "category": "test", "active": True}
+                                      "category": "test", "active": True,
+                                      "intake": True, "outbound": False}
     epoch = service.group_whitelist.epoch(deployment["route"])
     assert not service.group_whitelist.permit(deployment["route"], sending=True)
     roster = service.posting.roster.snapshot(deployment["route"]["group_id"])

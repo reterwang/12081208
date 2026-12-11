@@ -96,7 +96,7 @@ def validate_config(config_file=None):
     required = {"original_settings_file", "source_directory", "source_commit", "group_routes_file", "members_options"}
     optional = {"hold_reason", "python_executable", "backend_port", "ui_port", "frontend",
                 "original_settings_sha256", "snapshot_archive_sha256", "local_reply", "local_patrol",
-                "native_group_onboarding"}
+                "native_group_onboarding", "doris", "supply_bridge"}
     if not required <= deployment.keys() or set(deployment) - required - optional:
         raise ValueError("invalid main deployment settings")
     source = _absolute(deployment["source_directory"], directory=True)

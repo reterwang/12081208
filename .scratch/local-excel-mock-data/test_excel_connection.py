@@ -292,7 +292,8 @@ def test_excel_uses_one_successful_current_batch_and_never_revisits_failed_admis
     excel.clock.advance(1)
     isolate = rules.isolate_purchase_source
     with excel.patch.context() as patch:
-        patch.setattr(rules, "isolate_purchase_source", lambda event: False if event in (first, second) else isolate(event))
+        patch.setattr(rules, "isolate_purchase_source", lambda event: False if event.get("message_id") in {
+            first["message_id"], second["message_id"]} else isolate(event))
         initial = excel.ingest(second)
         assert excel.ingest(first)["batch_id"] == initial["batch_id"]
     batch_id = initial["batch_id"]

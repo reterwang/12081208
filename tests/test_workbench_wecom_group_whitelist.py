@@ -55,9 +55,12 @@ def test_whitelist_requires_an_explicit_category_and_exact_route_for_each_mode(p
 
     payload = submission(snapshot, {production["group_id"]: "production", test["group_id"]: "test"})
     saved = whitelist.save(payload, "synthetic-admin")
-    assert saved["version"] == 1 and whitelist.permit(production, sending=True)
-    assert not whitelist.permit(test) and not whitelist.permit(inactive)
-    assert {row["route"]["group_id"] for row in saved["routes"] if row["active"]} == {production["group_id"]}
+    assert saved["version"] == 1 and whitelist.permit(production) and whitelist.permit(test)
+    assert not whitelist.permit(production, sending=True) and not whitelist.permit(test, sending=True)
+    assert not whitelist.permit(inactive)
+    assert {row["route"]["group_id"] for row in saved["routes"] if row["active"]} == {
+        production["group_id"], test["group_id"]}
+    assert all(row["intake"] and not row["outbound"] for row in saved["routes"])
     for field in production:
         wrong = {**production, field: "R:wrong"}
         assert not whitelist.permit(wrong) and not whitelist.permit(wrong, sending=True)
@@ -69,8 +72,27 @@ def test_whitelist_requires_an_explicit_category_and_exact_route_for_each_mode(p
     test_mode = policies.registry("test")
     assert test_mode.snapshot()["route_revision"] != saved["route_revision"]
     assert test_mode.permit(test) and test_mode.epoch(test)
-    assert not test_mode.permit(test, sending=True) and not test_mode.permit(production)
+    assert not test_mode.permit(test, sending=True) and test_mode.permit(production)
     assert not policies.store.actions()
+
+
+def test_group_switches_gate_intake_and_outbound_independently(policies):
+    whitelist = policies.production
+    production, test = policies.catalog[0]["route"], policies.catalog[1]["route"]
+    snapshot = whitelist.snapshot()
+    rows = [{"route": production, "category": "production", "intake": True, "outbound": True},
+            {"route": test, "category": "test", "intake": False},
+            {"route": policies.catalog[2]["route"], "category": "off"}]
+    saved = whitelist.save({**submission(snapshot), "selections": rows}, "synthetic-admin")
+    assert whitelist.permit(production) and whitelist.permit(production, sending=True)
+    assert not whitelist.permit(test) and not whitelist.permit(test, sending=True)
+    assert {row["route"]["group_id"]: row["outbound"] for row in saved["routes"]} == {
+        production["group_id"]: True, test["group_id"]: False, policies.catalog[2]["route"]["group_id"]: False}
+    assert whitelist.category(production) == "production" and whitelist.category(test) == "test"
+    assert whitelist.toggles(test) == {"intake": False, "outbound": False}
+
+    repeated = whitelist.save({**submission(saved), "selections": rows}, "synthetic-admin")
+    assert repeated == saved and whitelist.epoch(production) is not None
 
 
 def test_whitelist_generations_survive_restart_and_only_rotate_on_observed_activation_changes(policies):
@@ -91,8 +113,8 @@ def test_whitelist_generations_survive_restart_and_only_rotate_on_observed_activ
 
     policies.registry("test")
     restarted = policies.registry()
-    assert restarted.epoch(first)["id"] != restored["id"]
-    assert restarted.epoch(second)["id"] != original_second["id"]
+    assert restarted.epoch(first) == restored
+    assert restarted.epoch(second) == original_second
     assert restarted.epoch(test) is None
 
 

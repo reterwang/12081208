@@ -22,8 +22,10 @@ def product_slots(text):
         if match is None:
             raise ValueError("source link is missing from the original text")
         end = position + match.end() if index < len(links) else len(text)
-        segment = text[position:end].strip()
-        if not segment:
+        segment = text[position:end]
+        if len(links) > 1:
+            segment = segment.strip()
+        if not segment.strip():
             raise ValueError("product slot is empty or cannot be attributed")
         slots.append({"index": index, "text": segment, "link": link})
         if index < len(links):
@@ -147,6 +149,33 @@ class GroupProductPosts:
                 self.store.put(self.pending_repeat_kind, event_id, {"candidates": {}})
         return admitted_posts
 
+    @staticmethod
+    def _merge_mappings(mappings, text):
+        text_links = extract_source_links(text)
+        if len(mappings) == 1:
+            links, _message_ids, products = mappings[0]
+            if links != text_links or not isinstance(products, list):
+                raise ValueError("product link mapping does not match the original text")
+            if products and len(products) != len(links):
+                raise ValueError("product count does not match the original links")
+            return list(links), list(products)
+        link_products = {}
+        for links, _message_ids, products in mappings:
+            if not isinstance(products, list) or products and len(products) != len(links):
+                raise ValueError("product count does not match the original links")
+            for index, link in enumerate(links):
+                if link not in text_links or link in link_products:
+                    raise ValueError("product link mapping does not match the original text")
+                link_products[link] = products[index] if products else None
+        if set(link_products) != set(text_links):
+            raise ValueError("product link mapping does not match the original text")
+        ordered = [link_products[link] for link in text_links]
+        if any(item is None for item in ordered):
+            if not all(item is None for item in ordered):
+                raise ValueError("product count does not match the original links")
+            ordered = []
+        return list(text_links), ordered
+
     def collect(self, batch, member, *, defer_arrivals=False):
         coordinates = self.batch_coordinates(batch)
         merchant = member["merchant_id"]
@@ -175,12 +204,14 @@ class GroupProductPosts:
             mappings = mapped.get(event_id, [])
             if self.trade.message_supplies.enabled:
                 mappings = [mapping for index, mapping in enumerate(mappings) if mapping not in mappings[:index]]
-            if len(mappings) != 1:
+            if not mappings or any(len(message_ids) != 1 for _, message_ids, _ in mappings):
                 continue
-            links, message_ids, products = mappings[0]
             text = event["content"].get("text", "")
-            if (len(message_ids) != 1 or extract_source_links(text) != links
-                    or not isinstance(products, list)):
+            try:
+                links, products = self._merge_mappings(mappings, text)
+            except ValueError as error:
+                self.trade._issue("batch", batch["id"], "product_slot_parse_review",
+                                  f"商品段与原文链接映射无法核对：{error}", batch)
                 continue
             posting = self._original(event, batch["id"], coordinates)
             if posting is None:
@@ -241,6 +272,29 @@ class GroupProductPosts:
         except ValueError:
             return [event["event_id"]]
         return [slot_identity(event["event_id"], slots, slot) for slot in slots]
+
+    def maintain(self):
+        """Refresh candidate supply-check annotations without any outbound."""
+        checker = getattr(self.trade.backend, "supply_check", None)
+        if checker is None or not self.trade.group_whitelist.managed:
+            return
+        with self.store.transaction():
+            for post in self.store.list(self.kind):
+                if (post.get("state") != "candidate" or not self.current(post)
+                        or post.get("next_check_at", 0) > self.trade.clock()):
+                    continue
+                try:
+                    result = checker(post)
+                except Exception as error:
+                    result = {"status": "checking", "source": "supply_check",
+                              "checked_at": self.trade.clock(), "reason": type(error).__name__,
+                              "doris_uid": None, "products": []}
+                retry = result.get("status") in {"waiting_listing", "checking"}
+                retry_delay = 300 if result.get("status") == "no_bridge" else 60
+                self.store.put(self.kind, post["event_id"], {
+                    **post, "supply_check": result,
+                    "next_check_at": self.trade.clock() + retry_delay if retry or result.get("status") == "no_bridge" else 0,
+                }, expected_version=post.get("_version", 0))
 
     def recheck(self, event_id, *, reader=None):
         return self.evidence.recheck(event_id, reader=reader)

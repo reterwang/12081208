@@ -252,3 +252,19 @@ Status: needs-info
 - 验收：19483 下发 admin.js 含修复后的 GROUP_INVITE_FIELDS；管理 API
   PUT settings interval_minutes=5 保存成功（version 8，enabled=false），
   后端 5-1440 校验通过。未开启自动拉人、未调用 11060。
+
+2026-12-11：首次真实拉人执行 + 开关按钮渲染修复，三次热修部署。
+- 真实执行（手动触发，用户授权）：配置 enabled=true、间隔 5 分钟、
+  单次 30、每日 500。11060 调用 30/30（全为 大麦 行），11040 复核
+  26 人已在群、4 人待确认、失败 0；每日计数 30/500，下一轮定时已排。
+  本机汪威仍不可用（client 探测失败），未影响本轮。
+- 前端修复：自动拉人/群邀请同步开关切换后 ctx.render()，使
+  「立即拉人 / 立即执行一次」按钮状态即时更新（此前需保存或刷新）。
+- 分支推送 codex/hotfix-group-invite-schedule @
+  b54092377522617878ec64c5dc29e10ec7916547；origin 门禁 fetch 通过。
+- 受管实例 in-place 更新：新快照 source-b54092377522，zip sha256
+  639EA2C49B7C8326265D95E5F5D24064187A927B5FAA8843A7590140918E95AB；
+  旧文件备份 main-runtime/restart-backups/
+  hotfix-b54092377522-20261211-123519/。
+- 串行重启 backend PID 20560（19484）/ frontend PID 70984（19483），
+  healthz 双通过；重启后配置、last_run、每日计数与定时节点均保留。

@@ -301,6 +301,11 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
     service.backend = backend
     service.recognizer.direct_seller_supply = False
     service.message_supplies = GroupMessageSupplies(service)
+    if service.alliance_recall:
+        def alliance_refresh(demand, *, initial, request_key="", conversation="", reply_group_id=None):
+            return None
+
+        service._refresh = alliance_refresh
     stop = application.extensions["local_sample_stop"]
     runner = MultigroupSupplyRunner(application, service, manager, backend.supply_backend, service.posting.started_at,
                                     alliance=service.alliance_recall, stop_event=stop)

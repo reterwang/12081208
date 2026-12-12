@@ -841,15 +841,22 @@ function renderStockRows(products, subject, linkProducts, quantityReliable = tru
 function renderDemandMatch(subject) {
   const check = currentMatchCheck(subject);
   const valid = check?.status === 'checked' && check.permission_checked === true;
-  const link = valid ? buyerLink(subject) : '';
-  const products = valid ? check.products || [] : [];
-  const groupSummary = valid && check.preferred_group_id ? `来源群 ${check.group_count} 条${check.quantity_reliable ? ` / ${check.group_quantity} 台` : ''} · ` : '';
+  const alliance = subject.alliance_check;
+  const link = valid && !alliance ? buyerLink(subject) : '';
+  const products = valid && !alliance ? check.products || [] : [];
+  const groupSummary = valid && !alliance && check.preferred_group_id ? `来源群 ${check.group_count} 条${check.quantity_reliable ? ` / ${check.group_quantity} 台` : ''} · ` : '';
+  const allianceText = { matched: '联盟镜像找到符合条件候选', empty: '联盟镜像暂无符合条件候选',
+    partial: '联盟镜像覆盖不完整，候选结果待补全', unavailable: '联盟回查暂不可用' }[alliance?.state] || '联盟回查待执行';
+  const allianceRows = (alliance?.candidates || []).map((candidate) => `<div class="match-row"><div class="primary-cell"><strong>${escape(candidate.title)}</strong><small>${escape(candidate.id)} · 商户 UID ${escape(candidate.seller_uid)} · ${escape(Object.keys(candidate.matched_fields || {}).join(' · '))}</small></div><strong class="number">¥ ${escape(candidate.price ?? '—')}</strong></div>`).join('');
   return `<section class="detail-block"><div class="card-header"><h2>符合条件的当前货源</h2>${link ? `<a href="${link}" target="_blank" rel="noopener" class="text-button">打开买家结果</a>` : ''}</div>
-    <p>${escape(matchCheckText(check))}</p><p class="caption muted">库存来源：${escape(stockSource(check?.data_source ? check : subject))}${valid && check.dataset_id ? ` · ${escape(check.dataset_id)}` : ''}</p>
-    ${!valid && check?.reason ? `<p class="source-quote warning">${escape(check.reason)}</p>` : ''}
-    ${check ? `<p class="caption muted">${escape(groupSummary)}${valid ? '查询时已核验买家权限 · ' : ''}条件 v${escape(check.condition_version)} · ${formatTime(check.checked_at, true)}</p>` : ''}
-    ${check?.model_queries?.length ? `<ul>${check.model_queries.map(query => `<li>${escape(conditionTitle(query))} · ${query.status === 'checked' ? '已完成查货' : '查货未完成'}</li>`).join('')}</ul>` : ''}
-    ${renderStockRows(products, subject, Boolean(link) && environment().synthetic, Boolean(check?.quantity_reliable))}${valid && products.length < check.count ? `<p class="caption muted">仅展示前 ${products.length} 条库存明细。</p>` : ''}</section>`;
+    ${alliance ? `<p>${escape(allianceText)}${alliance.candidates ? ` · 候选 ${alliance.candidates.length} 条` : ''}${alliance.pool_observed_at ? ` · 镜像版本 ${formatTime(alliance.pool_observed_at, true)}` : ''}</p>
+      ${alliance.recommendation?.text ? `<p class="source-quote">${escape(alliance.recommendation.text)}</p>` : ''}
+      ${allianceRows}
+      <p class="caption muted">库存来源：联盟在架镜像（Doris 导出） · 回查于 ${escape(formatTime(alliance.checked_at, true))}</p>` : `<p>${escape(matchCheckText(check))}</p><p class="caption muted">库存来源：${escape(stockSource(check?.data_source ? check : subject))}${valid && check.dataset_id ? ` · ${escape(check.dataset_id)}` : ''}</p>
+      ${!valid && check?.reason ? `<p class="source-quote warning">${escape(check.reason)}</p>` : ''}
+      ${check ? `<p class="caption muted">${escape(groupSummary)}${valid ? '查询时已核验买家权限 · ' : ''}条件 v${escape(check.condition_version)} · ${formatTime(check.checked_at, true)}</p>` : ''}
+      ${check?.model_queries?.length ? `<ul>${check.model_queries.map(query => `<li>${escape(conditionTitle(query))} · ${query.status === 'checked' ? '已完成查货' : '查货未完成'}</li>`).join('')}</ul>` : ''}
+      ${renderStockRows(products, subject, Boolean(link) && environment().synthetic, Boolean(check?.quantity_reliable))}${valid && products.length < check.count ? `<p class="caption muted">仅展示前 ${products.length} 条库存明细。</p>` : ''}`}</section>`;
 }
 
 function renderPurchaseIntakeFields(intent) {

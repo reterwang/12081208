@@ -424,15 +424,18 @@ class AllianceOnsalePool:
             connection.commit()
         return self.status()
 
-    def _branch_rows(self, connection, branch):
+    def _branch_rows(self, connection, branch, *, active_only=False):
         minimum = int(math.floor(float(branch.get("price_min", 0)) * 100))
         maximum = branch.get("price_max")
         maximum = int(math.ceil(float(maximum) * 100)) if maximum is not None else 10 ** 12
+        clauses = "price_fen >= ? AND price_fen <= ?"
+        if active_only:
+            clauses += " AND seller_active_flag = 1 AND seller_group_state = 1"
         return connection.execute(
             "SELECT commodity_id, seller_uid, price_fen, title, raw_text, extracted, source, "
             "seller_group_id, seller_group_name, seller_group_state, seller_active_flag, "
             "seller_join_type, seller_joined_time, seller_left_time FROM items "
-            "WHERE price_fen >= ? AND price_fen <= ? ORDER BY price_fen ASC",
+            f"WHERE {clauses} ORDER BY price_fen ASC",
             (minimum, maximum)).fetchall()
 
     @staticmethod
@@ -497,8 +500,14 @@ class AllianceOnsalePool:
             matched["battery"] = True
         return score, matched
 
-    def matches(self, filters, *, limit=20):
-        """Match purchase conditions against the mirror; never claim no-goods on partial data."""
+    def matches(self, filters, *, limit=20, active_only=False):
+        """Match purchase conditions against the mirror; never claim no-goods on partial data.
+
+        With ``active_only`` the mirror is restricted to merchants currently active in a
+        valid alliance group, which is the on-sale source exposed to group purchases.
+        """
+        if type(active_only) is not bool:
+            raise ValueError("alliance recall active-only filter must be a boolean")
         try:
             branches = filter_branches(validate_filters(filters))
         except (ValueError, TypeError):
@@ -511,7 +520,7 @@ class AllianceOnsalePool:
         seen = {}
         with self._connect() as connection:
             for branch in branches:
-                for row in self._branch_rows(connection, branch):
+                for row in self._branch_rows(connection, branch, active_only=active_only):
                     score, matched = self._score(row, branch)
                     if not matched:
                         continue

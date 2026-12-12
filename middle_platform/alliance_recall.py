@@ -1,12 +1,13 @@
 """Demand-side alliance recall over the local on-sale mirror.
 
 For each active group purchase, match its structured conditions against the
-mirrored mini-program on-sale pool, ask the model to pick and phrase a
-recommendation, and drive one group reply (native quote plus mention) under
-the per-group outbound switch. Before sending, the selected products become an
-alliance collection in recommendation order and the reply carries the issued
-collection short link; the collection identifier is cached on the check record
-so retries reuse the same link instead of creating duplicate collections.
+mirrored mini-program on-sale pool restricted to merchants currently active in
+a valid alliance group, ask the model to pick and phrase a recommendation, and
+drive one group reply (native quote plus mention) under the per-group outbound
+switch. Before sending, the selected products become an alliance collection in
+recommendation order and the reply carries the issued collection short link;
+the collection identifier is cached on the check record so retries reuse the
+same link instead of creating duplicate collections.
 """
 from __future__ import annotations
 
@@ -121,7 +122,7 @@ class AllianceDemandRecall:
         candidates, state = [], "unavailable"
         if branches and self.pool is not None:
             try:
-                result = self.pool.matches(validated, limit=self.max_candidates * 2)
+                result = self.pool.matches(validated, limit=self.max_candidates * 2, active_only=True)
             except IntegrationUnavailable:
                 candidates, state = [], "unavailable"
             else:

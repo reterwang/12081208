@@ -141,6 +141,9 @@ class DorisIdentityBackend(ExcelIdentityBackend):
     def member_rows(self):
         return self.supply_backend.member_rows()
 
+    def product_link(self, product_ids, viewer_id):
+        return self.supply_backend.product_link(product_ids, viewer_id)
+
     def summary(self):
         return {"inventory_source": "doris_alliance", "data_source": "doris",
                 "dataset_id": DATASET_ID, "inventory_available": True}

@@ -1,0 +1,242 @@
+"""Demand-side alliance recall over the local on-sale mirror.
+
+For each active group purchase, match its structured conditions against the
+mirrored mini-program on-sale pool, ask the model to pick and phrase a
+recommendation, and drive one group reply (native quote plus mention) under
+the per-group outbound switch. Short-link generation is intentionally out of
+scope until the sharing entry is confirmed.
+"""
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime
+
+from .contracts import IntegrationUnavailable, filter_branches, validate_filters
+from .wecom_group_outbound import outbound_key
+from .wecom_group_rules import BEIJING, _minutes, route_key
+
+
+CHECK_KIND = "wecom_group_alliance_check"
+REPLY_KIND = "wecom_group_alliance_reply"
+
+RECOMMEND_PROMPT = """你是二手手机求购的货源推荐助手。输入给出一条结构化求购（filters）和按相关度排序的候选在架商品（candidates，带 index/id/title/price/seller_uid）。
+职责：只从候选中挑选，不超过 {max_picks} 条；优先机型、容量、成色与预算最贴近的；价格单位是元。
+输出严格 JSON：{{"selected":[候选 index 整数数组],"text":"一段中文推荐文案","reason":"挑选依据"}}
+text 要求：一句总结命中条件，再逐条列出所选商品（标题与价格），结尾说明可进一步核对；总长不超过 300 字，不使用 Markdown 链接。没有合适候选时 selected 为空数组，text 说明没有符合商品。"""
+
+
+def _parse_model_json(content):
+    match = re.search(r"\{.*\}", str(content or ""), re.DOTALL)
+    return json.loads(match.group(0)) if match else None
+
+
+class AllianceDemandRecall:
+    """Recall, recommendation and outbound orchestration for group purchases."""
+
+    def __init__(self, service, pool, *, endpoint=None, model="", max_candidates=20, max_picks=3):
+        if type(max_candidates) is not int or not 1 <= max_candidates <= 50:
+            raise ValueError("alliance candidate cap must be between 1 and 50")
+        if type(max_picks) is not int or not 1 <= max_picks <= 5:
+            raise ValueError("alliance recommendation picks must be between 1 and 5")
+        self.service = service
+        self.pool = pool
+        self.endpoint = endpoint
+        self.model = model
+        self.max_candidates = max_candidates
+        self.max_picks = max_picks
+
+    @property
+    def store(self):
+        return self.service.store
+
+    @property
+    def available(self):
+        return self.pool is not None
+
+    def record(self, demand_id):
+        return self.store.get(CHECK_KIND, demand_id)
+
+    def status(self):
+        pool = self.pool.status() if self.pool is not None else None
+        return {"enabled": self.available, "pool": pool,
+                "recommendation_model": self.model or None, "max_picks": self.max_picks}
+
+    def _recommend(self, filters, candidates):
+        if not (self.endpoint and self.model) or not candidates:
+            return None
+        payload = {"filters": filters,
+                   "candidates": [{"index": index, "id": candidate["id"], "title": candidate["title"],
+                                   "price": candidate["price"], "seller_uid": candidate["seller_uid"]}
+                                  for index, candidate in enumerate(candidates[:20])]}
+        try:
+            result = self.endpoint.request("POST", "/chat/completions", {
+                "model": self.model,
+                "messages": [{"role": "system", "content": RECOMMEND_PROMPT.format(max_picks=self.max_picks)},
+                             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+                "stream": False, "max_tokens": 1024,
+            })
+            content = (result.get("choices") or [{}])[0].get("message", {}).get("content")
+            parsed = _parse_model_json(content)
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("selected"), list):
+                return None
+            selected = parsed["selected"]
+            if (not 1 <= len(selected) <= self.max_picks
+                    or any(type(index) is not int or not 0 <= index < len(candidates) for index in selected)
+                    or len(set(selected)) != len(selected)):
+                return None
+            text = parsed.get("text")
+            reason = parsed.get("reason", "")
+            if (not isinstance(text, str) or not 1 <= len(text.strip()) <= 300
+                    or not isinstance(reason, str) or len(reason) > 200
+                    or any(not character.isprintable() and character not in "\r\n" for character in text)):
+                return None
+            picks = [{"id": candidates[index]["id"], "title": candidates[index]["title"],
+                      "price": candidates[index]["price"]} for index in selected]
+            return {"selected": picks, "text": text.strip(), "reason": reason, "model": self.model}
+        except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            return None
+
+    @staticmethod
+    def _fallback_text(candidates, max_picks=3):
+        lines = [f"· {candidate['title']} ¥{candidate['price']:g}" for candidate in candidates[:max_picks]]
+        return "联盟在架货源推荐：\n" + "\n".join(lines)
+
+    def check(self, demand, route, *, force=False):
+        """Recompute one demand's alliance recall record; idempotent per pool version."""
+        observed = (self.pool.status() if self.pool is not None else {}).get("observed_at")
+        record = self.store.get(CHECK_KIND, demand["id"])
+        if (not force and record and record.get("pool_observed_at") == observed
+                and record.get("condition_version") == demand.get("condition_version")):
+            return record
+        filters = demand.get("filters") or {}
+        try:
+            validated = validate_filters(filters)
+            branches = filter_branches(validated)
+        except (ValueError, TypeError):
+            validated, branches = filters, []
+        candidates, state = [], "unavailable"
+        if branches and self.pool is not None:
+            try:
+                result = self.pool.matches(validated, limit=self.max_candidates * 2)
+            except IntegrationUnavailable:
+                candidates, state = [], "unavailable"
+            else:
+                candidates = result["candidates"][:self.max_candidates]
+                state = "matched" if candidates else "empty" if result["complete"] else "partial"
+        recommendation = self._recommend(validated, candidates) if candidates else None
+        text = recommendation["text"] if recommendation else self._fallback_text(candidates)
+        body = {"route": dict(route), "group_id": route["group_id"], "merchant_id": demand["merchant_id"],
+                "demand_id": demand["id"], "source_event_id": demand.get("group_rule_source") or "",
+                "condition_version": demand.get("condition_version"), "checked_at": self.service.clock(),
+                "pool_observed_at": observed, "state": state, "candidates": candidates,
+                "recommendation": recommendation, "text": text}
+        return self.store.put(CHECK_KIND, demand["id"], body,
+                              expected_version=record["_version"] if record else 0)
+
+    def refresh_active(self, *, limit=30):
+        if self.pool is None:
+            return 0
+        routes = self.service.group_whitelist.routes() if self.service.group_whitelist.managed else {}
+        checked = 0
+        for demand in reversed(self.store.list("demand")):
+            if checked >= limit:
+                break
+            if demand.get("state") not in ("active", "partial") or demand.get("human_paused"):
+                continue
+            group_id = demand.get("group_id")
+            route = next((entry for entry in routes.values() if entry.get("group_id") == group_id), None)
+            if route is None:
+                continue
+            try:
+                self.check(demand, route)
+            except (IntegrationUnavailable, ValueError, TypeError):
+                continue
+            checked += 1
+        return checked
+
+    def _in_work_window(self, route):
+        try:
+            settings = self.service.group_rules._settings(route_key(route))
+            city = datetime.fromtimestamp(self.service.clock(), BEIJING)
+            minute = city.hour * 60 + city.minute
+            return _minutes(settings["work_start"]) <= minute < _minutes(settings["work_end"], end=True)
+        except (ValueError, KeyError):
+            return True
+
+    def _send_gate(self, record, demand):
+        route = record["route"]
+        if self.service.group_whitelist.permit(route, sending=True) is not True:
+            return "group_outbound_disabled"
+        if self.service.settings.send_enabled is not True:
+            return "automatic_send_disabled"
+        if not self._in_work_window(route):
+            return "silent_outside_work_window"
+        control = self.service.workbench_control
+        if control is not None and not (control.group_allowed(route["group_id"])
+                                        and control.demand_group(demand) == route["group_id"]):
+            return "workbench_control_disallowed"
+        return None
+
+    def send_due(self, *, limit=5):
+        if self.pool is None:
+            return 0
+        sent = 0
+        for record in reversed(self.store.list(CHECK_KIND)):
+            if sent >= limit:
+                break
+            if record.get("state") != "matched" or not record.get("text"):
+                continue
+            demand = self.store.get("demand", record["demand_id"])
+            if (not demand or demand.get("state") not in ("active", "partial") or demand.get("human_paused")
+                    or not record.get("source_event_id")):
+                continue
+            prior = self.store.get(REPLY_KIND, record["demand_id"])
+            if (prior and prior.get("status") == "submitted"
+                    and prior.get("condition_version") == record.get("condition_version")):
+                continue
+            reason = self._send_gate(record, demand)
+            if reason:
+                if prior is None:
+                    self.store.put(REPLY_KIND, record["demand_id"], {"route": record["route"],
+                        "demand_id": record["demand_id"], "condition_version": record["condition_version"],
+                        "status": "blocked", "reason": reason, "created_at": self.service.clock()}, expected_version=0)
+                continue
+            if self._start(record, demand):
+                sent += 1
+        return sent
+
+    def _start(self, record, demand):
+        route = record["route"]
+        key = outbound_key(REPLY_KIND, route_key(route), record["demand_id"])
+        attempt = self.service.group_replies.outbound.attempt(key, {"route": route, "purchase_event_id": record["source_event_id"],
+            "condition_version": record["condition_version"], "demand_id": record["demand_id"]},
+            lambda: self._prepare(record, demand, key))
+        action = self.store.get(self.service.group_replies.outbound.kind, key)
+        submitted = attempt.get("status") == "submitted" or bool(action and action.get("status") == "submitted")
+        prior = self.store.get(REPLY_KIND, record["demand_id"])
+        self.store.put(REPLY_KIND, record["demand_id"], {"route": route, "demand_id": record["demand_id"],
+            "condition_version": record["condition_version"], "status": "submitted" if submitted else "blocked",
+            "reason": "" if submitted else (action or attempt).get("reason", "attempt_not_reconciled"),
+            "action_key": key, "created_at": self.service.clock(),
+            "updated_at": self.service.clock()},
+            expected_version=prior["_version"] if prior else 0)
+        return True
+
+    def _prepare(self, record, demand, key):
+        if reason := self._send_gate(record, demand):
+            return None, reason
+        source = self.service.group_replies.outbound._approved_source(record["route"], record["source_event_id"])
+        if source is None:
+            return None, "native_quote_unverified"
+        current = self.store.get(CHECK_KIND, record["demand_id"])
+        if not current or current.get("text") != record.get("text") or current.get("state") != "matched":
+            return None, "recommendation_changed"
+        action, reason = self.service.group_replies.outbound.native_action(
+            key=key, route=record["route"], quote={**source, "text": source["content"].get("text")},
+            text=record["text"], merchant=demand["merchant_id"], sender=source["sender_id"], mention=True)
+        if action is None:
+            return None, reason
+        if self._send_gate(record, demand):
+            return None, "gates_changed"
+        return action, None

@@ -96,7 +96,7 @@ def validate_config(config_file=None):
     required = {"original_settings_file", "source_directory", "source_commit", "group_routes_file", "members_options"}
     optional = {"hold_reason", "python_executable", "backend_port", "ui_port", "frontend",
                 "original_settings_sha256", "snapshot_archive_sha256", "local_reply", "local_patrol",
-                "native_group_onboarding", "doris", "supply_bridge"}
+                "native_group_onboarding", "doris", "supply_bridge", "alliance_onsale"}
     if not required <= deployment.keys() or set(deployment) - required - optional:
         raise ValueError("invalid main deployment settings")
     source = _absolute(deployment["source_directory"], directory=True)
@@ -145,6 +145,18 @@ def validate_config(config_file=None):
     native = deployment.get("native_group_onboarding", False)
     if type(native) is not bool or "native_groups" in options:
         raise ValueError("native group onboarding must be explicitly enabled by the managed configuration")
+    alliance = deployment.get("alliance_onsale")
+    if alliance is not None:
+        if (not isinstance(alliance, dict) or set(alliance) != {"enabled", "refresh_seconds", "db_file"}
+                or type(alliance.get("enabled")) is not bool or "doris" not in deployment):
+            raise ValueError("alliance_onsale requires enabled, refresh_seconds, db_file and doris settings")
+        if alliance["enabled"]:
+            refresh = alliance.get("refresh_seconds", 600)
+            if type(refresh) is not int or not 120 <= refresh <= 86400:
+                raise ValueError("alliance_onsale refresh_seconds must be between 120 and 86400")
+            db_file = alliance.get("db_file")
+            if db_file is not None and not isinstance(db_file, str):
+                raise ValueError("alliance_onsale db_file must be an absolute path string")
     directory = _absolute(settings.data_dir, directory=True)
     _database(directory / "trade.sqlite3", settings.scope)
     policy = _database(directory / "workbench-management.sqlite3", settings.scope + ":workbench")

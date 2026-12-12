@@ -1,0 +1,215 @@
+"""Offline unit coverage for demand-side alliance recall and recommendation."""
+
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from middle_platform.alliance_recall import CHECK_KIND, REPLY_KIND, AllianceDemandRecall
+from middle_platform.contracts import IntegrationUnavailable
+from middle_platform.posting_compliance import wecom_event_id
+from middle_platform.store import TradeStore
+from middle_platform.wecom_group_outbound import OfflineWeComChannel, WeComGroupOutbound
+from middle_platform.wecom_group_rules import route_key
+from tests.test_trade_business import Clock
+
+
+ROUTE = {"scope": "alliance-recall-test", "account_id": "account-1", "binding_id": "binding-1",
+         "group_id": "R:alliance-group"}
+
+
+class Pool:
+    def __init__(self, candidates=None, observed_at=100.0, complete=True, fail=False):
+        self.candidates = candidates if candidates is not None else []
+        self.observed_at = observed_at
+        self.complete = complete
+        self.fail = fail
+
+    def status(self):
+        return {"enabled": True, "available": True, "complete": self.complete,
+                "total_rows": 1, "model_extracted": 0, "observed_at": self.observed_at, "last_error": ""}
+
+    def matches(self, filters, *, limit=20):
+        if self.fail:
+            raise IntegrationUnavailable("pool unavailable")
+        return {"source": "alliance_onsale", "dataset_id": "alliance-onsale-v1", "available": True,
+                "complete": self.complete, "observed_at": self.observed_at, "total_rows": 1,
+                "candidates": self.candidates[:limit]}
+
+
+def candidate(commodity_id="2001", title="iPhone 15 Pro 256G 黑色 靓机", price=2800.0):
+    return {"id": commodity_id, "seller_uid": "77", "price": price, "title": title, "matched_fields": {}}
+
+
+def endpoint(answers):
+    calls = []
+
+    def request(method, path, body):
+        calls.append(body)
+        if not answers:
+            raise AssertionError("unexpected extra recommendation call")
+        return answers.pop(0)
+
+    transport = type("Transport", (), {"request": staticmethod(request)})()
+    return transport, calls
+
+
+def completion(content):
+    return {"choices": [{"message": {"content": content}}]}
+
+
+class Harness:
+    def __init__(self, tmp_path, *, sending=True, send_enabled=True, work=("00:00", "24:00"),
+                 candidates=None, observed_at=100.0, complete=True, pool_fail=False,
+                 recommendation=None, model="deepseek-v4-flash"):
+        self.clock = Clock()
+        self.store = TradeStore(str(tmp_path / "trade.sqlite3"), ROUTE["scope"], clock=self.clock)
+        self.gate = {"sending": sending}
+        whitelist = Mock()
+        whitelist.managed = True
+        whitelist.routes.return_value = {route_key(ROUTE): dict(ROUTE)}
+        whitelist.permit.side_effect = lambda route, sending=False: self.gate["sending"] if sending else True
+        settings = Mock()
+        settings.send_enabled = send_enabled
+        group_rules = Mock()
+        group_rules._settings.return_value = {"work_start": work[0], "work_end": work[1]}
+        channel = OfflineWeComChannel(
+            lambda route: {"route": dict(ROUTE), "operations": ["native_mention_and_quote", "native_quote"]},
+            lambda route: {"route": dict(ROUTE), "members": [
+                {"merchant_id": "buyer", "member_id": "buyer", "current": True, "verified": True,
+                 "mentionable": True}]})
+        outbound = WeComGroupOutbound(self.store, self.clock, channel=channel,
+                                      source_current=lambda event, sending=False: True)
+        group_replies = Mock()
+        group_replies.outbound = outbound
+        service = Mock()
+        service.store = self.store
+        service.clock = self.clock
+        service.group_whitelist = whitelist
+        service.settings = settings
+        service.workbench_control = None
+        service.group_rules = group_rules
+        service.group_replies = group_replies
+        self.service = service
+        self.pool = Pool(candidates=candidates, observed_at=observed_at, complete=complete, fail=pool_fail)
+        transport, self.model_calls = endpoint(recommendation if recommendation is not None else [])
+        self.recall = AllianceDemandRecall(service, self.pool, endpoint=transport, model=model)
+
+    def source_event(self, sender="buyer", message_id="msg-1", text="求购 iPhone 15 Pro 256G 一台"):
+        event_id = wecom_event_id(ROUTE["binding_id"], ROUTE["account_id"], ROUTE["group_id"], message_id)
+        event = {**ROUTE, "event_id": event_id, "message_id": message_id, "sender_id": sender,
+                 "occurred_at": 10, "type": "wechat.message", "direction": "in",
+                 "conversation_id": ROUTE["group_id"], "content": {"text": text}}
+        self.store.finish_event(event_id, event, {"accepted": True})
+        return event
+
+    def demand(self, event_id="", filters=None, state="active", paused=False, cv=1, demand_id="demand-1"):
+        body = {"merchant_id": "buyer", "buyer_id": "buyer", "group_id": ROUTE["group_id"], "state": state,
+                "human_paused": paused, "condition_version": cv, "quantity": 1, "completed_quantity": 0,
+                "filters": filters or {"model": "iPhone 15 Pro", "capacity": "256G"},
+                "group_rule_source": event_id or "source-event"}
+        self.store.put("demand", demand_id, body)
+        return {**body, "id": demand_id}
+
+
+RECOMMENDED = json.dumps({"selected": [0], "text": "本群联盟货盘有符合 iPhone 15 Pro 256G 的商品："
+                          "· iPhone 15 Pro 256G ¥2800，可进一步核对。", "reason": "机型容量一致"}, ensure_ascii=False)
+
+
+def test_check_matches_and_stores_recommendation(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"])
+    record = harness.recall.check(demand, ROUTE)
+    assert record["state"] == "matched" and len(record["candidates"]) == 1
+    assert record["recommendation"]["selected"][0]["id"] == "2001"
+    assert record["text"].startswith("本群联盟货盘有符合")
+    again = harness.recall.check(demand, ROUTE)
+    assert again["checked_at"] == record["checked_at"] and len(harness.model_calls) == 1
+
+
+def test_check_empty_when_pool_complete_and_no_candidates(tmp_path):
+    harness = Harness(tmp_path, candidates=[])
+    demand = harness.demand()
+    record = harness.recall.check(demand, ROUTE)
+    assert record["state"] == "empty"
+    assert record["recommendation"] is None and record["text"] == "联盟在架货源推荐：\n"
+
+
+def test_check_partial_when_pool_coverage_incomplete(tmp_path):
+    harness = Harness(tmp_path, candidates=[], complete=False)
+    record = harness.recall.check(harness.demand(), ROUTE)
+    assert record["state"] == "partial"
+
+
+def test_check_unavailable_when_pool_fails(tmp_path):
+    harness = Harness(tmp_path, pool_fail=True)
+    record = harness.recall.check(harness.demand(), ROUTE)
+    assert record["state"] == "unavailable"
+
+
+def test_model_failure_falls_back_to_listing_text(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[{"choices": []}])
+    record = harness.recall.check(harness.demand(), ROUTE)
+    assert record["state"] == "matched" and record["recommendation"] is None
+    assert record["text"] == "联盟在架货源推荐：\n· iPhone 15 Pro 256G 黑色 靓机 ¥2800"
+
+
+def test_refresh_active_skips_paused_and_unrouted_demands(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    harness.demand(demand_id="active")
+    harness.demand(demand_id="paused", paused=True)
+    checked = harness.recall.refresh_active()
+    assert checked == 1
+    assert harness.recall.record("active")["state"] == "matched"
+    assert harness.recall.record("paused") is None
+
+
+def test_send_due_submits_once_per_condition_version(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"])
+    harness.recall.check(demand, ROUTE)
+    sent = harness.recall.send_due()
+    assert sent == 1
+    plan = harness.store.get(REPLY_KIND, "demand-1")
+    assert plan["status"] == "submitted"
+    action = harness.service.group_replies.outbound.channel.calls[-1]
+    assert action["operation"] == "native_mention_and_quote"
+    assert action["text"] == harness.recall.record("demand-1")["text"]
+    assert harness.recall.send_due() == 0
+
+
+def test_send_due_blocked_without_group_outbound_toggle_then_retries(tmp_path):
+    harness = Harness(tmp_path, sending=False, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"])
+    harness.recall.check(demand, ROUTE)
+    assert harness.recall.send_due() == 0
+    plan = harness.store.get(REPLY_KIND, "demand-1")
+    assert plan["status"] == "blocked" and plan["reason"] == "group_outbound_disabled"
+    harness.gate["sending"] = True
+    assert harness.recall.send_due() == 1
+    assert harness.store.get(REPLY_KIND, "demand-1")["status"] == "submitted"
+
+
+def test_send_due_blocked_when_send_disabled(tmp_path):
+    harness = Harness(tmp_path, send_enabled=False, candidates=[candidate()], recommendation=[{"choices": []}])
+    event = harness.source_event()
+    harness.recall.check(harness.demand(event["event_id"]), ROUTE)
+    assert harness.recall.send_due() == 0
+    plan = harness.store.get(REPLY_KIND, "demand-1")
+    assert plan["status"] == "blocked" and plan["reason"] == "automatic_send_disabled"
+
+
+def test_send_due_silent_outside_work_window(tmp_path):
+    harness = Harness(tmp_path, work=("09:00", "10:00"), candidates=[candidate()], recommendation=[{"choices": []}])
+    event = harness.source_event()
+    harness.recall.check(harness.demand(event["event_id"]), ROUTE)
+    assert harness.recall.send_due() == 0
+    assert harness.store.get(REPLY_KIND, "demand-1")["reason"] == "silent_outside_work_window"
+
+
+def test_record_missing_until_checked(tmp_path):
+    harness = Harness(tmp_path)
+    assert harness.recall.record("demand-1") is None

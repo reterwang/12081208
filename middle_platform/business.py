@@ -93,6 +93,7 @@ class TradeService:
         self.group_arrival_push = WeComGroupArrivalPush(self)
         self.new_seller = WeComNewSeller(self, new_seller_reader)
         self.message_supplies = GroupMessageSupplies(self)
+        self.alliance_recall = None
 
     @staticmethod
     def _group_related(row):

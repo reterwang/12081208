@@ -33,7 +33,7 @@ def post(**overrides):
     return {**ROUTE, "sender_id": "sender-1", "text": TEXT, **overrides}
 
 
-def backend(client, bridge=None, catalog=None, whitelist=None):
+def backend(client, bridge=None, catalog=None, whitelist=None, shortlink=None):
     if bridge is None:
         bridge = Mock()
         bridge.resolve.return_value = {"doris_uid": "100"}
@@ -44,12 +44,29 @@ def backend(client, bridge=None, catalog=None, whitelist=None):
     if whitelist is None:
         whitelist = Mock()
         whitelist.category.return_value = "production"
-    return DorisSupplyBackend(client, bridge, Clock(), catalog=catalog, whitelist=whitelist)
+    return DorisSupplyBackend(client, bridge, Clock(), catalog=catalog, whitelist=whitelist,
+                              shortlink=shortlink)
 
 
 def commodity(commodity_id="2001", price=280000, title="iPhone 15 Pro 256G 国行"):
     return {"commodity_id": commodity_id, "commodity_title": title, "commodity_text": "",
             "commodity_price": price, "commodity_state": 1}
+
+
+def seller(commodity_id="2001", seller_uid="100"):
+    return {"commodity_id": commodity_id, "seller_uid": seller_uid}
+
+
+def member(uid="100", group_id="c8bc7821-ea2f-463f-a3ad-f5749fb85fce", group_name="侠客联盟麒麟贸易群"):
+    return {"uid": uid, "group_id": group_id, "group_name": group_name}
+
+
+def shortlink(link="#小程序://侠客汇/TEST"):
+    fake = Mock()
+    fake.collection_create.return_value = {"collection_id": "9", "version": "1",
+                                           "selected_item_count": 1}
+    fake.collection_link.return_value = link
+    return fake
 
 
 def test_parse_product_conditions_extracts_price_capacity_and_models():
@@ -174,6 +191,52 @@ def test_query_goods_returns_incomplete_read_only_catalog():
 def test_product_link_never_generates_an_outbound_entry():
     with pytest.raises(IntegrationUnavailable):
         backend(QueuedClient([])).product_link(["2001"], "viewer")
+
+
+def test_product_link_creates_collection_and_returns_short_link():
+    fake = shortlink()
+    client = QueuedClient([[seller()], [member()]])
+    result = backend(client, shortlink=fake).product_link(["2001"], "viewer")
+    assert result == "#小程序://侠客汇/TEST"
+    assert fake.collection_create.call_count == 1
+    args, kwargs = fake.collection_create.call_args
+    assert args[0] == "c8bc7821-ea2f-463f-a3ad-f5749fb85fce"
+    assert args[1] == ["2001"]
+    assert kwargs["name"].startswith("侠客联盟麒麟贸易群-商品集-")
+    fake.collection_link.assert_called_once_with("9")
+    assert "dw_hero_alliance_fixed_price_info_detail_rt_view" in client.queries[0][0]
+    assert "alliance_member_period" in client.queries[1][0]
+
+
+def test_product_link_preserves_product_order_in_collection_selection():
+    fake = shortlink()
+    client = QueuedClient([[seller("2002", "100"), seller("2001", "100")], [member()]])
+    backend(client, shortlink=fake).product_link(["2002", "2001"], "viewer")
+    assert fake.collection_create.call_args.args[1] == ["2002", "2001"]
+
+
+def test_product_link_requires_a_single_alliance_group():
+    fake = shortlink()
+    client = QueuedClient([[seller("2001", "100"), seller("2002", "101")],
+                           [member("100", group_id="group-a"), member("101", group_id="group-b")]])
+    with pytest.raises(IntegrationUnavailable, match="多个联盟群"):
+        backend(client, shortlink=fake).product_link(["2001", "2002"], "viewer")
+    assert not fake.collection_create.called
+
+
+def test_product_link_unavailable_when_commodity_unknown():
+    fake = shortlink()
+    with pytest.raises(IntegrationUnavailable, match="不在在架目录"):
+        backend(QueuedClient([[], []]), shortlink=fake).product_link(["2001"], "viewer")
+    assert not fake.collection_create.called
+
+
+def test_product_link_rejects_duplicate_or_empty_identities():
+    fake = shortlink()
+    for broken in ([], ["2001", "2001"]):
+        with pytest.raises(ValueError):
+            backend(QueuedClient([]), shortlink=fake).product_link(broken, "viewer")
+    assert not fake.collection_create.called
 
 
 def test_repair_pairings_delegates_to_bridge():

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import datetime
 
 import pymysql
 
@@ -111,12 +112,14 @@ class DorisClient:
 class DorisSupplyBackend:
     """query_goods + per-candidate supply checks over the Doris alliance catalog."""
 
-    def __init__(self, client, bridge, clock, *, catalog=None, whitelist=None, poll_seconds=60):
+    def __init__(self, client, bridge, clock, *, catalog=None, whitelist=None, poll_seconds=60,
+                 shortlink=None):
         self.client = client
         self.bridge = bridge
         self.clock = clock
         self.catalog = catalog
         self.whitelist = whitelist
+        self.shortlink = shortlink
         self.poll_seconds = poll_seconds
         if type(poll_seconds) is not int or not 10 <= poll_seconds <= 3600:
             raise ValueError("supply recheck interval must be between 10 and 3600 seconds")
@@ -215,8 +218,57 @@ class DorisSupplyBackend:
                 "source": SOURCE, "dataset_id": DATASET_ID, "synthetic": False,
                 "products": products, "catalog_version": str(self.clock())}
 
+    def _collection_group(self, commodity_ids):
+        """Map commodity ids to their sellers' single active alliance group."""
+        placeholders = ",".join("%s" for _ in commodity_ids)
+        external = self.client.query(
+            f"SELECT commodity_id, seller_uid FROM {EXTERNAL_VIEW} "
+            f"WHERE commodity_id IN ({placeholders})", tuple(commodity_ids))
+        sellers = {}
+        for row in external:
+            sellers.setdefault(str(row["commodity_id"]), str(row["seller_uid"]))
+        missing = [identifier for identifier in commodity_ids if identifier not in sellers]
+        if missing:
+            missing_placeholders = ",".join("%s" for _ in missing)
+            internal = self.client.query(
+                f"SELECT c.commodity_id AS commodity_id, c.seller_uid AS seller_uid "
+                f"FROM {INTERNAL_INDEX} c WHERE c.terminal_source=2 "
+                f"AND c.commodity_id IN ({missing_placeholders})", tuple(missing))
+            for row in internal:
+                sellers.setdefault(str(row["commodity_id"]), str(row["seller_uid"]))
+        missing = [identifier for identifier in commodity_ids if identifier not in sellers]
+        if missing:
+            raise IntegrationUnavailable("商品不存在或已不在在架目录，无法生成商品集")
+        uids = sorted(set(sellers.values()))
+        uid_placeholders = ",".join("%s" for _ in uids)
+        members = self.client.query(
+            f"SELECT m.uid, g.group_id AS group_id, g.group_name AS group_name "
+            f"FROM {MEMBER_TABLE} m "
+            f"LEFT JOIN {GROUP_TABLE} g ON g.group_id = COALESCE(m.active_group_id, m.group_id) "
+            f"WHERE m.uid IN ({uid_placeholders}) AND m.active_flag=1 AND m.state=1 AND g.state=1 "
+            f"ORDER BY m.joined_time DESC", tuple(uids))
+        groups = {}
+        for row in members:
+            groups.setdefault(str(row["uid"]), {"group_id": str(row["group_id"]),
+                                                "group_name": str(row.get("group_name") or "")})
+        ungrouped = [uid for uid in uids if uid not in groups]
+        if ungrouped:
+            raise IntegrationUnavailable("卖家当前不在任何有效联盟群，无法生成商品集")
+        if len({(group["group_id"], group["group_name"]) for group in groups.values()}) != 1:
+            raise IntegrationUnavailable("商品分属多个联盟群，无法合并为一个商品集")
+        return groups[uids[0]]
+
     def product_link(self, product_ids, viewer_id):
-        raise IntegrationUnavailable("Doris 货源核对不生成自动外发入口，链接需人工或正式接口提供")
+        if self.shortlink is None:
+            raise IntegrationUnavailable("Doris 货源核对不生成自动外发入口，链接需人工或正式接口提供")
+        if not isinstance(product_ids, list) or not product_ids or len(set(product_ids)) != len(product_ids):
+            raise ValueError("product links require unique product identities")
+        identifiers = [str(identifier) for identifier in product_ids]
+        group = self._collection_group(identifiers)
+        timestamp = datetime.fromtimestamp(self.clock()).strftime("%m-%d %H:%M")
+        name = f"{group['group_name'] or '联盟'}-商品集-{timestamp}"
+        created = self.shortlink.collection_create(group["group_id"], identifiers, name=name)
+        return self.shortlink.collection_link(created["collection_id"])
 
     def repair_pairings(self, group_id, *, limit=None):
         try:

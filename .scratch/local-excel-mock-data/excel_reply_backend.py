@@ -9,6 +9,8 @@ import threading
 
 import local_reply_backend
 from middle_platform import server
+from middle_platform.alliance_shortlink import AllianceShortlinkClient
+from middle_platform.alliance_weiling import alliance_outbound
 from middle_platform.alliance_onsale import AllianceOnsalePool
 from middle_platform.alliance_recall import AllianceDemandRecall
 from middle_platform.contracts import IntegrationUnavailable
@@ -67,7 +69,7 @@ def alliance_settings(deployment, config_path):
         raise ValueError("alliance_onsale settings require enabled, refresh_seconds and db_file")
     if not alliance["enabled"]:
         return {"enabled": False}
-    refresh = alliance.get("refresh_seconds", 300)
+    refresh = alliance.get("refresh_seconds", 600)
     if type(refresh) is not int or not 120 <= refresh <= 86400:
         raise ValueError("alliance_onsale refresh_seconds must be between 120 and 86400")
     db_file = alliance.get("db_file") or str(Path(config_path).with_name("alliance-onsale.sqlite3"))
@@ -78,9 +80,23 @@ def alliance_settings(deployment, config_path):
     return {"enabled": True, "refresh_seconds": refresh, "db_file": db_file}
 
 
+def shortlink_settings(deployment):
+    shortlink = deployment.get("alliance_shortlink")
+    if shortlink is None:
+        return {"enabled": False}
+    if (not isinstance(shortlink, dict) or set(shortlink) != {"enabled", "base_url", "cookie", "timeout_seconds"}
+            or type(shortlink.get("enabled")) is not bool):
+        raise ValueError("invalid alliance shortlink settings")
+    if not shortlink["enabled"]:
+        return {"enabled": False}
+    return {"enabled": True, "client": AllianceShortlinkClient(
+        {field: shortlink[field] for field in ("base_url", "cookie", "timeout_seconds")})}
+
+
 def validate_config(filename, excel_config=None):
     config = local_reply_backend.validate_config(filename)
     deployment = json.loads(Path(filename).read_text(encoding="utf-8-sig"))
+    shortlink_settings(deployment)
     doris = doris_settings(deployment)
     if doris["enabled"]:
         return config, None, doris
@@ -113,7 +129,11 @@ class ExcelIdentityBackend(LocalSampleInventoryBackend):
                 "membership_state": "joined"}
 
     def _whitelist_group_active(self, group_id):
-        return self.group_whitelist.permit({**self.route, "group_id": group_id})
+        snapshot = self.group_whitelist.snapshot()
+        if snapshot.get("available") is not True:
+            return False
+        return any(row.get("active") and row.get("intake") is True and row["route"]["group_id"] == group_id
+                   for row in snapshot["routes"])
 
     def query_goods(self, viewer_id, filters, *, seller_id="", group_id=""):
         self._require_current_merchant(viewer_id)
@@ -201,11 +221,20 @@ class MultigroupSupplyRunner:
                     self.next_alliance_refresh_at = self.service.clock() + 120
 
     def eligible(self, batch):
-        return (batch.get("type") == "wechat.message" and batch.get("created_at", 0) > self.started_at
+        return (batch.get("type") == "wechat.message" and batch.get("created_at", 0) > self._batch_started_at(batch)
                 and batch.get("events") and self.service.group_work_current(batch)
                 and all(isinstance(event, dict) and event.get("type") == "wechat.message"
                         and event.get("direction") == "in" and not is_wecom_recovery(event)
                         for event in batch["events"]))
+
+    def _batch_started_at(self, batch):
+        source = next(iter(batch.get("events") or ()), None)
+        if isinstance(source, dict):
+            route = {field: source.get(field) for field in ("scope", "account_id", "binding_id", "group_id")}
+            epoch = self.service.group_whitelist.epoch(route)
+            if epoch and epoch.get("started_at"):
+                return epoch["started_at"]
+        return self.started_at
 
     def _managed_production_groups(self):
         snapshot = self.service.group_whitelist.snapshot()
@@ -256,7 +285,7 @@ class MultigroupSupplyRunner:
             for group_id in self._managed_production_groups():
                 try:
                     self.supply.repair_pairings(group_id)
-                except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
+                except Exception:
                     continue
             self.next_repair_at = service.clock() + self.repair_seconds
         return {"outcome": "done" if processed else "nothing",
@@ -274,6 +303,7 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
         members_reader = lambda route: reader(route, force_refresh=True)
     deployment = json.loads(Path(filename).read_text(encoding="utf-8-sig"))
     alliance = alliance_settings(deployment, filename)
+    shortlink = shortlink_settings(deployment)
     application = local_reply_backend.create_app(filename, members_reader=members_reader,
                                                  recognizer=recognizer, start_worker=False)
     service = application.extensions["trade_service"]
@@ -282,25 +312,49 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
     backend = object.__new__(DorisIdentityBackend)
     backend.__dict__.update(previous_backend.__dict__)
     backend.group_whitelist = service.group_whitelist
-    client = DorisClient(doris["conn"])
+    import pymysql
+
+    service.recognizer = CatalogTradeRecognizer(service.recognizer.endpoint, service.recognizer.model,
+        service.recognizer.catalog, max_calls=service.recognizer.max_calls,
+        max_tokens=service.recognizer.max_tokens)
+    def dict_connect(**keywords):
+        return pymysql.connect(**keywords, cursorclass=pymysql.cursors.DictCursor)
+
+    client = DorisClient(doris["conn"], connect=dict_connect)
+
+    def group_route(group_id):
+        fallback = None
+        for route in service.group_whitelist.routes().values():
+            if route["group_id"] != group_id:
+                continue
+            if service.group_whitelist.epoch(route) is not None:
+                return route
+            fallback = fallback or route
+        return fallback or {**config["route"], "group_id": group_id}
+
     def directory_reader(group_id):
         try:
             return {member["member_id"]: member["nickname"]
-                    for member in members_reader({**config["route"], "group_id": group_id})["members"]}
+                    for member in members_reader(group_route(group_id))["members"]}
         except Exception:
             return {}
 
     bridge = SupplyBridge(service.store, service.clock, aes_key_hex=doris["aes_key"],
         member_reader=backend.member_rows, directory_reader=directory_reader)
     backend.supply_backend = DorisSupplyBackend(client, bridge, service.clock,
-        catalog=getattr(service.recognizer, "catalog", None), whitelist=service.group_whitelist)
+        catalog=getattr(service.recognizer, "catalog", None), whitelist=service.group_whitelist,
+        shortlink=shortlink.get("client"))
     if alliance["enabled"]:
         pool = AllianceOnsalePool(alliance["db_file"], client, service.clock,
             catalog=getattr(service.recognizer, "catalog", None),
             endpoint=getattr(service.recognizer, "endpoint", None),
             model=getattr(service.recognizer, "model", "") or "",
             refresh_seconds=alliance["refresh_seconds"])
-        service.alliance_recall = AllianceDemandRecall(service, pool,
+        import wecom_members
+
+        outbound = (alliance_outbound(service, config["members_options"], directory=wecom_members)
+                    if shortlink["enabled"] and service.settings.send_enabled else None)
+        service.alliance_recall = AllianceDemandRecall(service, pool, outbound=outbound,
             endpoint=getattr(service.recognizer, "endpoint", None),
             model=getattr(service.recognizer, "model", "") or "")
     service.backend = backend
@@ -316,12 +370,22 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
                                     alliance=service.alliance_recall, stop_event=stop)
     service.run = runner.run
     runner.start_alliance_refresh_worker()
+    previous_guard = service.store.action_guard
+
+    def allowed(action):
+        if action["kind"] != "batch_work":
+            return previous_guard(action)
+        batch = service.store.get("batch", action["payload"]["batch_id"])
+        return bool(batch and runner.eligible(batch) and manager.action_allowed(action))
+
+    service.store.action_guard = allowed
     application.extensions.update(local_doris_source={"enabled": True, "inventory_source": "doris_alliance",
         "data_source": "doris", "dataset_id": DATASET_ID, "match_from": "bridged_merchant_uid",
         "recheck_before_reply": False, "historical_processing_held": True,
         "pending_batch_scope": "fresh_whitelisted_groups", "bridge": "decrypted_nickname_exact_match"})
     application.extensions["alliance_onsale"] = (service.alliance_recall.status()
                                                   if service.alliance_recall else {"enabled": False})
+    application.extensions["alliance_shortlink"] = {"enabled": shortlink["enabled"]}
 
     @application.after_request
     def doris_health(response):
@@ -330,7 +394,8 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
         if request.path == "/healthz" and response.status_code == 200 and response.is_json:
             response.set_data(application.json.dumps({**response.get_json(),
                 "local_doris_source": application.extensions["local_doris_source"],
-                "alliance_onsale": application.extensions["alliance_onsale"]}))
+                "alliance_onsale": application.extensions["alliance_onsale"],
+                "alliance_shortlink": application.extensions["alliance_shortlink"]}))
         return response
 
     if start_worker:

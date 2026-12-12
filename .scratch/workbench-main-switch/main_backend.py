@@ -96,7 +96,7 @@ def validate_config(config_file=None):
     required = {"original_settings_file", "source_directory", "source_commit", "group_routes_file", "members_options"}
     optional = {"hold_reason", "python_executable", "backend_port", "ui_port", "frontend",
                 "original_settings_sha256", "snapshot_archive_sha256", "local_reply", "local_patrol",
-                "native_group_onboarding", "doris", "supply_bridge", "alliance_onsale"}
+                "native_group_onboarding", "doris", "supply_bridge", "alliance_onsale", "alliance_shortlink"}
     if not required <= deployment.keys() or set(deployment) - required - optional:
         raise ValueError("invalid main deployment settings")
     source = _absolute(deployment["source_directory"], directory=True)
@@ -113,10 +113,13 @@ def validate_config(config_file=None):
     if not isinstance(environment, dict):
         raise ValueError("original environment must be an object")
     settings = Settings.from_env(environment)
+    alliance_sending = all(isinstance(deployment.get(section), dict)
+                           and deployment[section].get("enabled") is True
+                           for section in ("doris", "alliance_onsale", "alliance_shortlink"))
     if any(getattr(settings, field) for field in (
-        "send_enabled", "reply_planning_enabled", "sandbox_enabled", "feishu_enabled",
+        "reply_planning_enabled", "sandbox_enabled", "feishu_enabled",
         "posting_compliance_enabled", "posting_reminders_enabled", "wecom_test_quote_enabled",
-    )) or settings.group_test_inventory_file:
+    )) or settings.group_test_inventory_file or settings.send_enabled and not alliance_sending:
         raise ValueError("automatic rules, CSV integration and all external sends must remain disabled")
     route = {"scope": settings.scope, **{field: params["Q13_WECOM_" + field.upper()]
               for field in ROUTE_FIELDS if field != "scope"}}
@@ -167,7 +170,7 @@ def validate_config(config_file=None):
     hold_reason = deployment.get("hold_reason", USER_CONFIG["hold_reason"])
     if not isinstance(hold_reason, str) or not hold_reason.strip() or len(hold_reason) > 2000:
         raise ValueError("a concise processing hold reason is required")
-    settings = replace(settings, wecom_group_mode="test", wecom_group_routes_file=str(routes_file),
+    settings = replace(settings, wecom_group_mode="production" if alliance_sending else "test", wecom_group_routes_file=str(routes_file),
         posting_account_id=route["account_id"], posting_binding_id=route["binding_id"], posting_group_id=route["group_id"])
     return {"settings": settings, "route": route, "start_at": start_at,
             "native": native, "members_options": {**options, **({"native_groups": True, "cache_seconds": 0} if native else {})},

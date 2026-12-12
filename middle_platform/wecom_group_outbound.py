@@ -35,12 +35,110 @@ class OfflineWeComChannel:
         return {"action": action, "status": "submitted", "receipt_id": "offline:" + action["action_key"]}
 
 
+class WeComExecChannel:
+    """Live Weiling ExecCommand loopback channel for native group replies.
+
+    Holds no credentials or endpoints; the runtime injects the loopback
+    transport, live Client ID, native roster and merchant mapping. Quote uses
+    command 11068 (reply to message) and mention uses 11069 (group @),
+    matching the SCRM loopback conventions.
+    """
+
+    def __init__(self, *, transport, client_for, roster_reader, merchant_for,
+                 mention_text="请查看上面的回复。"):
+        if not all(callable(item) for item in (transport, client_for, roster_reader, merchant_for)):
+            raise ValueError("Weiling ExecCommand channel requires injected transport and readers")
+        if not isinstance(mention_text, str) or not mention_text.strip() or len(mention_text) > 200:
+            raise ValueError("native mention text must be a short printable string")
+        self.transport = transport
+        self.client_for = client_for
+        self.roster_reader = roster_reader
+        self.merchant_for = merchant_for
+        self.mention_text = mention_text
+
+    def capabilities(self, route):
+        return {"route": dict(route), "operations": [NATIVE_QUOTE, NATIVE_MENTION_AND_QUOTE, NATIVE_MENTION]}
+
+    def roster(self, route, sender=None):
+        proof = self.roster_reader(dict(route))
+        if not isinstance(proof, dict) or proof.get("route") != route or not isinstance(proof.get("members"), list):
+            raise ValueError("native roster proof is unavailable")
+        members = []
+        for member in proof["members"]:
+            if (not isinstance(member, dict) or member.get("current") is not True
+                    or member.get("verified") is not True or not valid_id(member.get("member_id"))):
+                continue
+            if sender is not None and member["member_id"] != sender:
+                continue
+            try:
+                merchant = self.merchant_for(dict(route), member["member_id"])
+            except Exception:
+                merchant = ""
+            if not isinstance(merchant, str) or not merchant.strip():
+                continue
+            members.append({"member_id": member["member_id"], "merchant_id": merchant,
+                            "current": True, "verified": True, "mentionable": True})
+        return {"route": dict(route), "members": members}
+
+    def submit(self, action, *, save_steps=None, verify=None):
+        route, operation = action["route"], action["operation"]
+        receipt_id = "wecom:" + action["action_key"]
+        commands = []
+        if operation in (NATIVE_QUOTE, NATIVE_MENTION_AND_QUOTE):
+            commands.append(("quote", 11068, {"conversation_id": route["group_id"],
+                "message_id": action["quote"]["message_id"], "text": action["text"]}))
+        if operation in (NATIVE_MENTION, NATIVE_MENTION_AND_QUOTE):
+            commands.append(("mention", 11069, {"conversation_id": route["group_id"],
+                "content": self.mention_text if operation == NATIVE_MENTION_AND_QUOTE else action["text"],
+                "at_list": action["mention_member_ids"]}))
+        steps = {}
+        status = "failed"
+        for step, command, data in commands:
+            try:
+                client = self.client_for(dict(route))
+                if verify:
+                    verify()
+            except Exception:
+                steps[step] = "not_sent"
+            else:
+                steps[step] = "unknown"
+                if save_steps:
+                    save_steps(dict(steps))
+                try:
+                    response = self.transport(client, command, data)
+                    if self._submitted(response, client, command):
+                        steps[step] = "submitted"
+                except Exception:
+                    pass
+            if save_steps:
+                save_steps(dict(steps))
+            if steps[step] != "submitted":
+                status = "partial" if "submitted" in steps.values() else (
+                    "unknown" if steps[step] == "unknown" else "failed")
+                break
+            status = "submitted"
+        return {"action": action, "status": status, "receipt_id": receipt_id, "steps": steps}
+
+    @staticmethod
+    def _submitted(response, client, command):
+        if not isinstance(response, dict) or str(response.get("code")) != "200":
+            return False
+        if str(response.get("type", command)) != str(command) or str(response.get("client", client)) != str(client):
+            return False
+        data = response.get("data")
+        if data is not None and not isinstance(data, dict):
+            return False
+        return all(layer.get("success", True) is True and not layer.get("error")
+                   and layer.get("error_code") in (None, "", 0, "0")
+                   and str(layer.get("code", 200)) in ("0", "200") for layer in (response, data or {}))
+
+
 class WeComGroupOutbound:
     kind = "wecom_group_native_outbound"
 
     def __init__(self, store, clock, channel=None, source_current=None):
-        if channel is not None and type(channel) is not OfflineWeComChannel:
-            raise ValueError("native outbound requires an explicit offline channel")
+        if channel is not None and not isinstance(channel, (OfflineWeComChannel, WeComExecChannel)):
+            raise ValueError("native outbound requires an explicit offline or Weiling loopback channel")
         self.store, self.clock, self.channel = store, clock, channel
         self.source_current = source_current
 
@@ -70,7 +168,7 @@ class WeComGroupOutbound:
         if merchant is not None or mention:
             if not valid_id(sender) or (not member_only and not valid_id(merchant)):
                 return None, "current_member_unverified"
-            proof = channel.roster(dict(route))
+            proof = channel.roster(dict(route), sender) if isinstance(channel, WeComExecChannel) else channel.roster(dict(route))
             members = proof.get("members") if isinstance(proof, dict) and proof.get("route") == route else None
             if not isinstance(members, (list, tuple)) or any(not isinstance(member, dict) for member in members):
                 return None, "current_member_unverified"
@@ -118,7 +216,7 @@ class WeComGroupOutbound:
         purchase = identity.get("purchase_event_id", event_id)
         return purchase == event_id or self._approved_source(route, purchase) is not None
 
-    def attempt(self, key, identity, prepare):
+    def attempt(self, key, identity, prepare, *, verify=None):
         """Reserve durably; prepare and submit under the same ingest transaction lock."""
         with self.store.transaction():
             prior = self.store.get(self.kind, key)
@@ -126,6 +224,8 @@ class WeComGroupOutbound:
                 return prior
             self.store.put(self.kind, key, {**identity, "status": "unknown", "reason": "attempt_not_reconciled",
                                            "reserved_at": self.clock()}, expected_version=0)
+        if isinstance(self.channel, WeComExecChannel):
+            return self._attempt_live(key, identity, prepare, verify)
         if identity.get("track_call_boundary") is True:
             with self.store.transaction():
                 entry = self.store.get(self.kind, key)
@@ -151,6 +251,23 @@ class WeComGroupOutbound:
             else:
                 entry["reason"] = "offline_receipt_unverified"
             return self.store.put(self.kind, key, entry)
+
+    def _attempt_live(self, key, identity, prepare, verify):
+        entry = self.store.get(self.kind, key)
+        action, reason = self._prepare_action(key, identity, prepare)
+        if action is None:
+            return self._not_called(key, entry, reason)
+        entry.update(operation=action["operation"], quoted_message_id=action["quote"]["message_id"],
+                     mention_member_ids=action["mention_member_ids"], attempted_at=self.clock())
+
+        def save_steps(steps):
+            entry["steps"] = steps
+            self.store.put(self.kind, key, entry)
+
+        receipt = self.channel.submit(action, save_steps=save_steps, verify=verify)
+        status = receipt["status"]
+        return self.store.put(self.kind, key, {**entry, "status": status, "reason": "weiling_" + status,
+                                               "receipt_id": receipt["receipt_id"], "steps": receipt["steps"]})
 
     def _not_called(self, key, entry, reason):
         if entry.get("track_call_boundary") is True:

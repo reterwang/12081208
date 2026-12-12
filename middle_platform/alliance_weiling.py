@@ -1,0 +1,47 @@
+"""Bind alliance replies to the current manager registration and native WeCom account."""
+
+from .contracts import IntegrationUnavailable
+from .wecom_group_outbound import WeComExecChannel, WeComGroupOutbound
+
+
+def alliance_outbound(service, options, *, directory):
+    endpoint = options["endpoint"]
+    if endpoint.lower() != "http://127.0.0.1:8060/api/client/execcommand":
+        raise ValueError("alliance replies require the local Weiling endpoint")
+    timeout = options.get("timeout", 5)
+
+    def client_for(route):
+        if (route["scope"] != service.store.scope or not service.group_whitelist.managed
+                or service.settings.send_enabled is not True
+                or not service.group_whitelist.permit(route, sending=True)):
+            raise IntegrationUnavailable("group outbound disabled")
+        registration = directory.read_registry(options["registry_db"], route["binding_id"], timeout)
+        if (registration["state"] != "active" or registration["weling_user_id"] != route["account_id"]
+                or registration["binding_id"] != route["binding_id"] or registration["endpoint"] != endpoint):
+            raise IntegrationUnavailable("Weiling binding changed")
+        client = int(registration["client_id"])
+        profile = directory.post_command(endpoint, {"type": 11035, "getData": True, "data": {},
+                                                    "client": client}, timeout)
+        if (client <= 0 or not WeComExecChannel._submitted(profile, client, 11035)
+                or str((profile.get("data") or {}).get("user_id")) != route["account_id"]):
+            raise IntegrationUnavailable("Weiling account changed")
+        return client
+
+    def roster(route):
+        client = client_for(route)
+        reader = directory.WeComMembers({**options, "route": route, "client_id": client})
+        members = reader._members(route)
+        if client_for(route) != client:
+            raise IntegrationUnavailable("Weiling client changed during group read")
+        return {"route": route, "members": members}
+
+    def merchant_for(route, sender):
+        member = service.backend.resolve_member(sender, route["group_id"])
+        return member.get("merchant_id") if member.get("approved") is True else None
+
+    def transport(client, command, data):
+        return directory.post_command(endpoint, {"client": client, "type": command, "data": data}, timeout)
+
+    channel = WeComExecChannel(transport=transport, client_for=client_for, roster_reader=roster,
+                               merchant_for=merchant_for)
+    return WeComGroupOutbound(service.store, service.clock, channel, service.wecom_source_current)

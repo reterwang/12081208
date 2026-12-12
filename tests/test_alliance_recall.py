@@ -61,7 +61,7 @@ def completion(content):
 class Harness:
     def __init__(self, tmp_path, *, sending=True, send_enabled=True, work=("00:00", "24:00"),
                  candidates=None, observed_at=100.0, complete=True, pool_fail=False,
-                 recommendation=None, model="deepseek-v4-flash"):
+                 recommendation=None, model="deepseek-v4-flash", link="#小程序://侠客汇/TEST"):
         self.clock = Clock()
         self.store = TradeStore(str(tmp_path / "trade.sqlite3"), ROUTE["scope"], clock=self.clock)
         self.gate = {"sending": sending}
@@ -90,7 +90,10 @@ class Harness:
         service.workbench_control = None
         service.group_rules = group_rules
         service.group_replies = group_replies
+        service.backend = Mock()
+        service.backend.product_link.return_value = link
         self.service = service
+        self.link = link
         self.pool = Pool(candidates=candidates, observed_at=observed_at, complete=complete, fail=pool_fail)
         transport, self.model_calls = endpoint(recommendation if recommendation is not None else [])
         self.recall = AllianceDemandRecall(service, self.pool, endpoint=transport, model=model)
@@ -176,8 +179,46 @@ def test_send_due_submits_once_per_condition_version(tmp_path):
     assert plan["status"] == "submitted"
     action = harness.service.group_replies.outbound.channel.calls[-1]
     assert action["operation"] == "native_mention_and_quote"
-    assert action["text"] == harness.recall.record("demand-1")["text"]
+    assert action["text"] == harness.recall.record("demand-1")["text"] + "\n商品合集：" + harness.link
+    assert harness.service.backend.product_link.call_count == 1
     assert harness.recall.send_due() == 0
+
+
+def test_send_due_passes_recommendation_order_into_collection(tmp_path):
+    recommended = json.dumps({"selected": [1, 0], "text": "两款推荐", "reason": "按贴合度排序"},
+                             ensure_ascii=False)
+    harness = Harness(tmp_path, candidates=[candidate("2001"), candidate("2002")],
+                      recommendation=[completion(recommended)])
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"])
+    harness.recall.check(demand, ROUTE)
+    assert harness.recall.send_due() == 1
+    harness.service.backend.product_link.assert_called_once_with(["2002", "2001"], "buyer")
+
+
+def test_send_due_blocked_when_collection_link_unavailable(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    harness.service.backend.product_link.side_effect = IntegrationUnavailable("分享参数不合法")
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"])
+    harness.recall.check(demand, ROUTE)
+    assert harness.recall.send_due() == 1
+    plan = harness.store.get(REPLY_KIND, "demand-1")
+    assert plan["status"] == "blocked" and plan["reason"].startswith("product_link_unavailable")
+
+
+def test_send_due_reuses_cached_collection_link(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"])
+    record = harness.recall.check(demand, ROUTE)
+    harness.store.put(CHECK_KIND, "demand-1",
+                      {**record, "collection": {"item_ids": ["2001"], "link": "#小程序://侠客汇/CACHED"}},
+                      expected_version=record["_version"])
+    assert harness.recall.send_due() == 1
+    action = harness.service.group_replies.outbound.channel.calls[-1]
+    assert action["text"].endswith("#小程序://侠客汇/CACHED")
+    assert harness.service.backend.product_link.call_count == 0
 
 
 def test_send_due_blocked_without_group_outbound_toggle_then_retries(tmp_path):

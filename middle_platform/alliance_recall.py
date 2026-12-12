@@ -3,8 +3,10 @@
 For each active group purchase, match its structured conditions against the
 mirrored mini-program on-sale pool, ask the model to pick and phrase a
 recommendation, and drive one group reply (native quote plus mention) under
-the per-group outbound switch. Short-link generation is intentionally out of
-scope until the sharing entry is confirmed.
+the per-group outbound switch. Before sending, the selected products become an
+alliance collection in recommendation order and the reply carries the issued
+collection short link; the collection identifier is cached on the check record
+so retries reuse the same link instead of creating duplicate collections.
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ REPLY_KIND = "wecom_group_alliance_reply"
 RECOMMEND_PROMPT = """你是二手手机求购的货源推荐助手。输入给出一条结构化求购（filters）和按相关度排序的候选在架商品（candidates，带 index/id/title/price/seller_uid）。
 职责：只从候选中挑选，不超过 {max_picks} 条；优先机型、容量、成色与预算最贴近的；价格单位是元。
 输出严格 JSON：{{"selected":[候选 index 整数数组],"text":"一段中文推荐文案","reason":"挑选依据"}}
+selected 必须按推荐优先级从高到低排列，第一个是最推荐的商品。
 text 要求：一句总结命中条件，再逐条列出所选商品（标题与价格），结尾说明可进一步核对；总长不超过 300 字，不使用 Markdown 链接。没有合适候选时 selected 为空数组，text 说明没有符合商品。"""
 
 
@@ -232,9 +235,34 @@ class AllianceDemandRecall:
         current = self.store.get(CHECK_KIND, record["demand_id"])
         if not current or current.get("text") != record.get("text") or current.get("state") != "matched":
             return None, "recommendation_changed"
+        text = record["text"]
+        picks = (current.get("recommendation") or {}).get("selected") or []
+        if picks:
+            item_ids = [item["id"] for item in picks if isinstance(item, dict) and item.get("id")]
+            if len(item_ids) != len(picks) or len(set(item_ids)) != len(item_ids):
+                return None, "recommendation_products_invalid"
+            cached = current.get("collection") or {}
+            link = cached.get("link")
+            if not (cached.get("item_ids") == item_ids and isinstance(link, str) and link.strip()):
+                backend = getattr(self.service, "backend", None)
+                if backend is None:
+                    return None, "product_link_unavailable"
+                try:
+                    link = backend.product_link(item_ids, demand["merchant_id"])
+                except IntegrationUnavailable as error:
+                    return None, "product_link_unavailable: " + str(error)[:120]
+                if not isinstance(link, str) or not link.strip():
+                    return None, "product_link_unavailable"
+                try:
+                    current = self.store.put(CHECK_KIND, record["demand_id"],
+                                             {**current, "collection": {"item_ids": item_ids, "link": link}},
+                                             expected_version=current["_version"])
+                except (ValueError, TypeError):
+                    return None, "recommendation_changed"
+            text = text + "\n商品合集：" + link
         action, reason = self.service.group_replies.outbound.native_action(
             key=key, route=record["route"], quote={**source, "text": source["content"].get("text")},
-            text=record["text"], merchant=demand["merchant_id"], sender=source["sender_id"], mention=True)
+            text=text, merchant=demand["merchant_id"], sender=source["sender_id"], mention=True)
         if action is None:
             return None, reason
         if self._send_gate(record, demand):

@@ -440,6 +440,31 @@ def test_connected_workbench_forwards_rules_and_enforces_local_role(connected):
     assert operator.put(path + "/activation", headers={"X-CSRF-Token": login.json["csrf"]}, json=payload).status_code == 403
 
 
+def test_alliance_work_windows_leave_sample_rules_and_other_groups_isolated(case, monkeypatch):
+    from types import SimpleNamespace
+    from middle_platform.wecom_group_whitelist import route_key
+
+    production = {**case.other, "group_id": "R:production"}
+    entries = [{"route": route, "active": True} for route in (case.route, case.other, production)]
+    whitelist = SimpleNamespace(managed=True, snapshot=lambda: {"routes": entries},
+                                routes=lambda: {route_key(entry["route"]): entry["route"] for entry in entries})
+    monkeypatch.setattr(case.service, "group_whitelist", whitelist)
+    monkeypatch.setattr(case.service, "alliance_recall", SimpleNamespace(status=lambda: {}), raising=False)
+    rules = WeComGroupRules(case.service, test_inventory=SimpleNamespace(route=case.route))
+    monkeypatch.setattr(case.service, "group_rules", rules)
+    assert {entry["route"]["group_id"] for entry in settings(case) if entry.get("window_only")} == {
+        case.other["group_id"], production["group_id"]}
+    window = {"work_start": "09:00", "work_end": "23:00"}
+    payload = {"route": case.other, "work_window": window, "expected_version": 0}
+    assert write(case, "/settings", payload).json["settings"] == window
+    assert rules._settings(route_key(case.other))["work_end"] == "23:00"
+    assert rules._settings(route_key(production))["work_end"] == rules._settings(route_key(case.route))["work_end"] == "21:00"
+    assert write(case, "/settings", payload).status_code == 409
+    assert write(case, "/activation", {"route": case.other, "rule": "purchase_lookup", "enabled": True}).status_code == 403
+    entries[1]["active"] = False
+    assert write(case, "/settings", {**payload, "expected_version": 1}).status_code == 403
+
+
 def test_admin_rules_page_smoke():
     script = r"""
 import assert from 'node:assert/strict';
@@ -516,6 +541,20 @@ ctx.session = {role: 'operator', operator: 'staff'};
 await action('admin-wecom-rules-read');
 assert.doesNotMatch(render(), /data-action="admin-wecom-rules-save"/);
 assert.match(render(), /name="purchase_reply_mention"[^>]*disabled/);
+ctx.session = {role: 'admin', operator: 'admin'};
+const windowEntry = {route: {...route, group_id: 'R:other'}, name: '独立测试群', window_only: true,
+  settings: {work_start: '09:00', work_end: '21:00'}, settings_version: 0};
+ctx.api = async (path, options) => {
+  if (!options) return {rules: ['purchase_lookup'], routes: [windowEntry]};
+  calls.push([path, options]);
+  return {...windowEntry, settings: options.body.work_window, settings_version: 1};
+};
+await action('admin-wecom-rules-read');
+assert.match(render(), /独立测试群/);
+assert.doesNotMatch(render(), /name="purchase_wait_minutes"|data-action="admin-wecom-rules-activate"/);
+await action('admin-input', {dataset: {draft: 'wecom-rules'}, name: 'work_end', value: '23:00'});
+await action('admin-wecom-rules-save', {closest: () => ({reportValidity: () => true})});
+assert.deepEqual(calls.at(-1)[1].body, {route: windowEntry.route, expected_version: 0, work_window: {work_start: '09:00', work_end: '23:00'}});
 """
     result = run_command(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
                          cwd=Path(__file__).resolve().parents[1], timeout=15)

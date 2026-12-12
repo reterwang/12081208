@@ -251,6 +251,30 @@ def test_matches_enforces_capacity_options(tmp_path):
     assert result["candidates"][0]["matched_fields"].get("capacity") is True
 
 
+def test_matches_active_only_excludes_inactive_and_ungrouped_sellers(tmp_path):
+    catalog = Catalog({"iPhone 15 Pro": [{"brand": "Apple", "model": "iPhone 15 Pro"}]})
+    membership = [
+        {"uid": "77", "group_id": "c8bc7821-ea2f-463f-a3ad-f5749fb85fce",
+         "active_group_id": "c8bc7821-ea2f-463f-a3ad-f5749fb85fce", "active_flag": 1,
+         "join_type": 1, "joined_time": "2026-12-11 22:22:35", "left_time": None,
+         "group_name": "侠客联盟麒麟贸易群", "group_state": 1},
+        {"uid": "88", "group_id": "c8bc7821-ea2f-463f-a3ad-f5749fb85fce",
+         "active_group_id": None, "active_flag": 0, "join_type": 1,
+         "joined_time": "2026-12-10 14:07:26", "left_time": "2026-12-11 22:18:51",
+         "group_name": "侠客联盟麒麟贸易群", "group_state": 1},
+    ]
+    client = QueuedClient([[row("2001", seller_uid="77"),
+                            row("2002", seller_uid="88"),
+                            row("2003", seller_uid="99")], [], membership])
+    source = pool(tmp_path, client, catalog=catalog)
+    source.refresh()
+    default = [candidate["id"] for candidate in source.matches({"model": "iPhone 15 Pro"})["candidates"]]
+    assert default == ["2001", "2002", "2003"]
+    active = [candidate["id"] for candidate in
+              source.matches({"model": "iPhone 15 Pro"}, active_only=True)["candidates"]]
+    assert active == ["2001"]
+
+
 def test_matches_requires_refresh_before_query(tmp_path):
     source = pool(tmp_path, QueuedClient([]), catalog=Catalog({}))
     with pytest.raises(IntegrationUnavailable):

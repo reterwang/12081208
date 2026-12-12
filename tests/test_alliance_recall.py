@@ -29,7 +29,8 @@ class Pool:
         return {"enabled": True, "available": True, "complete": self.complete,
                 "total_rows": 1, "model_extracted": 0, "observed_at": self.observed_at, "last_error": ""}
 
-    def matches(self, filters, *, limit=20):
+    def matches(self, filters, *, limit=20, active_only=False):
+        self.last_active_only = active_only
         if self.fail:
             raise IntegrationUnavailable("pool unavailable")
         return {"source": "alliance_onsale", "dataset_id": "alliance-onsale-v1", "available": True,
@@ -149,6 +150,15 @@ def test_check_unavailable_when_pool_fails(tmp_path):
     harness = Harness(tmp_path, pool_fail=True)
     record = harness.recall.check(harness.demand(), ROUTE)
     assert record["state"] == "unavailable"
+
+
+def test_check_requests_active_in_group_sellers_only(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"])
+    record = harness.recall.check(demand, ROUTE)
+    assert record["state"] == "matched"
+    assert harness.pool.last_active_only is True
 
 
 def test_model_failure_falls_back_to_listing_text(tmp_path):

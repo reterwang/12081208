@@ -28,6 +28,7 @@ DATASET_ID = "alliance-onsale-v1"
 DEFAULT_REFRESH_SECONDS = 600
 MAX_POOL_ROWS = 20000
 MODEL_BATCH_SIZE = 20
+BATTERY_PATTERN = re.compile(r"(?:电池|电)\s*(\d{1,3})")
 
 PRICE_RE = re.compile(r"[¥￥]\s*(\d+(?:\.\d+)?)")
 CAPACITY_RE = re.compile(r"\b(\d+)\s*[gG](?![0-9a-zA-Z])")
@@ -325,17 +326,45 @@ class AllianceOnsalePool:
         if capacity:
             score += 3
             matched["capacity"] = True
+        options = branch.get("options") if isinstance(branch.get("options"), dict) else {}
+        for field in ("capacity", "color", "condition"):
+            choices = options.get(field)
+            if not choices:
+                continue
+            hit = any(_normalized(str(choice)) in text
+                      or _normalized(str(choice)) == _normalized(extracted.get(field) or "")
+                      for choice in choices)
+            if not hit:
+                return 0, {}
+            score += 3 if field == "capacity" else 2
+            matched[field] = True
         brand = branch.get("brand")
         if brand and (_normalized(brand) in text
                       or _normalized(brand) == _normalized(extracted.get("brand") or "")):
             score += 1
             matched["brand"] = True
         for field in ("color", "condition"):
+            if options.get(field):
+                continue
             token = branch.get(field)
             if token and (_normalized(token) in text
                           or _normalized(token) == _normalized(extracted.get(field) or "")):
                 score += 2
                 matched[field] = True
+        battery_min = branch.get("battery_min")
+        battery_max = branch.get("battery_max")
+        if battery_min is not None or battery_max is not None:
+            battery = None
+            for found in BATTERY_PATTERN.finditer(str(row["title"]) + " " + str(row["raw_text"])):
+                value = int(found.group(1))
+                if 0 <= value <= 100:
+                    battery = value
+                    break
+            if (battery is None or battery_min is not None and battery < battery_min
+                    or battery_max is not None and battery > battery_max):
+                return 0, {}
+            score += 2
+            matched["battery"] = True
         return score, matched
 
     def matches(self, filters, *, limit=20):

@@ -454,13 +454,17 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
                         account_index.setdefault(group, set()).add(account)
             policy_values = self.policy()["values"]
             controls = self.management.list("control")
+            alliance = getattr(self.service, "alliance_recall", None)
             state = self.service.state()
             for collection in ("demands", "publications", "issues", "batches", "actions"):
                 enriched = []
                 for item in state[collection]:
                     blocked_by = self._blocked(item.get("group_id", ""), policy_values, controls, account_index)
+                    alliance_check = (alliance.record(item["id"]) if collection == "demands" and alliance is not None
+                                      else None)
                     enriched.append({**item, **(self._wecom_reply_preview(item) if collection == "demands"
                                                and item.get("group_rule_source") else {}),
+                        **({"alliance_check": alliance_check} if collection == "demands" and alliance_check else {}),
                         "synthetic": self.synthetic, "account_id": self._account(item.get("group_id", ""), account_index),
                         "blocked_by": blocked_by, "effective_paused": bool(item.get("human_paused") or blocked_by)})
                 state[collection] = enriched

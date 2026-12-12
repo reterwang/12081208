@@ -167,6 +167,44 @@ def test_matches_expands_model_options(tmp_path):
     assert {candidate["id"] for candidate in result["candidates"]} == {"2001", "2002"}
 
 
+def test_matches_enforces_battery_range_strictly(tmp_path):
+    catalog = Catalog({"iPhone 15 Pro": [{"brand": "Apple", "model": "iPhone 15 Pro"}]})
+    client = QueuedClient([[row("2001", title="iPhone 15 Pro 256G", text="电池88 屏好"),
+                            row("2002", title="iPhone 15 Pro 256G", text="电88 屏好"),
+                            row("2003", title="iPhone 15 Pro 256G", text="电池99 屏好"),
+                            row("2004", title="iPhone 15 Pro 256G", text="屏幕完美")], []])
+    source = pool(tmp_path, client, catalog=catalog)
+    source.refresh()
+    result = source.matches({"model": "iPhone 15 Pro", "capacity": "256G",
+                             "battery_min": 88, "battery_max": 89})
+    assert {candidate["id"] for candidate in result["candidates"]} == {"2001", "2002"}
+    assert all(candidate["matched_fields"].get("battery") is True for candidate in result["candidates"])
+
+
+def test_matches_enforces_condition_options(tmp_path):
+    catalog = Catalog({"iPhone 15 Pro": [{"brand": "Apple", "model": "iPhone 15 Pro"}]})
+    client = QueuedClient([[row("2001", title="iPhone 15 Pro 256G", text="电池90 小花靓"),
+                            row("2002", title="iPhone 15 Pro 256G", text="电池90 小花"),
+                            row("2003", title="iPhone 15 Pro 256G", text="电池90 靓机")], []])
+    source = pool(tmp_path, client, catalog=catalog)
+    source.refresh()
+    result = source.matches({"model": "iPhone 15 Pro", "capacity": "256G",
+                             "options": {"condition": ["小花靓", "靓机"]}})
+    assert {candidate["id"] for candidate in result["candidates"]} == {"2001", "2003"}
+    assert all(candidate["matched_fields"].get("condition") is True for candidate in result["candidates"])
+
+
+def test_matches_enforces_capacity_options(tmp_path):
+    catalog = Catalog({"iPhone 15 Pro": [{"brand": "Apple", "model": "iPhone 15 Pro"}]})
+    client = QueuedClient([[row("2001", title="iPhone 15 Pro 256G"),
+                            row("2002", title="iPhone 15 Pro 512G")], []])
+    source = pool(tmp_path, client, catalog=catalog)
+    source.refresh()
+    result = source.matches({"model": "iPhone 15 Pro", "options": {"capacity": ["128G", "256G"]}})
+    assert [candidate["id"] for candidate in result["candidates"]] == ["2001"]
+    assert result["candidates"][0]["matched_fields"].get("capacity") is True
+
+
 def test_matches_requires_refresh_before_query(tmp_path):
     source = pool(tmp_path, QueuedClient([]), catalog=Catalog({}))
     with pytest.raises(IntegrationUnavailable):

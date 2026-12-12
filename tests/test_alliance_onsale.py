@@ -5,7 +5,8 @@ import json
 import pytest
 
 from middle_platform.alliance_onsale import (AllianceOnsalePool, extract_commodity,
-                                             MODEL_BATCH_SIZE, MODEL_EXTRACT_PROMPT)
+                                             FAILED_RETRY_COOLDOWN_SECONDS, MODEL_BATCH_SIZE,
+                                             MODEL_EXTRACT_PROMPT)
 from middle_platform.contracts import IntegrationUnavailable
 from tests.test_trade_business import Clock
 
@@ -58,8 +59,8 @@ def completion(content):
     return {"choices": [{"message": {"content": content}}]}
 
 
-def pool(tmp_path, client, *, catalog=None, model_endpoint=None, model="", **overrides):
-    return AllianceOnsalePool(tmp_path / "alliance-onsale.sqlite3", client, Clock(),
+def pool(tmp_path, client, *, catalog=None, model_endpoint=None, model="", clock=None, **overrides):
+    return AllianceOnsalePool(tmp_path / "alliance-onsale.sqlite3", client, clock or Clock(),
                               catalog=catalog, endpoint=model_endpoint, model=model, **overrides)
 
 
@@ -68,6 +69,12 @@ def test_extract_commodity_deterministic_fields():
     result = extract_commodity("iPhone 15 Pro 256G 黑色 靓机", "¥2800 换电芯", catalog)
     assert result == {"brand": "Apple", "model": "iPhone 15 Pro", "capacity": "256G",
                       "color": "黑色", "condition": "靓机", "price": 2800.0}
+
+
+def test_capacity_prefers_storage_over_ram():
+    assert extract_commodity("手机 12G+256G 黑色", "", None)["capacity"] == "256G"
+    assert extract_commodity("华为Mate60Pro 12+512G", "", None)["capacity"] == "512G"
+    assert extract_commodity("iPhone14 1T 星光色", "", None)["capacity"] == "1T"
 
 
 def test_refresh_stores_rows_and_meta(tmp_path):
@@ -111,6 +118,16 @@ def test_refresh_stores_seller_group_and_source_fields(tmp_path):
     assert candidates["2002"]["source"] == "internal_index"
     assert candidates["2002"]["seller_active_flag"] == 0
     assert candidates["2002"]["seller_left_time"] == "2026-12-11 22:18:51"
+
+
+def test_price_uses_doris_price_fen_without_currency_symbol(tmp_path):
+    catalog = Catalog({})
+    source = pool(tmp_path, QueuedClient([[row("2001", price=336700, title="苹果手机16 9成新 3367")],
+                                          [], []]), catalog=catalog)
+    source.refresh()
+    with source._connect() as connection:
+        stored_row = connection.execute("SELECT extracted FROM items WHERE commodity_id='2001'").fetchone()
+    assert json.loads(stored_row["extracted"])["price"] == 3367.0
 
 
 def test_refresh_uses_model_extraction_for_unnamed_rows(tmp_path):
@@ -167,6 +184,88 @@ def test_refresh_reuses_model_extraction_for_unchanged_rows(tmp_path):
     assert first["model_extracted"] == 1
     assert second["model_extracted"] == 1
     assert len(calls) == 1
+
+
+def test_changed_text_triggers_reextraction(tmp_path):
+    catalog = Catalog({})
+    transport, calls = endpoint([
+        completion(json.dumps({"items": [{"index": 0, "model": "iPhone 15 Pro",
+                                          "capacity": "256G"}]}, ensure_ascii=False)),
+        completion(json.dumps({"items": [{"index": 0, "model": "iPhone 15 Pro Max",
+                                          "capacity": "512G"}]}, ensure_ascii=False)),
+    ])
+    client = QueuedClient([[row("2001", title="iPhone 15 Pro 256G")], [], [],
+                           [row("2001", title="iPhone 15 Pro Max 512G")], [], []])
+    source = pool(tmp_path, client, catalog=catalog,
+                  model_endpoint=transport, model="deepseek-v4-flash")
+    source.refresh()
+    source.refresh()
+    assert len(calls) == 2
+    with source._connect() as connection:
+        extracted = json.loads(connection.execute(
+            "SELECT extracted FROM items WHERE commodity_id='2001'").fetchone()["extracted"])
+    assert extracted["model"] == "iPhone 15 Pro Max"
+    assert extracted["capacity"] == "512G"
+
+
+def test_failed_row_retries_after_cooldown(tmp_path):
+    catalog = Catalog({})
+    clock = Clock()
+    answers = [completion(json.dumps({"items": [{"index": 0, "model": "iPhone 15 Pro"}]},
+                                      ensure_ascii=False))]
+    state = {"calls": 0}
+
+    def request(method, path, body):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise IntegrationUnavailable("model down")
+        return answers.pop(0)
+
+    transport = type("Transport", (), {"request": staticmethod(request)})()
+    client = QueuedClient([[row()], [], [], [row()], [], [], [row()], [], []])
+    source = pool(tmp_path, client, catalog=catalog, model_endpoint=transport,
+                  model="deepseek-v4-flash", clock=clock)
+    source.refresh()
+    with source._connect() as connection:
+        first = connection.execute(
+            "SELECT parse_status, model_attempts, parse_error FROM items WHERE commodity_id='2001'").fetchone()
+    assert first["parse_status"] == "failed" and first["model_attempts"] == 1 and first["parse_error"]
+    source.refresh()
+    with source._connect() as connection:
+        second = connection.execute(
+            "SELECT parse_status, model_attempts FROM items WHERE commodity_id='2001'").fetchone()
+    assert second["parse_status"] == "failed" and second["model_attempts"] == 1
+    clock.advance(FAILED_RETRY_COOLDOWN_SECONDS + 1)
+    source.refresh()
+    with source._connect() as connection:
+        third = connection.execute(
+            "SELECT parse_status, model_attempts, extracted FROM items WHERE commodity_id='2001'").fetchone()
+    assert third["parse_status"] == "parsed"
+    assert json.loads(third["extracted"])["model"] == "iPhone 15 Pro"
+
+
+def test_pending_rows_continue_beyond_budget(tmp_path):
+    catalog = Catalog({})
+    transport, calls = endpoint([
+        completion(json.dumps({"items": [{"index": 0, "model": "iPhone 15 Pro"},
+                                         {"index": 1, "model": "iPhone 15 Pro Max"}]},
+                              ensure_ascii=False)),
+        completion(json.dumps({"items": [{"index": 0, "model": "iPhone 14"}]},
+                              ensure_ascii=False)),
+    ])
+    rows = [row("1", title="iPhone 15 Pro 256G"),
+            row("2", title="iPhone 15 Pro Max 256G"),
+            row("3", title="iPhone 14 128G")]
+    client = QueuedClient([rows, [], [], rows, [], []])
+    source = pool(tmp_path, client, catalog=catalog, model_endpoint=transport,
+                  model="deepseek-v4-flash", model_budget=2)
+    first = source.refresh()
+    assert first["model_extracted"] == 2
+    assert first["parse_pending_count"] == 1
+    second = source.refresh()
+    assert second["model_extracted"] == 3
+    assert second["parse_pending_count"] == 0
+    assert len(calls) == 2
 
 
 def test_refresh_failure_keeps_previous_rows(tmp_path):

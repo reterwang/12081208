@@ -28,6 +28,9 @@ DATASET_ID = "alliance-onsale-v1"
 DEFAULT_REFRESH_SECONDS = 300
 MAX_POOL_ROWS = 20000
 MODEL_BATCH_SIZE = 2
+EXTRACT_VERSION = 2
+FAILED_RETRY_COOLDOWN_SECONDS = 3600
+FAILED_RETRY_LIMIT = 20
 SOURCE_EXTERNAL = "external_view"
 SOURCE_INTERNAL = "internal_index"
 ITEM_EXTRA_COLUMNS = (
@@ -39,11 +42,15 @@ ITEM_EXTRA_COLUMNS = (
     ("seller_join_type", "INTEGER"),
     ("seller_joined_time", "TEXT NOT NULL DEFAULT ''"),
     ("seller_left_time", "TEXT NOT NULL DEFAULT ''"),
+    ("parse_status", "TEXT NOT NULL DEFAULT 'pending'"),
+    ("last_attempt", "REAL"),
+    ("parse_error", "TEXT NOT NULL DEFAULT ''"),
+    ("model_attempts", "INTEGER NOT NULL DEFAULT 0"),
 )
 BATTERY_PATTERN = re.compile(r"(?:电池|电)\s*(\d{1,3})")
 
 PRICE_RE = re.compile(r"[¥￥]\s*(\d+(?:\.\d+)?)")
-CAPACITY_RE = re.compile(r"\b(\d+)\s*[gG](?![0-9a-zA-Z])")
+STORAGE_CAPACITIES = ("1T", "2T", "1024", "512", "256", "128", "64")
 
 COLOR_TOKENS = ("深空黑", "深空灰", "曜石黑", "星光色", "钛金属", "原色", "黑色", "白色", "银色",
                 "金色", "灰色", "蓝色", "紫色", "红色", "绿色", "粉色", "青色", "米色", "橙色")
@@ -79,6 +86,16 @@ def _first_token(haystack, tokens):
     return None
 
 
+def _storage_capacity(text):
+    """Storage capacity from colloquial text; RAM like 12G+256G must not win."""
+    matches = re.findall(r"\b(\d+)\s*([gGtT])(?![0-9a-zA-Z])", text or "")
+    candidates = [str(int(number)) + unit.upper() for number, unit in matches]
+    for known in STORAGE_CAPACITIES:
+        if known in candidates:
+            return known
+    return max(candidates, key=lambda value: int(re.match(r"\d+", value).group())) if candidates else None
+
+
 def extract_commodity(title, text, catalog=None):
     """Deterministic extraction; the model fills only rows this cannot name."""
     haystack = " ".join(filter(None, (_clean_text(title), _clean_text(text))))
@@ -86,9 +103,7 @@ def extract_commodity(title, text, catalog=None):
     price = PRICE_RE.search(haystack)
     if price:
         result["price"] = float(price.group(1))
-    capacity = CAPACITY_RE.search(haystack)
-    if capacity:
-        result["capacity"] = str(int(capacity.group(1))) + "G"
+    result["capacity"] = _storage_capacity(haystack)
     if catalog is not None:
         try:
             lookup = catalog.lookup(_clean_text(title) or _clean_text(text), limit=8)
@@ -174,6 +189,9 @@ class AllianceOnsalePool:
                 "complete": meta.get("complete") == "1",
                 "available": meta.get("available", "1") == "1", "total_rows": int(meta.get("total_rows", 0)),
                 "model_extracted": int(meta.get("model_extracted", 0)),
+                "parse_failed_count": int(meta.get("parse_failed_count", 0)),
+                "parse_pending_count": int(meta.get("parse_pending_count", 0)),
+                "extract_version": int(meta.get("extract_version", 1)),
                 "last_error": meta.get("last_error", ""),
                 "refreshed_at": float(meta["refreshed_at"]) if meta.get("refreshed_at") else None}
 
@@ -240,15 +258,16 @@ class AllianceOnsalePool:
         return membership
 
     def _extract_with_model(self, backlog):
-        extracted = {}
-        calls = 0
+        """Model extraction over candidate items; returns success, failure and call counts."""
+        extracted, failures, calls = {}, {}, 0
         if not (self.endpoint and self.model and backlog):
-            return extracted, calls
+            return extracted, failures, calls
         for offset in range(0, len(backlog), MODEL_BATCH_SIZE):
             chunk = backlog[offset:offset + MODEL_BATCH_SIZE]
             calls += 1
-            payload = {"items": [{"index": index, "title": row["title"], "text": row["text"]}
-                                 for index, row in enumerate(chunk)]}
+            payload = {"items": [{"index": index, "title": item["row"]["title"],
+                                  "text": item["row"]["text"]}
+                                 for index, item in enumerate(chunk)]}
             try:
                 result = self.endpoint.request("POST", "/chat/completions", {
                     "model": self.model,
@@ -258,24 +277,40 @@ class AllianceOnsalePool:
                 })
                 content = (result.get("choices") or [{}])[0].get("message", {}).get("content")
                 if not isinstance(content, str):
-                    continue
+                    raise IntegrationUnavailable("model response has no content")
                 match = re.search(r"\{.*\}", content, re.DOTALL)
                 parsed = json.loads(match.group(0)) if match else None
                 if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
-                    continue
-                for item in parsed["items"]:
-                    if not _model_item_valid(item, chunk):
+                    raise IntegrationUnavailable("model response is not parseable")
+                source_rows = [item["row"] for item in chunk]
+                answered = set()
+                for entry in parsed["items"]:
+                    if not isinstance(entry, dict) or type(entry.get("index")) is not int:
                         continue
-                    source = chunk[item["index"]]
-                    extracted[source["id"]] = {"brand": item.get("brand"), "model": item["model"],
-                                               "capacity": item.get("capacity"), "color": item.get("color"),
-                                               "condition": item.get("condition"), "price": source.get("price")}
-            except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
-                continue
-        return extracted, calls
+                    index = entry["index"]
+                    if not 0 <= index < len(chunk) or not _model_item_valid(entry, source_rows):
+                        continue
+                    target = source_rows[index]
+                    answered.add(index)
+                    extracted[target["id"]] = {field: entry.get(field)
+                                               for field in ("brand", "model", "capacity", "color", "condition")
+                                               if entry.get(field)}
+                for index, item in enumerate(chunk):
+                    if index not in answered and item["row"]["id"] not in failures:
+                        failures[item["row"]["id"]] = "model did not return a valid row"
+            except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
+                reason = _clean_text(str(error), 120)
+                for item in chunk:
+                    failures.setdefault(item["row"]["id"], reason)
+        return extracted, failures, calls
 
     def refresh(self):
-        """Re-export Doris rows into the local cache; degrade rather than erase."""
+        """Re-export Doris rows into the local cache; degrade rather than erase.
+
+        Incremental extraction: unchanged parsed rows reuse their stored record.
+        Only new rows, changed rows, never-attempted rows and cooled-down failed
+        rows reach the model, in that priority order and within the budget.
+        """
         try:
             rows, complete = self._fetch()
         except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError) as error:
@@ -287,63 +322,110 @@ class AllianceOnsalePool:
                                    (_clean_text(str(error), 200),))
                 connection.commit()
             return self.status()
-        extracted_rows = []
+        now = float(self.clock())
         stored = {}
+        meta = {}
         with self._connect() as connection:
             for stored_row in connection.execute(
-                    "SELECT commodity_id, title, raw_text, extracted, extraction_source FROM items"):
+                    "SELECT commodity_id, title, raw_text, extracted, extraction_source, parse_status, "
+                    "last_attempt, parse_error, model_attempts FROM items"):
                 stored[stored_row["commodity_id"]] = dict(stored_row)
-        backlog = []
+            meta = {row["key"]: row["value"] for row in connection.execute("SELECT key, value FROM meta")}
+        force_reparse = meta.get("extract_version") != str(EXTRACT_VERSION)
+        processed = []
+        candidates = []
         for row in rows:
             previous_row = stored.get(row["id"])
-            if (previous_row and previous_row["title"] == row["title"]
-                    and previous_row["raw_text"] == row["text"]
-                    and previous_row["extraction_source"] == "model"):
+            unchanged = (previous_row is not None and previous_row["title"] == row["title"]
+                         and previous_row["raw_text"] == row["text"])
+            if unchanged and not force_reparse and previous_row["parse_status"] == "parsed":
                 try:
-                    previous_record = json.loads(previous_row["extracted"])
+                    reused = json.loads(previous_row["extracted"])
                 except (TypeError, ValueError, json.JSONDecodeError):
-                    previous_record = {}
-                if previous_record.get("model"):
-                    extracted_rows.append((row, previous_record, "model"))
+                    reused = {}
+                if reused.get("model"):
+                    processed.append({"row": row, "record": reused,
+                                      "source": previous_row["extraction_source"], "status": "parsed",
+                                      "last_attempt": previous_row.get("last_attempt"),
+                                      "attempts": int(previous_row.get("model_attempts") or 0),
+                                      "error": previous_row.get("parse_error") or ""})
                     continue
             base = extract_commodity(row["title"], row["text"], self.catalog)
             record = {"brand": base["brand"], "model": base["model"], "capacity": base["capacity"],
-                      "color": base["color"], "condition": base["condition"], "price": base["price"]}
-            source = "deterministic"
-            if not record["model"]:
-                backlog.append(row)
-                source = "deterministic_partial"
-            extracted_rows.append((row, record, source))
-        model_extracted, calls = {}, 0
-        if backlog:
-            model_extracted, calls = self._extract_with_model(backlog[:self.model_budget])
-        if calls:
-            final_rows = []
-            for row, record, source in extracted_rows:
-                if row["id"] in model_extracted:
-                    final_rows.append((row, {**record, **model_extracted[row["id"]]}, "model"))
+                      "color": base["color"], "condition": base["condition"],
+                      "price": round(row["price_fen"] / 100.0, 2) if row["price_fen"] > 0 else base["price"]}
+            item = {"row": row, "record": record,
+                    "source": "deterministic" if record["model"] else "deterministic_partial",
+                    "status": "parsed" if record["model"] else "pending",
+                    "last_attempt": None, "attempts": 0, "error": ""}
+            if record["model"]:
+                processed.append(item)
+                continue
+            if unchanged:
+                item["attempts"] = int(previous_row.get("model_attempts") or 0)
+                if previous_row["parse_status"] == "failed":
+                    item["status"] = "failed"
+                    item["last_attempt"] = previous_row.get("last_attempt")
+                    item["error"] = previous_row.get("parse_error") or ""
+                    item["cooled"] = (float(previous_row.get("last_attempt") or 0)
+                                      + FAILED_RETRY_COOLDOWN_SECONDS <= now)
+                    item["priority"] = 2
                 else:
-                    final_rows.append((row, record, source))
-            extracted_rows = final_rows
+                    item["status"] = previous_row["parse_status"] or "pending"
+                    item["priority"] = 1
+            else:
+                item["priority"] = 0
+            candidates.append(item)
+        candidates.sort(key=lambda item: (item["priority"], item["row"]["id"]))
+        attempt = []
+        retried_failed = 0
+        for item in candidates:
+            if item["priority"] == 2 and (not item.get("cooled") or retried_failed >= FAILED_RETRY_LIMIT):
+                continue
+            if item["priority"] == 2:
+                retried_failed += 1
+            attempt.append(item)
+        attempt = attempt[:self.model_budget]
+        model_extracted, failures = {}, {}
+        if attempt:
+            model_extracted, failures, _ = self._extract_with_model(attempt)
+        for item in attempt:
+            if item["row"]["id"] in model_extracted:
+                for field in ("brand", "model", "capacity", "color", "condition"):
+                    if not item["record"].get(field):
+                        item["record"][field] = model_extracted[item["row"]["id"]].get(field)
+                item["source"] = "model"
+                item["status"] = "parsed"
+                item["error"] = ""
+            elif item["row"]["id"] in failures:
+                item["status"] = "failed"
+                item["error"] = failures[item["row"]["id"]]
+                item["last_attempt"] = now
+                item["attempts"] += 1
+            else:
+                item["status"] = "pending"
+                item["error"] = ""
+        processed.extend(candidates)
         try:
             membership = self._seller_membership(rows)
         except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
             membership = {}
-        now = float(self.clock())
         with self._connect() as connection:
             if complete:
                 placeholders = ",".join("?" for _ in rows)
                 connection.execute(f"DELETE FROM items WHERE commodity_id NOT IN ({placeholders})",
                                    [row["id"] for row in rows])
-            for row, record, source in extracted_rows:
+            for item in processed:
+                row, record = item["row"], item["record"]
                 member = membership.get(row["seller_uid"]) or {}
                 joined = member.get("joined_time")
                 left = member.get("left_time")
                 connection.execute(
                     "INSERT INTO items(commodity_id, seller_uid, price_fen, title, raw_text, extracted, "
                     "extraction_source, source, seller_group_id, seller_group_name, seller_group_state, "
-                    "seller_active_flag, seller_join_type, seller_joined_time, seller_left_time, refreshed_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "seller_active_flag, seller_join_type, seller_joined_time, seller_left_time, "
+                    "parse_status, last_attempt, parse_error, model_attempts, refreshed_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(commodity_id) DO UPDATE SET seller_uid=excluded.seller_uid, "
                     "price_fen=excluded.price_fen, title=excluded.title, raw_text=excluded.raw_text, "
                     "extracted=excluded.extracted, extraction_source=excluded.extraction_source, "
@@ -351,17 +433,24 @@ class AllianceOnsalePool:
                     "seller_group_name=excluded.seller_group_name, seller_group_state=excluded.seller_group_state, "
                     "seller_active_flag=excluded.seller_active_flag, seller_join_type=excluded.seller_join_type, "
                     "seller_joined_time=excluded.seller_joined_time, seller_left_time=excluded.seller_left_time, "
+                    "parse_status=excluded.parse_status, last_attempt=excluded.last_attempt, "
+                    "parse_error=excluded.parse_error, model_attempts=excluded.model_attempts, "
                     "refreshed_at=excluded.refreshed_at",
                     (row["id"], row["seller_uid"], row["price_fen"], row["title"], row["text"],
-                     json.dumps(record, ensure_ascii=False), source, row["source"],
+                     json.dumps(record, ensure_ascii=False), item["source"], row["source"],
                      str(member.get("group_id") or ""), str(member.get("group_name") or ""),
                      member.get("group_state"), member.get("active_flag"), member.get("join_type"),
-                     str(joined) if joined is not None else "", str(left) if left is not None else "", now))
-            count = sum(1 for _, _, extraction_source in extracted_rows if extraction_source == "model")
+                     str(joined) if joined is not None else "", str(left) if left is not None else "",
+                     item["status"], item["last_attempt"], item["error"], item["attempts"], now))
+            model_count = sum(1 for item in processed if item["source"] == "model")
+            failed_count = sum(1 for item in processed if item["status"] == "failed")
+            pending_count = sum(1 for item in processed if item["status"] == "pending")
             for key, value in (("observed_at", str(now)), ("complete", "1" if complete else "0"),
                                ("available", "1"), ("total_rows", str(len(rows))),
-                               ("model_extracted", str(count)), ("refreshed_at", str(now)),
-                               ("last_error", "")):
+                               ("model_extracted", str(model_count)), ("refreshed_at", str(now)),
+                               ("last_error", ""), ("extract_version", str(EXTRACT_VERSION)),
+                               ("parse_failed_count", str(failed_count)),
+                               ("parse_pending_count", str(pending_count))):
                 connection.execute("INSERT INTO meta(key, value) VALUES(?,?) "
                                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
             connection.commit()

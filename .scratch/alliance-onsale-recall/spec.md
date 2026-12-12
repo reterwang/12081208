@@ -55,3 +55,23 @@
   短链暂缓）；UI 已服务含「联盟在架回查 / AI 推荐」列的新 admin.js。
 - 待实测：111测试群发真实求购帖，核对结构化 SKU → 镜像回查 →
   AI 推荐候选落库与工作台展示（外发保持关闭）。
+
+## 部署回执（2026-12-12，d400b48 工作台卡顿热修）
+
+- 来源：`codex/deploy-receipt-alliance-420feca` 分支
+  `d400b4866692ca6425d2726fda03459f6b35e048`（远端
+  `https://github.com/reterwang/12081208.git`）。
+- 快照：`git archive` 导出 `source-d400b48.zip`，SHA256
+  `A23F37FE0B8A36E1AD9AD279482566906F352512B95D54A383851B733E8E463F`，
+  解压至实例 `TradeWorkbench-main-5dc19ea-19483\source-d400b48`。
+- 实例配置：`main-runtime\deployment.json` 切至 d400b48；改动前备份在
+  `main-runtime\restart-backups\deploy-d400b48-20261212-121404\`。
+- 修复内容：alliance 在架池刷新移入独立后台线程（不再占用
+  `/internal/run` 与 bridge/state 的 run_lock）；工作台 snapshot
+  按批次一次性建立 group→account 索引，替换原先每条事项全表重扫
+  批次（实测 22-30s → 0.6-1.4s）。
+- 重启：19484 后端 / 19483 前端沿用原端口与既有测试库，healthz 双端
+  ok，running.json 记录 source_commit=d400b48。
+- 实测：后台刷新期间 bridge/state 连续 5 次 562-746ms；前端代理
+  `/api/workbench/state` 981ms；刷新完成后镜像 625 行
+  complete/available=1。外发保持关闭。

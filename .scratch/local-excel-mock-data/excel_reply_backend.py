@@ -149,7 +149,8 @@ class DorisIdentityBackend(ExcelIdentityBackend):
 class MultigroupSupplyRunner:
     """Process fresh batches from every whitelisted group and maintain supply checks."""
 
-    def __init__(self, application, service, manager, supply, started_at, *, limit=20, repair_seconds=86400, alliance=None):
+    def __init__(self, application, service, manager, supply, started_at, *, limit=20, repair_seconds=86400,
+                 alliance=None, stop_event=None):
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("invalid multigroup batch limit")
         if type(repair_seconds) is not int or not 3600 <= repair_seconds <= 7 * 86400:
@@ -162,12 +163,39 @@ class MultigroupSupplyRunner:
         self.limit = limit
         self.repair_seconds = repair_seconds
         self.alliance = alliance
+        self.stop_event = stop_event
         self.next_repair_at = 0
         self.next_alliance_refresh_at = 0
+        self._refresh_lock = threading.Lock()
+        self._refresh_wake = threading.Event()
+        self._refresh_worker = None
 
     @property
     def store(self):
         return self.service.store
+
+    def start_alliance_refresh_worker(self):
+        if self.alliance is None or self._refresh_worker is not None:
+            return
+        self._refresh_worker = threading.Thread(target=self._alliance_refresh_loop,
+                                               name="alliance-onsale-refresh", daemon=True)
+        self._refresh_worker.start()
+
+    def _request_alliance_refresh(self):
+        self._refresh_wake.set()
+
+    def _alliance_refresh_loop(self):
+        while not (self.stop_event is not None and self.stop_event.is_set()):
+            self._refresh_wake.wait(1.0)
+            self._refresh_wake.clear()
+            with self._refresh_lock:
+                if self.alliance is None or self.service.clock() < self.next_alliance_refresh_at:
+                    continue
+                try:
+                    self.alliance.pool.refresh()
+                    self.next_alliance_refresh_at = self.service.clock() + self.alliance.pool.refresh_seconds
+                except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
+                    self.next_alliance_refresh_at = self.service.clock() + 120
 
     def eligible(self, batch):
         return (batch.get("type") == "wechat.message" and batch.get("created_at", 0) > self.started_at
@@ -207,14 +235,8 @@ class MultigroupSupplyRunner:
                     store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"])
                 processed += 1
             service.group_product_posts.maintain()
-        refresh_due = (self.alliance is not None
-                       and service.clock() >= self.next_alliance_refresh_at)
-        if refresh_due:
-            try:
-                self.alliance.pool.refresh()
-                self.next_alliance_refresh_at = service.clock() + self.alliance.pool.refresh_seconds
-            except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
-                self.next_alliance_refresh_at = service.clock() + 120
+        if self.alliance is not None and service.clock() >= self.next_alliance_refresh_at:
+            self._request_alliance_refresh()
         with self.manager.lock:
             if self.alliance is not None:
                 try:
@@ -279,9 +301,11 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
     service.backend = backend
     service.recognizer.direct_seller_supply = False
     service.message_supplies = GroupMessageSupplies(service)
+    stop = application.extensions["local_sample_stop"]
     runner = MultigroupSupplyRunner(application, service, manager, backend.supply_backend, service.posting.started_at,
-                                    alliance=service.alliance_recall)
+                                    alliance=service.alliance_recall, stop_event=stop)
     service.run = runner.run
+    runner.start_alliance_refresh_worker()
     application.extensions.update(local_doris_source={"enabled": True, "inventory_source": "doris_alliance",
         "data_source": "doris", "dataset_id": DATASET_ID, "match_from": "bridged_merchant_uid",
         "recheck_before_reply": False, "historical_processing_held": True,
@@ -299,7 +323,6 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
                 "alliance_onsale": application.extensions["alliance_onsale"]}))
         return response
 
-    stop = application.extensions["local_sample_stop"]
     if start_worker:
         def poll():
             while not stop.wait(config["reply"]["poll_seconds"]):

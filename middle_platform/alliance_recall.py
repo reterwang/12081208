@@ -166,6 +166,8 @@ class AllianceDemandRecall:
                 "condition_version": demand.get("condition_version"), "checked_at": self.service.clock(),
                 "pool_observed_at": observed, "state": state, "candidates": candidates,
                 "recommendation": recommendation, "text": text}
+        if record and record.get("collection"):
+            body["collection"] = record["collection"]
         return self.store.put(CHECK_KIND, demand["id"], body,
                               expected_version=record["_version"] if record else 0)
 

@@ -174,6 +174,21 @@ def test_check_requests_active_in_group_sellers_only(tmp_path):
     assert harness.pool.last_active_only is True
 
 
+def test_check_preserves_cached_collection_on_pool_refresh(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()],
+                      recommendation=[completion(RECOMMENDED), completion(RECOMMENDED)])
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"])
+    record = harness.recall.check(demand, ROUTE)
+    collection = {"item_ids": ["2001"], "link": "#小程序://侠客汇/TEST"}
+    harness.store.put(CHECK_KIND, demand["id"], {**record, "collection": collection},
+                      expected_version=record["_version"])
+    harness.pool.observed_at = 200.0
+    refreshed = harness.recall.check(demand, ROUTE)
+    assert refreshed["pool_observed_at"] == 200.0
+    assert refreshed["collection"] == collection
+
+
 def test_model_failure_falls_back_to_listing_text(tmp_path):
     harness = Harness(tmp_path, candidates=[candidate()], recommendation=[{"choices": []}])
     record = harness.recall.check(harness.demand(), ROUTE)

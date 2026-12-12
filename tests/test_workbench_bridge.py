@@ -611,3 +611,54 @@ def test_original_decision_api_cannot_bypass_managed_uncertain_action_guards(bri
     assert bridge.store.action(key) == original
     assert bridge.store.get("action_hold", key) == original_hold
     assert bridge.messenger.sends == []
+
+
+def test_alliance_onsale_unconfigured_reports_disabled(bridge):
+    bridge.login()
+    response = bridge.client.get(PREFIX + "/alliance-onsale")
+    assert response.status_code == 200, response.text
+    payload = response.json
+    assert payload["enabled"] is False and payload["available"] is False
+    assert payload["total_rows"] == 0 and payload["rows"] == [] and payload["truncated"] is False
+
+
+def test_alliance_onsale_lists_decoded_pool_rows(bridge):
+    class FakePool:
+        calls = []
+
+        def list_rows(self, *, limit=1000, offset=0, group_names=(), active_only=False):
+            self.calls.append((limit, offset, tuple(group_names), active_only))
+            return {"source": "alliance_onsale", "dataset_id": "alliance-onsale-v1", "available": True,
+                    "complete": True, "observed_at": 1000.0, "refreshed_at": 1000.0, "total_rows": 1,
+                    "rows": [{"id": "2001", "seller_uid": "77", "price_fen": 280000, "price": 2800.0,
+                              "title": "iPhone 15 Pro 256G 黑色 靓机", "raw_text": "",
+                              "extracted": {"brand": "Apple", "model": "iPhone 15 Pro", "capacity": "256G",
+                                            "color": "黑色", "condition": "靓机"},
+                              "extraction_source": "model", "source": "external_view", "refreshed_at": 1000.0,
+                              "seller_group_id": "", "seller_group_name": "侠客联盟麒麟贸易群",
+                              "seller_group_state": 1, "seller_active_flag": 1, "seller_join_type": 1,
+                              "seller_joined_time": "", "seller_left_time": ""}],
+                    "limit": limit, "offset": offset, "truncated": False, "last_error": ""}
+
+    class FakeRecall:
+        pool = FakePool()
+
+    bridge.service.alliance_recall = FakeRecall()
+    bridge.login()
+    response = bridge.client.get(PREFIX + "/alliance-onsale")
+    assert response.status_code == 200, response.text
+    payload = response.json
+    assert payload["enabled"] is True and payload["available"] is True
+    assert payload["total_rows"] == 1
+    assert payload["rows"][0]["price"] == 2800.0
+    assert payload["rows"][0]["extracted"]["model"] == "iPhone 15 Pro"
+    assert payload["rows"][0]["seller_group_name"] == "侠客联盟麒麟贸易群"
+    assert FakePool.calls == [(1000, 0, ("侠客联盟麒麟贸易群",), True)]
+
+
+def test_alliance_onsale_rejects_invalid_query_arguments(bridge):
+    bridge.login()
+    assert bridge.client.get(PREFIX + "/alliance-onsale?group_id=x").status_code == 400
+    assert bridge.client.get(PREFIX + "/alliance-onsale?limit=abc").status_code == 400
+    assert bridge.client.get(PREFIX + "/alliance-onsale?limit=0").status_code == 400
+    assert bridge.client.get(PREFIX + "/alliance-onsale?offset=-1").status_code == 400

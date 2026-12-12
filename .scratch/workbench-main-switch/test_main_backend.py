@@ -43,7 +43,13 @@ def deployment(tmp_path, monkeypatch):
 
     monkeypatch.setattr(socket, "create_connection", forbidden)
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", forbidden)
-    monkeypatch.setattr(threading.Thread, "start", forbidden)
+
+    def guarded_start(thread, *args, **kwargs):
+        if thread.name not in ("group-invite-sync", "group-invite-schedule"):
+            forbidden()
+        return None
+
+    monkeypatch.setattr(threading.Thread, "start", guarded_start)
     scope = "q13-synthetic-main-switch"
     directory = tmp_path / "state"
     directory.mkdir()
@@ -235,7 +241,8 @@ def test_whitelist_single_test_route_and_roster_unconfirmed(deployment):
     assert snapshot["available"] and snapshot["mode"] == "test"
     assert len(snapshot["routes"]) == 1
     assert snapshot["routes"][0] == {"route": deployment["route"], "name": "Synthetic authorized group",
-                                      "category": "test", "active": True}
+                                      "category": "test", "active": True,
+                                      "intake": True, "outbound": False}
     epoch = service.group_whitelist.epoch(deployment["route"])
     assert not service.group_whitelist.permit(deployment["route"], sending=True)
     roster = service.posting.roster.snapshot(deployment["route"]["group_id"])
@@ -306,14 +313,76 @@ def test_ingress_retains_main_auth_probe_and_exact_route(deployment):
     assert client.post("/api/events", json=event).status_code == 401
     before = rows(deployment["directory"] / "trade.sqlite3")
     for field, value in (("scope", "other"), ("account_id", "other"), ("binding_id", "other"),
-                         ("group_id", "R:other"), ("conversation_id", "R:other"), ("direction", "out"),
+                         ("group_id", "R:other"), ("direction", "out"),
                          ("occurred_at", 1)):
         assert client.post("/api/events", json={**event, field: value}, headers=headers).status_code == 403
         assert rows(deployment["directory"] / "trade.sqlite3") == before
+    conversation = {**event, "conversation_id": "R:other", "message_id": "conversation-mismatch",
+                    "event_id": wecom_event_id(route["binding_id"], route["account_id"],
+                                               route["group_id"], "conversation-mismatch")}
+    assert client.post("/api/events", json=conversation, headers=headers).status_code == 202
     response = client.post("/api/events", json=event, headers=headers)
     assert response.status_code == 202 and "batch_id" in response.json
     assert service.store.get("batch", "historical")["state"] == "waiting"
     assert client.get("/healthz").json["component"] == "trade-middle-platform"
+
+
+def test_ingress_admits_whitelisted_second_group_and_injects_epoch(deployment, monkeypatch):
+    route = deployment["route"]
+    second = {**route, "group_id": "R:second-native"}
+    catalog = [{"route": route, "name": "Synthetic authorized group"},
+               {"route": second, "name": "Synthetic second group"}]
+    deployment["config"]["group_routes_file"] = write_json(Path(deployment["directory"]) / "routes-two.json", catalog)
+    write_json(Path(deployment["file"]), deployment["config"])
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    def members(target):
+        if target == route:
+            membership = "membership-original"
+        else:
+            assert target == second
+            membership = "membership-second"
+        return {"route": target, "members": [
+            {"member_id": "sender-original", "membership_id": membership,
+             "nickname": "Synthetic member", "current": True, "verified": True, "joined_at": now - 100}]}
+
+    application = backend.create_app(deployment["file"], members_reader=members)
+    application.config["TESTING"] = True
+    service = application.extensions["trade_service"]
+    client = application.test_client()
+    headers = {"Authorization": "Bearer " + Path(deployment["settings"].api_key_file).read_text()}
+    whitelist = service.group_whitelist
+    snapshot = whitelist.snapshot()
+    assert {row["route"]["group_id"] for row in snapshot["routes"]} == {route["group_id"], second["group_id"]}
+    whitelist.save({"expected_version": snapshot["version"], "route_revision": snapshot["route_revision"],
+        "selections": [{"route": route, "category": "test"}, {"route": second, "category": "test"}]},
+        "synthetic-admin")
+    epoch = whitelist.epoch(second)
+    assert epoch is not None
+
+    def event_for(target, identifier):
+        return {**target, "type": "wechat.message", "direction": "in", "conversation_id": target["group_id"],
+                "sender_id": "sender-original", "message_id": identifier, "occurred_at": now + 2,
+                "content": {"text": "synthetic second group message", "media": []},
+                "event_id": wecom_event_id(target["binding_id"], target["account_id"], target["group_id"], identifier)}
+
+    before = rows(deployment["directory"] / "trade.sqlite3")
+    unselected = event_for({**second, "group_id": "R:unselected"}, "unselected-message")
+    assert client.post("/api/events", json=unselected, headers=headers).status_code == 403
+    stale = {**event_for(second, "stale-message"), "occurred_at": epoch["started_at"]}
+    assert client.post("/api/events", json=stale, headers=headers).status_code == 403
+    assert rows(deployment["directory"] / "trade.sqlite3") == before
+
+    event = event_for(second, "second-message")
+    response = client.post("/api/events", json=event, headers=headers)
+    assert response.status_code == 202 and "batch_id" in response.json
+    record = service.store.event_record(event["event_id"])
+    assert record["payload"]["wecom_onboarding_epoch"] == epoch["id"]
+    assert record["result"]["wecom_epoch"] == epoch["id"]
+
+    original = event_for(route, "original-message")
+    assert client.post("/api/events", json=original, headers=headers).status_code == 202
 
 
 def test_workbench_native_second_group_via_scrm(deployment, tmp_path, monkeypatch):

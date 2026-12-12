@@ -34,6 +34,50 @@ def posts(harness):
     return harness.state()["group_product_posts"]
 
 
+def test_managed_whitelist_admits_second_group_without_test_route_binding(tray):
+    original = tray.route
+    second = {**original, "group_id": "R:managed-second"}
+    tray.start(enabled=True, reminders=False, wecom_group_mode="test",
+               group_route_reader=lambda: [{"route": dict(original), "name": "Original group"},
+                                           {"route": dict(second), "name": "Second group"}])
+    whitelist = tray.service.group_whitelist
+    snapshot = whitelist.snapshot()
+    whitelist.save({"expected_version": snapshot["version"], "route_revision": snapshot["route_revision"],
+                    "selections": [{"route": original, "category": "test"},
+                                   {"route": second, "category": "test"}]}, "synthetic-admin")
+    assert whitelist.epoch(second) is not None and whitelist.permit(second)
+    assert tray.service.group_product_posts.test_route is None
+
+    tray.clock.advance(2)
+    event = offer(tray, group=second["group_id"], binding=second["binding_id"], account=second["account_id"])
+    assert tray.ingest(event)["batch_id"]
+    tray.run()
+    admitted, = posts(tray)
+    assert (admitted["group_id"], admitted["merchant_id"], admitted["state"]) == (
+        second["group_id"], "seller", "candidate")
+
+
+def test_managed_whitelist_still_rejects_unselected_or_original_route_posts(tray):
+    original = tray.route
+    second, unselected = ({**original, "group_id": group} for group in ("R:managed-second", "R:unselected"))
+    tray.start(enabled=True, reminders=False, wecom_group_mode="test",
+               group_route_reader=lambda: [{"route": dict(original), "name": "Original group"},
+                                           {"route": dict(second), "name": "Second group"},
+                                           {"route": dict(unselected), "name": "Unselected group"}])
+    whitelist = tray.service.group_whitelist
+    snapshot = whitelist.snapshot()
+    whitelist.save({"expected_version": snapshot["version"], "route_revision": snapshot["route_revision"],
+                    "selections": [{"route": original, "category": "test"},
+                                   {"route": second, "category": "test"},
+                                   {"route": unselected, "category": "off"}]}, "synthetic-admin")
+    tray.clock.advance(2)
+    for target in (unselected, {**second, "group_id": "R:unlisted"}):
+        tray.ingest(offer(tray, f"unselected {target['group_id']}: " + TEXT,
+                          group=target["group_id"], binding=target["binding_id"], account=target["account_id"]))
+        tray.run()
+    assert posts(tray) == []
+
+
 def test_authorized_post_keeps_original_evidence_after_day_change_and_restart(tray):
     event = offer(tray)
     assert tray.ingest(event)["status"] == "accepted"
@@ -145,3 +189,69 @@ def test_delayed_duplicate_target_must_match_seller_and_exact_channel(tray):
     assert {post["message_id"]: post["occurred_at"] for post in posts(tray)} == {
         item["message_id"]: item["occurred_at"] for item in (independent, other_seller)
     }
+
+
+def test_multi_product_message_splits_into_one_candidate_per_link(tray):
+    first = "https://short.example/phone-1"
+    second = "https://short.example/phone-2"
+    text = f"出售 iPhone 15 Pro 256G，2800 元 {first}\n\n出售 iPhone 16 Pro 512G，4500 元 {second}"
+    event = tray.event(text, sender="seller")
+    tray.recognizer.plans[text] = [{"intent": "sell", "filters": {"model": "iPhone 15 Pro"},
+        "source_message_ids": [event["event_id"]], "source_links": [first, second],
+        "product_ids": ["phone-1", "phone-2"]}]
+    assert tray.ingest(event)["batch_id"]
+    tray.run()
+    admitted = sorted(posts(tray), key=lambda post: post["slot_index"])
+    assert len(admitted) == 2
+    assert [post["event_id"] for post in admitted] == [
+        event["event_id"] + ":slot-1", event["event_id"] + ":slot-2"]
+    assert [post["short_link"] for post in admitted] == [first, second]
+    assert [post["product_ids"] for post in admitted] == [["phone-1"], ["phone-2"]]
+    assert [post["source_event_id"] for post in admitted] == [event["event_id"]] * 2
+    assert [post["slot_index"] for post in admitted] == [1, 2]
+    assert all(post["state"] == "candidate" for post in admitted)
+    assert [post["text"] for post in admitted] == [
+        f"出售 iPhone 15 Pro 256G，2800 元 {first}",
+        f"出售 iPhone 16 Pro 512G，4500 元 {second}",
+    ]
+    assert not tray.messenger.sends
+
+
+def test_multi_product_split_keeps_per_slot_evidence_and_restart(tray):
+    first = "https://short.example/phone-1"
+    second = "https://short.example/phone-2"
+    text = f"换电芯 13 {first}\n\n全原 14 {second}"
+    event = tray.event(text, sender="seller")
+    tray.recognizer.plans[text] = [{"intent": "sell",
+        "source_message_ids": [event["event_id"]], "source_links": [first, second]}]
+    assert tray.ingest(event)["status"] == "accepted"
+    tray.run()
+    admitted = posts(tray)
+    assert len(admitted) == 2
+    tray.clock.advance(2 * 86400)
+    start(tray)
+    assert posts(tray) == admitted
+
+
+def test_message_without_link_is_one_whole_slot(tray):
+    text = "出售 iPhone 15 Pro 256G，2800 元，无链接"
+    event = tray.event(text, sender="seller")
+    tray.recognizer.plans[text] = [{"intent": "sell",
+        "source_message_ids": [event["event_id"]], "source_links": []}]
+    assert tray.ingest(event)["batch_id"]
+    tray.run()
+    original, = posts(tray)
+    assert original["event_id"] == event["event_id"]
+    assert original["short_link"] == ""
+    assert original["slot_index"] == 1 and original["slot_count"] == 1
+    assert original["text"] == text
+
+
+def test_ambiguous_product_count_goes_to_manual_review_not_silently_dropped(tray):
+    text = f"两个商品 {LINK}"
+    event = offer(tray, text)
+    tray.recognizer.plans[text][0]["product_ids"] = ["phone-1", "phone-2"]
+    assert tray.ingest(event)["batch_id"]
+    tray.run()
+    assert posts(tray) == []
+    assert [issue["reason"] for issue in tray.state()["issues"]] == ["product_slot_parse_review"]

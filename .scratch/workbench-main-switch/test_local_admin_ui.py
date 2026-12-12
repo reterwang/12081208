@@ -175,13 +175,13 @@ def test_admin_asset_labels_only_change_with_explicit_local_sample_flag(deployme
             'entry?.inventory_source === "group-test-csv"',
             '["group-test-csv", "sample-miniapp-json"].includes(entry?.inventory_source)').replace(
             "本群 CSV 样本库存", "本机模拟小程序样本库存").replace(
-            "测试模式不外发；正式模式仍须遵守独立的规则和发送开关。保存不启用规则、不回放历史、不发送消息。",
+            "测试群与正式群收件、外发能力一致，区别只在用途。外发默认关闭，逐群开启后仍须遵守独立的规则和发送开关。保存不启用规则、不回放历史、不发送消息。",
             "测试模式已启用本机样本求购原生引用回复；其他外发保持关闭。保存分组不启用规则、不回放历史、不发送消息。")
         assert response.get_data(as_text=True) == expected
         assert "样本货盘演练" in expected and "sample-miniapp-json" in expected
         assert "本机模拟小程序样本库存" in expected
         assert "测试模式已启用本机样本求购原生引用回复；其他外发保持关闭。" in expected
-        assert "测试模式不外发；正式模式仍须遵守独立的规则和发送开关。" not in expected
+        assert "测试群与正式群收件、外发能力一致，区别只在用途。" not in expected
         assert "CSV 演练" not in expected and "本群 CSV 样本库存" not in expected
         assert response.headers["Cache-Control"] == "no-store" and "ETag" not in response.headers
     else:

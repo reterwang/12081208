@@ -76,6 +76,36 @@ def test_same_batch_keeps_three_originals_and_separate_prices(catalog):
     assert [item["quoted_price"] for item in intents] == [9666, 1350, 7400]
 
 
+def test_multi_link_message_falls_back_to_verbatim_link_intent_when_seller_model_has_no_intents(catalog):
+    first = "#小程序://侠客汇/abc123"
+    second = "#小程序://侠客汇/def456"
+    text = f"iPhone 16 128G 3600 {first}\n\niPhone 17 Pro Max 512G 7800 {second}"
+    endpoint = ScriptedModel(tool_call("finish", {"intents": []}), tool_call("finish", {"intents": []}))
+    result = recognize(catalog, endpoint, [{"message_id": "original", "text": text}])
+    lifted, = result["intents"]
+    assert lifted["intent"] == "sell"
+    assert lifted["source_message_ids"] == ["original"]
+    assert lifted["source_links"] == [first, second]
+    assert result["seller_intake"]["status"] == "recognized"
+
+
+def test_single_link_unresolved_seller_intent_is_lifted_for_business_admission(catalog):
+    link = "#小程序://侠客汇/VvQHvhDQSkTnGfo"
+    text = f"赣州 iPad11 国行128G 银色 {link}"
+    intent = {"intent": "sell", "brand_source": "unresolved", "model_name": "iPad11",
+              "filters": {"capacity": "128G", "color": "银色"}, "condition_notes": ["国行"],
+              "source_message_ids": ["original"], "source_links": [link]}
+    endpoint = ScriptedModel(tool_call("finish", {"intents": []}),
+        tool_call("lookup_phone_models", {"query": "iPad11"}), tool_call("finish", {"intents": [intent]}))
+    result = recognize(catalog, endpoint, [{"message_id": "original", "text": text}])
+    lifted, = result["intents"]
+    assert lifted["intent"] == "sell"
+    assert lifted["source_links"] == [link] and lifted["source_message_ids"] == ["original"]
+    assert result["seller_intake"]["status"] == "needs_review"
+    assert "model_unresolved" in result["seller_intake"]["reasons"]
+    assert result["seller_intake"]["intents"] == [intent]
+
+
 @pytest.mark.parametrize("corrupt", ["foreign_source", "foreign_link", "invented_condition", "cross_message_model", "nonfinite_price"])
 def test_invalid_seller_evidence_never_reaches_business(catalog, corrupt):
     sample = SAMPLES[0]

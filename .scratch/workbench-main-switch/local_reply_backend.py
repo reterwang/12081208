@@ -255,7 +255,6 @@ def create_app(filename, *, members_reader=None, recognizer=None, start_worker=T
                                                  other_groups=service.backend if config["native"] else None)
     service.group_rules = LocalSampleRules(service, service.backend)
     service.test_purchase_quotes = LocalSampleQuotes(service, reply)
-    service.group_product_posts.test_route = config["route"]
     service.group_product_posts.evidence.reader = group_product_reader
     local = None
     if new_seller_exposure_enabled:

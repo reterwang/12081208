@@ -103,7 +103,7 @@ class PostingHarness:
         category, evidence = result
         return {"category": category, "evidence": evidence}
 
-    def start(self, *, enabled=True, reminders=True, native_advertisement=False, **overrides):
+    def start(self, *, enabled=True, reminders=True, native_advertisement=False, group_route_reader=None, **overrides):
         posting = {"posting_compliance_enabled": enabled, "posting_reminders_enabled": reminders}
         if enabled:
             posting.update(posting_group_id=GROUP, posting_binding_id=BINDING, posting_account_id=ACCOUNT)
@@ -111,7 +111,8 @@ class PostingHarness:
         self.started_at = int(self.clock())
         service = TradeService(self.store, self.backend, self.messenger, self.recognizer, settings,
                                clock=self.clock, posting_classifier=self.classify, posting_outbound=self.channel,
-                               posting_roster_reader=self.roster if native_advertisement else None)
+                               posting_roster_reader=self.roster if native_advertisement else None,
+                               group_route_reader=group_route_reader)
         self.service = service
         if native_advertisement:
             roster = service.posting.roster
@@ -469,6 +470,38 @@ def test_unrostered_intake_does_not_restart_incomplete_checks(posting, state):
     assert posting.service.posting.check_for_intake(event) is None
     action = posting.store.action(key)
     assert (action["state"] if action else "missing") == state
+    assert posting.classified == [] and not posting.store.list("posting_record")
+
+
+@pytest.mark.parametrize("state", ["cancelled", "blocked"])
+def test_roster_check_without_source_verdict_keeps_intake_unblocked(posting, state):
+    posting.start(native_advertisement=True)
+    text = PUBLICATION
+    posting.classifications[text] = ("publication", "出售")
+    event = posting.event(text)
+    posting.ingest(event)
+    key = "posting-check:" + event["event_id"]
+    posting.store.settle(key, state, {"reason": "posting_activation_changed"})
+    assert posting.service.posting.check_for_intake(event) is None
+    assert not posting.store.list("posting_record")
+
+
+@pytest.mark.parametrize("state", ["queued", "executing"])
+def test_roster_check_still_pending_keeps_intake_unblocked_without_classification(posting, state):
+    posting.start(native_advertisement=True)
+    text = PUBLICATION
+    posting.classifications[text] = ("publication", "出售")
+    event = posting.event(text)
+    posting.ingest(event)
+    key = "posting-check:" + event["event_id"]
+    if state == "queued":
+        posting.store.action_guard = lambda action: action["kind"] != "posting_check"
+    else:
+        assert posting.store.claim(key)
+    assert posting.service.posting.check_for_intake(event) is None
+    assert posting.service.posting.check_for_intake(event) is None
+    action = posting.store.action(key)
+    assert action["state"] == state
     assert posting.classified == [] and not posting.store.list("posting_record")
 
 

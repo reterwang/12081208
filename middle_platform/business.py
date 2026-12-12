@@ -1256,6 +1256,7 @@ class TradeService:
 
     def _maintain_publications(self) -> None:
         self.message_supplies._reconcile_claims()
+        self.group_product_posts.maintain()
         for publication in self.store.list("publication"):
             if publication["state"] in {"waiting_listing", "price_conflict", "waiting_reference", "reference_unavailable"} and publication.get("next_check_at", 0) <= self.clock():
                 try:

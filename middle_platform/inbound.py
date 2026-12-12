@@ -49,11 +49,14 @@ def parse_sandbox_product_reference(reference, scope):
     return product_ids
 
 
+SOURCE_LINK = re.compile(r"(?:https?://|(?:#小程序|weixin)://)[^\s<>\"'，。；！？（）]+", re.IGNORECASE)
+
+
 def extract_source_links(text):
     if not isinstance(text, str):
         raise ValueError("source message text must be a string")
     return list(dict.fromkeys(match.rstrip(".,;:!?，。；：！？）)]}>") for match in
-                             re.findall(r"https?://[^\s<>\"'，。；！？（）]+", text, flags=re.IGNORECASE)))
+                             SOURCE_LINK.findall(text)))
 
 
 def native_reply_text_matches(text, reply, original):
@@ -76,7 +79,7 @@ def source_message_evidence(messages):
     return evidence
 
 
-def select_source_references(intent, sources, *, allow_fallback):
+def select_source_references(intent, sources, *, allow_fallback, allow_no_link=False):
     links = intent.get("source_links", [])
     message_ids = intent.get("source_message_ids", [])
     for values, maximum in ((links, 65536), (message_ids, 200)):
@@ -88,7 +91,9 @@ def select_source_references(intent, sources, *, allow_fallback):
     if allow_fallback and len(all_links) == 1:
         links = links or all_links
         message_ids = message_ids or [source["message_id"] for source in sources]
-    if not links:
+    if allow_no_link and not links:
+        message_ids = message_ids or [source["message_id"] for source in sources]
+    if not links and not allow_no_link:
         raise ValueError("publication requires a source link")
     if not message_ids or not set(message_ids).issubset({source["message_id"] for source in sources}):
         raise ValueError("publication requires explicit original message identities")

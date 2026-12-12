@@ -19,6 +19,15 @@ from tests.test_trade_business import Clock, Recognizer
 from tests.test_trade_sandbox_state import product
 
 
+def test_extract_source_links_keeps_https_and_mini_program_links_in_text_order():
+    text = ("iPhone 16 128G 3600\n#小程序://侠客汇/abc123\n"
+            "iPhone 17 Pro Max 512G 7800\n#小程序://侠客汇/def456\n"
+            "官网 https://example.com/goods/1")
+    assert extract_source_links(text) == ["#小程序://侠客汇/abc123", "#小程序://侠客汇/def456",
+                                          "https://example.com/goods/1"]
+    assert extract_source_links("weixin://dl/business/?t=token，") == ["weixin://dl/business/?t=token"]
+
+
 @pytest.fixture(autouse=True)
 def forbid_network(monkeypatch):
     def forbidden(*arguments, **keywords):

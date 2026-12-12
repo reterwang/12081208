@@ -102,6 +102,13 @@ def _wecom_reminders_configured(config: Mapping[str, object]) -> bool:
             and config.get(WECOM_INGRESS_MODE) == WECOM_CONTINUOUS and config.get(WECOM_POSTING_EVIDENCE) is True)
 
 
+def _wecom_ingress_groups(value: object) -> frozenset:
+    """Parse the configured WeCom ingress group list; a single group stays compatible."""
+    if not isinstance(value, str):
+        return frozenset()
+    return frozenset(part.strip() for part in value.split(",") if part.strip())
+
+
 def _wecom_positive_int(value: object, field: str) -> int:
     if isinstance(value, str) and len(value) <= 13 and value.isascii() and value.isdecimal():
         value = int(value)
@@ -430,7 +437,7 @@ class MiddlePlatformBridge:
         native = config.get(WECOM_NATIVE_ONBOARDING) is True
         ignored = (native, None)
         if (not recordable or not config.get(WECOM_INGRESS_FLAG)
-                or not native and conversation != config.get("MIDDLE_PLATFORM_WECOM_GROUP")):
+                or not native and conversation not in _wecom_ingress_groups(config.get("MIDDLE_PLATFORM_WECOM_GROUP"))):
             return ignored
         text = data.get("content")
         if type(data.get("content_type")) is not int or data["content_type"] not in {0, 2} or not isinstance(text, str):
@@ -453,7 +460,7 @@ class MiddlePlatformBridge:
             timestamp //= 1000
         settings = self.settings()
         if (not settings[WECOM_INGRESS_FLAG] or native != settings[WECOM_NATIVE_ONBOARDING]
-                or not native and conversation != settings["MIDDLE_PLATFORM_WECOM_GROUP"]
+                or not native and conversation not in _wecom_ingress_groups(settings["MIDDLE_PLATFORM_WECOM_GROUP"])
                 or mode != settings[WECOM_INGRESS_MODE]
                 or (mode == WECOM_SINGLE_SAMPLE and (sender != settings["MIDDLE_PLATFORM_WECOM_SENDER"]
                                                     or text != settings["MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT"]))):

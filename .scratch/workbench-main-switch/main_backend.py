@@ -25,7 +25,7 @@ from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.inbound import SCRM_HANDOFF_PROBE, SCRM_ONBOARDING_PROBE
 from middle_platform.posting_compliance import valid_id, wecom_event_id
 from middle_platform.wecom_group_whitelist import (
-    ROUTE_FIELDS, WeComGroupWhitelist, wecom_group_route_file_reader,
+    ROUTE_FIELDS, WeComGroupWhitelist, route_key, wecom_group_route_file_reader,
 )
 from middle_platform.workbench_runtime import DEFAULT_POLICIES
 
@@ -80,9 +80,10 @@ def _route_reader(filename, route):
 
     def limited():
         catalog = read()
-        if (not isinstance(catalog, list) or len(catalog) != 1 or not isinstance(catalog[0], dict)
-                or catalog[0].get("route") != route):
-            raise ValueError("only the original authorized route may appear in the catalog")
+        if (not isinstance(catalog, list) or len(catalog) < 1 or not isinstance(catalog[0], dict)
+                or catalog[0].get("route") != route
+                or any(not isinstance(item, dict) or "route" not in item for item in catalog)):
+            raise ValueError("the original authorized route must appear first in the group catalog")
         return catalog
 
     return limited
@@ -95,7 +96,7 @@ def validate_config(config_file=None):
     required = {"original_settings_file", "source_directory", "source_commit", "group_routes_file", "members_options"}
     optional = {"hold_reason", "python_executable", "backend_port", "ui_port", "frontend",
                 "original_settings_sha256", "snapshot_archive_sha256", "local_reply", "local_patrol",
-                "native_group_onboarding"}
+                "native_group_onboarding", "doris", "supply_bridge"}
     if not required <= deployment.keys() or set(deployment) - required - optional:
         raise ValueError("invalid main deployment settings")
     source = _absolute(deployment["source_directory"], directory=True)
@@ -136,8 +137,8 @@ def validate_config(config_file=None):
     probe.mode, probe.reader = "test", reader
     probe.store = type("Scope", (), {"scope": settings.scope})()
     entries = probe._catalog()
-    if entries is None or len(entries) != 1 or catalog[0]["route"] != route:
-        raise ValueError("only the original authorized route may appear in the catalog")
+    if entries is None or route_key(route) not in entries or catalog[0]["route"] != route:
+        raise ValueError("the original authorized route must appear first in the approved catalog")
     options = deployment["members_options"]
     if not isinstance(options, dict) or options.get("route") != route:
         raise ValueError("member source must match the original route")
@@ -186,8 +187,10 @@ def create_app(config_file=None, *, members_reader=None, group_directory=None, s
     })
     snapshot = service.group_whitelist.snapshot() if not native else None
     if snapshot is not None and snapshot["version"] == 0:
+        selections = [{"route": row["route"], "category": "test" if row["route"] == route else "off"}
+                      for row in snapshot["routes"]]
         service.group_whitelist.save({"expected_version": snapshot["version"],
-            "route_revision": snapshot["route_revision"], "selections": [{"route": route, "category": "test"}]},
+            "route_revision": snapshot["route_revision"], "selections": selections},
             "authorized-local-main-switch")
 
     @application.before_request
@@ -210,12 +213,22 @@ def create_app(config_file=None, *, members_reader=None, group_directory=None, s
                     or type(event.get("occurred_at")) is not int or not 0 < event["occurred_at"] <= time.time() + 5):
                 raise PermissionError("native onboarding requires exact original inbound evidence")
             return None
-        if (not isinstance(event, dict) or any(event.get(field) != value for field, value in route.items())
+        if (not isinstance(event, dict) or event.get("scope") != route["scope"]
                 or event.get("type") != "wechat.message" or event.get("direction") != "in"
-                or event.get("conversation_id") != route["group_id"]
                 or type(event.get("occurred_at")) not in (int, float)
-                or not config["start_at"] < event["occurred_at"] <= time.time() + 5):
+                or not math.isfinite(event["occurred_at"])):
             raise PermissionError("inbound event is outside the original authorized route or activation period")
+        event_route = {field: event.get(field) for field in ROUTE_FIELDS}
+        if event_route == route:
+            if not config["start_at"] < event["occurred_at"] <= time.time() + 5:
+                raise PermissionError("inbound event is outside the original authorized route or activation period")
+            epoch = service.group_whitelist.epoch(route)
+        else:
+            epoch = service.group_whitelist.epoch(event_route)
+            if epoch is None or not event["occurred_at"] > epoch["started_at"]:
+                raise PermissionError("inbound event is outside the whitelisted group activation period")
+        if epoch is not None:
+            event["wecom_onboarding_epoch"] = epoch["id"]
         return None
 
     if native:

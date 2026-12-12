@@ -4,13 +4,19 @@ import argparse
 import ipaddress
 import json
 from pathlib import Path
+import re
 import threading
 
 import local_reply_backend
 from middle_platform import server
 from middle_platform.contracts import IntegrationUnavailable
+from middle_platform.doris_supply import DATASET_ID, DorisClient, DorisSupplyBackend
+from middle_platform.group_message_supplies import GroupMessageSupplies
+from middle_platform.inbound import is_wecom_recovery
 from middle_platform.recognition import CatalogTradeRecognizer
+from middle_platform.posting_compliance import valid_id
 from sample_inventory import LocalSampleInventoryBackend
+from middle_platform.supply_bridge import SupplyBridge
 from excel_inventory import (EXCEL_SOURCE, ExcelInventory, ExcelMessageSupplies, ExcelPostingProductLinks,
                              ExcelSupplyRules, USER_CONFIG as EXCEL_CONFIG)
 
@@ -24,8 +30,38 @@ USER_CONFIG = {
 }
 
 
-def validate_config(filename, excel_config):
+DORIS_CONFIG_FIELDS = {"enabled", "host", "port", "user", "password", "database"}
+BRIDGE_CONFIG_FIELDS = {"aes_key"}
+
+
+def doris_settings(deployment):
+    doris = deployment.get("doris")
+    bridge = deployment.get("supply_bridge")
+    if doris is None and bridge is None:
+        return {"enabled": False}
+    if (not isinstance(doris, dict) or set(doris) != DORIS_CONFIG_FIELDS
+            or type(doris.get("enabled")) is not bool or doris.get("enabled") is not True
+            or not isinstance(bridge, dict) or set(bridge) != BRIDGE_CONFIG_FIELDS):
+        raise ValueError("Doris supply checks require explicit doris and supply_bridge settings")
+    if (not isinstance(doris["host"], str) or not doris["host"]
+            or type(doris["port"]) is not int or not 1 <= doris["port"] <= 65535
+            or not isinstance(doris["user"], str) or not doris["user"]
+            or not isinstance(doris["password"], str)
+            or not isinstance(doris["database"], str) or not doris["database"]
+            or not isinstance(bridge["aes_key"], str) or not re.fullmatch(r"[0-9a-fA-F]{32}", bridge["aes_key"])):
+        raise ValueError("invalid Doris or supply bridge settings")
+    return {"enabled": True, "conn": {field: doris[field] for field in ("host", "port", "user", "password", "database")},
+            "aes_key": bridge["aes_key"].lower()}
+
+
+def validate_config(filename, excel_config=None):
     config = local_reply_backend.validate_config(filename)
+    deployment = json.loads(Path(filename).read_text(encoding="utf-8-sig"))
+    doris = doris_settings(deployment)
+    if doris["enabled"]:
+        return config, None, doris
+    if excel_config is None:
+        raise ValueError("the Excel test source path is required without Doris settings")
     path = Path(excel_config).resolve(strict=True)
     source = json.loads(path.read_text(encoding="utf-8-sig"))
     if (set(source) != {"schema_version", "enabled", "route", "workbook", "goods_sha256", "dataset_id", "seller_binding"}
@@ -35,10 +71,26 @@ def validate_config(filename, excel_config):
         raise ValueError("invalid single-route Excel test source")
     inventory = ExcelInventory(source["workbook"], goods_sha256=source["goods_sha256"])
     inventory.snapshot()
-    return config, inventory
+    return config, inventory, doris
 
 
 class ExcelIdentityBackend(LocalSampleInventoryBackend):
+    def resolve_member(self, wechat_id, group_id):
+        if group_id == self.group_id or not self._whitelist_group_active(group_id):
+            return super().resolve_member(wechat_id, group_id)
+        denied = {"approved": False, "merchant_id": "", "data_source": "sample",
+                  "dataset_id": self.roles_dataset_id}
+        if not valid_id(wechat_id):
+            return denied
+        merchant = self._sender_merchants.get(wechat_id)
+        if merchant is None:
+            merchant = "native-merchant:" + group_id + ":" + wechat_id
+        return {**denied, "approved": True, "merchant_id": merchant, "member_role": "merchant",
+                "membership_state": "joined"}
+
+    def _whitelist_group_active(self, group_id):
+        return self.group_whitelist.permit({**self.route, "group_id": group_id})
+
     def query_goods(self, viewer_id, filters, *, seller_id="", group_id=""):
         self._require_current_merchant(viewer_id)
         raise IntegrationUnavailable("本测试只从本群已登记货源匹配，不直接查询旧JSON或整张Excel")
@@ -52,11 +104,166 @@ class ExcelIdentityBackend(LocalSampleInventoryBackend):
                 "product_count": len(snapshot["products"]) if snapshot else None, "inventory_available": snapshot is not None}
 
 
+class DorisIdentityBackend(ExcelIdentityBackend):
+    """Doris supply backend with the same multigroup identity fallback."""
+
+    def query_goods(self, viewer_id, filters, *, seller_id="", group_id=""):
+        self._require_current_merchant(viewer_id)
+        return self.supply_backend.query_goods(viewer_id, filters, seller_id=seller_id, group_id=group_id)
+
+    def supply_check(self, post):
+        return self.supply_backend.supply_check(post)
+
+    def member_rows(self):
+        return self.supply_backend.member_rows()
+
+    def summary(self):
+        return {"inventory_source": "doris_alliance", "data_source": "doris",
+                "dataset_id": DATASET_ID, "inventory_available": True}
+
+
+class MultigroupSupplyRunner:
+    """Process fresh batches from every whitelisted group and maintain supply checks."""
+
+    def __init__(self, application, service, manager, supply, started_at, *, limit=20, repair_seconds=86400):
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("invalid multigroup batch limit")
+        if type(repair_seconds) is not int or not 3600 <= repair_seconds <= 7 * 86400:
+            raise ValueError("invalid bridge repair interval")
+        self.application = application
+        self.service = service
+        self.manager = manager
+        self.supply = supply
+        self.started_at = started_at
+        self.limit = limit
+        self.repair_seconds = repair_seconds
+        self.next_repair_at = 0
+
+    @property
+    def store(self):
+        return self.service.store
+
+    def eligible(self, batch):
+        return (batch.get("type") == "wechat.message" and batch.get("created_at", 0) > self.started_at
+                and batch.get("events") and self.service.group_work_current(batch)
+                and all(isinstance(event, dict) and event.get("type") == "wechat.message"
+                        and event.get("direction") == "in" and not is_wecom_recovery(event)
+                        for event in batch["events"]))
+
+    def _managed_production_groups(self):
+        snapshot = self.service.group_whitelist.snapshot()
+        if snapshot.get("available") is not True:
+            return []
+        return [row["route"]["group_id"] for row in snapshot["routes"]
+                if row.get("active") and row.get("category") == "production"]
+
+    def run(self, _context=None):
+        service, store = self.service, self.store
+        processed = 0
+        with self.manager.lock:
+            for batch in list(store.list("batch")):
+                if (processed >= self.limit or batch["state"] != "waiting" or not self.eligible(batch)):
+                    continue
+                key = service._work_key(batch)
+                action = store.claim(key)
+                if not action:
+                    continue
+                try:
+                    service._process_batch(batch)
+                except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError, PermissionError) as error:
+                    service._issue("batch", batch["id"], "doris_supply_processing_unavailable",
+                                   type(error).__name__, batch)
+                    current = store.get("batch", batch["id"])
+                    store.put("batch", batch["id"], {**current, "state": "blocked"})
+                    store.settle(key, "blocked", {"reason": "doris_supply_processing_unavailable"},
+                                 token=action["lease_token"])
+                else:
+                    store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"])
+                processed += 1
+            service.group_product_posts.maintain()
+            if service.clock() >= self.next_repair_at:
+                for group_id in self._managed_production_groups():
+                    try:
+                        self.supply.repair_pairings(group_id)
+                    except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
+                        continue
+                self.next_repair_at = service.clock() + self.repair_seconds
+        return {"outcome": "done" if processed else "nothing",
+                "summary": f"已处理 {processed} 个白名单群新批次", "processed": processed}
+
+
+def create_doris_application(filename, config, doris, *, members_reader=None, recognizer=None,
+                             start_worker=True, purchase_arrival_enabled=False):
+    if type(purchase_arrival_enabled) is not bool:
+        raise ValueError("local purchase arrival requires an explicit boolean")
+    if members_reader is None:
+        from wecom_members import WeComMembers
+
+        reader = WeComMembers(config["members_options"])
+        members_reader = lambda route: reader(route, force_refresh=True)
+    application = local_reply_backend.create_app(filename, members_reader=members_reader,
+                                                 recognizer=recognizer, start_worker=False)
+    service = application.extensions["trade_service"]
+    manager = application.extensions["workbench_bridge"]
+    previous_backend = service.backend
+    backend = object.__new__(DorisIdentityBackend)
+    backend.__dict__.update(previous_backend.__dict__)
+    backend.group_whitelist = service.group_whitelist
+    client = DorisClient(doris["conn"])
+    def directory_reader(group_id):
+        try:
+            return {member["member_id"]: member["nickname"]
+                    for member in members_reader({**config["route"], "group_id": group_id})["members"]}
+        except Exception:
+            return {}
+
+    bridge = SupplyBridge(service.store, service.clock, aes_key_hex=doris["aes_key"],
+        member_reader=backend.member_rows, directory_reader=directory_reader)
+    backend.supply_backend = DorisSupplyBackend(client, bridge, service.clock,
+        catalog=getattr(service.recognizer, "catalog", None), whitelist=service.group_whitelist)
+    service.backend = backend
+    service.recognizer.direct_seller_supply = False
+    service.message_supplies = GroupMessageSupplies(service)
+    runner = MultigroupSupplyRunner(application, service, manager, backend.supply_backend, service.posting.started_at)
+    service.run = runner.run
+    application.extensions.update(local_doris_source={"enabled": True, "inventory_source": "doris_alliance",
+        "data_source": "doris", "dataset_id": DATASET_ID, "match_from": "bridged_merchant_uid",
+        "recheck_before_reply": False, "historical_processing_held": True,
+        "pending_batch_scope": "fresh_whitelisted_groups", "bridge": "decrypted_nickname_exact_match"})
+
+    @application.after_request
+    def doris_health(response):
+        from flask import request
+
+        if request.path == "/healthz" and response.status_code == 200 and response.is_json:
+            response.set_data(application.json.dumps({**response.get_json(),
+                "local_doris_source": application.extensions["local_doris_source"]}))
+        return response
+
+    stop = application.extensions["local_sample_stop"]
+    if start_worker:
+        def poll():
+            while not stop.wait(config["reply"]["poll_seconds"]):
+                try:
+                    runner.run()
+                except Exception:
+                    server.LOGGER.exception("Doris multigroup supply polling failed; no replay was attempted")
+
+        worker = threading.Thread(target=poll, name="local-doris-supplies", daemon=True)
+        application.extensions["local_sample_worker"] = worker
+        worker.start()
+    return application
+
+
 def create_app(filename, *, excel_config=None, members_reader=None, recognizer=None, start_worker=True,
                purchase_arrival_enabled=False):
     if type(purchase_arrival_enabled) is not bool:
         raise ValueError("local purchase arrival requires an explicit boolean")
-    config, inventory = validate_config(filename, excel_config or Path(filename).with_name("excel-source.json"))
+    config, inventory, doris = validate_config(filename, excel_config or Path(filename).with_name("excel-source.json"))
+    if doris["enabled"]:
+        return create_doris_application(filename, config, doris, members_reader=members_reader,
+                                        recognizer=recognizer, start_worker=start_worker,
+                                        purchase_arrival_enabled=purchase_arrival_enabled)
     application = local_reply_backend.create_app(filename, members_reader=members_reader,
         recognizer=recognizer, start_worker=False)
     service = application.extensions["trade_service"]
@@ -64,7 +271,9 @@ def create_app(filename, *, excel_config=None, members_reader=None, recognizer=N
     backend = object.__new__(ExcelIdentityBackend)
     backend.__dict__.update(previous_backend.__dict__)
     backend.excel_inventory = inventory
+    backend.group_whitelist = service.group_whitelist
     service.backend = backend
+    service.group_product_posts.test_route = config["route"]
     service.group_rules = ExcelSupplyRules(service, backend)
     service.message_supplies = ExcelMessageSupplies(service, inventory,
         pending_batch_eligible=application.extensions["local_sample_runner"].eligible)

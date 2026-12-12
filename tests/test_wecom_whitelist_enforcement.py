@@ -49,12 +49,12 @@ class WhitelistHarness(PatrolHarness):
         self.classified.append(text)
         return self.classify(text)
 
-    def select(self, category, *, other_group="off"):
+    def select(self, category, *, other_group="off", outbound=False, intake=True):
         whitelist = self.trade.group_whitelist
         before = whitelist.snapshot()
         saved = whitelist.save({"expected_version": before["version"], "route_revision": before["route_revision"],
-            "selections": [{"route": route, "category": selection} for route, selection in
-                           ((ROUTE, category), (OTHER_GROUP, other_group))]}, "admin")
+            "selections": [{"route": ROUTE, "category": category, "intake": intake, "outbound": outbound},
+                           {"route": OTHER_GROUP, "category": other_group}]}, "admin")
         self.clock.advance(1)
         return saved
 
@@ -128,7 +128,8 @@ def test_outbound_callback_on_another_binding_never_closes_or_pauses_current_bat
 @pytest.mark.parametrize("mode", ["test", "production"])
 def test_submission_mode_is_enforced_independently_for_native_legacy_and_manual(tmp_path, mode):
     harness = WhitelistHarness(tmp_path, mode=mode)
-    harness.select(mode, other_group="test" if mode == "production" else "production")
+    harness.select(mode, other_group="test" if mode == "production" else "production",
+                   outbound=(mode == "production"))
     assert harness.intake(harness.event(group_id=OTHER_GROUP["group_id"]))["ignored"] == IGNORED
     harness.confirm(STAFF)
     post = harness.event(sender=SELLER)

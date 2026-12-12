@@ -115,11 +115,9 @@ def seller_result(value, *, model, catalog_sha256, lookups):
         links = intent["source_links"]
         if not links:
             reasons.append("product_link_missing")
-        elif len(links) != 1:
-            reasons.append("source_ambiguous")
         if not complete:
             reasons.append("model_unresolved")
-        elif len(links) == 1 and not value.get("needs_review"):
+        if complete and links and not value.get("needs_review"):
             filters = normalize_filters({**intent.get("filters", {}),
                                          **({"memory": intent["memory"]} if "memory" in intent else {})})
             eligible.append({**deepcopy(intent), "filters": filters})

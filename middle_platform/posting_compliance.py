@@ -427,7 +427,12 @@ class GroupPostingCompliance:
             action = self.store.action(action["action_key"])
         if action["state"] == "confirmed" and action["outcome"].get("patrol_exemption") == "employee":
             return None
-        return self.store.get("posting_record", identifier) or {}
+        record = self.store.get("posting_record", identifier)
+        if record:
+            return record
+        if action["state"] in {"queued", "executing"}:
+            return None
+        return None if action["state"] in {"cancelled", "blocked"} else {}
 
     def _receipt(self, action, event, outcome):
         expected = {"scope": self.store.scope, "action_key": action["action_key"], "binding_id": event["binding_id"],

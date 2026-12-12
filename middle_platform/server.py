@@ -93,6 +93,7 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
     failures = {}
     login_lock = threading.Lock()
     run_lock = threading.RLock()
+    maintenance_lock = threading.Lock()
 
     def queue_notifications():
         try:
@@ -253,7 +254,7 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
     @application.post("/internal/run")
     @require("internal")
     def run():
-        with run_lock:
+        with maintenance_lock:
             result = service.run(body())
             queue_notifications()
         return jsonify(result)

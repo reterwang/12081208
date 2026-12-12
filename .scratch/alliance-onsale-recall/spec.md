@@ -31,3 +31,27 @@
 - 只读导出与匹配不产生外发；首次导出失败或覆盖不完整时回查状态为不可用/部分覆盖，绝不显示「无货」。
 - 两个群都识别求购；外发默认关闭，前端可单群开启。
 - 新测试：`tests/test_alliance_onsale.py`、`tests/test_alliance_recall.py`（全部离线合成）。
+
+## 部署回执（2026-12-12）
+
+- 来源：origin/main `420feca0e9fbce680469a7e8ee8b4e576f324124`
+  （Merge PR #21 + Merge PR #25，远端
+  `https://github.com/reterwang/12081208.git`）。
+- 快照：`git archive` 导出 `source-420feca.zip`，SHA256
+  `513E025D01579DEC926DF5824AC5EF18DA29013E7725DF9992389B6A8389229E`，
+  解压至实例 `TradeWorkbench-main-5dc19ea-19483\source-420feca`。
+- 实例配置：`main-runtime\deployment.json` 切至 420feca，新增
+  `alliance_onsale`（enabled=true、refresh_seconds=600、db_file=
+  `backend-data\alliance-onsale.sqlite3`）；改动前配置备份在
+  `main-runtime\restart-backups\deploy-420feca-20261212-111258\`。
+- 运行接线：`main-runtime\excel_reply_backend.py` 移植 alliance
+  池/回查接线；`main-runtime\main_backend.py` 放行并校验
+  `alliance_onsale` 配置节。
+- 重启：19484 后端 / 19483 前端沿用原端口与既有测试库；healthz
+  两端口 ok，running.json 记录 source_commit=420feca。
+- 实测：Doris 首次导出 609 行入本地镜像（complete/available=1），
+  模型批量抽取成功 30 行；重启后新批次 10 个全部确认处理；白名单
+  麒麟=production、111=test，两群 intake 开、outbound 关（外发未开，
+  短链暂缓）；UI 已服务含「联盟在架回查 / AI 推荐」列的新 admin.js。
+- 待实测：111测试群发真实求购帖，核对结构化 SKU → 镜像回查 →
+  AI 推荐候选落库与工作台展示（外发保持关闭）。

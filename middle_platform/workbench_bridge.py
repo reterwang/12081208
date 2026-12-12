@@ -146,22 +146,28 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             account["status"] = "simulation" if self.synthetic else "observed"
         return value
 
-    def _accounts(self, group):
+    def _accounts(self, group, account_index=None):
         if self.synthetic:
             return {item["account_id"] for item in DIRECTORY["groups"] if item["id"] == group}
+        if account_index is not None:
+            return set(account_index.get(group, ()))
         return {event["account_id"] for batch in self.store.list("batch") for event in batch["events"]
                 if event.get("group_id") == group and event.get("account_id")}
 
-    def _account(self, group):
-        accounts = self._accounts(group)
+    def _account(self, group, account_index=None):
+        accounts = self._accounts(group, account_index)
         return next(iter(accounts)) if len(accounts) == 1 else ""
 
-    def _blocked(self, group):
+    def _blocked(self, group, policy_values=None, controls=None, account_index=None):
         result = []
-        if not self.policy()["values"]["automation_enabled"]:
+        if policy_values is None:
+            policy_values = self.policy()["values"]
+        if controls is None:
+            controls = self.management.list("control")
+        if not policy_values["automation_enabled"]:
             result.append({"scope_type": "policy", "scope_id": "automation_enabled", "reason": "自动化策略已关闭"})
-        accounts = self._accounts(group)
-        result.extend(control for control in self.management.list("control") if control["paused"] and
+        accounts = self._accounts(group, account_index)
+        result.extend(control for control in controls if control["paused"] and
                       (control["scope_type"] == "global" or control["scope_type"] == "group" and control["scope_id"] == group
                        or control["scope_type"] == "account" and control["scope_id"] in accounts))
         return result
@@ -439,29 +445,42 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
     def snapshot(self, operator):
         with self.lock, self.source.lock if self.synthetic else nullcontext():
             require_operator(operator)
+            batches = self.store.list("batch")
+            account_index = {}
+            for batch in batches:
+                for event in batch["events"]:
+                    group, account = event.get("group_id", ""), event.get("account_id", "")
+                    if group and account:
+                        account_index.setdefault(group, set()).add(account)
+            policy_values = self.policy()["values"]
+            controls = self.management.list("control")
             state = self.service.state()
             for collection in ("demands", "publications", "issues", "batches", "actions"):
-                state[collection] = [{**item, **(self._wecom_reply_preview(item) if collection == "demands" and item.get("group_rule_source") else {}),
-                    "synthetic": self.synthetic, "account_id": self._account(item.get("group_id", "")),
-                    "blocked_by": self._blocked(item.get("group_id", "")), "effective_paused": bool(item.get("human_paused") or self._blocked(item.get("group_id", "")))}
-                    for item in state[collection]]
+                enriched = []
+                for item in state[collection]:
+                    blocked_by = self._blocked(item.get("group_id", ""), policy_values, controls, account_index)
+                    enriched.append({**item, **(self._wecom_reply_preview(item) if collection == "demands"
+                                               and item.get("group_rule_source") else {}),
+                        "synthetic": self.synthetic, "account_id": self._account(item.get("group_id", ""), account_index),
+                        "blocked_by": blocked_by, "effective_paused": bool(item.get("human_paused") or blocked_by)})
+                state[collection] = enriched
             messages = [{"id": event["event_id"], "text": event.get("content", {}).get("text", ""), "media": event.get("content", {}).get("media", []),
                          "sender_id": event.get("sender_id", ""), "group_id": event.get("group_id", ""), "conversation_id": event.get("conversation_id", ""),
-                         "account_id": event.get("account_id") or self._account(event.get("group_id", "")), "direction": event.get("direction", "in"),
+                         "account_id": event.get("account_id") or self._account(event.get("group_id", ""), account_index), "direction": event.get("direction", "in"),
                          "at": event.get("occurred_at", batch["created_at"]), "batch_id": batch["id"], "synthetic": self.synthetic}
-                        for batch in self.store.list("batch") for event in batch["events"] if event["type"] == "wechat.message"]
+                        for batch in batches for event in batch["events"] if event["type"] == "wechat.message"]
             catalog = self.sandbox.snapshot() if self.synthetic else {}
             for entry in catalog.get("inbox", []):
                 payload = entry["payload"]
                 messages.append({"id": entry["action_key"], "text": payload["text"], "sender_id": "automation", "group_id": payload.get("group_id", ""),
-                    "account_id": self._account(payload.get("group_id", "")), "conversation_id": payload["conversation_id"], "direction": "out", "at": entry["at"],
+                    "account_id": self._account(payload.get("group_id", ""), account_index), "conversation_id": payload["conversation_id"], "direction": "out", "at": entry["at"],
                     "synthetic": True, "receipt": entry["receipt"], "receiver_visible": False})
             if not self.synthetic:
                 for action in self.store.actions():
                     if action["kind"] != "message" or action["state"] not in {"submitted", "unknown", "confirmed"}:
                         continue
                     messages.append({"id": action["action_key"], "text": action["payload"].get("text", ""), "sender_id": "automation", "direction": "out",
-                        "group_id": action["group_id"], "account_id": self._account(action["group_id"]), "conversation_id": action["payload"].get("conversation_id", ""),
+                        "group_id": action["group_id"], "account_id": self._account(action["group_id"], account_index), "conversation_id": action["payload"].get("conversation_id", ""),
                         "at": action["updated_at"], "state": action["state"], "receipt": action["outcome"], "synthetic": False,
                         "receiver_visible": action["outcome"].get("receiver_visible") is True})
             evidence = [*self.store.evidence(), *self.management.evidence()]
@@ -487,7 +506,8 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
                                  receiver_visible=False, real_platform_calls=0, real_wechat_calls=0, real_feishu_calls=0)
             directory = self._directory()
             for group in directory["groups"]:
-                group.update(blocked_by=self._blocked(group["id"]), effective_paused=bool(self._blocked(group["id"])))
+                blocked_by = self._blocked(group["id"], policy_values, controls, account_index)
+                group.update(blocked_by=blocked_by, effective_paused=bool(blocked_by))
             notifications = [{"id": "issue:" + item["id"], "title": item.get("text", item.get("reason", "需要人工处理")), "kind": "issue",
                 "subject_id": item["id"], "at": item["updated_at"], "state": item["state"], "synthetic": self.synthetic} for item in state["issues"]]
             notifications.extend({"id": item["event_key"], "title": item["name"], "kind": item["name"], "subject_id": item["subject"],
@@ -496,7 +516,7 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             return {**state, "mode": self.mode, "synthetic": self.synthetic, "run_id": self.run_id, "now": self.clock(), "operator": operator,
                 "directory": directory, "results": self.store.list("result"), "permissions": catalog.get("permissions", {}), "messages": sorted(messages, key=lambda item: (item["at"], item["id"])),
                 "products": [self._product(item) for item in catalog.get("products", [])], "evidence": evidence, "notifications": sorted(notifications, key=lambda item: item["at"], reverse=True),
-                "notification_delivery": [item for item in self.store.actions() if item["kind"] == "notification"], "policies": self.policy(), "controls": self.management.list("control"),
+                "notification_delivery": [item for item in self.store.actions() if item["kind"] == "notification"], "policies": self.policy(), "controls": controls,
                 "scenarios": copy.deepcopy(SCENARIOS) if self.synthetic else [], "runs": self.management.list("run"), "readiness": readiness,
                 "orchestrator": self.orchestrator(), "connection": {"mode": self.mode, "component": "trade-middle-platform", "shared_store": True,
                     "scope": self.store.scope, "sandbox": self.synthetic},

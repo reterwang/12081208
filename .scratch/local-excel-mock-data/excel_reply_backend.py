@@ -214,46 +214,48 @@ class MultigroupSupplyRunner:
     def run(self, _context=None):
         service, store = self.service, self.store
         processed = 0
+        claimed = []
         with self.manager.lock:
             for batch in list(store.list("batch")):
-                if (processed >= self.limit or batch["state"] != "waiting" or not self.eligible(batch)):
+                if (len(claimed) >= self.limit or batch["state"] != "waiting" or not self.eligible(batch)):
                     continue
                 key = service._work_key(batch)
                 action = store.claim(key)
                 if not action:
                     continue
-                try:
-                    service._process_batch(batch)
-                except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError, PermissionError) as error:
-                    service._issue("batch", batch["id"], "doris_supply_processing_unavailable",
-                                   type(error).__name__, batch)
-                    current = store.get("batch", batch["id"])
-                    store.put("batch", batch["id"], {**current, "state": "blocked"})
-                    store.settle(key, "blocked", {"reason": "doris_supply_processing_unavailable"},
-                                 token=action["lease_token"])
-                else:
-                    store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"])
-                processed += 1
+                claimed.append((batch, key, action))
             service.group_product_posts.maintain()
+        for batch, key, action in claimed:
+            try:
+                service._process_batch(batch)
+            except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError, PermissionError) as error:
+                service._issue("batch", batch["id"], "doris_supply_processing_unavailable",
+                               type(error).__name__, batch)
+                current = store.get("batch", batch["id"])
+                store.put("batch", batch["id"], {**current, "state": "blocked"})
+                store.settle(key, "blocked", {"reason": "doris_supply_processing_unavailable"},
+                             token=action["lease_token"])
+            else:
+                store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"])
+            processed += 1
         if self.alliance is not None and service.clock() >= self.next_alliance_refresh_at:
             self._request_alliance_refresh()
-        with self.manager.lock:
-            if self.alliance is not None:
+        if self.alliance is not None:
+            try:
+                self.alliance.refresh_active()
+            except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
+                pass
+            try:
+                self.alliance.send_due()
+            except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
+                pass
+        if service.clock() >= self.next_repair_at:
+            for group_id in self._managed_production_groups():
                 try:
-                    self.alliance.refresh_active()
+                    self.supply.repair_pairings(group_id)
                 except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
-                    pass
-                try:
-                    self.alliance.send_due()
-                except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
-                    pass
-            if service.clock() >= self.next_repair_at:
-                for group_id in self._managed_production_groups():
-                    try:
-                        self.supply.repair_pairings(group_id)
-                    except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
-                        continue
-                self.next_repair_at = service.clock() + self.repair_seconds
+                    continue
+            self.next_repair_at = service.clock() + self.repair_seconds
         return {"outcome": "done" if processed else "nothing",
                 "summary": f"已处理 {processed} 个白名单群新批次", "processed": processed}
 

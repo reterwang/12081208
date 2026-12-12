@@ -444,7 +444,7 @@ def test_python_factory_preserves_simulation_default_while_cli_default_is_connec
     assert arguments["remote_url"] == "http://127.0.0.1:19460"
     assert arguments["remote_username"] == "e2e-operator"
     assert arguments["remote_password_file"] == ""
-    assert arguments["remote_timeout"] == 20
+    assert arguments["remote_timeout"] == 60
     application.run.assert_called_once_with(host="127.0.0.1", port=19480, debug=False, use_reloader=False)
 
 

@@ -66,7 +66,7 @@ def _users(values):
 
 def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation", remote_url="http://127.0.0.1:19460",
                remote_username="e2e-operator", remote_password_file="",
-               remote_timeout=20, runtime=None, remember_login_key_file=None) -> Flask:
+               remote_timeout=60, runtime=None, remember_login_key_file=None) -> Flask:
     if mode not in {"simulation", "connected"}:
         raise ValueError("unsupported workbench mode")
     accounts = _users(users)

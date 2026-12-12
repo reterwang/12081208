@@ -22,7 +22,7 @@ USER_CONFIG = {
     "remote_url": "http://127.0.0.1:19460",
     "remote_username": "e2e-operator",
     "remote_password_file": "",
-    "remote_timeout": 20,
+    "remote_timeout": 60,
     "remember_login_key_file": None,
 }
 

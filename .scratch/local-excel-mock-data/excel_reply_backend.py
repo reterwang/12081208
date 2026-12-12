@@ -67,7 +67,7 @@ def alliance_settings(deployment, config_path):
         raise ValueError("alliance_onsale settings require enabled, refresh_seconds and db_file")
     if not alliance["enabled"]:
         return {"enabled": False}
-    refresh = alliance.get("refresh_seconds", 600)
+    refresh = alliance.get("refresh_seconds", 300)
     if type(refresh) is not int or not 120 <= refresh <= 86400:
         raise ValueError("alliance_onsale refresh_seconds must be between 120 and 86400")
     db_file = alliance.get("db_file") or str(Path(config_path).with_name("alliance-onsale.sqlite3"))

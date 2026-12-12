@@ -20,14 +20,26 @@ import sqlite3
 from pathlib import Path
 
 from .contracts import IntegrationUnavailable, filter_branches, validate_filters
-from .doris_supply import EXTERNAL_VIEW, INTERNAL_INDEX, STATE_TABLE
+from .doris_supply import EXTERNAL_VIEW, GROUP_TABLE, INTERNAL_INDEX, MEMBER_TABLE, STATE_TABLE
 
 
 SOURCE = "alliance_onsale"
 DATASET_ID = "alliance-onsale-v1"
-DEFAULT_REFRESH_SECONDS = 600
+DEFAULT_REFRESH_SECONDS = 300
 MAX_POOL_ROWS = 20000
-MODEL_BATCH_SIZE = 20
+MODEL_BATCH_SIZE = 2
+SOURCE_EXTERNAL = "external_view"
+SOURCE_INTERNAL = "internal_index"
+ITEM_EXTRA_COLUMNS = (
+    ("source", "TEXT NOT NULL DEFAULT ''"),
+    ("seller_group_id", "TEXT NOT NULL DEFAULT ''"),
+    ("seller_group_name", "TEXT NOT NULL DEFAULT ''"),
+    ("seller_group_state", "INTEGER"),
+    ("seller_active_flag", "INTEGER"),
+    ("seller_join_type", "INTEGER"),
+    ("seller_joined_time", "TEXT NOT NULL DEFAULT ''"),
+    ("seller_left_time", "TEXT NOT NULL DEFAULT ''"),
+)
 BATTERY_PATTERN = re.compile(r"(?:电池|电)\s*(\d{1,3})")
 
 PRICE_RE = re.compile(r"[¥￥]\s*(\d+(?:\.\d+)?)")
@@ -143,6 +155,10 @@ class AllianceOnsalePool:
             "CREATE TABLE IF NOT EXISTS items (commodity_id TEXT PRIMARY KEY, seller_uid TEXT NOT NULL, "
             "price_fen INTEGER NOT NULL, title TEXT NOT NULL, raw_text TEXT NOT NULL, extracted TEXT NOT NULL, "
             "extraction_source TEXT NOT NULL, refreshed_at REAL NOT NULL)")
+        existing = {row["name"] for row in connection.execute("PRAGMA table_info(items)").fetchall()}
+        for name, declaration in ITEM_EXTRA_COLUMNS:
+            if name not in existing:
+                connection.execute(f"ALTER TABLE items ADD COLUMN {name} {declaration}")
         connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         return connection
 
@@ -185,20 +201,43 @@ class AllianceOnsalePool:
             f"WHERE c.terminal_source=2 AND COALESCE(s.commodity_state, 1)=1 ORDER BY c.commodity_id LIMIT %s", (limit,))
         complete = len(external) <= self.max_rows and len(internal) <= self.max_rows
         rows, seen = [], set()
-        for row in [*external, *internal]:
-            try:
-                identifier = str(row["commodity_id"])
-                price = int(row["commodity_price"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            if not identifier or identifier in seen or price < 0:
-                continue
-            seen.add(identifier)
-            rows.append({"id": identifier, "seller_uid": str(row.get("seller_uid") or ""),
-                         "price_fen": price, "title": _clean_text(row.get("commodity_title")),
-                         "text": _clean_text(row.get("commodity_text")),
-                         "state": row.get("commodity_state")})
+        for batch, source in ((external, SOURCE_EXTERNAL), (internal, SOURCE_INTERNAL)):
+            for row in batch:
+                try:
+                    identifier = str(row["commodity_id"])
+                    price = int(row["commodity_price"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not identifier or identifier in seen or price < 0:
+                    continue
+                seen.add(identifier)
+                rows.append({"id": identifier, "seller_uid": str(row.get("seller_uid") or ""),
+                             "price_fen": price, "title": _clean_text(row.get("commodity_title")),
+                             "text": _clean_text(row.get("commodity_text")),
+                             "state": row.get("commodity_state"), "source": source})
         return rows, complete
+
+    def _seller_membership(self, rows):
+        """Latest member-period row per seller joined with the trade-group table."""
+        uids = sorted({row["seller_uid"] for row in rows if row.get("seller_uid")})
+        if not uids:
+            return {}
+        membership = {}
+        for offset in range(0, len(uids), 500):
+            chunk = uids[offset:offset + 500]
+            placeholders = ",".join("%s" for _ in chunk)
+            result = self.client.query(
+                "SELECT m.uid, m.group_id, m.active_group_id, m.active_flag, m.join_type, "
+                "m.joined_time, m.left_time, g.group_name, g.state AS group_state "
+                f"FROM {MEMBER_TABLE} m "
+                f"LEFT JOIN {GROUP_TABLE} g ON g.group_id = COALESCE(m.active_group_id, m.group_id) "
+                f"WHERE m.uid IN ({placeholders})", tuple(chunk))
+            grouped = {}
+            for entry in result:
+                grouped.setdefault(str(entry["uid"]), []).append(entry)
+            for uid, entries in grouped.items():
+                membership[uid] = max(entries, key=lambda entry: str(entry.get("joined_time") or ""))
+        return membership
 
     def _extract_with_model(self, backlog):
         extracted = {}
@@ -249,8 +288,24 @@ class AllianceOnsalePool:
                 connection.commit()
             return self.status()
         extracted_rows = []
+        stored = {}
+        with self._connect() as connection:
+            for stored_row in connection.execute(
+                    "SELECT commodity_id, title, raw_text, extracted, extraction_source FROM items"):
+                stored[stored_row["commodity_id"]] = dict(stored_row)
         backlog = []
         for row in rows:
+            previous_row = stored.get(row["id"])
+            if (previous_row and previous_row["title"] == row["title"]
+                    and previous_row["raw_text"] == row["text"]
+                    and previous_row["extraction_source"] == "model"):
+                try:
+                    previous_record = json.loads(previous_row["extracted"])
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    previous_record = {}
+                if previous_record.get("model"):
+                    extracted_rows.append((row, previous_record, "model"))
+                    continue
             base = extract_commodity(row["title"], row["text"], self.catalog)
             record = {"brand": base["brand"], "model": base["model"], "capacity": base["capacity"],
                       "color": base["color"], "condition": base["condition"], "price": base["price"]}
@@ -270,6 +325,10 @@ class AllianceOnsalePool:
                 else:
                     final_rows.append((row, record, source))
             extracted_rows = final_rows
+        try:
+            membership = self._seller_membership(rows)
+        except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
+            membership = {}
         now = float(self.clock())
         with self._connect() as connection:
             if complete:
@@ -277,16 +336,28 @@ class AllianceOnsalePool:
                 connection.execute(f"DELETE FROM items WHERE commodity_id NOT IN ({placeholders})",
                                    [row["id"] for row in rows])
             for row, record, source in extracted_rows:
+                member = membership.get(row["seller_uid"]) or {}
+                joined = member.get("joined_time")
+                left = member.get("left_time")
                 connection.execute(
                     "INSERT INTO items(commodity_id, seller_uid, price_fen, title, raw_text, extracted, "
-                    "extraction_source, refreshed_at) VALUES(?,?,?,?,?,?,?,?) "
+                    "extraction_source, source, seller_group_id, seller_group_name, seller_group_state, "
+                    "seller_active_flag, seller_join_type, seller_joined_time, seller_left_time, refreshed_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(commodity_id) DO UPDATE SET seller_uid=excluded.seller_uid, "
                     "price_fen=excluded.price_fen, title=excluded.title, raw_text=excluded.raw_text, "
                     "extracted=excluded.extracted, extraction_source=excluded.extraction_source, "
+                    "source=excluded.source, seller_group_id=excluded.seller_group_id, "
+                    "seller_group_name=excluded.seller_group_name, seller_group_state=excluded.seller_group_state, "
+                    "seller_active_flag=excluded.seller_active_flag, seller_join_type=excluded.seller_join_type, "
+                    "seller_joined_time=excluded.seller_joined_time, seller_left_time=excluded.seller_left_time, "
                     "refreshed_at=excluded.refreshed_at",
                     (row["id"], row["seller_uid"], row["price_fen"], row["title"], row["text"],
-                     json.dumps(record, ensure_ascii=False), source, now))
-            count = len(model_extracted)
+                     json.dumps(record, ensure_ascii=False), source, row["source"],
+                     str(member.get("group_id") or ""), str(member.get("group_name") or ""),
+                     member.get("group_state"), member.get("active_flag"), member.get("join_type"),
+                     str(joined) if joined is not None else "", str(left) if left is not None else "", now))
+            count = sum(1 for _, _, extraction_source in extracted_rows if extraction_source == "model")
             for key, value in (("observed_at", str(now)), ("complete", "1" if complete else "0"),
                                ("available", "1"), ("total_rows", str(len(rows))),
                                ("model_extracted", str(count)), ("refreshed_at", str(now)),
@@ -301,7 +372,9 @@ class AllianceOnsalePool:
         maximum = branch.get("price_max")
         maximum = int(math.ceil(float(maximum) * 100)) if maximum is not None else 10 ** 12
         return connection.execute(
-            "SELECT commodity_id, seller_uid, price_fen, title, raw_text, extracted FROM items "
+            "SELECT commodity_id, seller_uid, price_fen, title, raw_text, extracted, source, "
+            "seller_group_id, seller_group_name, seller_group_state, seller_active_flag, "
+            "seller_join_type, seller_joined_time, seller_left_time FROM items "
             "WHERE price_fen >= ? AND price_fen <= ? ORDER BY price_fen ASC",
             (minimum, maximum)).fetchall()
 
@@ -388,6 +461,14 @@ class AllianceOnsalePool:
                     identifier = row["commodity_id"]
                     candidate = {"id": identifier, "seller_uid": row["seller_uid"],
                                  "price": row["price_fen"] / 100.0, "title": row["title"],
+                                 "source": row["source"],
+                                 "seller_group_id": row["seller_group_id"],
+                                 "seller_group_name": row["seller_group_name"],
+                                 "seller_group_state": row["seller_group_state"],
+                                 "seller_active_flag": row["seller_active_flag"],
+                                 "seller_join_type": row["seller_join_type"],
+                                 "seller_joined_time": row["seller_joined_time"],
+                                 "seller_left_time": row["seller_left_time"],
                                  "matched_fields": matched}
                     if identifier not in seen or score > seen[identifier]["score"]:
                         candidate["score"] = score

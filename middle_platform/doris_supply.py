@@ -32,6 +32,7 @@ INTERNAL_INDEX = "hero_commodity_index"
 STATE_TABLE = "raw_mysql_dbzz_hero_hero_commodity_state_record_latest_full_rm"
 OWN_UID_TABLE = "hero_own_uid"
 MEMBER_TABLE = "raw_mysql_dbzz_hero_hero_message_alliance_member_period_full_rt"
+GROUP_TABLE = "raw_mysql_dbzz_hero_hero_message_alliance_trade_group_full_rt"
 SOURCE = "doris_alliance"
 DATASET_ID = "doris-alliance-v1"
 

@@ -207,13 +207,16 @@ class MultigroupSupplyRunner:
                     store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"])
                 processed += 1
             service.group_product_posts.maintain()
+        refresh_due = (self.alliance is not None
+                       and service.clock() >= self.next_alliance_refresh_at)
+        if refresh_due:
+            try:
+                self.alliance.pool.refresh()
+                self.next_alliance_refresh_at = service.clock() + self.alliance.pool.refresh_seconds
+            except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
+                self.next_alliance_refresh_at = service.clock() + 120
+        with self.manager.lock:
             if self.alliance is not None:
-                try:
-                    if service.clock() >= self.next_alliance_refresh_at:
-                        self.alliance.pool.refresh()
-                        self.next_alliance_refresh_at = service.clock() + self.alliance.pool.refresh_seconds
-                except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
-                    self.next_alliance_refresh_at = service.clock() + 120
                 try:
                     self.alliance.refresh_active()
                 except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):

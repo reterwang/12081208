@@ -106,13 +106,24 @@ class Harness:
         self.store.finish_event(event_id, event, {"accepted": True})
         return event
 
-    def demand(self, event_id="", filters=None, state="active", paused=False, cv=1, demand_id="demand-1"):
+    def demand(self, event_id="", filters=None, state="active", paused=False, cv=1, demand_id="demand-1",
+               source="default", extra=None):
         body = {"merchant_id": "buyer", "buyer_id": "buyer", "group_id": ROUTE["group_id"], "state": state,
                 "human_paused": paused, "condition_version": cv, "quantity": 1, "completed_quantity": 0,
-                "filters": filters or {"model": "iPhone 15 Pro", "capacity": "256G"},
-                "group_rule_source": event_id or "source-event"}
+                "filters": filters or {"model": "iPhone 15 Pro", "capacity": "256G"}}
+        if source == "default":
+            body["group_rule_source"] = event_id or "source-event"
+        elif source:
+            body["group_rule_source"] = source
+        if extra:
+            body.update(extra)
         self.store.put("demand", demand_id, body)
         return {**body, "id": demand_id}
+
+    def batch(self, event, batch_id="batch-1"):
+        body = {"group_id": ROUTE["group_id"], "events": [event], "state": "waiting"}
+        self.store.put("batch", batch_id, body)
+        return {**body, "id": batch_id}
 
 
 RECOMMENDED = json.dumps({"selected": [0], "text": "本群联盟货盘有符合 iPhone 15 Pro 256G 的商品："
@@ -249,6 +260,28 @@ def test_send_due_silent_outside_work_window(tmp_path):
     harness.recall.check(harness.demand(event["event_id"]), ROUTE)
     assert harness.recall.send_due() == 0
     assert harness.store.get(REPLY_KIND, "demand-1")["reason"] == "silent_outside_work_window"
+
+
+def test_check_resolves_demand_source_from_batch_when_rule_source_missing(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    event = harness.source_event()
+    harness.batch(event)
+    demand = harness.demand(source="", demand_id="demand-batch",
+                            extra={"last_batch_id": "batch-1", "source_batch_ids": ["batch-1"]})
+    record = harness.recall.check(demand, ROUTE)
+    assert record["source_event_id"] == event["event_id"]
+    assert harness.recall.send_due() == 1
+    plan = harness.store.get(REPLY_KIND, "demand-batch")
+    assert plan["status"] == "submitted"
+
+
+def test_send_due_records_blocked_reason_without_demand_source(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    demand = harness.demand(source="", demand_id="demand-source-missing")
+    harness.recall.check(demand, ROUTE)
+    assert harness.recall.send_due() == 0
+    plan = harness.store.get(REPLY_KIND, "demand-source-missing")
+    assert plan["status"] == "blocked" and plan["reason"] == "demand_source_unavailable"
 
 
 def test_record_missing_until_checked(tmp_path):

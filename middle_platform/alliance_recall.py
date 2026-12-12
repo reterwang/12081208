@@ -60,6 +60,33 @@ class AllianceDemandRecall:
     def record(self, demand_id):
         return self.store.get(CHECK_KIND, demand_id)
 
+    def _demand_source_event(self, demand):
+        """Resolve the demand's own inbound message when no quote-pipeline source exists.
+
+        Group purchases normally arrive as plain 求购 messages; the quote-pipeline
+        ``group_rule_source`` is only populated by the legacy purchase lookup flow.
+        Fall back to the demand's latest inbound wechat message so the reply chain
+        has a verifiable native source to quote instead of being silently skipped.
+        """
+        batch_ids = [demand.get("last_batch_id"), *demand.get("source_batch_ids", ())]
+        sender = str(demand.get("merchant_id") or "").rsplit(":", 1)[-1]
+        seen = set()
+        for batch_id in batch_ids:
+            if not batch_id or batch_id in seen:
+                continue
+            seen.add(batch_id)
+            batch = self.store.get("batch", batch_id)
+            if not isinstance(batch, dict):
+                continue
+            for event in batch.get("events", ()):
+                if not isinstance(event, dict) or event.get("type") != "wechat.message" \
+                        or event.get("direction") != "in" or event.get("group_id") != demand.get("group_id"):
+                    continue
+                if sender and event.get("sender_id") != sender:
+                    continue
+                return event.get("event_id") or ""
+        return ""
+
     def status(self):
         pool = self.pool.status() if self.pool is not None else None
         return {"enabled": self.available, "pool": pool,
@@ -130,7 +157,8 @@ class AllianceDemandRecall:
         recommendation = self._recommend(validated, candidates) if candidates else None
         text = recommendation["text"] if recommendation else self._fallback_text(candidates)
         body = {"route": dict(route), "group_id": route["group_id"], "merchant_id": demand["merchant_id"],
-                "demand_id": demand["id"], "source_event_id": demand.get("group_rule_source") or "",
+                "demand_id": demand["id"],
+                "source_event_id": demand.get("group_rule_source") or self._demand_source_event(demand) or "",
                 "condition_version": demand.get("condition_version"), "checked_at": self.service.clock(),
                 "pool_observed_at": observed, "state": state, "candidates": candidates,
                 "recommendation": recommendation, "text": text}
@@ -191,8 +219,15 @@ class AllianceDemandRecall:
             if record.get("state") != "matched" or not record.get("text"):
                 continue
             demand = self.store.get("demand", record["demand_id"])
-            if (not demand or demand.get("state") not in ("active", "partial") or demand.get("human_paused")
-                    or not record.get("source_event_id")):
+            if not demand or demand.get("state") not in ("active", "partial") or demand.get("human_paused"):
+                continue
+            if not record.get("source_event_id"):
+                prior = self.store.get(REPLY_KIND, record["demand_id"])
+                if prior is None:
+                    self.store.put(REPLY_KIND, record["demand_id"], {"route": record["route"],
+                        "demand_id": record["demand_id"], "condition_version": record.get("condition_version"),
+                        "status": "blocked", "reason": "demand_source_unavailable", "created_at": self.service.clock()},
+                        expected_version=0)
                 continue
             prior = self.store.get(REPLY_KIND, record["demand_id"])
             if (prior and prior.get("status") == "submitted"

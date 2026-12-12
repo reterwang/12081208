@@ -136,7 +136,48 @@ class WeComGroupRules:
 
     def snapshot(self):
         with self.store.transaction():
-            return self._snapshot()
+            snapshot = self._snapshot()
+            for entry in self._window_routes().values():
+                route = entry["route"]
+                key = route_key(route)
+                row = self.store.get(self.settings_kind, key)
+                values = self._settings(key)
+                snapshot["routes"].append({"route": route, "name": entry.get("name"), "window_only": True,
+                    "settings_version": row["_version"] if row else 0,
+                    "settings": {field: values[field] for field in ("work_start", "work_end")}})
+            return snapshot
+
+    def _window_routes(self):
+        whitelist = self.trade.group_whitelist
+        if not self.test_inventory or not whitelist.managed or getattr(self.trade, "alliance_recall", None) is None:
+            return {}
+        return {route_key(entry["route"]): entry for entry in whitelist.snapshot()["routes"]
+                if entry["active"] and entry["route"] != self.test_inventory.route}
+
+    def _save_window(self, payload, operator):
+        route, window = payload["route"], payload["work_window"]
+        if not isinstance(route, dict) or route.keys() != set(ROUTE_FIELDS) or not all(valid_id(val) for val in route.values()):
+            raise PermissionError("invalid work window route")
+        if not isinstance(window, dict) or window.keys() != {"work_start", "work_end"}:
+            raise ValueError("work window requires start and end")
+        key = route_key(route)
+        with self.store.transaction():
+            if self._window_routes().get(key, {}).get("route") != route:
+                raise PermissionError("inactive work window route")
+            row = self.store.get(self.settings_kind, key)
+            version = row["_version"] if row else 0
+            if type(payload["expected_version"]) is not int or payload["expected_version"] != version:
+                raise TradeConflict("时段已更新，请载入最新版本")
+            current = self._settings(key)
+            values = _config({**current, **window})
+            if current != values:
+                saved = self.store.put(self.settings_kind, key, {"settings": values, "operator": operator,
+                    **({"reply_modes": row["reply_modes"]} if row and "reply_modes" in row else {})}, expected_version=version)
+                self.store.audit("group-work-window:" + uuid4().hex, "wecom_group_rule_settings_changed",
+                    route["group_id"], key, "authenticated_operator", {"operator": operator,
+                    "before": {field: current[field] for field in window}, "after": window})
+                version = saved["_version"]
+            return {"route": route, "window_only": True, "settings": window, "settings_version": version}
 
     def _snapshot(self):
         records = self.store.list(self.decision_kind) if self.routes else []
@@ -161,6 +202,8 @@ class WeComGroupRules:
                      if _coordinates(row) == route][:50]} for key, route in self.routes.items()]}
 
     def save(self, payload, operator):
+        if set(payload) == {"route", "work_window", "expected_version"}:
+            return self._save_window(payload, operator)
         basic = {"route", "settings"}
         versioned = {"expected_version", "expected_global_version", "reply_modes"}
         legacy = set(payload) == basic

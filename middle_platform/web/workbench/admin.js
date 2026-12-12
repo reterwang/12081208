@@ -648,7 +648,7 @@ function renderWecomRules(ctx) {
   const entry = entries.find((item) => groupSendKey(item.route) === store.route);
   const editable = admin(ctx) && !mobile();
   const busy = Boolean(store.busy);
-  const options = entries.map(({route}) => ({value: groupSendKey(route), label: `${route.group_id} · ${route.account_id} / ${route.binding_id}`}));
+  const options = entries.map(({route, name}) => ({value: groupSendKey(route), label: `${name ? name + " · " : ""}${route.group_id} · ${route.account_id} / ${route.binding_id}`}));
   const disabled = busy || !editable;
   const rows = list(entry?.records).map((record) => [
     `${escape(ctx, record.message_id)}<span class="admin-cell-meta">${escape(ctx, record.event_id)}</span>`,
@@ -685,23 +685,25 @@ function renderWecomRules(ctx) {
     ${store.snapshot?.alliance_onsale?.enabled ? notice(ctx, `联盟在架回查：本地镜像 ${escape(ctx, String(store.snapshot.alliance_onsale.pool?.total_rows ?? 0))} 条 · ${store.snapshot.alliance_onsale.pool?.available ? "已导出" : "导出异常"} · ${store.snapshot.alliance_onsale.pool?.complete ? "覆盖完整" : "覆盖不完整"}${store.snapshot.alliance_onsale.pool?.last_error ? ` · ${escape(ctx, store.snapshot.alliance_onsale.pool.last_error)}` : ""}。外发受群「外发」开关与求购工作时间约束。`) : ""}
     ${entry ? `${select(ctx, "授权路由", "rule_route", options, store.route, `data-action="admin-input" data-draft="wecom-rules"${busy ? " disabled" : ""}`)}
       <form class="admin-wecom-rule-form">
+        ${entry.window_only ? `<p class="admin-help">仅设置本群的联盟在架求购回复时段；不改变收件、外发开关或样本货源规则。</p>
+        <div class="admin-field-grid">${["work_start", "work_end"].map((name) => field(ctx, WECOM_RULE_FIELDS[name], name, store.draft[name], {required: true, disabled, draft: "wecom-rules"})).join("")}</div>` : `
         <div class="admin-field-grid">${Object.entries(WECOM_RULE_FIELDS).map(([name, label]) => field(ctx, label, name, store.draft[name], {type: name.startsWith("work_") ? "text" : "number", required: true, min: name.startsWith("work_") ? undefined : 1, disabled, draft: "wecom-rules"})).join("")}</div>
         ${entry.inventory_source ? `${select(ctx, "引用回复时是否 @ 求购人", "purchase_reply_mention",
           [{value: "false", label: "否"}, {value: "true", label: "是"}], String(store.draft.purchase_reply_mention === true || store.draft.purchase_reply_mention === "true"),
           `data-action="admin-input" data-draft="wecom-rules"${disabled ? " disabled" : ""}`)}
           <p class="admin-help">选是：先引用回复，引用提交成功后再单独 @ 原求购人。两步分别记录；结果不明或失败不自动补发。选否：只引用回复。保存不会发送历史消息。</p>` : ""}
         ${entry.reply_text ? `<p class="admin-help">群参数 v${escape(ctx, entry.settings_version)}。分群覆盖使用普通正文，不用占位符；每份新文案最多 ${WECOM_REPLY_LIMIT} 字。切换来源只更新草稿，保存后生效。</p>` : ""}
-        <div class="admin-field-grid">${renderRuleCopy(ctx, entry, store, disabled)}</div>
+        <div class="admin-field-grid">${renderRuleCopy(ctx, entry, store, disabled)}</div>`}
         ${editable ? button(ctx, "保存参数（不启用）", "admin-wecom-rules-save", {className: "primary", disabled: busy || store.conflicted, disabledReason: store.conflicted ? "请载入最新版本" : "正在处理请求"}) : ""}
       </form>
-      <div class="admin-wecom-rule-toggles">${list(store.snapshot.rules).filter((rule) => Object.hasOwn(WECOM_RULE_LABELS, rule)).map((rule) => {
+      ${entry.window_only ? "" : `<div class="admin-wecom-rule-toggles">${list(store.snapshot.rules).filter((rule) => Object.hasOwn(WECOM_RULE_LABELS, rule)).map((rule) => {
         const active = entry.activation?.[rule];
         return `<div><strong>${WECOM_RULE_LABELS[rule]}</strong> · ${active?.enabled ? `已启用 · 起点 ${time(ctx, active.activated_at)}` : "已停用"}
           ${editable ? button(ctx, active?.enabled ? "停用" : "从现在启用", "admin-wecom-rules-activate", {data: {rule, enabled: String(!active?.enabled)}, disabled: busy, disabledReason: "正在处理请求"}) : ""}</div>`;
       }).join("")}</div>
       ${table(ctx, ["原生消息 / 事件", "求购商户", "来源时间", "状态", "判定依据 / 时间", "引用回复证据", "本群匹配原帖", "首次结果回复 / 回执", "同日到货 / 回执", "联盟在架回查 / AI 推荐"], rows, "该路由暂无求购规则判定")}
       <h3>新卖家首台未成交提醒</h3>
-      ${table(ctx, ["卖家", "首帖", "触发原帖", "北京时间自然日 / 窗口", "状态 / 未发原因", "证据缺项 / 离线回执"], sellerRows, "该路由暂无新卖家提醒记录")}` : ""}
+      ${table(ctx, ["卖家", "首帖", "触发原帖", "北京时间自然日 / 窗口", "状态 / 未发原因", "证据缺项 / 离线回执"], sellerRows, "该路由暂无新卖家提醒记录")}`}` : ""}
   </section>`;
 }
 
@@ -723,7 +725,8 @@ async function useWecomRules(ctx, action, element) {
     const settings = {...store.draft};
     for (const key of Object.keys(WECOM_RULE_FIELDS).filter((key) => !key.startsWith("work_"))) settings[key] = Number(settings[key]);
     if (Object.hasOwn(settings, "purchase_reply_mention")) settings.purchase_reply_mention = settings.purchase_reply_mention === true || settings.purchase_reply_mention === "true";
-    request = ["/settings", {route: entry.route, settings, ...(store.modes ? {reply_modes: {...store.modes},
+    request = ["/settings", entry.window_only ? {route: entry.route, work_window: {
+      work_start: settings.work_start, work_end: settings.work_end}, expected_version: entry.settings_version} : {route: entry.route, settings, ...(store.modes ? {reply_modes: {...store.modes},
       expected_version: entry.settings_version, expected_global_version: store.editGlobalVersion} : {})}];
   } else if (action === "admin-wecom-rules-activate" && Object.hasOwn(WECOM_RULE_LABELS, element.dataset.rule)) {
     request = ["/activation", {route: entry.route, rule: element.dataset.rule, enabled: element.dataset.enabled === "true"}];

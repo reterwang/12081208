@@ -75,3 +75,8 @@
 - 实测：后台刷新期间 bridge/state 连续 5 次 562-746ms；前端代理
   `/api/workbench/state` 981ms；刷新完成后镜像 625 行
   complete/available=1。外发保持关闭。
+
+- 合并：PR #27 已合入 origin/main，合并提交
+  5b2bd32ee926c7ea4c70a6c16b3a53f6fa3b3f36（与现场 d400b48 内容一致，
+  无需重新部署；下一批任务以新 main 为基准）。
+

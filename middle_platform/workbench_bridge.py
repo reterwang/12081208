@@ -13,6 +13,8 @@ from urllib.parse import quote
 
 from flask import jsonify, request, session
 
+from .alliance_onsale import DATASET_ID as ALLIANCE_DATASET_ID
+from .alliance_onsale import SOURCE as ALLIANCE_SOURCE
 from .autoloop_client import AutoloopError
 from .business import stable_id
 from .contracts import IntegrationUnavailable, validate_snapshot
@@ -28,6 +30,7 @@ from .workbench_simulation import DEFAULT_PRODUCTS, DIRECTORY, SCENARIOS
 
 
 PREFIX = "/api/workbench/bridge"
+ALLIANCE_CATALOG_GROUP_NAMES = ("侠客联盟麒麟贸易群",)
 SALE_FIELDS = ("id", "stock_id", "seller_id", "group_id", "quantity", "status", "version",
                "model", "capacity", "condition", "color", "price")
 
@@ -533,6 +536,17 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
                 "state": self.snapshot({"id": self.settings.operator_id, "role": "admin"}),
                 "catalog": self.sandbox.snapshot() if self.synthetic else None, "runs": self.management.list("run")}
 
+    def alliance_onsale(self, limit=1000, offset=0):
+        """Paged read-only listing of the parsed Doris on-sale mirror."""
+        alliance = getattr(self.service, "alliance_recall", None)
+        pool = getattr(alliance, "pool", None)
+        if pool is None:
+            return {"enabled": False, "available": False, "complete": False, "observed_at": None,
+                    "refreshed_at": None, "total_rows": 0, "rows": [], "limit": limit, "offset": offset,
+                    "truncated": False, "source": ALLIANCE_SOURCE, "dataset_id": ALLIANCE_DATASET_ID}
+        return {"enabled": True, **pool.list_rows(limit=limit, offset=offset,
+                                                  group_names=ALLIANCE_CATALOG_GROUP_NAMES, active_only=True)}
+
 
 def register_workbench_bridge(application, service, settings, require, body, run_lock, queue_notifications):
     manager = MiddlePlatformWorkbench(service, settings, run_lock, autoloop=application.extensions.get("autoloop"),
@@ -852,6 +866,23 @@ def register_workbench_bridge(application, service, settings, require, body, run
     @require("operator")
     def bridge_export():
         return jsonify(manager.export())
+
+    @application.get(PREFIX + "/alliance-onsale")
+    @require("operator")
+    def bridge_alliance_onsale():
+        if set(request.args) - {"limit", "offset"}:
+            raise ValueError("alliance catalog query only accepts limit and offset")
+        for key in request.args:
+            if len(request.args.getlist(key)) != 1:
+                raise ValueError("one " + key + " selector is required")
+        try:
+            limit = int(request.args.get("limit", "1000"))
+            offset = int(request.args.get("offset", "0"))
+        except (TypeError, ValueError):
+            raise ValueError("alliance catalog limit and offset must be integers") from None
+        if not 1 <= limit <= 2000 or offset < 0:
+            raise ValueError("alliance catalog limit must be between 1 and 2000 and offset non-negative")
+        return jsonify(manager.alliance_onsale(limit=limit, offset=offset))
 
     def viewer():
         if set(request.args) - {"viewer_id"} or any(len(request.args.getlist(key)) != 1 for key in request.args):

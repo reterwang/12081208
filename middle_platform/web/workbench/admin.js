@@ -27,6 +27,7 @@ const GLOBAL_EMPLOYEES_PATH = "/api/workbench/wecom-global-employees";
 const GROUP_WHITELIST_LABELS = {off: "不参与", test: "测试群", production: "正式群"};
 const GROUP_WHITELIST_MODES = {test: "测试模式", production: "正式模式"};
 const WECOM_RULE_PATH = "/api/workbench/wecom-group-rules";
+const ALLIANCE_ONSALE_PATH = "/api/workbench/alliance-onsale";
 const GROUP_INVITE_SYNC_PATH = "/api/workbench/group-invite-sync";
 const GROUP_INVITE_SYNC_ACCOUNT_FIELDS = {name: "名称", base_url: "WeLing 地址", client_id: "client_id（兜底）", binding_user_id: "绑定 user_id"};
 const GROUP_INVITE_PATH = "/api/workbench/group-invite";
@@ -2200,8 +2201,58 @@ function safeProductTitle(product) {
   return product.title || [product.model, product.capacity, product.condition].filter(Boolean).join(" · ") || product.id;
 }
 
+function allianceSourceLabel(source) {
+  return {external_view: "联盟在架视图", internal_index: "内部索引"}[source] || source || "—";
+}
+
+function allianceExtractionLabel(source) {
+  return {model: "模型抽取", deterministic: "规则抽取", deterministic_partial: "规则部分抽取"}[source] || source || "—";
+}
+
+function alliancePrice(priceFen) {
+  const value = Number(priceFen);
+  return Number.isFinite(value) ? `¥${(value / 100).toFixed(2)}` : "—";
+}
+
+function allianceProductLine(ctx, row) {
+  const fields = row.extracted || {};
+  const details = [fields.brand, fields.model, fields.capacity, fields.color, fields.condition].filter(Boolean).join(" · ");
+  return `<strong>${escape(ctx, row.title || details || row.id)}</strong>${details ? `<span class="admin-cell-meta">${escape(ctx, details)}</span>` : ""}<span class="admin-cell-meta">${escape(ctx, row.id)} · ${escape(ctx, allianceSourceLabel(row.source))} · ${escape(ctx, allianceExtractionLabel(row.extraction_source))}</span>`;
+}
+
+function allianceSellerLine(ctx, row) {
+  const group = row.seller_group_name || row.seller_group_id || "—";
+  const flag = row.seller_active_flag;
+  const membership = flag === 1 ? ctx.badge("在群", "brand") : flag === 0 ? ctx.badge("已退群", "neutral") : "";
+  return `<span class="admin-cell-meta">${escape(ctx, row.seller_uid)}</span><span class="admin-cell-meta">${escape(ctx, group)}${membership ? ` ${membership}` : ""}</span>`;
+}
+
+async function openAllianceCatalog(ctx) {
+  let data;
+  let failure = "";
+  try {
+    data = await ctx.api(ALLIANCE_ONSALE_PATH);
+  } catch (error) {
+    failure = error?.message || "读取联盟在架货失败，请检查连接后重试。";
+  }
+  const rows = list(data?.rows).map((row) => [allianceProductLine(ctx, row), alliancePrice(row.price_fen),
+    ctx.badge(allianceExtractionLabel(row.extraction_source), row.extraction_source === "model" ? "brand" : "neutral"),
+    allianceSellerLine(ctx, row), escape(ctx, ctx.formatTime(row.refreshed_at, true))]);
+  const updated = data?.observed_at ? ` · 导出时间 ${escape(ctx, ctx.formatTime(data.observed_at, true))}` : "";
+  const notices = [];
+  if (failure) notices.push(notice(ctx, failure, "warning"));
+  else if (data?.available === false) notices.push(notice(ctx, `联盟在架导出暂不可用：${data.last_error || "最近一次导出未完成"}。`, "warning"));
+  else if (data?.complete === false) notices.push(notice(ctx, "本次导出超过单次上限，清单可能不完整。", "warning"));
+  if (data?.truncated) notices.push(notice(ctx, `当前仅显示前 ${data.rows.length} 条，共 ${data.total_rows} 条。`, "warning"));
+  if (data?.available === true && !rows.length) notices.push(notice(ctx, "当前快照没有解析后的在架商品。", "warning"));
+  ctx.openModal({title: "联盟在架货", subtitle: `仅麒麟贸易群 · 卖家当前在群 · 共 ${data?.total_rows ?? 0} 行${updated}`,
+    body: `${notices.join("")}${notices.length ? "" : notice(ctx, "以下商品来自 Doris 在架表导出并已在本地解析（机型 / 容量 / 颜色 / 成色），仅展示麒麟贸易群且卖家当前在群的货源，不代表实时可售数量。")}${table(ctx, ["商品 / 解析", "价格", "解析方式", "卖家 / 群", "更新"], rows, failure ? "暂未取得联盟在架货" : "当前没有符合条件（麒麟贸易群 · 卖家在群）的在架商品")}`,
+    footer: `<button type="button" class="button secondary" data-modal-close>关闭</button>`});
+}
+
 function openCatalog(ctx) {
   const env = environment(ctx);
+  if (env.connected && !env.simulationAllowed) return openAllianceCatalog(ctx);
   const products = list(ctx.state.products);
   const rows = products.map((item) => [`<strong>${escape(ctx, safeProductTitle(item))}</strong><span class="admin-cell-meta">${escape(ctx, item.id)} · ${escape(ctx, item.seller_id)} · ${escape(ctx, item.group_id)}</span>`, item.price === undefined ? "未提供" : `¥${escape(ctx, item.price)}`, item.quantity === undefined ? "未提供" : `${escape(ctx, item.quantity)} 台`, ctx.badge(PRODUCT_STATES[item.status] || "状态待确认", item.status === "available" ? "brand" : "neutral"), env.simulationAllowed ? button(ctx, "修改", "admin-product-edit", {className: "ghost admin-desktop-write", data: {id: item.id}}) : "只读"]);
   ctx.openModal({title: env.simulationAllowed ? "模拟货盘" : "货盘快照", subtitle: env.connected ? env.simulationAllowed ? "修改共享原中台沙盒货盘；后续业务处理使用原 Worker。" : "当前原中台运行未开放模拟货盘修改。" : "修改当前本地演练的合成商品。", body: `${notice(ctx, env.simulationAllowed ? "商品状态、价格和库存来自当前沙盒，不代表真实商品或成交。" : "仅展示当前快照提供的商品。未返回商品不代表真实货盘为空。")}${table(ctx, ["商品 / 来源", "价格", "库存", "状态", "操作"], rows, "当前快照未提供商品")}`, footer: `<button type="button" class="button secondary" data-modal-close>关闭</button>${env.simulationAllowed ? button(ctx, "新增模拟商品", "admin-product-edit", {className: "primary admin-desktop-write"}) : ""}`});
@@ -2567,7 +2618,7 @@ export async function handleAdminAction(action, element, ctx) {
     else if (action === "admin-control") openControl(ctx, element);
     else if (action === "admin-permissions") openPermissions(ctx, element.dataset.id);
     else if (action === "admin-scene-open") openScene(ctx, element.dataset.id, element.dataset.reset === "true");
-    else if (action === "admin-catalog-open") openCatalog(ctx);
+    else if (action === "admin-catalog-open") await openCatalog(ctx);
     else if (action === "admin-product-edit") openProduct(ctx, element.dataset.id);
     else if (action === "admin-role-switch") openRoleSwitch(ctx, element.dataset.role);
     else if (action === "admin-role-demo") {

@@ -21,7 +21,7 @@ ADMIN = {"id": "admin", "name": "admin", "role": "admin"}
 OPERATOR = {"id": "operator", "name": "operator", "role": "operator"}
 OPERATIONS = {"detail", "decide", "inspect_action", "control", "preview_policy", "save_policy", "directory_update",
               "reset", "message", "advance", "run", "catalog", "export", "buyer_result", "buyer_goods",
-              "wecom_reply_templates", "save_wecom_reply_templates"}
+              "wecom_reply_templates", "save_wecom_reply_templates", "alliance_onsale"}
 REMEMBER_COOKIE = "trade_workbench_remember"
 SESSION_COOKIE = "trade_workbench_session"
 SESSION_PATH = "/api/session"
@@ -301,6 +301,25 @@ def test_connected_routes_forward_existing_payloads_and_authenticated_operator(c
     assert runtime.calls == [(operation, arguments)]
     if operation == "export":
         assert response.headers["Content-Disposition"] == 'attachment; filename="gewei-workbench-evidence.json"'
+
+
+def test_connected_alliance_onsale_forwards_paging_with_operator(connected):
+    client, runtime, _application = connected
+    headers = login(client)
+    response = client.get("/api/workbench/alliance-onsale?limit=500&offset=100", headers=headers)
+    assert response.status_code == 200
+    assert response.json["operation"] == "alliance_onsale"
+    assert runtime.calls == [("alliance_onsale", (ADMIN, 500, 100))]
+
+
+def test_connected_alliance_onsale_rejects_invalid_paging(connected):
+    client, runtime, _application = connected
+    headers = login(client)
+    assert client.get("/api/workbench/alliance-onsale?group_id=x", headers=headers).status_code == 400
+    assert client.get("/api/workbench/alliance-onsale?limit=abc", headers=headers).status_code == 400
+    assert client.get("/api/workbench/alliance-onsale?limit=0", headers=headers).status_code == 400
+    assert client.get("/api/workbench/alliance-onsale?offset=-1", headers=headers).status_code == 400
+    assert runtime.calls == []
 
 
 @pytest.mark.parametrize("route", ["/api/workbench/controls", "/api/workbench/policies/preview", "/api/workbench/policies",

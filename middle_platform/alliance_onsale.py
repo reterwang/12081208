@@ -187,6 +187,63 @@ class AllianceOnsalePool:
                     "model_extracted": 0, "observed_at": None, "last_error": meta["last_error"]}
         return {"enabled": True, **meta, "last_error": meta["last_error"]}
 
+    def list_rows(self, *, limit=1000, offset=0, group_names=(), active_only=False):
+        """Read-only paged listing of the mirrored on-sale pool for the operator UI."""
+        if type(limit) is not int or not 1 <= limit <= 2000:
+            raise ValueError("alliance catalog page size must be between 1 and 2000 rows")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("alliance catalog offset must be a non-negative integer")
+        normalized_groups = [str(name).strip() for name in group_names if str(name).strip()]
+        if any(len(name) > 200 or not name.isprintable() for name in normalized_groups):
+            raise ValueError("alliance catalog group names are invalid")
+        meta = self._meta()
+        if meta is None or meta.get("observed_at") is None:
+            return {"source": SOURCE, "dataset_id": DATASET_ID, "available": False, "complete": False,
+                    "observed_at": None, "refreshed_at": None, "total_rows": 0, "rows": [],
+                    "limit": limit, "offset": offset, "truncated": False,
+                    "last_error": meta.get("last_error", "尚未完成首次导出") if meta else "尚未完成首次导出"}
+        clauses, parameters = [], []
+        if normalized_groups:
+            placeholders = ",".join("?" for _ in normalized_groups)
+            clauses.append(f"seller_group_name IN ({placeholders})")
+            parameters.extend(normalized_groups)
+        if active_only:
+            clauses.append("seller_active_flag = 1")
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._connect() as connection:
+            total = int(connection.execute("SELECT COUNT(*) FROM items" + where, parameters).fetchone()[0])
+            records = connection.execute(
+                "SELECT commodity_id, seller_uid, price_fen, title, raw_text, extracted, extraction_source, "
+                "source, seller_group_id, seller_group_name, seller_group_state, seller_active_flag, "
+                "seller_join_type, seller_joined_time, seller_left_time, refreshed_at FROM items "
+                + where + " ORDER BY price_fen ASC, commodity_id ASC LIMIT ? OFFSET ?",
+                parameters + [limit, offset]).fetchall()
+        rows = []
+        for record in records:
+            try:
+                extracted = json.loads(record["extracted"])
+            except (TypeError, ValueError, json.JSONDecodeError):
+                extracted = {}
+            if not isinstance(extracted, dict):
+                extracted = {}
+            rows.append({"id": record["commodity_id"], "seller_uid": record["seller_uid"],
+                         "price_fen": record["price_fen"], "price": record["price_fen"] / 100.0,
+                         "title": record["title"], "raw_text": record["raw_text"], "extracted": extracted,
+                         "extraction_source": record["extraction_source"], "source": record["source"],
+                         "refreshed_at": record["refreshed_at"],
+                         "seller_group_id": record["seller_group_id"],
+                         "seller_group_name": record["seller_group_name"],
+                         "seller_group_state": record["seller_group_state"],
+                         "seller_active_flag": record["seller_active_flag"],
+                         "seller_join_type": record["seller_join_type"],
+                         "seller_joined_time": record["seller_joined_time"],
+                         "seller_left_time": record["seller_left_time"]})
+        return {"source": SOURCE, "dataset_id": DATASET_ID, "available": meta["available"],
+                "complete": meta["complete"], "observed_at": meta["observed_at"],
+                "refreshed_at": meta["refreshed_at"], "total_rows": total, "rows": rows,
+                "limit": limit, "offset": offset, "truncated": offset + limit < total,
+                "last_error": meta["last_error"]}
+
     def _fetch(self):
         limit = self.max_rows + 1
         external = self.client.query(

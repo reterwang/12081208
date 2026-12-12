@@ -255,3 +255,67 @@ def test_matches_requires_refresh_before_query(tmp_path):
     source = pool(tmp_path, QueuedClient([]), catalog=Catalog({}))
     with pytest.raises(IntegrationUnavailable):
         source.matches({"model": "iPhone 15 Pro"})
+
+
+def test_list_rows_pages_decoded_mirror(tmp_path):
+    catalog = Catalog({"iPhone 15 Pro": [{"brand": "Apple", "model": "iPhone 15 Pro"}]})
+    client = QueuedClient([[row("2001", seller_uid="77", price=280000),
+                            row("2002", seller_uid="88", price=98000, title="iPhone 12 128G 白色 靓机")], [], []])
+    source = pool(tmp_path, client, catalog=catalog)
+    assert source.refresh()["available"] is True
+    first = source.list_rows(limit=1, offset=0)
+    assert first["total_rows"] == 2 and first["truncated"] is True
+    assert [entry["id"] for entry in first["rows"]] == ["2002"]
+    second = source.list_rows(limit=1, offset=1)
+    assert second["truncated"] is False
+    entry = second["rows"][0]
+    assert entry["id"] == "2001"
+    assert entry["price_fen"] == 280000 and entry["price"] == 2800.0
+    assert entry["extracted"]["model"] == "iPhone 15 Pro"
+    assert entry["source"] == "external_view"
+
+
+def test_list_rows_reports_unrefreshed_pool(tmp_path):
+    source = pool(tmp_path, QueuedClient([]), catalog=Catalog({}))
+    page = source.list_rows(limit=1000, offset=0)
+    assert page["available"] is False and page["total_rows"] == 0 and page["rows"] == []
+
+
+def test_list_rows_rejects_invalid_paging(tmp_path):
+    source = pool(tmp_path, QueuedClient([]), catalog=Catalog({}))
+    with pytest.raises(ValueError):
+        source.list_rows(limit=0)
+    with pytest.raises(ValueError):
+        source.list_rows(offset=-1)
+
+
+def test_list_rows_filters_group_and_active_sellers(tmp_path):
+    catalog = Catalog({})
+    membership = [
+        {"uid": "77", "group_id": "c8bc7821-ea2f-463f-a3ad-f5749fb85fce",
+         "active_group_id": "c8bc7821-ea2f-463f-a3ad-f5749fb85fce", "active_flag": 1,
+         "join_type": 1, "joined_time": "2026-12-11 22:22:35", "left_time": None,
+         "group_name": "侠客联盟麒麟贸易群", "group_state": 1},
+        {"uid": "88", "group_id": "c8bc7821-ea2f-463f-a3ad-f5749fb85fce",
+         "active_group_id": None, "active_flag": 0, "join_type": 1,
+         "joined_time": "2026-12-10 14:07:26", "left_time": "2026-12-11 22:18:51",
+         "group_name": "侠客联盟麒麟贸易群", "group_state": 1},
+        {"uid": "99", "group_id": "2d97c938-83a5-4848-b7fe-16f93c79d4c7",
+         "active_group_id": "2d97c938-83a5-4848-b7fe-16f93c79d4c7", "active_flag": 1,
+         "join_type": 1, "joined_time": "2026-12-11 22:22:35", "left_time": None,
+         "group_name": "111测试", "group_state": 1},
+    ]
+    client = QueuedClient([[row("2001", seller_uid="77"),
+                            row("2002", seller_uid="88"),
+                            row("2003", seller_uid="99")], [], membership])
+    source = pool(tmp_path, client, catalog=catalog)
+    assert source.refresh()["total_rows"] == 3
+    all_rows = source.list_rows()
+    assert [entry["id"] for entry in all_rows["rows"]] == ["2001", "2002", "2003"]
+    filtered = source.list_rows(group_names=("侠客联盟麒麟贸易群",), active_only=True)
+    assert filtered["total_rows"] == 1
+    assert [entry["id"] for entry in filtered["rows"]] == ["2001"]
+    assert filtered["rows"][0]["seller_group_name"] == "侠客联盟麒麟贸易群"
+    assert filtered["rows"][0]["seller_active_flag"] == 1
+    inactive = source.list_rows(group_names=("侠客联盟麒麟贸易群",))
+    assert {entry["id"] for entry in inactive["rows"]} == {"2001", "2002"}

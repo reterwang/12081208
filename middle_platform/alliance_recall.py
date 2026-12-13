@@ -23,6 +23,9 @@ from .wecom_group_rules import BEIJING, _minutes, route_key
 CHECK_KIND = "wecom_group_alliance_check"
 REPLY_KIND = "wecom_group_alliance_reply"
 
+ASSISTANT_MENTION_NAMES = ("侠客联盟-AI小助手",)
+MENTION_TOKEN = re.compile(r"@([^\s@，。.!！?？、:：]+)")
+
 RECOMMEND_PROMPT = """你是二手手机求购的货源推荐助手。输入给出一条结构化求购（filters）和按相关度排序的候选在架商品（candidates，带 index/id/title/price/seller_uid）。
 职责：只从候选中挑选，不超过 {max_picks} 条；优先机型、容量、成色与预算最贴近的；价格单位是元。
 输出严格 JSON：{{"selected":[候选 index 整数数组],"text":"一段中文推荐文案","reason":"挑选依据"}}
@@ -33,6 +36,27 @@ text 要求：一句简短中文总结（仅用于内部审计，外发文案由
 def _parse_model_json(content):
     match = re.search(r"\{.*\}", str(content or ""), re.DOTALL)
     return json.loads(match.group(0)) if match else None
+
+
+def _mentioned_assistant(route, content):
+    """True only when the inbound message explicitly @s the assistant account."""
+    account = str((route or {}).get("account_id") or "")
+    content = content or {}
+    mentions = content.get("mentions")
+    if isinstance(mentions, list):
+        for entry in mentions:
+            user_id = entry.get("user_id") if isinstance(entry, dict) else entry
+            if account and str(user_id or "") == account:
+                return True
+    text = content.get("text")
+    if not isinstance(text, str):
+        return False
+    for token in MENTION_TOKEN.findall(text):
+        if account and token == account:
+            return True
+        if token in ASSISTANT_MENTION_NAMES:
+            return True
+    return False
 
 
 class AllianceDemandRecall:
@@ -185,6 +209,8 @@ class AllianceDemandRecall:
             validated, branches = filters, []
         source_event_id = demand.get("group_rule_source") or self._demand_source_event(demand) or ""
         condition = self._condition_text(validated) or self._demand_first_line(source_event_id) or "您发布的求购"
+        source = self.store.event_record(source_event_id) if source_event_id else None
+        assistant_mentioned = _mentioned_assistant(route, ((source or {}).get("payload") or {}).get("content"))
         candidates, state = [], "unavailable"
         if branches and self.pool is not None:
             try:
@@ -212,7 +238,8 @@ class AllianceDemandRecall:
                 "source_event_id": source_event_id,
                 "condition_version": demand.get("condition_version"), "checked_at": self.service.clock(),
                 "pool_observed_at": observed, "state": state, "candidates": candidates,
-                "recommendation": recommendation, "text": text}
+                "recommendation": recommendation, "text": text,
+                "assistant_mentioned": assistant_mentioned}
         if record and record.get("collection"):
             body["collection"] = record["collection"]
         return self.store.put(CHECK_KIND, demand["id"], body,
@@ -269,7 +296,7 @@ class AllianceDemandRecall:
         for record in reversed(self.store.list(CHECK_KIND)):
             if sent >= limit:
                 break
-            if record.get("state") != "matched" or not record.get("text"):
+            if record.get("state") not in ("matched", "empty") or not record.get("text"):
                 continue
             demand = self.store.get("demand", record["demand_id"])
             if not demand or demand.get("state") not in ("active", "partial") or demand.get("human_paused"):
@@ -280,6 +307,14 @@ class AllianceDemandRecall:
                     self.store.put(REPLY_KIND, record["demand_id"], {"route": record["route"],
                         "demand_id": record["demand_id"], "condition_version": record.get("condition_version"),
                         "status": "blocked", "reason": "demand_source_unavailable", "created_at": self.service.clock()},
+                        expected_version=0)
+                continue
+            if record.get("assistant_mentioned") is not True:
+                prior = self.store.get(REPLY_KIND, record["demand_id"])
+                if prior is None:
+                    self.store.put(REPLY_KIND, record["demand_id"], {"route": record["route"],
+                        "demand_id": record["demand_id"], "condition_version": record.get("condition_version"),
+                        "status": "blocked", "reason": "assistant_not_mentioned", "created_at": self.service.clock()},
                         expected_version=0)
                 continue
             prior = self.store.get(REPLY_KIND, record["demand_id"])
@@ -325,7 +360,8 @@ class AllianceDemandRecall:
         if (not demand or demand.get("state") not in ("active", "partial") or demand.get("human_paused")
                 or demand.get("condition_version") != record["condition_version"]
                 or not current or any(current.get(field) != record.get(field) for field in
-                                      ("recommendation", "text", "source_event_id", "route", "state"))
+                                      ("recommendation", "text", "source_event_id", "route", "state",
+                                       "assistant_mentioned"))
                 or self._send_gate(record, demand)
                 or not self.outbound._approved_source(record["route"], record["source_event_id"])):
             raise IntegrationUnavailable("alliance reply authorization changed")
@@ -337,12 +373,10 @@ class AllianceDemandRecall:
         if source is None:
             return None, "native_quote_unverified"
         current = self.store.get(CHECK_KIND, record["demand_id"])
-        if not current or current.get("text") != record.get("text") or current.get("state") != "matched":
+        if not current or current.get("text") != record.get("text") or current.get("state") != record.get("state"):
             return None, "recommendation_changed"
         text = record["text"]
         picks = (current.get("recommendation") or {}).get("selected") or []
-        if self.live_since is not None and not picks:
-            return None, "recommendation_products_unavailable"
         if picks:
             item_ids = [item["id"] for item in picks if isinstance(item, dict) and item.get("id")]
             if len(item_ids) != len(picks) or len(set(item_ids)) != len(item_ids):

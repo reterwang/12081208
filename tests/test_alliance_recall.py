@@ -99,11 +99,15 @@ class Harness:
         transport, self.model_calls = endpoint(recommendation if recommendation is not None else [])
         self.recall = AllianceDemandRecall(service, self.pool, endpoint=transport, model=model)
 
-    def source_event(self, sender="buyer", message_id="msg-1", text="求购 iPhone 15 Pro 256G 一台"):
+    def source_event(self, sender="buyer", message_id="msg-1", text="求购 iPhone 15 Pro 256G 一台",
+                     at_assistant=True, extra_content=None):
         event_id = wecom_event_id(ROUTE["binding_id"], ROUTE["account_id"], ROUTE["group_id"], message_id)
+        content = {"text": ("@侠客联盟-AI小助手 " + text) if at_assistant else text}
+        if extra_content:
+            content.update(extra_content)
         event = {**ROUTE, "event_id": event_id, "message_id": message_id, "sender_id": sender,
                  "occurred_at": 10, "type": "wechat.message", "direction": "in",
-                 "conversation_id": ROUTE["group_id"], "content": {"text": text}}
+                 "conversation_id": ROUTE["group_id"], "content": content}
         self.store.finish_event(event_id, event, {"accepted": True})
         return event
 
@@ -368,7 +372,7 @@ def test_reply_count_matches_selected_products(tmp_path):
 
 def test_reply_uses_original_first_line_when_conditions_absent(tmp_path):
     harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
-    event = harness.source_event(text="收一台 iPhone 15 Pro 256G 白色\n第二行")
+    event = harness.source_event(text="收一台 iPhone 15 Pro 256G 白色\n第二行", at_assistant=False)
     demand = harness.demand(event["event_id"], filters={"condition": "充新"})
     record = harness.recall.check(demand, ROUTE)
     assert record["text"] == "已按 收一台 iPhone 15 Pro 256G 白色，为您找到 1 台，点合集看全部："
@@ -390,3 +394,58 @@ def test_oversized_model_selection_falls_back_to_fifteen(tmp_path):
     assert record["recommendation"]["reason"] == "model recommendation unavailable"
     assert len(record["recommendation"]["selected"]) == 15
     assert record["text"] == "已按 15 Pro 256G，为您找到 15 台，点合集看全部："
+
+
+def test_send_due_sends_no_match_reply(tmp_path):
+    harness = Harness(tmp_path, candidates=[])
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"])
+    record = harness.recall.check(demand, ROUTE)
+    assert record["state"] == "empty" and record["assistant_mentioned"] is True
+    assert harness.recall.send_due() == 1
+    plan = harness.store.get(REPLY_KIND, "demand-1")
+    assert plan["status"] == "submitted"
+    action = harness.service.group_replies.outbound.channel.calls[-1]
+    assert action["text"] == "已按 15 Pro 256G，暂时没找到符合的"
+    assert harness.service.backend.product_link.call_count == 0
+    assert harness.recall.send_due() == 0
+
+
+def test_send_due_blocked_without_assistant_mention(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    event = harness.source_event(at_assistant=False)
+    demand = harness.demand(event["event_id"])
+    harness.recall.check(demand, ROUTE)
+    assert harness.recall.send_due() == 0
+    plan = harness.store.get(REPLY_KIND, "demand-1")
+    assert plan["status"] == "blocked" and plan["reason"] == "assistant_not_mentioned"
+
+
+def test_at_everyone_does_not_trigger_reply(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    event = harness.source_event(text="@所有人 求购 iPhone 15 Pro 256G 一台", at_assistant=False)
+    demand = harness.demand(event["event_id"])
+    harness.recall.check(demand, ROUTE)
+    assert harness.recall.send_due() == 0
+    plan = harness.store.get(REPLY_KIND, "demand-1")
+    assert plan["status"] == "blocked" and plan["reason"] == "assistant_not_mentioned"
+
+
+def test_assistant_mention_detected_from_structured_mentions(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    event = harness.source_event(at_assistant=False,
+                                 extra_content={"mentions": [{"user_id": ROUTE["account_id"],
+                                                              "nickname": "侠客联盟-AI小助手"}]})
+    demand = harness.demand(event["event_id"])
+    record = harness.recall.check(demand, ROUTE)
+    assert record["assistant_mentioned"] is True
+    assert harness.recall.send_due() == 1
+
+
+def test_send_due_skips_partial_without_candidates(tmp_path):
+    harness = Harness(tmp_path, candidates=[], complete=False)
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"])
+    record = harness.recall.check(demand, ROUTE)
+    assert record["state"] == "partial"
+    assert harness.recall.send_due() == 0

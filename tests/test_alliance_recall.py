@@ -140,7 +140,7 @@ def test_check_matches_and_stores_recommendation(tmp_path):
     record = harness.recall.check(demand, ROUTE)
     assert record["state"] == "matched" and len(record["candidates"]) == 1
     assert record["recommendation"]["selected"][0]["id"] == "2001"
-    assert record["text"].startswith("本群联盟货盘有符合")
+    assert record["text"] == "已按 15 Pro 256G，为您找到 1 台，点合集看全部："
     again = harness.recall.check(demand, ROUTE)
     assert again["checked_at"] == record["checked_at"] and len(harness.model_calls) == 1
 
@@ -150,7 +150,8 @@ def test_check_empty_when_pool_complete_and_no_candidates(tmp_path):
     demand = harness.demand()
     record = harness.recall.check(demand, ROUTE)
     assert record["state"] == "empty"
-    assert record["recommendation"] is None and record["text"] == "联盟在架货源推荐：\n"
+    assert record["recommendation"] is None
+    assert record["text"] == "已按 15 Pro 256G，暂时没找到符合的"
 
 
 def test_check_partial_when_pool_coverage_incomplete(tmp_path):
@@ -189,11 +190,12 @@ def test_check_preserves_cached_collection_on_pool_refresh(tmp_path):
     assert refreshed["collection"] == collection
 
 
-def test_model_failure_falls_back_to_listing_text(tmp_path):
+def test_model_failure_falls_back_to_top_candidates(tmp_path):
     harness = Harness(tmp_path, candidates=[candidate()], recommendation=[{"choices": []}])
     record = harness.recall.check(harness.demand(), ROUTE)
-    assert record["state"] == "matched" and record["recommendation"] is None
-    assert record["text"] == "联盟在架货源推荐：\n· iPhone 15 Pro 256G 黑色 靓机 ¥2800"
+    assert record["state"] == "matched"
+    assert record["recommendation"]["selected"][0]["id"] == "2001"
+    assert record["text"] == "已按 15 Pro 256G，为您找到 1 台，点合集看全部："
 
 
 def test_refresh_active_skips_paused_and_unrouted_demands(tmp_path):
@@ -217,7 +219,7 @@ def test_send_due_submits_once_per_condition_version(tmp_path):
     assert plan["status"] == "submitted"
     action = harness.service.group_replies.outbound.channel.calls[-1]
     assert action["operation"] == "native_mention_and_quote"
-    assert action["text"] == harness.recall.record("demand-1")["text"] + "\n商品合集：" + harness.link
+    assert action["text"] == harness.recall.record("demand-1")["text"] + harness.link
     assert harness.service.backend.product_link.call_count == 1
     assert harness.recall.send_due() == 0
 
@@ -346,3 +348,45 @@ def test_send_due_records_blocked_reason_without_demand_source(tmp_path):
 def test_record_missing_until_checked(tmp_path):
     harness = Harness(tmp_path)
     assert harness.recall.record("demand-1") is None
+
+
+def test_reply_echoes_normalized_brand_model_memory_color(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    demand = harness.demand(filters={"brand": "apple", "model": "15pro", "memory": "256g", "color": "白色"})
+    record = harness.recall.check(demand, ROUTE)
+    assert record["text"] == "已按 苹果 15 Pro 256G 白色，为您找到 1 台，点合集看全部："
+
+
+def test_reply_count_matches_selected_products(tmp_path):
+    recommended = json.dumps({"selected": [1, 0], "text": "两款推荐", "reason": "按贴合度排序"},
+                              ensure_ascii=False)
+    harness = Harness(tmp_path, candidates=[candidate("2001"), candidate("2002")],
+                      recommendation=[completion(recommended)])
+    record = harness.recall.check(harness.demand(), ROUTE)
+    assert record["text"] == "已按 15 Pro 256G，为您找到 2 台，点合集看全部："
+
+
+def test_reply_uses_original_first_line_when_conditions_absent(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    event = harness.source_event(text="收一台 iPhone 15 Pro 256G 白色\n第二行")
+    demand = harness.demand(event["event_id"], filters={"condition": "充新"})
+    record = harness.recall.check(demand, ROUTE)
+    assert record["text"] == "已按 收一台 iPhone 15 Pro 256G 白色，为您找到 1 台，点合集看全部："
+
+
+def test_max_picks_defaults_to_fifteen(tmp_path):
+    harness = Harness(tmp_path, candidates=[])
+    assert harness.recall.max_picks == 15
+    assert AllianceDemandRecall(harness.service, harness.pool, max_picks=15).max_picks == 15
+    with pytest.raises(ValueError):
+        AllianceDemandRecall(harness.service, harness.pool, max_picks=16)
+
+
+def test_oversized_model_selection_falls_back_to_fifteen(tmp_path):
+    recommended = json.dumps({"selected": list(range(16)), "text": "x", "reason": "y"}, ensure_ascii=False)
+    harness = Harness(tmp_path, candidates=[candidate(str(3000 + index)) for index in range(16)],
+                      recommendation=[completion(recommended)])
+    record = harness.recall.check(harness.demand(), ROUTE)
+    assert record["recommendation"]["reason"] == "model recommendation unavailable"
+    assert len(record["recommendation"]["selected"]) == 15
+    assert record["text"] == "已按 15 Pro 256G，为您找到 15 台，点合集看全部："

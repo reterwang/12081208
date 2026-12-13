@@ -196,7 +196,7 @@ def test_alliance_reply_uses_only_current_group_and_client(tmp_path, scenario):
     if scenario in ("enabled", "pause_after_quote"):
         assert [command["type"] for command in commands] == ([11068, 11069] if scenario == "enabled" else [11068])
         assert commands[0]["data"] == {"conversation_id": DEMAND_ROUTE["group_id"], "message_id": event["message_id"],
-                                       "text": record["text"] + "\n商品合集：" + harness.link}
+                                       "text": record["text"] + harness.link}
         reply = harness.store.get(REPLY_KIND, "demand-1")
         assert reply["status"] == ("submitted" if scenario == "enabled" else "partial")
     else:

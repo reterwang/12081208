@@ -27,7 +27,7 @@ RECOMMEND_PROMPT = """你是二手手机求购的货源推荐助手。输入给�
 职责：只从候选中挑选，不超过 {max_picks} 条；优先机型、容量、成色与预算最贴近的；价格单位是元。
 输出严格 JSON：{{"selected":[候选 index 整数数组],"text":"一段中文推荐文案","reason":"挑选依据"}}
 selected 必须按推荐优先级从高到低排列，第一个是最推荐的商品。
-text 要求：一句总结命中条件，再逐条列出所选商品（标题与价格），结尾说明可进一步核对；总长不超过 300 字，不使用 Markdown 链接。没有合适候选时 selected 为空数组，text 说明没有符合商品。"""
+text 要求：一句简短中文总结（仅用于内部审计，外发文案由系统统一生成）；总长不超过 300 字，不使用 Markdown 链接。没有合适候选时 selected 为空数组，text 说明没有符合商品。"""
 
 
 def _parse_model_json(content):
@@ -38,12 +38,12 @@ def _parse_model_json(content):
 class AllianceDemandRecall:
     """Recall, recommendation and outbound orchestration for group purchases."""
 
-    def __init__(self, service, pool, *, endpoint=None, model="", max_candidates=20, max_picks=3,
+    def __init__(self, service, pool, *, endpoint=None, model="", max_candidates=20, max_picks=15,
                  outbound=None):
         if type(max_candidates) is not int or not 1 <= max_candidates <= 50:
             raise ValueError("alliance candidate cap must be between 1 and 50")
-        if type(max_picks) is not int or not 1 <= max_picks <= 5:
-            raise ValueError("alliance recommendation picks must be between 1 and 5")
+        if type(max_picks) is not int or not 1 <= max_picks <= 15:
+            raise ValueError("alliance recommendation picks must be between 1 and 15")
         self.service = service
         self.pool = pool
         self.endpoint = endpoint
@@ -135,10 +135,40 @@ class AllianceDemandRecall:
         except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
             return None
 
+    def _demand_first_line(self, source_event_id):
+        if not source_event_id:
+            return ""
+        source = self.store.event_record(source_event_id)
+        text = (((source or {}).get("payload") or {}).get("content") or {}).get("text")
+        if not isinstance(text, str):
+            return ""
+        return next((line.strip() for line in text.splitlines() if line.strip()), "")
+
     @staticmethod
-    def _fallback_text(candidates, max_picks=3):
-        lines = [f"· {candidate['title']} ¥{candidate['price']:g}" for candidate in candidates[:max_picks]]
-        return "联盟在架货源推荐：\n" + "\n".join(lines)
+    def _choice_text(value):
+        if isinstance(value, list):
+            return "/".join(str(item).strip() for item in value if str(item).strip())
+        if isinstance(value, str):
+            return value.strip()
+        return ""
+
+    @classmethod
+    def _condition_text(cls, filters):
+        options = filters.get("model_options") or []
+        source = {**{key: value for key, value in filters.items() if key != "model_options"},
+                  **(options[0] if options else {})}
+        parts = [cls._choice_text(source.get(key)) for key in ("brand", "model")]
+        capacity = cls._choice_text(source.get("capacity")) or cls._choice_text(source.get("memory"))
+        if not capacity:
+            capacity = cls._choice_text((filters.get("options") or {}).get("capacity"))
+        if capacity:
+            parts.append(capacity)
+        color = cls._choice_text(source.get("color"))
+        if not color:
+            color = cls._choice_text((filters.get("options") or {}).get("color"))
+        if color:
+            parts.append(color)
+        return " ".join(part for part in parts if part)
 
     def check(self, demand, route, *, force=False):
         """Recompute one demand's alliance recall record; idempotent per pool version."""
@@ -153,6 +183,8 @@ class AllianceDemandRecall:
             branches = filter_branches(validated)
         except (ValueError, TypeError):
             validated, branches = filters, []
+        source_event_id = demand.get("group_rule_source") or self._demand_source_event(demand) or ""
+        condition = self._condition_text(validated) or self._demand_first_line(source_event_id) or "您发布的求购"
         candidates, state = [], "unavailable"
         if branches and self.pool is not None:
             try:
@@ -163,10 +195,21 @@ class AllianceDemandRecall:
                 candidates = result["candidates"][:self.max_candidates]
                 state = "matched" if candidates else "empty" if result["complete"] else "partial"
         recommendation = self._recommend(validated, candidates) if candidates else None
-        text = recommendation["text"] if recommendation else self._fallback_text(candidates)
+        if recommendation is None and candidates:
+            picks = [{"id": candidate["id"], "title": candidate["title"], "price": candidate["price"]}
+                     for candidate in candidates[:self.max_picks]]
+            recommendation = {"selected": picks, "text": "", "reason": "model recommendation unavailable",
+                              "model": None}
+        picks = (recommendation or {}).get("selected") or []
+        if picks:
+            text = f"已按 {condition}，为您找到 {len(picks)} 台，点合集看全部："
+        elif state == "unavailable":
+            text = ""
+        else:
+            text = f"已按 {condition}，暂时没找到符合的"
         body = {"route": dict(route), "group_id": route["group_id"], "merchant_id": demand["merchant_id"],
                 "demand_id": demand["id"],
-                "source_event_id": demand.get("group_rule_source") or self._demand_source_event(demand) or "",
+                "source_event_id": source_event_id,
                 "condition_version": demand.get("condition_version"), "checked_at": self.service.clock(),
                 "pool_observed_at": observed, "state": state, "candidates": candidates,
                 "recommendation": recommendation, "text": text}
@@ -324,7 +367,7 @@ class AllianceDemandRecall:
                     return None, "recommendation_changed"
             if self.live_since is not None and not re.fullmatch(r"#小程序://侠客汇/[^\s/]+", link):
                 return None, "product_link_unavailable"
-            text = text + "\n商品合集：" + link
+            text = text + link
         action, reason = self.outbound.native_action(
             key=key, route=record["route"], quote={**source, "text": source["content"].get("text")},
             text=text, merchant=demand["merchant_id"], sender=source["sender_id"], mention=True)

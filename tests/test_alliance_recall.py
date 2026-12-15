@@ -64,7 +64,8 @@ def completion(content):
 class Harness:
     def __init__(self, tmp_path, *, sending=True, send_enabled=True, work=("00:00", "24:00"),
                  candidates=None, observed_at=100.0, complete=True, pool_fail=False,
-                 recommendation=None, model="deepseek-v4-flash", link="#小程序://侠客汇/TEST"):
+                 recommendation=None, model="deepseek-v4-flash", link="#小程序://侠客汇/TEST",
+                 live=False):
         self.clock = Clock()
         self.store = TradeStore(str(tmp_path / "trade.sqlite3"), ROUTE["scope"], clock=self.clock)
         self.gate = {"sending": sending}
@@ -99,7 +100,8 @@ class Harness:
         self.link = link
         self.pool = Pool(candidates=candidates, observed_at=observed_at, complete=complete, fail=pool_fail)
         transport, self.model_calls = endpoint(recommendation if recommendation is not None else [])
-        self.recall = AllianceDemandRecall(service, self.pool, endpoint=transport, model=model)
+        self.recall = AllianceDemandRecall(service, self.pool, endpoint=transport, model=model,
+                                           outbound=outbound if live else None)
 
     def source_event(self, sender="buyer", message_id="msg-1", text="求购 iPhone 15 Pro 256G 一台",
                      at_assistant=True, extra_content=None):
@@ -108,7 +110,7 @@ class Harness:
         if extra_content:
             content.update(extra_content)
         event = {**ROUTE, "event_id": event_id, "message_id": message_id, "sender_id": sender,
-                 "occurred_at": 10, "type": "wechat.message", "direction": "in",
+                 "occurred_at": self.clock.now + 1000, "type": "wechat.message", "direction": "in",
                  "conversation_id": ROUTE["group_id"], "content": content}
         self.store.finish_event(event_id, event, {"accepted": True})
         return event
@@ -523,3 +525,44 @@ def test_send_due_dispatches_concurrently(tmp_path):
     assert harness.recall.refresh_active() == 4
     assert harness.recall.send_due() == 4
     assert state["peak"] >= 2
+
+
+def test_check_recomputes_when_source_event_changes(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()],
+                      recommendation=[completion(RECOMMENDED), completion(RECOMMENDED)])
+    first = harness.source_event(message_id="msg-1", at_assistant=False)
+    demand = harness.demand(first["event_id"], demand_id="demand-1")
+    record = harness.recall.check(demand, ROUTE)
+    assert record["source_event_id"] == first["event_id"]
+    assert record["assistant_mentioned"] is False
+    second = harness.source_event(message_id="msg-2", at_assistant=True)
+    updated = harness.demand(second["event_id"], demand_id="demand-1")
+    refreshed = harness.recall.check(updated, ROUTE)
+    assert refreshed["source_event_id"] == second["event_id"]
+    assert refreshed["assistant_mentioned"] is True
+    assert refreshed["_version"] == record["_version"] + 1
+    assert len(harness.model_calls) == 2
+
+
+def test_send_due_retries_after_shortlink_recovers(tmp_path):
+    harness = Harness(tmp_path, live=True, candidates=[candidate()],
+                      recommendation=[completion(RECOMMENDED)])
+    harness.service.backend.product_link.side_effect = [
+        IntegrationUnavailable("短链接口登录态已过期（302 跳转 SSO），请重新扫码更新 Cookie"), harness.link]
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"])
+    harness.recall.check(demand, ROUTE)
+    assert harness.recall.send_due() == 1
+    plan = harness.store.get(REPLY_KIND, "demand-1")
+    assert plan["status"] == "blocked" and "短链接口登录态已过期" in plan["reason"]
+    entries = harness.store.list(WeComGroupOutbound.kind)
+    assert len(entries) == 1 and entries[0]["status"] == "not_sent"
+    assert harness.recall.send_due() == 1
+    plan = harness.store.get(REPLY_KIND, "demand-1")
+    assert plan["status"] == "submitted"
+    entries = harness.store.list(WeComGroupOutbound.kind)
+    assert len(entries) == 1 and entries[0]["status"] == "submitted"
+    assert entries[0].get("retries") == 1
+    action = harness.service.group_replies.outbound.channel.calls[-1]
+    assert action["text"].endswith(harness.link)
+    assert harness.service.backend.product_link.call_count == 2

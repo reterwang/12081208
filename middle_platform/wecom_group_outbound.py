@@ -216,14 +216,27 @@ class WeComGroupOutbound:
         purchase = identity.get("purchase_event_id", event_id)
         return purchase == event_id or self._approved_source(route, purchase) is not None
 
-    def attempt(self, key, identity, prepare, *, verify=None):
-        """Reserve durably; prepare and submit under the same ingest transaction lock."""
+    def attempt(self, key, identity, prepare, *, verify=None, retry_not_sent=False):
+        """Reserve durably; prepare and submit under the same ingest transaction lock.
+
+        ``retry_not_sent`` re-opens a reservation whose preflight failed before any
+        channel call (status ``not_sent``), so recoverable failures such as an
+        expired short-link cookie do not permanently consume the send slot.
+        """
         with self.store.transaction():
             prior = self.store.get(self.kind, key)
             if prior is not None:
-                return prior
-            self.store.put(self.kind, key, {**identity, "status": "unknown", "reason": "attempt_not_reconciled",
-                                           "reserved_at": self.clock()}, expected_version=0)
+                if not retry_not_sent or prior.get("status") != "not_sent":
+                    return prior
+                self.store.put(self.kind, key, {**identity, "status": "unknown",
+                                                "reason": "attempt_not_reconciled",
+                                                "retries": prior.get("retries", 0) + 1,
+                                                "reserved_at": self.clock()},
+                               expected_version=prior["_version"])
+            else:
+                self.store.put(self.kind, key, {**identity, "status": "unknown",
+                                                "reason": "attempt_not_reconciled",
+                                                "reserved_at": self.clock()}, expected_version=0)
         if isinstance(self.channel, WeComExecChannel):
             return self._attempt_live(key, identity, prepare, verify)
         if identity.get("track_call_boundary") is True:

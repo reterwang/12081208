@@ -188,7 +188,9 @@ def test_alliance_reply_uses_only_current_group_and_client(tmp_path, scenario):
     model.request.return_value = completion(RECOMMENDED)
     recall = AllianceDemandRecall(service, harness.pool, outbound=outbound, endpoint=model, model="fixture")
     event = harness.source_event()
-    if scenario != "prior_to_start":
+    if scenario == "prior_to_start":
+        recall.live_since = event["occurred_at"] + 1
+    else:
         recall.live_since = event["occurred_at"] - 1
     record = recall.check(harness.demand(event["event_id"]), DEMAND_ROUTE)
     recall.send_due()

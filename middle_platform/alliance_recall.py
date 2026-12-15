@@ -212,9 +212,11 @@ class AllianceDemandRecall:
     def check(self, demand, route, *, force=False):
         """Recompute one demand's alliance recall record; idempotent per pool version."""
         observed = (self.pool.status() if self.pool is not None else {}).get("observed_at")
+        source_event_id = demand.get("group_rule_source") or self._demand_source_event(demand) or ""
         record = self.store.get(CHECK_KIND, demand["id"])
         if (not force and record and record.get("pool_observed_at") == observed
-                and record.get("condition_version") == demand.get("condition_version")):
+                and record.get("condition_version") == demand.get("condition_version")
+                and record.get("source_event_id") == source_event_id):
             return record
         filters = demand.get("filters") or {}
         try:
@@ -222,7 +224,6 @@ class AllianceDemandRecall:
             branches = filter_branches(validated)
         except (ValueError, TypeError):
             validated, branches = filters, []
-        source_event_id = demand.get("group_rule_source") or self._demand_source_event(demand) or ""
         condition = self._condition_text(validated) or self._demand_first_line(source_event_id) or "您发布的求购"
         source = self.store.event_record(source_event_id) if source_event_id else None
         assistant_mentioned = _mentioned_assistant(route, ((source or {}).get("payload") or {}).get("content"))
@@ -358,7 +359,7 @@ class AllianceDemandRecall:
         if self.live_since is not None:
             source = self.store.event_record(record["source_event_id"])
             if (not source or source["payload"].get("occurred_at", 0) <= self.live_since
-                    or prior and prior.get("action_key")):
+                    or prior and prior.get("action_key") and prior.get("status") != "blocked"):
                 return False
         if (prior and prior.get("status") == "submitted"
                 and prior.get("condition_version") == record.get("condition_version")):
@@ -385,7 +386,8 @@ class AllianceDemandRecall:
         key = outbound_key(REPLY_KIND, route_key(route), record["demand_id"])
         attempt = self.outbound.attempt(key, {"route": route, "purchase_event_id": record["source_event_id"],
             "condition_version": record["condition_version"], "demand_id": record["demand_id"]},
-            lambda: self._prepare(record, demand, key), verify=lambda: self._verify_dispatch(record))
+            lambda: self._prepare(record, demand, key), verify=lambda: self._verify_dispatch(record),
+            retry_not_sent=True)
         status = attempt["status"] if attempt["status"] in ("submitted", "partial", "unknown") else "blocked"
         prior = self.store.get(REPLY_KIND, record["demand_id"])
         self.store.put(REPLY_KIND, record["demand_id"], {"route": route, "demand_id": record["demand_id"],

@@ -1,5 +1,7 @@
 """Offline alliance Weiling submission and one-shot receipt checks."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from unittest.mock import Mock
 
 import pytest
@@ -13,7 +15,7 @@ ROUTE = {"scope": "fixture", "account_id": "robot", "binding_id": "binding", "gr
 ENDPOINT = "http://127.0.0.1:8060/api/client/ExecCommand"
 
 
-def attempt_twice(tmp_path, quote, mention=None, *, verify=None, client_error=False, alliance=True):
+def make_outbound(tmp_path, directory):
     service = Mock()
     service.store = TradeStore(str(tmp_path / "fixture.sqlite3"), ROUTE["scope"])
     service.clock = service.store.clock
@@ -21,9 +23,14 @@ def attempt_twice(tmp_path, quote, mention=None, *, verify=None, client_error=Fa
     service.group_whitelist.managed = True
     service.group_whitelist.permit.return_value = True
     service.wecom_source_current = None
-    directory = Mock()
     directory.read_registry.return_value = {"client_id": "7", "state": "active", "endpoint": ENDPOINT,
                                              "binding_id": ROUTE["binding_id"], "weling_user_id": ROUTE["account_id"]}
+    return alliance_outbound(service, {"registry_db": "fixture.db", "endpoint": ENDPOINT}, directory=directory)
+
+
+def attempt_twice(tmp_path, quote, mention=None, *, verify=None, client_error=False, alliance=True):
+    directory = Mock()
+    outbound = make_outbound(tmp_path, directory)
     if client_error:
         directory.read_registry.side_effect = [TimeoutError(), directory.read_registry.return_value,
                                                directory.read_registry.return_value]
@@ -39,7 +46,6 @@ def attempt_twice(tmp_path, quote, mention=None, *, verify=None, client_error=Fa
         return response
 
     directory.post_command.side_effect = post
-    outbound = alliance_outbound(service, {"registry_db": "fixture.db", "endpoint": ENDPOINT}, directory=directory)
     if not alliance:
         outbound.channel.receipt_check = None
     action = {"action_key": "fixture-key", "route": ROUTE, "operation": NATIVE_MENTION_AND_QUOTE,
@@ -47,9 +53,38 @@ def attempt_twice(tmp_path, quote, mention=None, *, verify=None, client_error=Fa
               "mention_member_ids": ["buyer"], "text": "private-content"}
     for attempt in range(2):
         outbound.attempt(action["action_key"], {"route": ROUTE}, lambda: (action, None), verify=verify, retry_not_sent=True)
-    saved = service.store.get(outbound.kind, action["action_key"])
+    saved = outbound.store.get(outbound.kind, action["action_key"])
     assert "private-content" not in str(saved)
     return saved, sent
+
+
+def test_interleaved_mentions_direct_each_buyer_to_their_own_quoted_message(tmp_path):
+    directory = Mock()
+    outbound = make_outbound(tmp_path, directory)
+    both_quoted = Barrier(2)
+    commands = []
+
+    def post(endpoint, payload, timeout):
+        if payload["type"] == 11035:
+            return {"code": 200, "data": {"user_id": ROUTE["account_id"]}}
+        commands.append(payload["data"])
+        if payload["type"] == 11068:
+            both_quoted.wait(timeout=5)
+        return {"code": 200}
+
+    directory.post_command.side_effect = post
+
+    def submit(buyer):
+        action = {"action_key": buyer, "route": ROUTE, "operation": NATIVE_MENTION_AND_QUOTE,
+                  "quote": {"message_id": "msg-" + buyer}, "mention_member_ids": [buyer], "text": "link-" + buyer}
+        return outbound.channel.submit(action)["status"]
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert list(executor.map(submit, ("first", "second"))) == ["submitted", "submitted"]
+    assert {(data["message_id"], data["text"]) for data in commands[:2]} == {
+        ("msg-first", "link-first"), ("msg-second", "link-second")}
+    assert {data["at_list"][0] for data in commands[2:]} == {"first", "second"}
+    assert all(data["content"] == "请查看引用您消息的那条回复。" for data in commands[2:])
 
 
 @pytest.mark.parametrize("failure", ["client", "verify"])

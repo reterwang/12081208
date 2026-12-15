@@ -75,5 +75,6 @@ def alliance_outbound(service, options, *, directory):
         return directory.post_command(endpoint, {"client": client, "type": command, "data": data}, timeout)
 
     channel = WeComExecChannel(transport=transport, client_for=client_for, roster_reader=roster,
-                               merchant_for=merchant_for, receipt_check=_receipt)
+                               merchant_for=merchant_for, receipt_check=_receipt,
+                               mention_text="请查看引用您消息的那条回复。")
     return WeComGroupOutbound(service.store, service.clock, channel, service.wecom_source_current)

@@ -271,18 +271,25 @@ class MultigroupSupplyRunner:
 
     def _process_claimed(self, batch, key, action):
         service, store = self.service, self.store
+        failure = None
         try:
             service._process_batch(batch)
         except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError, PermissionError) as error:
-            service._issue("batch", batch["id"], "doris_supply_processing_unavailable",
-                           type(error).__name__, batch)
+            failure = type(error).__name__
+        with store.transaction():
             current = store.get("batch", batch["id"])
-            store.put("batch", batch["id"], {**current, "state": "blocked"})
-            store.settle(key, "blocked", {"reason": "doris_supply_processing_unavailable"},
-                         token=action["lease_token"])
-            return False
-        if not store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"]):
-            return False
+            if (not current or current.get("human_paused") or current.get("human_dismissed")
+                    or service._work_key(current) != key or current["state"] == "cancelled"):
+                store.settle(key, "cancelled", {"reason": "batch_changed"}, token=action["lease_token"])
+                return False
+            if failure:
+                if store.settle(key, "blocked", {"reason": "doris_supply_processing_unavailable"},
+                                token=action["lease_token"]):
+                    service._issue("batch", batch["id"], "doris_supply_processing_unavailable", failure, current)
+                    store.put("batch", batch["id"], {**current, "state": "blocked"})
+                return False
+            if not store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"]):
+                return False
         if self.alliance is not None and batch.get("assistant_mentioned") is True:
             self.alliance.schedule_due(batch_id=batch["id"])
         return True

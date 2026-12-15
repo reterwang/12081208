@@ -51,7 +51,7 @@ MEMORY_PAIR = re.compile(r"(?<!\d)(\d{1,2})\s*(?:gb?)?\s*\+\s*(\d{2,4})(?:\s*gb?
 MEMORY_LABEL = re.compile(r"(?:运行内存|运存|ram)\s*[:：]?\s*(\d{1,2})(?:\s*gb?)?(?![a-z0-9])")
 BATTERY = re.compile(r"(?<!充)(?:电池(?:健康(?:度)?)?|电|电效|🔋)\s*[:：]?\s*(\d{1,3})(?![\d./]|\s*mah)")
 WARRANTY = re.compile(r"(?:保修|质保|在保)(?:剩余|剩|还有)?\s*[:：]?\s*(\d{1,4})\s*天")
-ORIGINAL = re.compile(r"(?:非|不是|不)(?:全原装?|原装|原机)|全原装?|原机|原装(?!屏|电池|配件|充电|壳)|换屏|换电池|换电芯")
+ORIGINAL = re.compile(r"(?:(?:非|不是|不)\s*)?(?:全原装?|原装|原机(?!型))|换屏|换电池|换电芯")
 LOCATION = re.compile(r"国行|港版|美版|日版|韩版|欧版|台版|澳版|加版|国际版")
 CHANNEL = re.compile(r"无卡贴|非卡贴|卡贴|官方渠道|官网|京东|天猫|直营店")
 COLORS = {
@@ -66,6 +66,14 @@ COLORS.update({
 })
 COLOR_PATTERN = re.compile("|".join(sorted(COLORS, key=len, reverse=True)))
 ACCESSORY = r"充电线|数据线|充电器|充电头|耳机|充电宝"
+PART_OR_ACCESSORY = rf"(?:{ACCESSORY}|{CASE}|配件|充电|包装|盒子?|屏幕?|电池|电芯|主板|摄像头|边框|后盖|机?壳)"
+UNCERTAIN_ORIGINAL = r"是否|疑似|可能|不保(?:证)?|不确定|不清楚|不知道|不详|未知|待确认|待验"
+ORIGINAL_PREFIX = re.compile(
+    rf"(?:赠品|赠|送|带|含|配|{UNCERTAIN_ORIGINAL}|{PART_OR_ACCESSORY}\s*(?:都|均|全部)?)\s*(?:是|为|:)?\s*$")
+ORIGINAL_SUFFIX = re.compile(
+    rf"\s*(?:的\s*)?(?:\?|吗|与否|{UNCERTAIN_ORIGINAL}|"
+    rf"(?:(?:{COLOR_PATTERN.pattern}|手机|全套|快充|无线|\d+\s*w)\s*)?{PART_OR_ACCESSORY})")
+NEXT_HANDSET_FIELD = re.compile(rf"\s+(?:{BATTERY.pattern}|屏幕?\s*(?:无|没|有|正常|完好))")
 NON_HANDSET_PREFIX = re.compile(
     rf"(?:赠|送|非|不是|无|换|改|配|(?:屏幕?|边框|{ACCESSORY})(?:上)?(?:有|带有|出现|为|是|呈)?)\s*[:：]?\s*$")
 NON_HANDSET_SUFFIX = re.compile(
@@ -175,6 +183,20 @@ def _colors(text):
     return values, excluded
 
 
+def _original(text):
+    values = set()
+    for match in ORIGINAL.finditer(text):
+        if match[0].startswith("换"):
+            values.add(False)
+            continue
+        if ORIGINAL_PREFIX.search(text, max(0, match.start() - 24), match.start()):
+            continue
+        if ORIGINAL_SUFFIX.match(text, match.end()) and not NEXT_HANDSET_FIELD.match(text, match.end()):
+            continue
+        values.add(match[0] in {"全原", "全原装", "原装", "原机"})
+    return _unique(values)
+
+
 def structured_specs(title, text, extracted, *, verified=True):
     """Merge reliable fields and independent listing evidence; never accept a disagreement."""
     title = unicodedata.normalize("NFKC", title).casefold().strip()
@@ -211,12 +233,11 @@ def structured_specs(title, text, extracted, *, verified=True):
             evidence.add(normalized)
     capacities.difference_update(excluded)
     battery = _unique(int(value) for value in BATTERY.findall(source))
-    original = _unique(value in {"全原", "全原装", "原装", "原机"} for value in ORIGINAL.findall(source))
     specs = {
         "brand": identity[0] if identity else _unique(stated_brands), "model": identity[1] if identity else None,
         "capacity": _unique(capacities), "memory": _unique(memory), "color": _unique(colors),
         "condition": extracted.get("condition") if isinstance(extracted.get("condition"), str) else None,
-        "original": original,
+        "original": _original(source),
         "battery_health": battery if battery is not None and battery <= 100 else None,
         "location": _unique(LOCATION.findall(source)), "purchase_channel": _unique(CHANNEL.findall(source)),
         "warranty_days": _unique(int(value) for value in WARRANTY.findall(source)),

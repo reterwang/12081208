@@ -86,6 +86,45 @@ def test_second_mention_starts_new_batch_and_followup_joins_latest(alliance, del
     assert latest["events"] == [next_event, extra] and latest["quiet_at"] == alliance.clock() + 5
 
 
+@pytest.mark.parametrize("prefix,mentions", [
+    ("", [{"user_id": "other"}]), ("@侠客联盟-AI小助手 ", ["all"]),
+    ("@别人\u2005", None), ("@所有人 ", None),
+])
+def test_other_mentions_keep_request_and_followup_out_of_assistant_batch(alliance, prefix, mentions):
+    service = alliance.trade
+    original = alliance.event("@侠客联盟-AI小助手 求购苹果17", sender=BUYER)
+    first = service.ingest(original)
+    other = alliance.event(prefix + "求购华为 Mate 60", sender=BUYER)
+    if mentions is not None:
+        other["content"]["mentions"] = mentions
+    second = service.ingest(other)
+    alliance.clock.advance(1)
+    extra = alliance.event("只要黑色 256G", sender=BUYER)
+    followup = service.ingest(extra)
+    assert first["batch_id"] != second["batch_id"] == followup["batch_id"]
+    prior = alliance.store.get("batch", first["batch_id"])
+    latest = alliance.store.get("batch", second["batch_id"])
+    assert prior["events"] == [original] and prior["quiet_at"] == first["quiet_at"]
+    assert latest["events"] == [other, extra] and not latest.get("assistant_mentioned")
+    assert latest["quiet_at"] == alliance.clock() + 30
+
+
+def test_followup_cannot_reopen_older_assistant_batch_after_latest_processed(alliance):
+    service = alliance.trade
+    original = alliance.event("@侠客联盟-AI小助手 求购苹果17", sender=BUYER)
+    first = service.ingest(original)
+    second = service.ingest(alliance.event("@侠客联盟-AI小助手 求购华为 Mate 60", sender=BUYER))
+    alliance.clock.advance(5)
+    service.recognizer.recognize = Mock(return_value={"intents": []})
+    service._process_batch(alliance.store.get("batch", second["batch_id"]))
+    assert alliance.store.get("batch", second["batch_id"])["state"] == "processed"
+    followup = service.ingest(alliance.event("只要黑色 256G", sender=BUYER))
+    assert followup["batch_id"] not in {first["batch_id"], second["batch_id"]}
+    assert followup["quiet_at"] == alliance.clock() + 30
+    prior = alliance.store.get("batch", first["batch_id"])
+    assert prior["state"] == "waiting" and prior["events"] == [original]
+
+
 def test_group_pause_resolves_accounts_only_for_active_account_controls(alliance):
     bridge = alliance.bridge
     group = ROUTE["group_id"]
@@ -208,6 +247,44 @@ def runner(alliance, monkeypatch, request):
     yield worker
     worker._executor.shutdown(wait=True)
     worker._maintenance.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("outcome", ["recognized", "needs_review", "error", "resumed", "dismissed"])
+def test_inflight_recognition_cannot_overwrite_operator_decisions(alliance, runner, outcome):
+    service = alliance.trade
+    service._refresh = Mock()
+    entered, release = Event(), Event()
+    batch_id = service.ingest(alliance.event("@侠客联盟-AI小助手 求购苹果17", sender=BUYER))["batch_id"]
+    key = "process:" + batch_id
+
+    def recognize(messages, context):
+        entered.set()
+        assert release.wait(10)
+        if outcome in {"error", "resumed"}:
+            raise TimeoutError()
+        if outcome == "needs_review":
+            return {"intents": [], "purchase_intake": {"status": "needs_review", "reason": "model_unresolved"}}
+        return {"intents": [{"intent": "buy", "filters": {"brand": "苹果", "model": "iPhone 17"}}]}
+
+    service.recognizer.recognize = recognize
+    alliance.clock.advance(5)
+    runner.run()
+    try:
+        assert entered.wait(5)
+        current = alliance.store.get("batch", batch_id)
+        decision = "dismiss" if outcome == "dismissed" else "pause"
+        reviewed = service.decide("batch", batch_id, {"decision": decision, "expected_version": current["_version"]}, "tester")
+        if outcome == "resumed":
+            reviewed = service.decide("batch", batch_id, {"decision": "resume", "expected_version": reviewed["_version"]}, "tester")
+    finally:
+        release.set()
+    assert not runner._running[key].result(timeout=5)
+    assert alliance.store.get("batch", batch_id) == reviewed
+    assert alliance.store.action(key)["state"] == "cancelled"
+    assert not alliance.store.list("demand") and not alliance.store.list("issue")
+    assert call(batch_id=batch_id) not in service.alliance_recall.schedule_due.call_args_list
+    if outcome == "resumed":
+        assert alliance.store.action(service._work_key(reviewed))["state"] == "queued"
 
 
 @pytest.mark.parametrize("runner", [8], indirect=True)

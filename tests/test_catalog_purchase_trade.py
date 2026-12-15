@@ -175,7 +175,8 @@ def test_direct_buy_does_not_take_defects_or_accessories_as_handset_color(source
     assert _preserves_purchase_conditions("求购苹果17 " + source, {"brand": "苹果", "model": "iPhone 17"})
 
 
-@pytest.mark.parametrize("source", ["黑色256G 或 白色512G", "256G黑色/512G白色", "白色 512GB、黑色 256GB"])
+@pytest.mark.parametrize("source", ["黑色256G 或 白色512G", "256G黑色/512G白色", "白色 512GB、黑色 256GB",
+                                    "256G的黑色或者512G的白色", "256G要黑色，512G要白色", "黑色要256G、白色要512G"])
 def test_direct_buy_rejects_flattened_color_capacity_pairs(catalog, source):
     messages = [{"text": f"@侠客联盟-AI小助手 求购{COLLECTOR} {source}"}]
     result = _group_buy(catalog, messages, {}, options={"capacity": ["256G", "512G"], "color": ["黑色", "白色"]})
@@ -189,6 +190,8 @@ def test_direct_buy_rejects_flattened_color_capacity_pairs(catalog, source):
     ("128/256 黑或白色", {}, {"options": {"capacity": ["128", "256"], "color": ["白色", "黑色"]}}),
     ("256GB/512 黑/白都行", {}, {"options": {"capacity": ["256", "512GB"], "color": ["白", "黑"]}}),
     ("黑白均可，256/512 均可", {}, {"options": {"capacity": ["256G", "512G"], "color": ["黑色", "白色"]}}),
+    ("256G或512G都行，要黑色或白色", {}, {"options": {"capacity": ["256G", "512G"], "color": ["黑色", "白色"]}}),
+    ("256G要黑色充电线，512G要白色充电线", {}, {"options": {"capacity": ["256G", "512G"]}}),
     ("32GB+512GB", {"capacity": "512G"}, {"memory": "32GB"}),
     ("256白色", {"capacity": "256G", "color": "白色"}, {}),
     ("颜色不限，容量不限", {}, {"unrestricted": ["capacity", "color"]}),
@@ -246,14 +249,14 @@ def test_direct_buy_cannot_drop_standalone_followup_conditions(catalog, extra):
 
 def test_direct_buy_only_exposes_its_own_request_and_followups_to_purchase_model(catalog):
     messages = [{"text": "之前那台是12+512，白色"}, {"text": f"求购{COLLECTOR}", "mentions": ["private-account"]},
-                {"text": "只要黑色"}, {"text": "256G"}]
+                {"text": "只要黑色"}, {"text": "256G"}, {"text": "求购苹果13 Pro", "mentions": ["other"]}, {"text": "512G"}]
     intent = {"intent": "buy", "brand_source": "explicit", "catalog_model_id": "collector",
               "filters": {"brand": "华为", "model": COLLECTOR, "capacity": "256G", "color": "黑色"}}
     endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": COLLECTOR}), tool_call("finish", {"intents": [intent]}))
     result = recognize(catalog, endpoint, messages, {"account_id": "private-account"})
     assert result["intents"][0]["filters"] == intent["filters"]
     assert json.loads(endpoint.requests[0]["messages"][1]["content"])["messages"] == [
-        {"text": message["text"]} for message in messages[1:]]
+        {"text": message["text"]} for message in messages[1:4]]
 
 
 @pytest.mark.parametrize("filters,fields", [({"color": "白色"}, {}), ({"capacity": "512G"}, {}),
@@ -267,6 +270,21 @@ def test_previous_purchase_does_not_turn_direct_chat_into_clarification(catalog)
     endpoint = ScriptedModel(tool_call("finish", {"intents": []}))
     result = recognize(catalog, endpoint, [{"text": "求购苹果17"}, {"text": "@侠客联盟-AI小助手 你好"}])
     assert result["purchase_intake"]["status"] == "no_draft"
+
+
+@pytest.mark.parametrize("detail,field,value", [("电池健康度要90%以上", "battery_min", 90),
+                                              ("价格不能超过5000", "price_max", 5000)])
+def test_direct_buy_requires_exact_spoken_limit_with_capacity(catalog, detail, field, value):
+    messages = [{"text": f"@侠客联盟-AI小助手 求购{COLLECTOR} 256G {detail}"}]
+    assert _group_buy(catalog, messages, {"capacity": "256G"})["purchase_intake"]["status"] == "needs_review"
+    for proposed, status in ((value - 1, "needs_review"), (value, "recognized")):
+        filters = {"capacity": "256G"}
+        extra = {}
+        if field == "price_max":
+            filters[field] = proposed
+        else:
+            extra["requirements"] = {field: proposed}
+        assert _group_buy(catalog, messages, filters, **extra)["purchase_intake"]["status"] == status
 
 
 @pytest.mark.parametrize("detail,filters,requirements", [
@@ -301,6 +319,7 @@ def test_direct_buy_rejects_invented_or_changed_limits(catalog, detail, filters,
     ("求购苹果17 价位3000-3500", {"price_min": 3000, "price_max": 3500}),
     ("苹果17 90电以上", {"battery_min": 90}), ("苹果17 预算3000-3500元", {"price_min": 3000, "price_max": 3500}),
     ("苹果17 电池85%-95%", {"battery_min": 85, "battery_max": 95}),
+    ("苹果17 256G 电池健康度要90%以上，价格不能超过5000，充电要90W", {"battery_min": 90, "price_max": 5000}),
     ("苹果17电池90以上，3500以内，保修30天", {"battery_min": 90, "price_max": 3500, "warranty_days_min": 30}),
 ])
 def test_qualified_numeric_requirements_cannot_be_lost_or_reversed(text, expected):
@@ -310,7 +329,8 @@ def test_qualified_numeric_requirements_cannot_be_lost_or_reversed(text, expecte
     assert not _preserves_purchase_limits(text, {})
 
 
-@pytest.mark.parametrize("detail", ["充电 64W", "电池 4096 毫安", "电池4096mAh"])
+@pytest.mark.parametrize("detail", ["充电 64W", "电池 4096 毫安", "电池4096mAh", "充电要90W",
+                                    "充电宝要5000毫安", "电池要5000mAh", "数量不能超过5000台"])
 def test_power_and_battery_capacity_are_not_battery_health(detail):
     from middle_platform.recognition import _preserves_purchase_limits
 

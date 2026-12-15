@@ -9,7 +9,7 @@ import unicodedata
 from copy import deepcopy
 from typing import Callable
 
-from .alliance_recall import ASSISTANT_MENTION_NAMES, MENTION_TOKEN, _mentioned_assistant
+from .alliance_recall import ASSISTANT_MENTION_NAMES, MENTION_TOKEN, _mentioned_assistant, has_mention
 from .alliance_specs import (CAPACITY, CHANNEL, COLOR_PATTERN, LOCATION, MEMORY_LABEL, MEMORY_PAIR, NON_MODEL_SUFFIX,
                              STORAGE, _colors, normalized_choice, without_gifts)
 from .contracts import IntegrationUnavailable, JsonEndpoint, validate_filters, validate_snapshot
@@ -360,7 +360,8 @@ def _preserves_purchase_conditions(request, filters):
     if len(colors) > 1:
         storage = rf"(?<![\d.])({STORAGE}|{bare})(?![a-z0-9]|{NON_MODEL_SUFFIX})"
         color = rf"(?:{COLOR_PATTERN.pattern})"
-        pairs = re.findall(rf"{storage}\s*{color}|{color}\s*{storage}", color_source)
+        link = r"\s*(?:的\s*)?(?:需?要\s*)?"
+        pairs = re.findall(rf"{storage}{link}{color}|{color}{link}{storage}", color_source)
         if len({normalized_choice("capacity", first or last) for first, last in pairs}) > 1:
             return False
     unrestricted = {before or after for before, after in re.findall(
@@ -380,7 +381,8 @@ def _preserves_purchase_conditions(request, filters):
 _LIMIT = re.compile(
     r"(?:(?P<battery>(?<!充)(?:电池(?:健康(?:度)?)?|电效|🔋|电))|(?P<warranty>保修|质保|在保)(?:剩余|剩|还有)?|"
     r"(?P<price>预算|单价|价格|价位|报价|¥)|(?<![\d.])(?=\d|不低于|至少|最低|不超过|至多|最高|最多))"
-    r"\s*(?::\s*)?(?:(?:(?P<minimum>不低于|至少|最低)|(?P<maximum>不超过|至多|最高|最多))\s*)?"
+    r"\s*(?::\s*)?(?:需?要\s*)?"
+    r"(?:(?:(?P<minimum>不(?:能|要)?低于|至少|最低)|(?P<maximum>不(?:能|要)?超过|至多|最高|最多))\s*)?"
     r"(?P<amount>\d+(?:\.\d+)?)(?:%?\s*[-~到至]\s*(?P<upper>\d+(?:\.\d+)?))?(?![\d.]|\s*(?:毫安|mah|瓦|w))"
     r"(?:\s*(?P<unit>元|块|%|天|电(?!池|效|\d)))?(?:\s*(?:(?P<above>以上|\+)|(?P<below>以下|以内|内)))?")
 _ORIGINAL_REQUEST = re.compile(r"(?:非|不是)?(?:全原装?|原机(?!型)|原装(?!屏|电池|配件|充电|壳))")
@@ -459,7 +461,10 @@ class CatalogPurchaseTradeRecognizer:
         if sum(len(message["text"]) for message in messages) > 10_000:
             return result("needs_review", reason="input_too_large")
         anchor = next((index for index in reversed(range(len(messages))) if _mentioned_assistant(context, messages[index])), None)
-        texts = [{"text": message["text"]} for message in messages[anchor:]]
+        end = None
+        if anchor is not None:
+            end = next((index for index in range(anchor + 1, len(messages)) if has_mention(messages[index])), None)
+        texts = [{"text": message["text"]} for message in messages[anchor:end]]
         request = ""
         if anchor is not None:
             request = "\n".join(MENTION_TOKEN.sub(" ", message["text"]).strip(" ，,:：。!！\t\u2005\n") for message in texts).strip()

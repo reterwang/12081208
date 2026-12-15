@@ -58,6 +58,11 @@ def _elapsed(start):
     return round((time.monotonic() - start) * 1000)
 
 
+def has_mention(content):
+    mentions = content.get("mentions")
+    return bool(isinstance(mentions, list) and mentions or MENTION_TOKEN.search(content.get("text", "")))
+
+
 def _mentioned_assistant(route, content):
     """True only when the inbound message explicitly @s the assistant account."""
     account = str((route or {}).get("account_id") or "")
@@ -430,6 +435,7 @@ class AllianceDemandRecall:
                 AND json_extract(demand.body,'$.state') IN ('active','partial')
                 AND NOT coalesce(json_extract(demand.body,'$.human_paused'),0)
                 AND NOT coalesce(json_extract(batch.body,'$.human_paused'),0)
+                AND NOT coalesce(json_extract(batch.body,'$.human_dismissed'),0)
                 AND (json_extract(demand.body,'$.last_batch_id') IS NULL OR json_extract(batch.body,'$.state')='processed' OR
                     (json_extract(batch.body,'$.state')='blocked' AND (json_extract(demand.body,'$.clarify_requested')
                      OR json_extract(demand.body,'$.system_unavailable') OR json_extract(demand.body,'$.guide_reply'))))
@@ -705,7 +711,7 @@ class AllianceDemandRecall:
         current = self.record(record["demand_id"])
         route = record["route"]
         batch = self.store.get("batch", record["batch_id"]) if record["batch_id"] else None
-        if record["batch_id"] and (not batch or batch.get("human_paused") or not (
+        if record["batch_id"] and (not batch or batch.get("human_paused") or batch.get("human_dismissed") or not (
                 batch.get("state") == "processed" or batch.get("state") == "blocked"
                 and record["state"] in ("clarify", "guide", "unavailable"))):
             raise IntegrationUnavailable("alliance batch not ready")

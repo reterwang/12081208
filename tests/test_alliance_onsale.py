@@ -913,3 +913,30 @@ def test_unrelated_extracted_color_cannot_replace_or_conflict_with_handset_color
     for detail in ("屏幕有黑色斑点", "带黑色充电线", "送黑色数据线"):
         assert structured_specs("苹果17 256G", detail, fields, verified=verified)["color"] is None
         assert structured_specs("苹果17 256G 白色", detail, fields, verified=verified)["color"] == "白色"
+
+
+@pytest.mark.parametrize("use_model", [False, True])
+def test_only_explicit_handset_original_passes_recall_and_revalidation(tmp_path, use_model):
+    title = "iPhone 17 256G"
+    listings = [row("gift", title=title + " 送原装耳机"), row("cable", title=title, text="送原装数据线"),
+                row("parts", title=title, text="配件全原装，电池原装"), row("unclear", title=title, text="是否原装？"),
+                row("original", title=title + " 整机原装 屏幕无划痕", text="送原装耳机"), row("all", title=title, text="全原 电池90%"),
+                row("repaired", title=title, text="换屏，带原装数据线"), row("conflict", title=title, text="原机 换屏")]
+    model = {"brand": "Apple", "model": "iPhone 17"}
+    batch = {"items": [{**model, "index": index, "condition": "原装", "original": True} for index in range(MODEL_BATCH_SIZE)]}
+    transport, calls = endpoint([completion(json.dumps(batch)) for _ in listings[::MODEL_BATCH_SIZE]])
+    catalog = None if use_model else Catalog({title: [model]})
+    source = pool(tmp_path, QueuedClient([listings, [], [member()]]), catalog=catalog,
+                  model_endpoint=transport, model="offline")
+    assert source.refresh()["model_extracted"] == (len(listings) if use_model else 0)
+    assert bool(calls) is use_model
+    for original, expected in [(True, {"original", "all"}), (False, {"repaired"})]:
+        assert_active_matches_and_revalidation(source, listings, {**model, "original": original}, expected)
+
+
+@pytest.mark.parametrize("detail", ["附赠一套全原装充电头", "原装的白色数据线", "耳机是原装的", "原机屏幕", "原装电池90%",
+                                     "原装20W充电器", "原装全套配件", "原装 数据线", "非原装配件", "原装？", "是否为原装",
+                                     "原装与否不确定", "不保证原装", "原机型"])
+def test_ambiguous_or_accessory_evidence_is_not_a_handset_claim(detail):
+    for verified in (True, False):
+        assert structured_specs("苹果17 256G", detail, {"original": True}, verified=verified)["original"] is None

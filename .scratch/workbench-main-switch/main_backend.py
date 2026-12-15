@@ -41,6 +41,28 @@ USER_CONFIG = {
 }
 BLOCKED_ACTIONS = frozenset({"message", "backend", "refresh", "orchestrator", "batch_work"})
 TABLES = ("trade_entities", "trade_events", "trade_actions", "trade_evidence")
+DORIS_CONFIG_FIELDS = {"enabled", "host", "port", "user", "password", "database"}
+BRIDGE_CONFIG_FIELDS = {"aes_key"}
+
+
+def doris_settings(deployment):
+    doris = deployment.get("doris")
+    bridge = deployment.get("supply_bridge")
+    if doris is None and bridge is None:
+        return {"enabled": False}
+    if (not isinstance(doris, dict) or set(doris) != DORIS_CONFIG_FIELDS
+            or doris.get("enabled") is not True
+            or not isinstance(bridge, dict) or set(bridge) != BRIDGE_CONFIG_FIELDS):
+        raise ValueError("Doris supply checks require explicit doris and supply_bridge settings")
+    if (not isinstance(doris["host"], str) or not doris["host"]
+            or type(doris["port"]) is not int or not 1 <= doris["port"] <= 65535
+            or not isinstance(doris["user"], str) or not doris["user"]
+            or not isinstance(doris["password"], str)
+            or not isinstance(doris["database"], str) or not doris["database"]
+            or not isinstance(bridge["aes_key"], str) or not re.fullmatch(r"[0-9a-fA-F]{32}", bridge["aes_key"])):
+        raise ValueError("invalid Doris or supply bridge settings")
+    return {"enabled": True, "conn": {field: doris[field] for field in ("host", "port", "user", "password", "database")},
+            "aes_key": bridge["aes_key"].lower()}
 
 
 def _json(filename):
@@ -113,13 +135,15 @@ def validate_config(config_file=None):
     if not isinstance(environment, dict):
         raise ValueError("original environment must be an object")
     settings = Settings.from_env(environment)
-    alliance_sending = all(isinstance(deployment.get(section), dict)
-                           and deployment[section].get("enabled") is True
-                           for section in ("doris", "alliance_onsale", "alliance_shortlink"))
+    doris_enabled = doris_settings(deployment)["enabled"]
+    alliance_enabled = all(isinstance(deployment.get(section), dict) and deployment[section].get("enabled") is True
+                           for section in ("alliance_onsale", "alliance_shortlink"))
+    # A configured alliance keeps its production routes even with outbound paused.
+    production = doris_enabled and (alliance_enabled or settings.send_enabled)
     if any(getattr(settings, field) for field in (
         "reply_planning_enabled", "sandbox_enabled", "feishu_enabled",
         "posting_compliance_enabled", "posting_reminders_enabled", "wecom_test_quote_enabled",
-    )) or settings.group_test_inventory_file or settings.send_enabled and not alliance_sending:
+    )) or settings.group_test_inventory_file or settings.send_enabled and not doris_enabled:
         raise ValueError("automatic rules, CSV integration and all external sends must remain disabled")
     route = {"scope": settings.scope, **{field: params["Q13_WECOM_" + field.upper()]
               for field in ROUTE_FIELDS if field != "scope"}}
@@ -170,7 +194,7 @@ def validate_config(config_file=None):
     hold_reason = deployment.get("hold_reason", USER_CONFIG["hold_reason"])
     if not isinstance(hold_reason, str) or not hold_reason.strip() or len(hold_reason) > 2000:
         raise ValueError("a concise processing hold reason is required")
-    settings = replace(settings, wecom_group_mode="production" if alliance_sending else "test", wecom_group_routes_file=str(routes_file),
+    settings = replace(settings, wecom_group_mode="production" if production else "test", wecom_group_routes_file=str(routes_file),
         posting_account_id=route["account_id"], posting_binding_id=route["binding_id"], posting_group_id=route["group_id"])
     return {"settings": settings, "route": route, "start_at": start_at,
             "native": native, "members_options": {**options, **({"native_groups": True, "cache_seconds": 0} if native else {})},

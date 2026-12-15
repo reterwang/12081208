@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import ipaddress
 import json
 from pathlib import Path
@@ -30,6 +31,8 @@ USER_CONFIG = {
     "excel_config": str(Path(__file__).with_name("excel-source.json")),
     "host": "127.0.0.1",
     "port": 19484,
+    "multigroup_workers": 8,
+    "multigroup_batch_limit": 20,
     "check": False,
 }
 
@@ -173,9 +176,11 @@ class MultigroupSupplyRunner:
     """Process fresh batches from every whitelisted group and maintain supply checks."""
 
     def __init__(self, application, service, manager, supply, started_at, *, limit=20, repair_seconds=86400,
-                 alliance=None, stop_event=None):
+                 alliance=None, stop_event=None, workers=8):
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("invalid multigroup batch limit")
+        if type(workers) is not int or not 1 <= workers <= 16:
+            raise ValueError("invalid multigroup worker count")
         if type(repair_seconds) is not int or not 3600 <= repair_seconds <= 7 * 86400:
             raise ValueError("invalid bridge repair interval")
         self.application = application
@@ -184,6 +189,7 @@ class MultigroupSupplyRunner:
         self.supply = supply
         self.started_at = started_at
         self.limit = limit
+        self.workers = workers
         self.repair_seconds = repair_seconds
         self.alliance = alliance
         self.stop_event = stop_event
@@ -192,6 +198,8 @@ class MultigroupSupplyRunner:
         self._refresh_lock = threading.Lock()
         self._refresh_wake = threading.Event()
         self._refresh_worker = None
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers,
+                                                               thread_name_prefix="trade-batch")
 
     @property
     def store(self):
@@ -243,13 +251,35 @@ class MultigroupSupplyRunner:
         return [row["route"]["group_id"] for row in snapshot["routes"]
                 if row.get("active") and row.get("category") == "production"]
 
+    def _process_claimed(self, batch, key, action):
+        service, store = self.service, self.store
+        try:
+            service._process_batch(batch)
+        except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError, PermissionError) as error:
+            service._issue("batch", batch["id"], "doris_supply_processing_unavailable",
+                           type(error).__name__, batch)
+            current = store.get("batch", batch["id"])
+            store.put("batch", batch["id"], {**current, "state": "blocked"})
+            store.settle(key, "blocked", {"reason": "doris_supply_processing_unavailable"},
+                         token=action["lease_token"])
+            return False
+        store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"])
+        return True
+
     def run(self, _context=None):
         service, store = self.service, self.store
-        processed = 0
         claimed = []
         with self.manager.lock:
+            for action in store.actions(("executing", "unknown")):
+                if action["kind"] != "batch_work":
+                    continue
+                if action["state"] == "executing":
+                    store.recover_expired(action["action_key"])
+                elif not store.settle(action["action_key"], "queued", {"internal_resume": True}):
+                    continue
             for batch in list(store.list("batch")):
-                if (len(claimed) >= self.limit or batch["state"] != "waiting" or not self.eligible(batch)):
+                if (len(claimed) >= self.limit or batch["state"] not in {"waiting", "processing"}
+                        or not self.eligible(batch)):
                     continue
                 key = service._work_key(batch)
                 action = store.claim(key)
@@ -257,19 +287,9 @@ class MultigroupSupplyRunner:
                     continue
                 claimed.append((batch, key, action))
             service.group_product_posts.maintain()
-        for batch, key, action in claimed:
-            try:
-                service._process_batch(batch)
-            except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError, PermissionError) as error:
-                service._issue("batch", batch["id"], "doris_supply_processing_unavailable",
-                               type(error).__name__, batch)
-                current = store.get("batch", batch["id"])
-                store.put("batch", batch["id"], {**current, "state": "blocked"})
-                store.settle(key, "blocked", {"reason": "doris_supply_processing_unavailable"},
-                             token=action["lease_token"])
-            else:
-                store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"])
-            processed += 1
+        futures = [self._executor.submit(self._process_claimed, batch, key, action)
+                   for batch, key, action in claimed]
+        processed = sum(future.result() for future in futures)
         if self.alliance is not None and service.clock() >= self.next_alliance_refresh_at:
             self._request_alliance_refresh()
         if self.alliance is not None:
@@ -367,7 +387,9 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
         service._refresh = alliance_refresh
     stop = application.extensions["local_sample_stop"]
     runner = MultigroupSupplyRunner(application, service, manager, backend.supply_backend, service.posting.started_at,
-                                    alliance=service.alliance_recall, stop_event=stop)
+                                    alliance=service.alliance_recall, stop_event=stop,
+                                    workers=USER_CONFIG["multigroup_workers"],
+                                    limit=USER_CONFIG["multigroup_batch_limit"])
     service.run = runner.run
     runner.start_alliance_refresh_worker()
     previous_guard = service.store.action_guard

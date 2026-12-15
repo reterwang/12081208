@@ -7,7 +7,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from middle_platform.alliance_recall import CHECK_KIND, REPLY_KIND, AllianceDemandRecall
+from middle_platform.alliance_recall import (CHECK_KIND, CLARIFY_REPLY_TEXT, GUIDE_REPLY_TEXT, REPLY_KIND,
+                                             AllianceDemandRecall)
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.posting_compliance import wecom_event_id
 from middle_platform.store import TradeStore
@@ -172,6 +173,55 @@ def test_check_unavailable_when_pool_fails(tmp_path):
     harness = Harness(tmp_path, pool_fail=True)
     record = harness.recall.check(harness.demand(), ROUTE)
     assert record["state"] == "unavailable"
+
+
+def test_check_clarify_reply_when_conditions_unstructured(tmp_path):
+    harness = Harness(tmp_path, candidates=[])
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"], filters={"model": "iPhone 15 Pro"},
+                            extra={"clarify_requested": True})
+    record = harness.recall.check(demand, ROUTE)
+    assert record["state"] == "clarify"
+    assert record["text"] == CLARIFY_REPLY_TEXT
+    assert record["candidates"] == [] and record["recommendation"] is None
+    assert len(harness.model_calls) == 0
+
+
+def test_check_guide_reply_when_not_a_purchase(tmp_path):
+    harness = Harness(tmp_path, candidates=[])
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"], filters={}, extra={"guide_reply": True})
+    record = harness.recall.check(demand, ROUTE)
+    assert record["state"] == "guide"
+    assert record["text"] == GUIDE_REPLY_TEXT
+    assert record["candidates"] == [] and record["recommendation"] is None
+    assert len(harness.model_calls) == 0
+
+
+def test_send_due_sends_clarify_reply_without_collection(tmp_path):
+    harness = Harness(tmp_path, candidates=[])
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"], filters={}, extra={"clarify_requested": True})
+    harness.recall.check(demand, ROUTE)
+    assert harness.recall.send_due() == 1
+    plan = harness.store.get(REPLY_KIND, "demand-1")
+    assert plan["status"] == "submitted"
+    action = harness.service.group_replies.outbound.channel.calls[-1]
+    assert action["text"] == CLARIFY_REPLY_TEXT
+    assert harness.service.backend.product_link.call_count == 0
+
+
+def test_send_due_sends_guide_reply_without_collection(tmp_path):
+    harness = Harness(tmp_path, candidates=[])
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"], filters={}, extra={"guide_reply": True})
+    harness.recall.check(demand, ROUTE)
+    assert harness.recall.send_due() == 1
+    plan = harness.store.get(REPLY_KIND, "demand-1")
+    assert plan["status"] == "submitted"
+    action = harness.service.group_replies.outbound.channel.calls[-1]
+    assert action["text"] == GUIDE_REPLY_TEXT
+    assert harness.service.backend.product_link.call_count == 0
 
 
 def test_check_requests_active_in_group_sellers_only(tmp_path):

@@ -123,12 +123,37 @@ def test_uncertain_mention_keeps_submitted_quote():
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("response", [{}, {"code": 200, "client": 1}, {"code": 200, "type": 11069},
-                                      {"code": 200, "data": {"success": False}}])
+@pytest.mark.parametrize("response", [{}, {"code": 403}, {"code": 200, "data": {"success": False}},
+                                      {"code": 200, "data": {"error": "blocked"}},
+                                      {"code": 200, "data": {"error_code": 1}},
+                                      {"code": 200, "data": []}])
 def test_unverified_quote_never_triggers_mention(response):
     channel, calls = make_channel(lambda *args: response)
     assert channel.submit(action())["status"] == "unknown"
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("response", [{"code": 200}, {"code": "200"},
+                                      {"code": 200, "client": 1}, {"code": 200, "type": 11069},
+                                      {"code": 200, "data": {"code": 0}},
+                                      {"code": 200, "data": {"code": "200"}}])
+def test_submit_accepts_loopback_receipt_without_type_client_echo(response):
+    channel, _ = make_channel(lambda *args: response)
+    receipt = channel.submit(action())
+    assert receipt["status"] == "submitted"
+    assert receipt["steps"] == {"quote": "submitted", "mention": "submitted"}
+
+
+@pytest.mark.parametrize("response", [{"code": 403, "type": 11035, "client": 7}, {"code": 200, "client": 99},
+                                      {"code": 200, "type": 11068},
+                                      {"code": 200, "type": 11035, "client": 7, "data": {"success": False}}])
+def test_identity_submission_still_requires_type_and_client_echo(response):
+    assert WeComExecChannel._identity_submitted(response, 7, 11035) is False
+
+
+def test_identity_submission_accepts_echoing_profile():
+    response = {"code": 200, "type": 11035, "client": 7, "data": {"user_id": "robot-account"}}
+    assert WeComExecChannel._identity_submitted(response, 7, 11035) is True
 
 
 def test_submit_client_resolution_failure_returns_failed_receipt():

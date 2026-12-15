@@ -22,7 +22,7 @@ def alliance_outbound(service, options, *, directory):
         client = int(registration["client_id"])
         profile = directory.post_command(endpoint, {"type": 11035, "getData": True, "data": {},
                                                     "client": client}, timeout)
-        if (client <= 0 or not WeComExecChannel._submitted(profile, client, 11035)
+        if (client <= 0 or not WeComExecChannel._identity_submitted(profile, client, 11035)
                 or str((profile.get("data") or {}).get("user_id")) != route["account_id"]):
             raise IntegrationUnavailable("Weiling account changed")
         return client

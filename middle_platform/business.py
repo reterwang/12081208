@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .alliance_recall import _mentioned_assistant
 from .contracts import (IntegrationUnavailable, MissingTradeBackend, exact_match, normalize_filters, query_goods_options,
                         validate_filters, validate_snapshot)
 from .group_product_csv import GroupTestInventory
@@ -557,10 +558,20 @@ class TradeService:
                 batch = self.store.put("batch", batch["id"], {**batch, "recognition": recognition})
         intake = batch["recognition"].get("purchase_intake") or {}
         if intake.get("status") == "needs_review":
+            fallback_mode, fallback_model = self._purchase_fallback(intake)
             with self.store.transaction():
+                if fallback_mode and self._assistant_mentioned(batch):
+                    self._fallback_demand(batch, mode=fallback_mode, model_name=fallback_model)
                 self._issue("batch", batch["id"], "purchase_conditions_need_review", "求购条件未能完整用于查货，请核对原文和识别依据", batch)
                 self.store.put("batch", batch["id"], {**batch, "state": "blocked"})
             return
+        actionable_intents = {"buy", "sell", "revise", "update", "cancel", "complete", "partial", "sold",
+                              "clarify", "customer_service"}
+        if ((not intake.get("status") or intake.get("status") == "no_draft")
+                and not any(isinstance(item, dict) and item.get("intent") in actionable_intents
+                            for item in batch["recognition"].get("intents", []))
+                and self._assistant_mentioned(batch)):
+            self._fallback_demand(batch, mode="guide")
         direct_seller = self.message_supplies.handles(batch)
         defer_arrivals = direct_seller and self.group_arrival_push.local is not None
         admitted = (self.group_product_posts.collect(batch, member, defer_arrivals=True) if defer_arrivals
@@ -753,6 +764,63 @@ class TradeService:
         if not identifiers:
             return {}
         return {"source_message_ids": list(dict.fromkeys(identifiers))}
+
+    def _assistant_mentioned(self, batch: dict) -> bool:
+        routes = self.group_whitelist.routes() if self.group_whitelist.managed else {}
+        for event in batch.get("events", ()):
+            if not isinstance(event, dict):
+                continue
+            route = next((entry for entry in routes.values()
+                          if entry.get("group_id") == event.get("group_id")), None)
+            if route and _mentioned_assistant(route, event.get("content")):
+                return True
+        return False
+
+    @staticmethod
+    def _purchase_fallback(intake: dict) -> tuple[str, str]:
+        """Map an unresolved purchase intake to a bounded fallback reply mode.
+
+        ``nomatch`` claims no matching goods with the unresolved model name;
+        ``clarify`` asks for clearer conditions; an empty mode keeps silence
+        (system-side failures such as oversized or unreadable input).
+        """
+        reason = intake.get("reason")
+        intent = intake.get("intent") if isinstance(intake.get("intent"), dict) else {}
+        if reason == "model_unresolved":
+            filters = intent.get("filters") if isinstance(intent.get("filters"), dict) else {}
+            model = str(intent.get("model_name") or filters.get("model") or "").strip()
+            if model and len(model) <= 120:
+                try:
+                    validate_filters({"model": model})
+                except (ValueError, TypeError):
+                    return "clarify", ""
+                return "nomatch", model
+            return "clarify", ""
+        if reason in {"model_option_unresolved", "version_not_in_model",
+                      "unsupported_conditions", "purchase_intent_unresolved"}:
+            return "clarify", ""
+        return "", ""
+
+    def _fallback_demand(self, batch: dict, *, mode: str, model_name: str = "") -> dict:
+        """Reserve a demand-shaped fallback reply that the alliance recall can send."""
+        key = "fallback:" + batch["id"]
+        event_ids = [event.get("event_id") for event in batch.get("events", ())
+                     if isinstance(event, dict) and event.get("event_id")]
+        filters = {"model": model_name} if mode == "nomatch" else {}
+        flags = ({"clarify_requested": True} if mode == "clarify" else
+                 {"guide_reply": True} if mode == "guide" else {})
+        demand = self.store.put("demand", stable_id(key), {
+            "merchant_id": batch["merchant_id"], "buyer_id": batch["merchant_id"],
+            "group_id": batch["group_id"], "conversation_id": batch["conversation_id"],
+            "filters": filters, "condition_version": 1, "quantity": 1,
+            "completed_quantity": 0, "state": "active", "unanswered": 0,
+            "quota": {}, "current_matches": {}, "notified_tokens": [],
+            "pending_since": None, "pending_notification": "", "human_paused": False,
+            "source": "buyer_request", "source_message_ids": event_ids,
+            "source_batch_ids": [batch["id"]], "last_batch_id": batch["id"],
+            "last_buyer_at": self.clock(), **flags})
+        self.store.audit(key, "demand_created", batch["group_id"], demand["id"], "fallback_reply")
+        return demand
 
     def _buy(self, intent: dict, filters: dict, batch: dict, key: str) -> None:
         source = self.group_rules.purchase_source(intent, batch)

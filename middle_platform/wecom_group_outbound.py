@@ -121,6 +121,30 @@ class WeComExecChannel:
 
     @staticmethod
     def _submitted(response, client, command):
+        code = response.get("code") if isinstance(response, dict) else None
+        if type(code) not in (int, str) or code not in (200, "200"):
+            return False
+        data = response.get("data")
+        for layer in (response, data if isinstance(data, dict) else {}):
+            if ("success" in layer and layer["success"] is not True or layer.get("error")
+                    or layer.get("error_code") not in (None, "", 0, "0")):
+                return False
+        if data is None:
+            return True
+        if not isinstance(data, dict):
+            return False
+        data_code = data.get("code")
+        return data_code is None or type(data_code) in (int, str) and data_code in (0, "0", 200, "200")
+
+    @staticmethod
+    def _identity_submitted(response, client, command):
+        """Strict loopback identity check for read-back commands such as 11035.
+
+        Identity probes must echo the exact command type and client so a reply
+        from another account is never mistaken for the requested one; send
+        receipts use the looser :meth:`_submitted` because the bridge does not
+        echo those fields reliably.
+        """
         if not isinstance(response, dict) or str(response.get("code")) != "200":
             return False
         if str(response.get("type", command)) != str(command) or str(response.get("client", client)) != str(client):

@@ -24,6 +24,10 @@ from .wecom_group_rules import BEIJING, _minutes, route_key
 CHECK_KIND = "wecom_group_alliance_check"
 REPLY_KIND = "wecom_group_alliance_reply"
 
+CLARIFY_REPLY_TEXT = ("已收到你的求购，但条件还不够明确，请补充品牌机型、容量和颜色"
+                      "（如：iPhone 15 Pro 256G 黑色）后再 @我 一次。")
+GUIDE_REPLY_TEXT = "已收到，我目前只处理群内求购，其他功能待开发中，请等待。"
+
 ASSISTANT_MENTION_NAMES = ("侠客联盟-AI小助手",)
 MENTION_TOKEN = re.compile(r"@([^\s@，。.!！?？、:：]+)")
 
@@ -233,37 +237,44 @@ class AllianceDemandRecall:
                 and record.get("condition_version") == demand.get("condition_version")
                 and record.get("source_event_id") == source_event_id):
             return record
-        filters = demand.get("filters") or {}
-        try:
-            validated = validate_filters(filters)
-            branches = filter_branches(validated)
-        except (ValueError, TypeError):
-            validated, branches = filters, []
-        condition = self._condition_text(validated) or self._demand_first_line(source_event_id) or "您发布的求购"
         source = self.store.event_record(source_event_id) if source_event_id else None
         assistant_mentioned = _mentioned_assistant(route, ((source or {}).get("payload") or {}).get("content"))
-        candidates, state = [], "unavailable"
-        if branches and self.pool is not None:
-            try:
-                result = self.pool.matches(validated, limit=self.max_candidates * 2, active_only=True)
-            except IntegrationUnavailable:
-                candidates, state = [], "unavailable"
-            else:
-                candidates = result["candidates"][:self.max_candidates]
-                state = "matched" if candidates else "empty" if result["complete"] else "partial"
-        recommendation = self._recommend(validated, candidates) if candidates else None
-        if recommendation is None and candidates:
-            picks = [{"id": candidate["id"], "title": candidate["title"], "price": candidate["price"]}
-                     for candidate in candidates[:self.max_picks]]
-            recommendation = {"selected": picks, "text": "", "reason": "model recommendation unavailable",
-                              "model": None}
-        picks = (recommendation or {}).get("selected") or []
-        if picks:
-            text = f"已按 {condition}，为您找到 {len(picks)} 台，点合集看全部："
-        elif state == "unavailable":
-            text = ""
+        recommendation = None
+        candidates = []
+        if demand.get("guide_reply") is True:
+            state, text = "guide", GUIDE_REPLY_TEXT
+        elif demand.get("clarify_requested") is True:
+            state, text = "clarify", CLARIFY_REPLY_TEXT
         else:
-            text = f"已按 {condition}，暂时没找到符合的"
+            filters = demand.get("filters") or {}
+            try:
+                validated = validate_filters(filters)
+                branches = filter_branches(validated)
+            except (ValueError, TypeError):
+                validated, branches = filters, []
+            condition = self._condition_text(validated) or self._demand_first_line(source_event_id) or "您发布的求购"
+            state = "unavailable"
+            if branches and self.pool is not None:
+                try:
+                    result = self.pool.matches(validated, limit=self.max_candidates * 2, active_only=True)
+                except IntegrationUnavailable:
+                    candidates, state = [], "unavailable"
+                else:
+                    candidates = result["candidates"][:self.max_candidates]
+                    state = "matched" if candidates else "empty" if result["complete"] else "partial"
+            recommendation = self._recommend(validated, candidates) if candidates else None
+            if recommendation is None and candidates:
+                picks = [{"id": candidate["id"], "title": candidate["title"], "price": candidate["price"]}
+                         for candidate in candidates[:self.max_picks]]
+                recommendation = {"selected": picks, "text": "", "reason": "model recommendation unavailable",
+                                  "model": None}
+            picks = (recommendation or {}).get("selected") or []
+            if picks:
+                text = f"已按 {condition}，为您找到 {len(picks)} 台，点合集看全部："
+            elif state == "unavailable":
+                text = ""
+            else:
+                text = f"已按 {condition}，暂时没找到符合的"
         body = {"route": dict(route), "group_id": route["group_id"], "merchant_id": demand["merchant_id"],
                 "demand_id": demand["id"],
                 "source_event_id": source_event_id,
@@ -343,7 +354,7 @@ class AllianceDemandRecall:
         for record in reversed(self.store.list(CHECK_KIND)):
             if limit is not None and len(targets) >= limit:
                 break
-            if record.get("state") not in ("matched", "empty") or not record.get("text"):
+            if record.get("state") not in ("matched", "empty", "clarify", "guide") or not record.get("text"):
                 continue
             demand = self.store.get("demand", record["demand_id"])
             if not demand or demand.get("state") not in ("active", "partial") or demand.get("human_paused"):

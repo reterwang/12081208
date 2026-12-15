@@ -45,7 +45,7 @@ class WeComExecChannel:
     """
 
     def __init__(self, *, transport, client_for, roster_reader, merchant_for,
-                 mention_text="请查看上面的回复。"):
+                 mention_text="请查看上面的回复。", receipt_check=None):
         if not all(callable(item) for item in (transport, client_for, roster_reader, merchant_for)):
             raise ValueError("Weiling ExecCommand channel requires injected transport and readers")
         if not isinstance(mention_text, str) or not mention_text.strip() or len(mention_text) > 200:
@@ -55,6 +55,7 @@ class WeComExecChannel:
         self.roster_reader = roster_reader
         self.merchant_for = merchant_for
         self.mention_text = mention_text
+        self.receipt_check = receipt_check
 
     def capabilities(self, route):
         return {"route": dict(route), "operations": [NATIVE_QUOTE, NATIVE_MENTION_AND_QUOTE, NATIVE_MENTION]}
@@ -93,6 +94,7 @@ class WeComExecChannel:
                 "at_list": action["mention_member_ids"]}))
         steps = {}
         status = "failed"
+        reason = ""
         for step, command, data in commands:
             try:
                 client = self.client_for(dict(route))
@@ -100,16 +102,26 @@ class WeComExecChannel:
                     verify()
             except Exception:
                 steps[step] = "not_sent"
+                reason = "authorization_unverified"
+                if self.receipt_check is not None and steps == {"quote": "not_sent"}:
+                    status = "not_sent"
+                    break
             else:
                 steps[step] = "unknown"
                 if save_steps:
                     save_steps(dict(steps))
                 try:
                     response = self.transport(client, command, data)
-                    if self._submitted(response, client, command):
+                    if self.receipt_check is not None:
+                        steps[step], reason = self.receipt_check(response, client, command, route)
+                    elif self._submitted(response, client, command):
                         steps[step] = "submitted"
+                except TimeoutError:
+                    reason = "transport_timeout"
+                except ValueError:
+                    reason = "response_invalid"
                 except Exception:
-                    pass
+                    reason = "transport_error"
             if save_steps:
                 save_steps(dict(steps))
             if steps[step] != "submitted":
@@ -117,7 +129,10 @@ class WeComExecChannel:
                     "unknown" if steps[step] == "unknown" else "failed")
                 break
             status = "submitted"
-        return {"action": action, "status": status, "receipt_id": receipt_id, "steps": steps}
+        receipt = {"action": action, "status": status, "receipt_id": receipt_id, "steps": steps}
+        if reason and self.receipt_check is not None:
+            receipt["reason"] = f"weiling_{step}_{reason}"
+        return receipt
 
     @staticmethod
     def _submitted(response, client, command):
@@ -303,7 +318,8 @@ class WeComGroupOutbound:
 
         receipt = self.channel.submit(action, save_steps=save_steps, verify=verify)
         status = receipt["status"]
-        return self.store.put(self.kind, key, {**entry, "status": status, "reason": "weiling_" + status,
+        return self.store.put(self.kind, key, {**entry, "status": status,
+                                               "reason": receipt.get("reason", "weiling_" + status),
                                                "receipt_id": receipt["receipt_id"], "steps": receipt["steps"]})
 
     def _not_called(self, key, entry, reason):

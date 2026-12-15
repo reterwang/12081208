@@ -848,7 +848,8 @@ function renderDemandMatch(subject) {
   const products = valid && !alliance ? check.products || [] : [];
   const groupSummary = valid && !alliance && check.preferred_group_id ? `来源群 ${check.group_count} 条${check.quantity_reliable ? ` / ${check.group_quantity} 台` : ''} · ` : '';
   const allianceText = { matched: '联盟镜像找到符合条件候选', empty: '联盟镜像暂无符合条件候选',
-    partial: '联盟镜像覆盖不完整，候选结果待补全', unavailable: '联盟回查暂不可用' }[alliance?.state] || '联盟回查待执行';
+    partial: '货源信息不完整，尚不能确认是否有货', unavailable: '联盟回查暂不可用', pending_refresh: '等待货盘刷新',
+    declined: '有候选，暂无合适推荐', clarify: '求购条件待补充', guide: '非求购引导' }[alliance?.state] || '联盟回查待执行';
   const allianceRows = (alliance?.candidates || []).map((candidate) => `<div class="match-row"><div class="primary-cell"><strong>${escape(candidate.title)}</strong><small>${escape(candidate.id)} · 商户 UID ${escape(candidate.seller_uid)} · ${escape(Object.keys(candidate.matched_fields || {}).join(' · '))}</small></div><strong class="number">¥ ${escape(candidate.price ?? '—')}</strong></div>`).join('');
   return `<section class="detail-block"><div class="card-header"><h2>符合条件的当前货源</h2>${link ? `<a href="${link}" target="_blank" rel="noopener" class="text-button">打开买家结果</a>` : ''}</div>
     ${alliance ? `<p>${escape(allianceText)}${alliance.candidates ? ` · 候选 ${alliance.candidates.length} 条` : ''}${alliance.pool_observed_at ? ` · 镜像版本 ${formatTime(alliance.pool_observed_at, true)}` : ''}</p>

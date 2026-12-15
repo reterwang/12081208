@@ -278,17 +278,20 @@ class GroupProductPosts:
         checker = getattr(self.trade.backend, "supply_check", None)
         if checker is None or not self.trade.group_whitelist.managed:
             return
-        with self.store.transaction():
-            for post in self.store.list(self.kind):
-                if (post.get("state") != "candidate" or not self.current(post)
-                        or post.get("next_check_at", 0) > self.trade.clock()):
+        for post in self.store.list(self.kind):
+            if (post.get("state") != "candidate" or post.get("next_check_at", 0) > self.trade.clock()
+                    or not self.current(post)):
+                continue
+            try:
+                result = checker(post)
+            except Exception as error:
+                result = {"status": "checking", "source": "supply_check",
+                          "checked_at": self.trade.clock(), "reason": type(error).__name__,
+                          "doris_uid": None, "products": []}
+            with self.store.transaction():
+                current = self.store.get(self.kind, post["event_id"])
+                if not current or current["_version"] != post["_version"] or not self.current(current):
                     continue
-                try:
-                    result = checker(post)
-                except Exception as error:
-                    result = {"status": "checking", "source": "supply_check",
-                              "checked_at": self.trade.clock(), "reason": type(error).__name__,
-                              "doris_uid": None, "products": []}
                 retry = result.get("status") in {"waiting_listing", "checking"}
                 retry_delay = 300 if result.get("status") == "no_bridge" else 60
                 self.store.put(self.kind, post["event_id"], {

@@ -18,12 +18,16 @@ never enter Git or the source snapshot.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 
 import pymysql
 
+from .alliance_specs import QILIN_GROUP_NAME
 from .contracts import IntegrationUnavailable, validate_filters
 from .wecom_group_whitelist import ROUTE_FIELDS
 
@@ -39,6 +43,59 @@ DATASET_ID = "doris-alliance-v1"
 
 PRICE_RE = re.compile(r"[¥￥]\s*(\d+(?:\.\d+)?)")
 CAPACITY_RE = re.compile(r"\b(\d+)\s*[gG](?![0-9a-zA-Z])")
+
+
+def clean_listing_text(value, limit=None):
+    return str(value or "")[:limit]
+
+
+def listing_digest(title, text):
+    content = json.dumps([clean_listing_text(title), clean_listing_text(text)],
+                         ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _seller_period(entries):
+    periods = {}
+    for entry in entries:
+        group_id = entry.get("active_group_id") or entry.get("group_id")
+        periods.setdefault(group_id, []).append(entry)
+    latest = []
+    for history in periods.values():
+        current = max(history, key=lambda entry: str(entry.get("joined_time") or ""))
+        if len(history) > 1 and (not all(entry.get("joined_time") for entry in history)
+                                 or sum(entry["joined_time"] == current["joined_time"] for entry in history) > 1):
+            if any(entry.get("group_name") == QILIN_GROUP_NAME for entry in history):
+                return {}
+            continue
+        latest.append(current)
+    possible = [entry for entry in latest if entry.get("group_name") == QILIN_GROUP_NAME
+                and entry.get("left_time") is None and entry.get("active_flag") != 0 and entry.get("group_state") != 0]
+    if possible:
+        return possible[0] if len(possible) == 1 else {}
+    return max(latest, key=lambda entry: str(entry.get("joined_time") or ""), default={})
+
+
+def seller_membership(client, uids):
+    """Resolve the latest period per group before filtering out departures, for both export and dispatch."""
+    membership = {}
+    for offset in range(0, len(uids), 500):
+        chunk = uids[offset:offset + 500]
+        placeholders = ",".join("%s" for _ in chunk)
+        result = client.query(
+            "SELECT m.uid, m.group_id, m.active_group_id, "
+            "CASE WHEN m.state=1 AND m.left_time IS NULL THEN m.active_flag "
+            "WHEN m.state IS NULL THEN NULL ELSE 0 END AS active_flag, "
+            "m.join_type, m.joined_time, m.left_time, g.group_name, g.state AS group_state "
+            f"FROM {MEMBER_TABLE} m "
+            f"LEFT JOIN {GROUP_TABLE} g ON g.group_id = COALESCE(m.active_group_id, m.group_id) "
+            f"WHERE m.uid IN ({placeholders})", tuple(chunk))
+        grouped = {}
+        for entry in result:
+            grouped.setdefault(str(entry["uid"]), []).append(entry)
+        for uid, entries in grouped.items():
+            membership[uid] = _seller_period(entries)
+    return membership
 
 
 def _normalized(value):
@@ -218,64 +275,114 @@ class DorisSupplyBackend:
                 "source": SOURCE, "dataset_id": DATASET_ID, "synthetic": False,
                 "products": products, "catalog_version": str(self.clock())}
 
-    def _collection_group(self, commodity_ids):
-        """Map commodity ids to their sellers' single active alliance group."""
-        placeholders = ",".join("%s" for _ in commodity_ids)
-        external = self.client.query(
-            f"SELECT commodity_id, seller_uid, state FROM {EXTERNAL_VIEW} "
-            f"WHERE commodity_id IN ({placeholders})", tuple(commodity_ids))
-        sellers = {}
-        states = {}
-        for row in external:
-            sellers.setdefault(str(row["commodity_id"]), str(row["seller_uid"]))
-            states.setdefault(str(row["commodity_id"]), row.get("state"))
-        missing = [identifier for identifier in commodity_ids if identifier not in sellers]
-        if missing:
-            missing_placeholders = ",".join("%s" for _ in missing)
-            internal = self.client.query(
-                f"SELECT c.commodity_id AS commodity_id, c.seller_uid AS seller_uid, c.state AS state "
-                f"FROM {INTERNAL_INDEX} c WHERE c.terminal_source=2 "
-                f"AND c.commodity_id IN ({missing_placeholders})", tuple(missing))
-            for row in internal:
-                sellers.setdefault(str(row["commodity_id"]), str(row["seller_uid"]))
-                states.setdefault(str(row["commodity_id"]), row.get("state"))
-        missing = [identifier for identifier in commodity_ids if identifier not in sellers]
-        if missing:
-            raise IntegrationUnavailable("商品不存在或已不在在架目录，无法生成商品集")
-        offshelf = [identifier for identifier in commodity_ids
-                    if states.get(identifier) is not None and states.get(identifier) not in (1, "1")]
-        if offshelf:
-            raise IntegrationUnavailable("商品已下架或未上架，无法生成商品集")
-        uids = sorted(set(sellers.values()))
-        uid_placeholders = ",".join("%s" for _ in uids)
-        members = self.client.query(
-            f"SELECT m.uid, g.group_id AS group_id, g.group_name AS group_name "
-            f"FROM {MEMBER_TABLE} m "
-            f"LEFT JOIN {GROUP_TABLE} g ON g.group_id = COALESCE(m.active_group_id, m.group_id) "
-            f"WHERE m.uid IN ({uid_placeholders}) AND m.active_flag=1 AND m.state=1 AND g.state=1 "
-            f"ORDER BY m.joined_time DESC", tuple(uids))
-        groups = {}
-        for row in members:
-            groups.setdefault(str(row["uid"]), {"group_id": str(row["group_id"]),
-                                                "group_name": str(row.get("group_name") or "")})
-        ungrouped = [uid for uid in uids if uid not in groups]
-        if ungrouped:
-            raise IntegrationUnavailable("卖家当前不在任何有效联盟群，无法生成商品集")
-        if len({(group["group_id"], group["group_name"]) for group in groups.values()}) != 1:
-            raise IntegrationUnavailable("商品分属多个联盟群，无法合并为一个商品集")
-        return groups[uids[0]]
+    @staticmethod
+    def _check_selection(row, expected):
+        if str(row["seller_uid"]) != str(expected.get("seller_uid")):
+            raise IntegrationUnavailable("商品卖家已变更，无法生成商品集")
+        try:
+            current_fen = Decimal(str(row.get("commodity_price")))
+            expected_yuan = Decimal(str(expected.get("price")))
+        except InvalidOperation as error:
+            raise IntegrationUnavailable("商品价格无法核实，无法生成商品集") from error
+        if (not current_fen.is_finite() or not expected_yuan.is_finite() or current_fen <= 0
+                or current_fen != current_fen.to_integral_value() or current_fen / 100 != expected_yuan):
+            raise IntegrationUnavailable("商品价格已变更或无效，无法生成商品集")
+        if "listing_digest" in expected and (
+                "commodity_title" not in row or "commodity_text" not in row
+                or listing_digest(row["commodity_title"], row["commodity_text"]) != expected["listing_digest"]):
+            raise IntegrationUnavailable("商品信息已变更或无法核实，无法生成商品集")
 
-    def product_link(self, product_ids, viewer_id):
+    def _collection_group(self, product_ids, expected_items=None, *, alliance=False):
+        """Require one current listing per item and a single active group for all sellers."""
+        if (not isinstance(product_ids, list) or not product_ids
+                or any(type(item) not in (int, str) or not str(item).strip() for item in product_ids)):
+            raise ValueError("product links require unique product identities")
+        identifiers = [str(item) for item in product_ids]
+        if len(set(identifiers)) != len(identifiers):
+            raise ValueError("product links require unique product identities")
+        expected = {}
+        if expected_items is not None:
+            if (not isinstance(expected_items, list) or not all(isinstance(item, dict) for item in expected_items)
+                    or [str(item.get("id")) for item in expected_items] != identifiers):
+                raise IntegrationUnavailable("商品与推荐清单不一致，无法生成商品集")
+            expected = dict(zip(identifiers, expected_items))
+        verify_content = any("listing_digest" in item for item in expected.values())
+        if verify_content and not all("listing_digest" in item for item in expected.values()):
+            raise IntegrationUnavailable("商品清单信息不完整，无法生成商品集")
+        external_fields = ", commodity_title, commodity_text" if verify_content else ""
+        internal_fields = ", c.commodity_title, c.commodity_text" if verify_content else ""
+        placeholders = ",".join("%s" for _ in identifiers)
+        rows = self.client.query(
+            f"SELECT commodity_id, seller_uid, state, commodity_state, commodity_price{external_fields} "
+            f"FROM {EXTERNAL_VIEW} "
+            f"WHERE commodity_id IN ({placeholders}) UNION ALL "
+            f"SELECT c.commodity_id, c.seller_uid, c.state, s.commodity_state, c.commodity_price{internal_fields} "
+            f"FROM {INTERNAL_INDEX} c JOIN {OWN_UID_TABLE} owner ON owner.uid=c.seller_uid "
+            f"LEFT JOIN {STATE_TABLE} s ON s.commodity_id=c.commodity_id AND s.is_latest_by_commodity=1 "
+            f"WHERE c.terminal_source=2 AND c.commodity_id IN ({placeholders})", tuple(identifiers) * 2)
+        sellers = {}
+        for row in rows:
+            identifier = str(row.get("commodity_id") or "")
+            seller = str(row.get("seller_uid") or "").strip()
+            if identifier not in identifiers or identifier in sellers or not seller:
+                raise IntegrationUnavailable("商品或卖家身份无法唯一核实，无法生成商品集")
+            if str(row.get("state")) != "1" or str(row.get("commodity_state")) != "1":
+                raise IntegrationUnavailable("商品已下架或在架状态无法核实，无法生成商品集")
+            if expected:
+                self._check_selection(row, expected[identifier])
+            sellers[identifier] = seller
+        if len(sellers) != len(identifiers):
+            raise IntegrationUnavailable("商品不存在或已不在在架目录，无法生成商品集")
+        uids = sorted(set(sellers.values()))
+        if alliance:
+            members = [entry for entry in seller_membership(self.client, uids).values()
+                       if entry.get("group_name") == QILIN_GROUP_NAME and entry.get("active_flag") == 1
+                       and entry.get("group_state") == 1 and entry.get("left_time") is None]
+        else:
+            uid_placeholders = ",".join("%s" for _ in uids)
+            members = self.client.query(
+                f"SELECT m.uid, g.group_id AS group_id, g.group_name AS group_name "
+                f"FROM {MEMBER_TABLE} m "
+                f"LEFT JOIN {GROUP_TABLE} g ON g.group_id = COALESCE(m.active_group_id, m.group_id) "
+                f"WHERE m.uid IN ({uid_placeholders}) AND m.active_flag=1 AND m.state=1 AND g.state=1 "
+                "AND m.left_time IS NULL", tuple(uids))
+        if {str(row.get("uid")) for row in members} != set(uids):
+            raise IntegrationUnavailable("卖家当前不在任何有效联盟群，无法生成商品集")
+        groups = {(str(row.get("active_group_id") or row.get("group_id") or ""), str(row.get("group_name") or ""))
+                  for row in members}
+        if len(groups) != 1:
+            raise IntegrationUnavailable("商品分属多个联盟群，无法合并为一个商品集")
+        group_id, group_name = groups.pop()
+        if not group_id.strip() or any("seller_group_id" in item and str(item["seller_group_id"]) != group_id
+                                       for item in expected.values()):
+            raise IntegrationUnavailable("卖家所属联盟群已变更或无法核实，无法生成商品集")
+        return {"group_id": group_id, "group_name": group_name}
+
+    def verify_product_link(self, product_ids, *, expected_items=None):
+        """Check the live alliance selection without creating a collection or issuing a link."""
+        return self._collection_group(product_ids, expected_items, alliance=True)
+
+    def product_link(self, product_ids, viewer_id, *, expected_items=None, collection_id=None,
+                     on_created=None, request_key=None):
         if self.shortlink is None:
             raise IntegrationUnavailable("Doris 货源核对不生成自动外发入口，链接需人工或正式接口提供")
-        if not isinstance(product_ids, list) or not product_ids or len(set(product_ids)) != len(product_ids):
-            raise ValueError("product links require unique product identities")
-        identifiers = [str(identifier) for identifier in product_ids]
-        group = self._collection_group(identifiers)
-        timestamp = datetime.fromtimestamp(self.clock()).strftime("%m-%d %H:%M")
-        name = f"{group['group_name'] or '联盟'}-商品集-{timestamp}"
-        created = self.shortlink.collection_create(group["group_id"], identifiers, name=name)
-        return self.shortlink.collection_link(created["collection_id"])
+        if expected_items is None:
+            group = self._collection_group(product_ids)
+        else:
+            group = self.verify_product_link(product_ids, expected_items=expected_items)
+        if collection_id is None:
+            identifiers = [str(identifier) for identifier in product_ids]
+            timestamp = datetime.fromtimestamp(self.clock()).strftime("%m-%d %H:%M")
+            name = f"{group['group_name'] or '联盟'}-商品集-{timestamp}"
+            options = {"request_key": request_key} if request_key is not None else {}
+            created = self.shortlink.collection_create(group["group_id"], identifiers, name=name, **options)
+            count = created.get("selected_item_count")
+            if count is not None and str(count) != str(len(identifiers)):
+                raise IntegrationUnavailable("商品集数量与推荐清单不一致")
+            collection_id = created["collection_id"]
+            if on_created is not None:
+                on_created(collection_id)
+        return self.shortlink.collection_link(collection_id)
 
     def repair_pairings(self, group_id, *, limit=None):
         try:

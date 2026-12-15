@@ -43,28 +43,34 @@ def test_fallback_demand_reserves_mode_flags(tmp_path):
     service = Mock(store=store, clock=clock)
     batch = {"id": "batch-1", "merchant_id": "merchant-1", "group_id": "R:g1",
              "conversation_id": "R:g1", "events": [{"event_id": "event-1"}]}
-    clarify = TradeService._fallback_demand(service, batch, mode="clarify")
+    clarify = TradeService._fallback_demand(service, batch, "event-1", mode="clarify")
     assert clarify["clarify_requested"] is True and clarify["filters"] == {}
     assert clarify["source_message_ids"] == ["event-1"] and clarify["last_batch_id"] == "batch-1"
-    nomatch = TradeService._fallback_demand(service, dict(batch, id="batch-2"), mode="nomatch",
+    nomatch = TradeService._fallback_demand(service, dict(batch, id="batch-2"), "event-1", mode="nomatch",
                                             model_name="iPad 11")
     assert nomatch["filters"] == {"model": "iPad 11"}
     assert "clarify_requested" not in nomatch and "guide_reply" not in nomatch
-    guide = TradeService._fallback_demand(service, dict(batch, id="batch-3"), mode="guide")
+    guide = TradeService._fallback_demand(service, dict(batch, id="batch-3"), "event-1", mode="guide")
     assert guide["guide_reply"] is True and guide["filters"] == {}
 
 
-def test_assistant_mentioned_uses_route_account_and_text_fallback():
+def test_assistant_source_uses_latest_mention_on_the_exact_route():
     whitelist = Mock()
     whitelist.managed = True
-    whitelist.routes.return_value = {"route-1": {"group_id": "R:g1", "account_id": "1688854507834713"}}
-    service = Mock(group_whitelist=whitelist)
-    batch = {"events": [
-        {"group_id": "R:g1", "content": {"text": "在吗 @侠客联盟-AI小助手", "mentions": []}},
-        {"group_id": "R:g1", "content": {"text": "没有 @", "mentions": []}},
+    route = {"group_id": "R:g1", "account_id": "receiver", "binding_id": "binding", "scope": "example"}
+    whitelist.routes.return_value = {"route-1": route}
+    service = object.__new__(TradeService)
+    service.group_whitelist = whitelist
+    event = {**route, "sender_id": "buyer", "direction": "in", "content": {"text": "在吗 @侠客联盟-AI小助手"}}
+    batch = {"sender_id": "buyer", "group_id": "R:g1", "events": [
+        {**event, "event_id": "first"},
+        {**event, "event_id": "second", "content": {"mentions": [{"user_id": "receiver"}]}},
+        {**event, "event_id": "other", "binding_id": "wrong"},
+        {**event, "event_id": "last", "content": {"text": "没有 @", "mentions": []}},
     ]}
-    assert TradeService._assistant_mentioned(service, batch) is True
-    batch = {"events": [{"group_id": "R:g1", "content": {"text": "没有 @", "mentions": []}}]}
-    assert TradeService._assistant_mentioned(service, batch) is False
-    batch = {"events": [{"group_id": "R:other", "content": {"text": "hi @侠客联盟-AI小助手", "mentions": []}}]}
-    assert TradeService._assistant_mentioned(service, batch) is False
+    assert service._assistant_source(batch) == "second"
+    del batch["events"][1]
+    assert service._assistant_source(batch) == "first"
+    batch["events"] = [batch["events"][-1]]
+    assert service._assistant_source(batch) is None
+    assert service._assistant_source({**batch, "events": [{**event, "group_id": "R:other"}]}) is None

@@ -7,8 +7,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from middle_platform.alliance_recall import (CHECK_KIND, CLARIFY_REPLY_TEXT, GUIDE_REPLY_TEXT, REPLY_KIND,
-                                             AllianceDemandRecall)
+from middle_platform.alliance_recall import (CHECK_KIND, CLARIFY_REPLY_TEXT, GUIDE_REPLY_TEXT, LINK_REPLY_TEXT,
+                                             REPLY_KIND, TRACE_KIND, AllianceDemandRecall)
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.posting_compliance import wecom_event_id
 from middle_platform.store import TradeStore
@@ -29,7 +29,7 @@ class Pool:
         self.fail = fail
 
     def status(self):
-        return {"enabled": True, "available": True, "complete": self.complete,
+        return {"enabled": True, "available": not self.fail, "complete": self.complete,
                 "total_rows": 1, "model_extracted": 0, "observed_at": self.observed_at, "last_error": ""}
 
     def matches(self, filters, *, limit=20, active_only=False):
@@ -39,6 +39,10 @@ class Pool:
         return {"source": "alliance_onsale", "dataset_id": "alliance-onsale-v1", "available": True,
                 "complete": self.complete, "observed_at": self.observed_at, "total_rows": 1,
                 "candidates": self.candidates[:limit]}
+
+    def revalidate(self, filters, item_ids, *, observed_at):
+        return (not self.fail and self.observed_at == observed_at
+                and set(item_ids) <= {item["id"] for item in self.candidates})
 
 
 def candidate(commodity_id="2001", title="iPhone 15 Pro 256G 黑色 靓机", price=2800.0):
@@ -131,7 +135,7 @@ class Harness:
         return {**body, "id": demand_id}
 
     def batch(self, event, batch_id="batch-1", merchant_id=""):
-        body = {"group_id": ROUTE["group_id"], "events": [event], "state": "waiting"}
+        body = {"group_id": ROUTE["group_id"], "events": [event], "state": "processed"}
         if merchant_id:
             body["merchant_id"] = merchant_id
         self.store.put("batch", batch_id, body)
@@ -233,7 +237,7 @@ def test_check_requests_active_in_group_sellers_only(tmp_path):
     assert harness.pool.last_active_only is True
 
 
-def test_check_preserves_cached_collection_on_pool_refresh(tmp_path):
+def test_check_invalidates_cached_collection_on_pool_refresh(tmp_path):
     harness = Harness(tmp_path, candidates=[candidate()],
                       recommendation=[completion(RECOMMENDED), completion(RECOMMENDED)])
     event = harness.source_event()
@@ -245,12 +249,12 @@ def test_check_preserves_cached_collection_on_pool_refresh(tmp_path):
     harness.pool.observed_at = 200.0
     refreshed = harness.recall.check(demand, ROUTE)
     assert refreshed["pool_observed_at"] == 200.0
-    assert refreshed["collection"] == collection
+    assert "collection" not in refreshed
 
 
 def test_model_failure_falls_back_to_top_candidates(tmp_path):
     harness = Harness(tmp_path, candidates=[candidate()], recommendation=[{"choices": []}])
-    record = harness.recall.check(harness.demand(), ROUTE)
+    record = harness.recall.check(harness.demand(harness.source_event()["event_id"]), ROUTE)
     assert record["state"] == "matched"
     assert record["recommendation"]["selected"][0]["id"] == "2001"
     assert record["text"] == "已按 15 Pro 256G，为您找到 1 台，点合集看全部："
@@ -291,7 +295,9 @@ def test_send_due_passes_recommendation_order_into_collection(tmp_path):
     demand = harness.demand(event["event_id"])
     harness.recall.check(demand, ROUTE)
     assert harness.recall.send_due() == 1
-    harness.service.backend.product_link.assert_called_once_with(["2002", "2001"], "buyer")
+    call = harness.service.backend.product_link.call_args
+    assert call.args == (["2002", "2001"], "buyer")
+    assert [item["id"] for item in call.kwargs["expected_items"]] == ["2002", "2001"]
 
 
 def test_send_due_blocked_when_collection_link_unavailable(tmp_path):
@@ -317,6 +323,7 @@ def test_send_due_reuses_cached_collection_link(tmp_path):
     action = harness.service.group_replies.outbound.channel.calls[-1]
     assert action["text"].endswith("#小程序://侠客汇/CACHED")
     assert harness.service.backend.product_link.call_count == 0
+    assert harness.service.backend.verify_product_link.call_count == 1
 
 
 def test_send_due_blocked_without_group_outbound_toggle_then_retries(tmp_path):
@@ -328,6 +335,7 @@ def test_send_due_blocked_without_group_outbound_toggle_then_retries(tmp_path):
     plan = harness.store.get(REPLY_KIND, "demand-1")
     assert plan["status"] == "blocked" and plan["reason"] == "group_outbound_disabled"
     harness.gate["sending"] = True
+    harness.clock.advance(30)
     assert harness.recall.send_due() == 1
     assert harness.store.get(REPLY_KIND, "demand-1")["status"] == "submitted"
 
@@ -410,7 +418,7 @@ def test_record_missing_until_checked(tmp_path):
 
 def test_reply_echoes_normalized_brand_model_memory_color(tmp_path):
     harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
-    demand = harness.demand(filters={"brand": "apple", "model": "15pro", "memory": "256g", "color": "白色"})
+    demand = harness.demand(harness.source_event()["event_id"], filters={"brand": "apple", "model": "15pro", "memory": "256g", "color": "白色"})
     record = harness.recall.check(demand, ROUTE)
     assert record["text"] == "已按 苹果 15 Pro 256G 白色，为您找到 1 台，点合集看全部："
 
@@ -420,13 +428,14 @@ def test_reply_count_matches_selected_products(tmp_path):
                               ensure_ascii=False)
     harness = Harness(tmp_path, candidates=[candidate("2001"), candidate("2002")],
                       recommendation=[completion(recommended)])
-    record = harness.recall.check(harness.demand(), ROUTE)
+    record = harness.recall.check(harness.demand(harness.source_event()["event_id"]), ROUTE)
     assert record["text"] == "已按 15 Pro 256G，为您找到 2 台，点合集看全部："
 
 
 def test_reply_uses_original_first_line_when_conditions_absent(tmp_path):
     harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
-    event = harness.source_event(text="收一台 iPhone 15 Pro 256G 白色\n第二行", at_assistant=False)
+    event = harness.source_event(text="收一台 iPhone 15 Pro 256G 白色\n第二行", at_assistant=False,
+                                 extra_content={"mentions": [ROUTE["account_id"]]})
     demand = harness.demand(event["event_id"], filters={"condition": "充新"})
     record = harness.recall.check(demand, ROUTE)
     assert record["text"] == "已按 收一台 iPhone 15 Pro 256G 白色，为您找到 1 台，点合集看全部："
@@ -444,8 +453,8 @@ def test_oversized_model_selection_falls_back_to_fifteen(tmp_path):
     recommended = json.dumps({"selected": list(range(16)), "text": "x", "reason": "y"}, ensure_ascii=False)
     harness = Harness(tmp_path, candidates=[candidate(str(3000 + index)) for index in range(16)],
                       recommendation=[completion(recommended)])
-    record = harness.recall.check(harness.demand(), ROUTE)
-    assert record["recommendation"]["reason"] == "model recommendation unavailable"
+    record = harness.recall.check(harness.demand(harness.source_event()["event_id"]), ROUTE)
+    assert record["recommendation"]["status"] == "invalid_response"
     assert len(record["recommendation"]["selected"]) == 15
     assert record["text"] == "已按 15 Pro 256G，为您找到 15 台，点合集看全部："
 
@@ -496,13 +505,15 @@ def test_assistant_mention_detected_from_structured_mentions(tmp_path):
     assert harness.recall.send_due() == 1
 
 
-def test_send_due_skips_partial_without_candidates(tmp_path):
+def test_send_due_distinguishes_partial_from_no_stock(tmp_path):
     harness = Harness(tmp_path, candidates=[], complete=False)
     event = harness.source_event()
     demand = harness.demand(event["event_id"])
     record = harness.recall.check(demand, ROUTE)
     assert record["state"] == "partial"
-    assert harness.recall.send_due() == 0
+    assert harness.recall.send_due() == 1
+    assert "暂时无法核实" in harness.recall.outbound.channel.calls[0]["text"]
+    assert not harness.service.backend.product_link.called
 
 
 def test_send_due_dispatches_all_due_records_without_five_cap(tmp_path):
@@ -545,6 +556,27 @@ def test_refresh_active_checks_concurrently(tmp_path):
     assert slow.peak >= 2
 
 
+def test_send_limit_does_not_count_already_answered_sources(tmp_path):
+    harness = Harness(tmp_path)
+    for index in range(2):
+        event = harness.source_event(message_id=f"request-{index}")
+        demand = harness.demand(event["event_id"], demand_id=f"demand-{index}")
+        harness.recall.check(demand, ROUTE)
+    assert [harness.recall.send_due(limit=1) for _ in range(3)] == [1, 1, 0]
+    assert {action["quote"]["message_id"] for action in harness.recall.outbound.channel.calls} == {"request-0", "request-1"}
+
+
+def test_implicit_live_channel_is_not_used_for_alliance_replies(tmp_path):
+    harness = Harness(tmp_path)
+    channel = WeComExecChannel(transport=Mock(), client_for=Mock(), roster_reader=Mock(), merchant_for=Mock())
+    harness.service.group_replies.outbound.channel = channel
+    demand = harness.demand(harness.source_event()["event_id"])
+    harness.recall.check(demand, ROUTE)
+    assert harness.recall.send_due() == 0
+    assert harness.store.get(REPLY_KIND, demand["id"])["reason"] == "alliance_transport_disabled"
+    channel.transport.assert_not_called()
+
+
 def test_send_due_dispatches_concurrently(tmp_path):
     harness = Harness(tmp_path, candidates=[])
     state = {"active": 0, "peak": 0, "lock": threading.Lock()}
@@ -568,7 +600,7 @@ def test_send_due_dispatches_concurrently(tmp_path):
     outbound = WeComGroupOutbound(harness.store, harness.clock, channel=channel,
                                   source_current=lambda event, sending=False: True)
     harness.service.group_replies.outbound = outbound
-    harness.recall.outbound = outbound
+    harness.recall = AllianceDemandRecall(harness.service, harness.pool, outbound=outbound)
     for index in range(4):
         event = harness.source_event(message_id=f"msg-{index}")
         harness.demand(event["event_id"], demand_id=f"demand-{index}")
@@ -591,7 +623,7 @@ def test_check_recomputes_when_source_event_changes(tmp_path):
     assert refreshed["source_event_id"] == second["event_id"]
     assert refreshed["assistant_mentioned"] is True
     assert refreshed["_version"] == record["_version"] + 1
-    assert len(harness.model_calls) == 2
+    assert len(harness.model_calls) == 1
 
 
 def test_send_due_retries_after_shortlink_recovers(tmp_path):
@@ -607,6 +639,8 @@ def test_send_due_retries_after_shortlink_recovers(tmp_path):
     assert plan["status"] == "blocked" and "短链接口登录态已过期" in plan["reason"]
     entries = harness.store.list(WeComGroupOutbound.kind)
     assert len(entries) == 1 and entries[0]["status"] == "not_sent"
+    assert harness.recall.send_due() == 0
+    harness.clock.advance(3)
     assert harness.recall.send_due() == 1
     plan = harness.store.get(REPLY_KIND, "demand-1")
     assert plan["status"] == "submitted"
@@ -623,7 +657,7 @@ def test_check_prefers_assistant_mentioning_message_in_multi_event_batch(tmp_pat
     first = harness.source_event(message_id="msg-1", at_assistant=False, text="我想要一顿毒打")
     second = harness.source_event(message_id="msg-2", at_assistant=True, text="我要一台 iPhone 17 Pro 256G")
     harness.store.put("batch", "batch-1", {"group_id": ROUTE["group_id"],
-                                           "events": [first, second], "state": "waiting"})
+                                           "events": [first, second], "state": "processed"})
     demand = harness.demand(source="", demand_id="demand-multi", extra={
         "last_batch_id": "batch-1", "source_batch_ids": ["batch-1"]})
     record = harness.recall.check(demand, ROUTE)
@@ -647,3 +681,258 @@ def test_check_prefers_stored_intent_source_message_ids(tmp_path):
     record = harness.recall.check(demand, ROUTE)
     assert record["source_event_id"] == second["event_id"]
     assert record["assistant_mentioned"] is False
+
+
+def test_model_declines_without_fabricating_picks_or_stock_out(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion('{"selected":[]}')])
+    demand = harness.demand(harness.source_event()["event_id"])
+    check = harness.recall.check(demand, ROUTE)
+    assert check["recommendation"]["status"] == "declined"
+    assert check["recommendation"]["selected"] == [] and check["state"] != "empty"
+    assert harness.recall.send_due() == 1
+    assert "推荐" in harness.recall.outbound.channel.calls[0]["text"]
+    harness.service.backend.product_link.assert_not_called()
+
+
+def test_missing_pinned_source_cannot_redirect_to_another_mention(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()])
+    previous = harness.source_event(message_id="previous")
+    current = harness.source_event(message_id="current")
+    harness.batch(current)
+    demand = harness.demand(source="", extra={"last_batch_id": "batch-1", "source_message_ids": [previous["event_id"]]})
+    assert not harness.recall.check(demand, ROUTE)["source_event_id"]
+    assert not due(harness) and harness.recall.send_due() == 0
+    assert not harness.model_calls and not harness.recall.outbound.channel.calls
+
+
+def test_non_mention_refresh_does_not_use_ai_or_send(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()])
+    event = harness.source_event(at_assistant=False)
+    record = harness.recall.check(harness.demand(event["event_id"]), ROUTE)
+    assert record["candidates"] and not record["recommendation"] and not harness.model_calls
+    assert harness.recall.send_due() == 0
+    assert not harness.recall.outbound.channel.calls
+
+
+@pytest.mark.parametrize("change", ["rule", "filters", "stock", "generation", "failed_refresh", "seller"])
+def test_preflight_rechecks_even_cached_collection(tmp_path, change):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    demand = harness.demand(harness.source_event()["event_id"])
+    record = harness.recall.check(demand, ROUTE)
+    if change == "rule":
+        record.pop("rule_version")
+    elif change == "filters":
+        harness.demand(demand["group_rule_source"], filters={"model": "iPhone 17"})
+    elif change == "stock":
+        harness.pool.candidates.clear()
+    elif change == "generation":
+        harness.pool.observed_at += 1
+    elif change == "failed_refresh":
+        harness.pool.fail = True
+    else:
+        harness.service.backend.verify_product_link.side_effect = IntegrationUnavailable("seller left")
+    harness.store.put(CHECK_KIND, demand["id"], {**record, "collection": {"item_ids": ["2001"], "link": harness.link}})
+    harness.recall.send_due()
+    assert not harness.recall.outbound.channel.calls
+    harness.service.backend.product_link.assert_not_called()
+
+
+def test_shortlink_retry_resumes_existing_collection_and_keeps_audit(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    demand = harness.demand(harness.source_event()["event_id"])
+    harness.recall.check(demand, ROUTE)
+    requests = []
+
+    def link(items, viewer, **kwargs):
+        requests.append(kwargs["request_key"])
+        if len(requests) == 1:
+            kwargs["on_created"]("812")
+            raise IntegrationUnavailable("link timeout")
+        assert kwargs["collection_id"] == "812"
+        return harness.link
+
+    harness.service.backend.product_link.side_effect = link
+    assert harness.recall.send_due() == 1
+    assert not harness.recall.outbound.channel.calls
+    assert harness.recall.send_due() == 0
+    harness.clock.advance(3)
+    assert harness.recall.send_due() == 1
+    assert len(requests) == 2 and requests[0] == requests[1]
+    assert len(harness.recall.outbound.channel.calls) == 1
+    harness.pool.observed_at += 1
+    harness.pool.candidates.clear()
+    harness.recall.check(demand, ROUTE)
+    traces = harness.store.list("wecom_group_alliance_trace")
+    assert len(traces) == 2
+    assert traces[-1]["collection"]["item_ids"] == ["2001"]
+    assert traces[-1]["filters"] == demand["filters"]
+    assert {"recommend_ms", "match_ms", "link_ms", "outbound_ms"} <= traces[-1]["timings"].keys()
+
+
+def test_immediate_pipeline_does_not_wait_for_slower_check_or_duplicate(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()])
+    slow_started, release, sent = threading.Event(), threading.Event(), threading.Event()
+
+    def request(method, path, body):
+        payload = json.loads(body["messages"][1]["content"])
+        if payload["filters"]["color"] == "白色":
+            slow_started.set()
+            assert release.wait(8)
+        return completion(RECOMMENDED)
+
+    def submit(action):
+        if action["quote"]["message_id"] == "fast":
+            sent.set()
+        return {"action": action, "status": "submitted", "receipt_id": "offline-ok"}
+
+    harness.recall.endpoint.request = request
+    harness.recall.outbound.channel.respond = submit
+    for name, color in [("slow", "白色"), ("fast", "黑色")]:
+        event = harness.source_event(message_id=name)
+        harness.batch(event, batch_id=name)
+        harness.demand(event["event_id"], filters={"model": "15 Pro", "color": color}, demand_id=name,
+                       extra={"last_batch_id": name})
+    try:
+        harness.recall.schedule_due(batch_id="slow")
+        assert slow_started.wait(3)
+        harness.recall.schedule_due(batch_id="fast")
+        harness.recall.schedule_due()
+        assert sent.wait(3)
+        assert not release.is_set()
+    finally:
+        release.set()
+        harness.recall._check_executor.shutdown(wait=True)
+        harness.recall._send_executor.shutdown(wait=True)
+    assert len(harness.recall.outbound.channel.calls) == 2
+    assert harness.service.backend.product_link.call_count == 2
+
+
+def due(harness, batch_id=None):
+    return [key for key, _route in harness.recall._due_demands(batch_id, {ROUTE["group_id"]: ROUTE})]
+
+
+def test_pending_snapshot_does_not_consume_request_before_new_stock_arrives(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    demand = harness.demand(harness.source_event()["event_id"])
+    current = harness.pool.status
+    harness.pool.status = lambda: {**current(), "pending_refresh": True, "available": False}
+    waiting = harness.recall.check(demand, ROUTE)
+    assert waiting["state"] == "pending_refresh" and not waiting["text"]
+    assert not due(harness) and not harness.model_calls and harness.recall.send_due() == 0
+    harness.clock.advance(2)
+    harness.pool.status = current
+    harness.pool.observed_at += 1
+    assert due(harness) == [demand["id"]]
+    record = harness.recall.check(demand, ROUTE)
+    assert record["state"] == "matched" and harness.recall.send_due() == 1
+    assert not due(harness) and len(harness.recall.outbound.channel.calls) == 1
+
+
+def test_snapshot_wait_is_bounded_and_does_not_claim_no_goods(tmp_path):
+    harness = Harness(tmp_path)
+    harness.pool.status = lambda: {"pending_refresh": True, "available": False, "observed_at": None}
+    demand = harness.demand(harness.source_event()["event_id"])
+    harness.recall.check(demand, ROUTE)
+    assert not due(harness) and harness.recall.send_due() == 0
+    harness.clock.advance(30)
+    assert due(harness) == [demand["id"]]
+    record = harness.recall.check(demand, ROUTE)
+    assert record["state"] == "unavailable" and "暂时不可用" in record["text"]
+    assert harness.recall.send_due() == 1 and not due(harness)
+    assert len(harness.recall.outbound.channel.calls) == 1
+
+
+@pytest.mark.parametrize("flag", ["clarify_requested", "guide_reply", "system_unavailable"])
+def test_snapshot_wait_never_blocks_non_stock_feedback(tmp_path, flag):
+    harness = Harness(tmp_path)
+    harness.pool.status = lambda: {"pending_refresh": True, "available": False, "observed_at": None}
+    demand = harness.demand(harness.source_event()["event_id"], extra={flag: True, "filters": {}})
+    assert due(harness) == [demand["id"]]
+    assert harness.recall.check(demand, ROUTE)["text"]
+    assert harness.recall.send_due() == 1 and not due(harness)
+
+
+def test_recovered_snapshot_prevents_sending_outdated_failure_notice(tmp_path):
+    harness = Harness(tmp_path, pool_fail=True)
+    demand = harness.demand(harness.source_event()["event_id"])
+    assert harness.recall.check(demand, ROUTE)["state"] == "unavailable"
+    harness.pool.fail = False
+    harness.pool.observed_at += 1
+    harness.recall.send_due()
+    assert not harness.recall.outbound.channel.calls
+
+
+@pytest.mark.parametrize("state", ["waiting", "processing", "cancelled", "blocked", "missing", "paused"])
+def test_pending_or_cancelled_batch_cannot_dispatch_even_with_an_existing_check(tmp_path, state):
+    harness = Harness(tmp_path)
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"], extra={"last_batch_id": "batch-1"})
+    harness.recall.check(demand, ROUTE)
+    if state != "missing":
+        harness.store.put("batch", "batch-1", {"state": "processed" if state == "paused" else state,
+                                                "human_paused": state == "paused", "events": [event]})
+    assert not due(harness) and not due(harness, "batch-1")
+    harness.recall.send_due()
+    assert not harness.recall.outbound.channel.calls
+
+
+@pytest.mark.parametrize("mode", ["clarify_requested", "guide_reply", "system_unavailable"])
+def test_blocked_batch_allows_only_its_bounded_feedback(tmp_path, mode):
+    harness = Harness(tmp_path, live=True)
+    event = harness.source_event()
+    harness.store.put("batch", "batch-1", {"state": "blocked", "events": [event]})
+    demand = harness.demand(source="", extra={"last_batch_id": "batch-1", mode: True, "filters": {}})
+    assert due(harness, "batch-1") == [demand["id"]]
+    harness.recall.check(demand, ROUTE)
+    assert harness.recall.send_due() == 1
+    assert not due(harness) and not harness.model_calls
+    harness.service.backend.product_link.assert_not_called()
+    assert len(harness.recall.outbound.channel.calls) == 1
+
+
+def test_due_skips_historical_recovery_and_duplicate_event_after_new_condition_or_demand(tmp_path):
+    harness = Harness(tmp_path, live=True)
+    old = harness.source_event(message_id="before-restart")
+    harness.clock.advance(1001)
+    harness.recall.live_since = harness.clock()
+    harness.batch(old, batch_id="new-ingest")
+    harness.demand(old["event_id"], demand_id="old", extra={"last_batch_id": "new-ingest"})
+    recovered = {**harness.source_event(message_id="template"), "delivery_mode": "recovery", "event_id": "replay"}
+    harness.store.finish_event("replay", recovered, {"accepted": True})
+    harness.demand("replay", demand_id="recovered")
+    fresh = harness.source_event(message_id="fresh")
+    demand = harness.demand(fresh["event_id"])
+    assert due(harness) == [demand["id"]]
+    harness.recall.check(demand, ROUTE)
+    assert harness.recall.send_due() == 1
+    harness.demand(fresh["event_id"], cv=2)
+    harness.demand(fresh["event_id"], demand_id="duplicate")
+    assert not due(harness)
+    next_event = harness.source_event(message_id="next")
+    updated = harness.demand(next_event["event_id"], cv=2)
+    assert due(harness) == [updated["id"]]
+    harness.recall.check(updated, ROUTE)
+    assert harness.recall.send_due() == 1
+    assert [action["quote"]["message_id"] for action in harness.recall.outbound.channel.calls] == ["fresh", "next"]
+
+
+def test_due_retries_only_before_transport_and_sends_one_link_failure_notice(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    harness.service.backend.product_link.side_effect = IntegrationUnavailable("timeout")
+    demand = harness.demand(harness.source_event()["event_id"])
+    for wait in (3, 10):
+        assert due(harness) == [demand["id"]]
+        harness.recall.check(demand, ROUTE)
+        harness.recall.send_due()
+        assert not harness.recall.outbound.channel.calls
+        harness.clock.advance(wait - 1)
+        assert not due(harness)
+        harness.clock.advance(1)
+    assert due(harness) == [demand["id"]]
+    harness.recall.send_due()
+    harness.clock.advance(3600)
+    assert not due(harness)
+    action, = harness.recall.outbound.channel.calls
+    assert action["text"] == LINK_REPLY_TEXT
+    assert len(harness.model_calls) == 1
+    assert [trace["status"] for trace in harness.store.list(TRACE_KIND)] == ["blocked", "blocked", "submitted"]

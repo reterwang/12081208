@@ -37,6 +37,9 @@ USER_CONFIG = {
 }
 RUNTIME_FILES = ("main_backend.py", "local_reply_backend.py", "local_posting_remediation.py",
                  "sample_inventory.py", "wecom_members.py", "local_admin_ui.py", "start_workbench.py")
+DORIS_RUNTIME_SOURCES = tuple(Path(__file__).with_name(name) for name in RUNTIME_FILES) + tuple(
+    Path(__file__).parent.parent / "local-excel-mock-data" / name
+    for name in ("excel_reply_backend.py", "excel_inventory.py"))
 
 
 def read(path):
@@ -70,6 +73,8 @@ def paths(root):
 
 def prepare(root, apply):
     root, filename, config = paths(root)
+    if "doris" in config:
+        raise ValueError("sample inventory preparation cannot replace an existing Doris deployment")
     if any(not Path(USER_CONFIG[name]).is_absolute() for name in ("inventory_file", "roles_file")):
         raise ValueError("Explicit absolute sample inventory and reviewed role files are required")
     if not re.fullmatch(r"[0-9a-f]{64}", USER_CONFIG["inventory_sha256"]):

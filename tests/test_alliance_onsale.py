@@ -1,12 +1,18 @@
 """Offline unit coverage for the alliance on-sale pool export and recall matching."""
 
 import json
+import sqlite3
+from contextlib import closing
 
 import pytest
 
 from middle_platform.alliance_onsale import (AllianceOnsalePool, extract_commodity,
                                              MODEL_BATCH_SIZE, MODEL_EXTRACT_PROMPT)
+from middle_platform.alliance_specs import QILIN_GROUP_NAME, structured_specs
 from middle_platform.contracts import IntegrationUnavailable
+from middle_platform.doris_supply import (EXTERNAL_VIEW, GROUP_TABLE, INTERNAL_INDEX, MEMBER_TABLE, STATE_TABLE,
+                                          DorisSupplyBackend, listing_digest)
+from tests.test_alliance_recall_flow import SyntheticDoris
 from tests.test_trade_business import Clock
 
 
@@ -89,7 +95,12 @@ def test_refresh_queries_filter_to_on_sale_publish_state(tmp_path):
     source = pool(tmp_path, client, catalog=catalog)
     source.refresh()
     assert "state=1" in client.queries[0][0]
-    assert "c.state=1" in client.queries[1][0]
+    internal = client.queries[1][0]
+    assert "c.state=1" in internal and "c.terminal_source=2" in internal
+    assert "JOIN hero_own_uid owner ON owner.uid=c.seller_uid" in internal
+    assert "s.is_latest_by_commodity=1" in internal and "s.commodity_state=1" in internal
+    assert "COALESCE" not in internal
+    assert "m.state=1" in client.queries[2][0]
 
 
 def test_refresh_stores_seller_group_and_source_fields(tmp_path):
@@ -186,6 +197,7 @@ def test_refresh_failure_keeps_previous_rows(tmp_path):
     source.refresh()
     status = source.refresh()
     assert status["available"] is False and "doris down" in status["last_error"]
+    assert not status["pending_refresh"]
     with pytest.raises(IntegrationUnavailable):
         source.matches({"model": "iPhone 15 Pro"})
 
@@ -399,3 +411,505 @@ def test_list_rows_filters_group_and_active_sellers(tmp_path):
     assert filtered["rows"][0]["seller_active_flag"] == 1
     inactive = source.list_rows(group_names=("侠客联盟麒麟贸易群",))
     assert {entry["id"] for entry in inactive["rows"]} == {"2001", "2002"}
+
+
+def member(uid="77", **changes):
+    return {"uid": uid, "group_id": "group", "active_group_id": "group", "active_flag": 1,
+            "group_name": QILIN_GROUP_NAME, "group_state": 1, "left_time": None, **changes}
+
+
+def test_numeric_model_never_matches_another_brand_variant_family_or_price(tmp_path):
+    listings = [row(str(index), title=title) for index, title in enumerate((
+        "iPhone 17 256GB 白色", "苹果17 Pro", "小米17", "iPhone 14 报价1700", "苹果 iPad 17",
+        "苹果17 Pro Max", "小米17 Pro", "17", "苹果 17pm", "iPhone 14 电池17", "17Pro", "国行17 128G",
+    ))]
+    source = pool(tmp_path, QueuedClient([listings, [], [member()]]))
+    source.refresh()
+    for filters, expected in [({"brand": "苹果", "model": "17"}, {"0"}),
+                              ({"model": "iPhone 17 Pro"}, {"1", "10"}),
+                              ({"brand": "Apple", "model": "17pm"}, {"5", "8"}),
+                              ({"brand": "小米", "model": "17"}, {"2"})]:
+        result = source.matches(filters, active_only=True)
+        assert {entry["id"] for entry in result["candidates"]} == expected
+    with pytest.raises(IntegrationUnavailable):
+        source.matches({"model": "17"}, active_only=True)
+
+
+def test_evidence_scopes_missing_and_conflicts_to_relevant_models(tmp_path):
+    client = QueuedClient([[row("other", title="小米17"), row("different", title="iPhone 14"),
+                            row("wrong", title="iPhone 17 512G")], [], [member()],
+                           [row("missing", title="iPhone 17 256G"),
+                            row("conflict", title="iPhone 17 256G 黑色", text="白色"),
+                            row("accessory", title="iPhone 17 128G 白色", text="可扩256G 赠黑色壳")], [], [member()]])
+    source = pool(tmp_path, client)
+    filters = {"brand": "苹果", "model": "iPhone 17", "capacity": "256G", "color": "黑色"}
+    source.refresh()
+    first = source.matches(filters, active_only=True)
+    assert first["complete"] and not first["candidates"]
+    source.refresh()
+    second = source.matches(filters, active_only=True)
+    assert not second["complete"] and not second["candidates"]
+    assert second["stats"]["missing_evidence"] == 2
+
+
+def test_multi_model_options_apply_all_common_fields_and_rank_condition_only(tmp_path):
+    titles = ["iPhone 17 1TB 白色钛金属 小花", "苹果 17Pro 512GB 黑色钛金属 靓机",
+              "苹果 17PM 512G 白色 靓机", "苹果17 1TB 银色", "苹果17 128G 白色"]
+    source = pool(tmp_path, QueuedClient([[row(str(index), title=title) for index, title in enumerate(titles)],
+                                         [], [member()]]))
+    source.refresh()
+    filters = {"model_options": [{"brand": "Apple", "model": "17"}, {"brand": "苹果", "model": "17Pro"}],
+               "options": {"capacity": ["1024G", "512G"], "color": ["白色", "黑色"]}, "condition": "靓机"}
+    result = source.matches(filters, active_only=True)
+    assert [entry["id"] for entry in result["candidates"]] == ["1", "0"]
+    first, second = result["candidates"]
+    assert first["specs"]["color"] == "黑色" and first["matched_fields"]["condition"] is True
+    assert second["specs"]["capacity"] == "1024G" and second["specs"]["color"] == "白色"
+    assert source.revalidate(filters, ["0", "1"], observed_at=result["observed_at"])
+    assert not source.revalidate(filters, ["0", "2"], observed_at=result["observed_at"])
+
+
+def test_additional_purchase_requirements_need_explicit_consistent_evidence(tmp_path):
+    source = pool(tmp_path, QueuedClient([[
+        row("exact", title="iPhone 17 8+256G 黑色 国行 原机 卡贴 电池健康度91% 保修30天"),
+        row("missing", title="iPhone 17 256G 黑色"),
+        row("conflict", title="苹果17 8+256G 国行 原装 卡贴 电91 保修30天", text="电80 换屏"),
+    ], [], [member()]]))
+    source.refresh()
+    filters = {"model": "iPhone 17", "capacity": "256GB", "memory": "8G", "original": True,
+               "location": "国行", "purchase_channel": "卡贴", "battery_min": 90, "battery_max": 91,
+               "warranty_days_min": 30, "price_max": 2800}
+    result = source.matches(filters, active_only=True)
+    assert [entry["id"] for entry in result["candidates"]] == ["exact"]
+    assert result["candidates"][0]["specs"]["original"] is True
+    assert result["candidates"][0]["specs"]["battery_health"] == 91
+    assert not result["complete"]
+    for field, value in {"memory": "12G", "original": False, "location": "美版", "purchase_channel": "官网",
+                         "battery_min": 91.1, "warranty_days_min": 31, "price_max": 2799.999}.items():
+        changed = {**filters, field: value, "battery_max": 100}
+        assert not source.matches(changed, active_only=True)["candidates"]
+
+
+def test_revalidate_requires_active_group_exact_ids_and_same_snapshot(tmp_path):
+    members = [member(), member("78", group_name="其他群"), member("79", group_state=0),
+               member("80", left_time="2026-01-01"), member("81", active_flag=0)]
+    rows = [row(entry["uid"], seller_uid=entry["uid"]) for entry in members]
+    source = pool(tmp_path, QueuedClient([rows, [], members, rows, [], members,
+                                         rows, [], IntegrationUnavailable("membership failed")]))
+    version = source.refresh()["observed_at"]
+    filters = {"model": "iPhone 15 Pro"}
+    assert [entry["id"] for entry in source.matches(filters, active_only=True)["candidates"]] == ["77"]
+    for invalid in (["78"], ["79"], ["80"], ["81"], ["77", "77"], [], ["77", "88"]):
+        assert not source.revalidate(filters, invalid, observed_at=version)
+    with sqlite3.connect(source.db_path) as connection:
+        connection.execute("UPDATE items SET onsale_state = 0 WHERE commodity_id = ?", ("77",))
+    assert not source.revalidate(filters, ["77"], observed_at=version)
+    fresh = source.refresh()["observed_at"]
+    assert fresh > version and not source.revalidate(filters, ["77"], observed_at=version)
+    assert source.revalidate(filters, ["77"], observed_at=fresh)
+    failed = source.refresh()
+    assert not failed["available"] and not failed["complete"]
+    with pytest.raises(IntegrationUnavailable):
+        source.revalidate(filters, ["77"], observed_at=fresh)
+
+
+def test_partial_export_excludes_old_rows_even_with_frozen_clock(tmp_path):
+    source = pool(tmp_path, QueuedClient([[row("old")], [], [member()],
+                                         [row(str(index)) for index in range(1001)], [], [member()]]), max_rows=1000)
+    source.refresh()
+    status = source.refresh()
+    assert not status["complete"]
+    filters = {"model": "iPhone 15 Pro"}
+    assert not source.revalidate(filters, ["old"], observed_at=status["observed_at"])
+    assert "old" not in {entry["id"] for entry in source.matches(filters, limit=1100)["candidates"]}
+    assert source.list_rows()["total_rows"] == 1000
+
+
+def test_migrate_old_pool_backfills_specs_without_remote_refresh(tmp_path):
+    source = pool(tmp_path, QueuedClient([]))
+    with sqlite3.connect(source.db_path) as connection:
+        connection.execute("CREATE TABLE items (commodity_id TEXT PRIMARY KEY, seller_uid TEXT, price_fen INTEGER, "
+                           "title TEXT, raw_text TEXT, extracted TEXT, extraction_source TEXT, refreshed_at REAL)")
+        connection.execute("INSERT INTO items VALUES ('old', '77', 10000, 'iPhone 17 256G 白色', '', '{}', 'model', 42)")
+        connection.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        connection.execute("INSERT INTO meta VALUES ('observed_at','42'), ('available','1'), ('complete','1')")
+    filters = {"brand": "苹果", "model": "17", "color": "白", "capacity": "256GB"}
+    assert source.matches(filters)["candidates"][0]["id"] == "old"
+    status = source.status()
+    assert status["pending_refresh"] and not status["available"] and not status["complete"]
+    with pytest.raises(IntegrationUnavailable):
+        source.matches(filters, active_only=True)
+    with sqlite3.connect(source.db_path) as connection:
+        assert {row[1] for row in connection.execute("PRAGMA index_list(items)")} >= {"items_model", "items_member"}
+        connection.execute("UPDATE items SET title = 'iPhone 14 红色', raw_text = '17', extracted = '{}'")
+    assert source.matches(filters)["candidates"][0]["id"] == "old"
+
+
+def test_uninitialized_mirror_distinguishes_pending_from_failed_export(tmp_path):
+    source = pool(tmp_path, QueuedClient([IntegrationUnavailable("Doris down"), [], []]))
+    assert source.status()["pending_refresh"] and not source.status()["available"]
+    failed = source.refresh()
+    assert not failed["available"] and not failed["pending_refresh"] and failed["last_error"]
+    ready = source.refresh()
+    assert ready["available"] and ready["complete"] and not ready["pending_refresh"]
+
+
+@pytest.mark.parametrize("bad_stamp", ["invalid", "inf", "99999999999"])
+def test_invalid_mirror_generation_cannot_trap_future_exports(tmp_path, bad_stamp):
+    source = pool(tmp_path, QueuedClient([[row()], [], [member()], [row()], [], [member()]]))
+    source.refresh()
+    with sqlite3.connect(source.db_path) as connection:
+        connection.execute("UPDATE meta SET value=? WHERE key IN ('observed_at','refreshed_at')", (bad_stamp,))
+    assert source.status()["pending_refresh"] and not source.status()["available"]
+    with pytest.raises(IntegrationUnavailable):
+        source.matches({"model": "iPhone 15 Pro"}, active_only=True)
+    assert source.refresh()["available"]
+
+
+@pytest.mark.parametrize("previous", ["legacy", "wrong-version", "expired"])
+def test_restart_keeps_old_rows_for_workbench_only_until_fresh_export(tmp_path, previous):
+    listing = row("old", title="iPhone 17-Pro Max 256G")
+    client = QueuedClient([[listing], [], [member()], [listing], [], [member()]])
+    initial = pool(tmp_path, client, refresh_seconds=120)
+    stamp = initial.refresh()["observed_at"]
+    with sqlite3.connect(initial.db_path) as connection:
+        if previous == "legacy":
+            connection.execute("ALTER TABLE items DROP COLUMN onsale_state")
+            connection.execute("DELETE FROM meta WHERE key='schema_version'")
+        elif previous == "wrong-version":
+            connection.execute("UPDATE meta SET value='outdated' WHERE key='schema_version'")
+            connection.execute("UPDATE items SET spec_model='iPhone 17'")
+    source = pool(tmp_path, client, refresh_seconds=120)
+    if previous == "expired":
+        assert source.status()["available"] and not source.status()["pending_refresh"]
+        source.clock.advance(241)
+    status = source.status()
+    assert not status["available"] and status["pending_refresh"] and not status["complete"]
+    page = source.list_rows(active_only=True, group_names=(QILIN_GROUP_NAME,))
+    assert not page["available"] and [entry["id"] for entry in page["rows"]] == ["old"]
+    filters = {"model": "iPhone 17", "capacity": "256G"}
+    with pytest.raises(IntegrationUnavailable):
+        source.matches(filters, active_only=True)
+    with pytest.raises(IntegrationUnavailable):
+        source.revalidate(filters, ["old"], observed_at=stamp)
+    refreshed = source.refresh()
+    assert refreshed["available"] and not refreshed["pending_refresh"] and refreshed["observed_at"] > stamp
+    assert not source.matches(filters, active_only=True)["candidates"]
+    assert source.revalidate({"model": "iPhone 17 Pro Max"}, ["old"], observed_at=refreshed["observed_at"])
+
+
+def test_unknown_membership_is_distinct_from_known_ineligible_and_other_models(tmp_path):
+    rows = [row("absent", seller_uid="1"), row("unknown", seller_uid="2"),
+            row("inactive", seller_uid="3"), row("elsewhere", seller_uid="4")]
+    membership = [member("2", group_state=None), member("3", active_flag=0), member("4", group_name="其他群")]
+    source = pool(tmp_path, QueuedClient([rows, [], membership]))
+    source.refresh()
+    missing = source.matches({"model": "iPhone 15 Pro"}, active_only=True)
+    assert not missing["candidates"] and not missing["complete"]
+    assert missing["stats"]["missing_evidence"] == 2
+    different = source.matches({"model": "iPhone 17"}, active_only=True)
+    assert different["complete"] and not different["candidates"]
+
+
+def test_unknown_state_skips_item_without_claiming_no_goods(tmp_path):
+    source = pool(tmp_path, QueuedClient([[], [{**row(), "commodity_state": None}], [member()]]))
+    source.refresh()
+    result = source.matches({"model": "iPhone 15 Pro"}, active_only=True)
+    assert not result["complete"] and not result["candidates"]
+
+
+def test_unresolved_catalog_and_conflicting_or_unrelated_attributes_never_pass(tmp_path):
+    catalog = Catalog({"iPhone 17": [{"brand": "Apple", "model": "iPhone 17", "model_id": version}
+                                      for version in ("one", "two")]})
+    listings = [row("ambiguous", title="iPhone 17 256G"), row("xiaomi", title="小米17 256G"),
+                row("variants", title="苹果17 128/256G"), row("negated", title="苹果17 非国行 不是原机")]
+    source = pool(tmp_path, QueuedClient([listings, [], [member()]]), catalog=catalog)
+    source.refresh()
+    for filters in ({"model": "iPhone 17", "capacity": "256GB"}, {"model": "小米17", "color": "米色"},
+                    {"model": "iPhone 17", "location": "国行"}, {"model": "iPhone 17", "original": True}):
+        assert not source.matches(filters, active_only=True)["candidates"]
+
+
+def test_extracted_numeric_identity_accepts_title_token_and_bare_storage_but_never_price(tmp_path):
+    catalog = Catalog({"17": [{"brand": "Apple", "model": "17"}]})
+    listings = [row("model", title="17"), row("short", title="17 256 黑"),
+                row("price", title="价格 1700"), row("note", title="已更新", text="17"),
+                row("brand", title="小米17 256 黑"), row("version", title="iPhone 17 Pro 256 黑")]
+    source = pool(tmp_path, QueuedClient([listings, [], [member()]]), catalog=catalog)
+    source.refresh()
+    filters = {"brand": "Apple", "model": "17"}
+    assert {item["id"] for item in source.matches(filters, active_only=True)["candidates"]} == {"model", "short"}
+    result = source.matches({**filters, "capacity": "256", "color": "黑色"}, active_only=True)
+    assert [item["id"] for item in result["candidates"]] == ["short"]
+    assert result["candidates"][0]["specs"]["capacity"] == "256G"
+    for other_model in ("小米17", "iPhone 17 Pro"):
+        assert not source.matches({"model": other_model}, active_only=True)["candidates"]
+
+
+def test_non_phone_inventory_is_excluded_from_missing_phone_evidence(tmp_path):
+    listings = [row("tablet", title="Apple iPad Pro 17"), row("case", title="iPhone 17 手机壳"),
+                row("other", title="华为畅享 70"), row("untitled", title="", text="苹果 iPad 17")]
+    source = pool(tmp_path, QueuedClient([listings, [], [member()]]))
+    source.refresh()
+    result = source.matches({"model": "iPhone 17", "color": "黑色"}, active_only=True)
+    assert result["complete"] and not result["candidates"]
+
+
+def test_verified_fields_survive_short_titles_but_never_override_conflicts():
+    fields = {"brand": "Apple", "model": "iPhone 17", "color": "黑色钛金属", "capacity": "256"}
+    for title in ("17", "17 256 黑", "国行17", "现货"):
+        specs = structured_specs(title, "", fields)
+        assert (specs["brand"], specs["model"], specs["color"], specs["capacity"]) == ("苹果", "iPhone 17", "黑色", "256G")
+    for title in ("苹果14", "小米17", "17 Pro", "14 256 黑", "iPhone 17 Pro Max"):
+        assert structured_specs(title, "", fields)["model"] is None
+    conflict = structured_specs("17 512 白", "", fields)
+    assert conflict["color"] is None and conflict["capacity"] is None
+    assert structured_specs("国行17", "", {"brand": "小米", "model": "17"})["brand"] == "小米"
+
+
+def test_generated_specs_need_evidence_even_when_identity_is_correct(tmp_path):
+    transport, _calls = endpoint([completion(json.dumps({"items": [
+        {"index": 0, "brand": "Apple", "model": "17", "capacity": "256G", "color": "黑色"},
+        {"index": 1, "brand": "Apple", "model": "17", "capacity": "256", "color": "黑色"}]}))])
+    client = QueuedClient([[row("unknown", title="17"), row("short", title="17 256 黑")], [], [member()]])
+    source = pool(tmp_path, client, model_endpoint=transport, model="test")
+    source.refresh()
+    result = source.matches({"model": "iPhone 17", "capacity": "256GB", "color": "黑"}, active_only=True)
+    assert [entry["id"] for entry in result["candidates"]] == ["short"]
+    assert not result["complete"]
+
+
+def test_iqoo_is_a_vivo_family_and_pro_plus_is_not_pro(tmp_path):
+    titles = ("iQOO 13 Pro+ 512G", "vivo iQOO 13 Pro 512G", "vivo 13 Pro+ 512G", "iQOO 13 512G")
+    source = pool(tmp_path, QueuedClient([[row(str(index), title=title) for index, title in enumerate(titles)],
+                                         [], [member()]]))
+    source.refresh()
+    for brand, model, expected in (("vivo", "iQOO 13 Pro+", "0"), ("iQOO", "13 Pro+", "0"),
+                                   ("vivo", "vivo iQOO 13 Pro", "1"), ("vivo", "13 Pro+", "2"),
+                                   ("iQOO", "13", "3")):
+        result = source.matches({"brand": brand, "model": model}, active_only=True)
+        assert [item["id"] for item in result["candidates"]] == [expected]
+
+
+def test_active_items_require_price_current_state_and_no_departure(tmp_path):
+    rows = [row("zero", price=0), row("migrated"), row("left", seller_uid="78")]
+    source = pool(tmp_path, QueuedClient([rows, [], [member(), member("78", left_time="2026-01-01")]]))
+    stamp = source.refresh()["observed_at"]
+    with sqlite3.connect(source.db_path) as connection:
+        connection.execute("UPDATE items SET onsale_state=NULL WHERE commodity_id='migrated'")
+    filters = {"model": "iPhone 15 Pro"}
+    result = source.matches(filters, active_only=True)
+    assert not result["candidates"] and not result["complete"]
+    assert not source.list_rows(active_only=True)["rows"]
+    for listing in rows:
+        assert not source.revalidate(filters, [listing["commodity_id"]], observed_at=stamp)
+
+
+def test_claimed_generation_cannot_be_a_price_system_decimal_or_count():
+    for title in ("苹果 17.3系统", "苹果17 系统", "苹果17元", "苹果 17 台", "17 个", "17.2", "17 %", "17 件"):
+        for fields in ({}, {"brand": "Apple", "model": "17"}, {"brand": "苹果", "model": "iPhone 17"}):
+            assert structured_specs(title + " 256G", "", fields)["model"] is None
+    for title in ("苹果17 256G", "苹果17台版", "苹果17 1台", "iPhone17 价格 1700元", "苹果17 99%"):
+        assert structured_specs(title, "", {})["model"] == "iPhone 17"
+
+
+def test_numeric_model_extraction_rejects_trade_text_and_price_before_storage(tmp_path):
+    transport, _calls = endpoint([completion(json.dumps({"items": [
+        {"index": index, "brand": "Apple", "model": "17"} for index in range(2)]}))])
+    client = QueuedClient([[row("price", title="1700元"), row("note", title="已更新", text="17")], [], [member()]])
+    source = pool(tmp_path, client, model_endpoint=transport, model="test")
+    assert source.refresh()["model_extracted"] == 0
+    assert not source.matches({"model": "iPhone 17"}, active_only=True)["candidates"]
+
+
+@pytest.fixture
+def sql_export(tmp_path):
+    with closing(sqlite3.connect(":memory:")) as database:
+        client = SyntheticDoris(database)
+        yield client, pool(tmp_path, client)
+
+
+def test_export_retains_only_relevant_unknowns_without_display_or_recommendation(sql_export):
+    client, source = sql_export
+    for identifier in ("internal-no-latest", "internal-null-sale", "internal-null-publish", "internal-off"):
+        client.internal(identifier, "苹果17 256G")
+    for identifier in ("external-null-sale", "external-null-publish", "external-off"):
+        client.external(identifier, "苹果17 256G")
+    client.database.executescript(f"""
+        DELETE FROM {STATE_TABLE} WHERE commodity_id='internal-no-latest' AND is_latest_by_commodity=1;
+        UPDATE {STATE_TABLE} SET commodity_state=NULL WHERE commodity_id='internal-null-sale';
+        UPDATE {INTERNAL_INDEX} SET state=NULL WHERE commodity_id='internal-null-publish';
+        UPDATE {EXTERNAL_VIEW} SET commodity_state=NULL WHERE commodity_id='external-null-sale';
+        UPDATE {EXTERNAL_VIEW} SET state=NULL WHERE commodity_id='external-null-publish';
+        UPDATE {STATE_TABLE} SET commodity_state=0 WHERE commodity_id='internal-off';
+        UPDATE {EXTERNAL_VIEW} SET state=0 WHERE commodity_id='external-off';
+    """)
+    observed_at = source.refresh()["observed_at"]
+    filters = {"model": "iPhone 17", "capacity": "256G"}
+    for active_only in (False, True):
+        assert not source.list_rows(active_only=active_only)["rows"]
+        result = source.matches(filters, active_only=active_only)
+        assert not result["candidates"] and not result["complete"]
+        assert result["stats"]["missing_evidence"] == 5
+        assert source.matches({"model": "iPhone 14"}, active_only=active_only)["complete"]
+        assert source.matches({**filters, "capacity": "512G"}, active_only=active_only)["complete"]
+    assert not source.revalidate(filters, ["internal-no-latest"], observed_at=observed_at)
+    with sqlite3.connect(source.db_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 5
+
+
+@pytest.mark.parametrize("secondary_state", [None, 0, 1])
+def test_duplicate_ids_are_unknown_instead_of_becoming_unverifiable_collections(sql_export, secondary_state):
+    client, source = sql_export
+    for identifier in ("external", "internal"):
+        client.external(identifier, "苹果17 256G")
+        client.internal(identifier, "苹果17 256GB 白色")
+    client.database.execute(f"UPDATE {EXTERNAL_VIEW} SET commodity_state=? WHERE commodity_id='internal'", (secondary_state,))
+    client.database.execute(f"UPDATE {INTERNAL_INDEX} SET state=? WHERE commodity_id='external'", (secondary_state,))
+    stamp = source.refresh()["observed_at"]
+    result = source.matches({"model": "iPhone 17"}, active_only=True)
+    assert not result["complete"] and not result["candidates"] and result["stats"]["missing_evidence"] == 2
+    assert source.matches({"model": "iPhone 14"}, active_only=True)["complete"]
+    for identifier in ("internal", "external"):
+        assert not source.revalidate({"model": "iPhone 17"}, [identifier], observed_at=stamp)
+        with pytest.raises(IntegrationUnavailable):
+            DorisSupplyBackend(client, None, source.clock).verify_product_link([identifier])
+
+
+def test_conflicting_ids_retain_only_the_affected_model_evidence(sql_export):
+    client, source = sql_export
+    client.external("shared", "小米17 256G")
+    client.internal("shared", "苹果17 256G")
+    source.refresh()
+    for model in ("小米17", "iPhone 17"):
+        result = source.matches({"model": model}, active_only=True)
+        assert not result["candidates"] and not result["complete"]
+    assert source.matches({"model": "iPhone 14"}, active_only=True)["complete"]
+    assert source.list_rows()["total_rows"] == 0
+
+
+@pytest.mark.parametrize("active", [0, 1])
+def test_newer_other_group_cannot_hide_current_qilin_period(sql_export, active):
+    client, source = sql_export
+    client.external("101", "苹果17 256G")
+    client.database.execute(f"INSERT INTO {MEMBER_TABLE} VALUES ('77','other','other',1,?,'2026-01-02',?,1)",
+                            (active, None if active else "2026-01-03"))
+    stamp = source.refresh()["observed_at"]
+    filters = {"model": "iPhone 17"}
+    item, = source.matches(filters, active_only=True)["candidates"]
+    assert item["seller_group_id"] == "eligible" and source.revalidate(filters, ["101"], observed_at=stamp)
+    assert DorisSupplyBackend(client, None, source.clock).verify_product_link(["101"], expected_items=[item])["group_id"] == "eligible"
+    client.database.execute(f"INSERT INTO {MEMBER_TABLE} VALUES ('77','eligible',NULL,1,0,'2026-01-04','2026-01-05',1)")
+    with pytest.raises(IntegrationUnavailable):
+        DorisSupplyBackend(client, None, source.clock).verify_product_link(["101"], expected_items=[item])
+    source.refresh()
+    result = source.matches(filters, active_only=True)
+    assert not result["candidates"] and result["complete"]
+
+
+@pytest.mark.parametrize("group,joined,state", [("eligible", "2026-01-01", 0), ("eligible", None, 0),
+                                                 ("eligible", "2026-01-02", None), ("another", "2026-01-02", 1)])
+def test_uncertain_group_period_cannot_authorize_recommendation(sql_export, group, joined, state):
+    client, source = sql_export
+    client.external("101", "苹果17 256G")
+    client.database.execute(f"INSERT INTO {GROUP_TABLE} VALUES ('another',?,1)", (QILIN_GROUP_NAME,))
+    client.database.execute(f"INSERT INTO {MEMBER_TABLE} VALUES ('77',?,?,?,1,?,NULL,1)", (group, group, state, joined))
+    source.refresh()
+    result = source.matches({"model": "iPhone 17"}, active_only=True)
+    assert not result["candidates"] and not result["complete"]
+
+
+def test_full_listing_evidence_is_local_and_only_summaries_leave_mirror(tmp_path):
+    title = "苹果17 256G 黑色 " + "靓机" * 130
+    text = "说明" * 130
+    listings = [row("good", title=title, text=text), row("conflict", title=title, text=text + " 苹果17 Pro 白色 128G")]
+    transport, calls = endpoint([completion('{"items":[]}')])
+    source = pool(tmp_path, QueuedClient([listings, [], [member()]]), model_endpoint=transport, model="offline")
+    stamp = source.refresh()["observed_at"]
+    filters = {"model": "iPhone 17", "color": "黑色", "capacity": "256G"}
+    item, = source.matches(filters, active_only=True)["candidates"]
+    assert item["id"] == "good" and item["title"] == title[:240]
+    assert item["listing_digest"] == listing_digest(title, text) != listing_digest(title[:240], text[:240])
+    assert not source.revalidate(filters, ["conflict"], observed_at=stamp)
+    for entry in json.loads(calls[0]["messages"][-1]["content"])["items"]:
+        assert entry["title"] == title[:240] and entry["text"] == text[:240]
+    for entry in source.list_rows(active_only=True)["rows"]:
+        assert entry["title"] == title[:240] and entry["raw_text"] == text[:240]
+    with sqlite3.connect(source.db_path) as connection:
+        assert connection.execute("SELECT title,raw_text FROM items WHERE commodity_id='good'").fetchone() == (title, text)
+
+
+def test_excessive_listing_is_skipped_without_claiming_complete_export(tmp_path):
+    source = pool(tmp_path, QueuedClient([[row("large", text="无" * 100000), row("ok")], [], [member()]]))
+    status = source.refresh()
+    assert status["available"] and not status["complete"]
+    assert [item["id"] for item in source.list_rows()["rows"]] == ["ok"]
+
+
+def test_denied_storage_and_gift_cases_do_not_supply_unrelated_specs(sql_export):
+    client, source = sql_export
+    for index, title in enumerate(("苹果17 非256G", "苹果17 不是256G", "苹果17 可扩容256G", "苹果17 128G 可扩至256GB")):
+        client.external(str(index), title)
+        assert structured_specs(title, "", {"capacity": "256"})["capacity"] != "256G"
+    client.external("case", "苹果17 256G 手机壳")
+    client.external("gift", "苹果17 256G 赠手机壳")
+    client.external("gift2", "苹果17 256G 白色")
+    client.database.execute(f"UPDATE {EXTERNAL_VIEW} SET commodity_text='赠送一个黑色手机壳' WHERE commodity_id='gift2'")
+    source.refresh()
+    filters = {"model": "iPhone 17", "capacity": "256G"}
+    result = source.matches(filters, active_only=True)
+    assert [item["id"] for item in result["candidates"]] == ["gift", "gift2"]
+    assert not source.matches({**filters, "color": "黑色"}, active_only=True)["candidates"]
+    assert source.matches({**filters, "color": "白色"}, active_only=True)["candidates"][0]["id"] == "gift2"
+    assert source.matches({**filters, "capacity": "128G"}, active_only=True)["candidates"][0]["id"] == "3"
+
+
+def test_legacy_or_generated_gift_attributes_do_not_replace_evidence():
+    for verified in (False, True):
+        for gift in ("送个手机壳", "赠送一个全新黑色手机壳", "赠黑色保护壳"):
+            fields = {"model": "iPhone 17", "capacity": "256GB"}
+            if "黑色" in gift:
+                fields["color"] = "黑色"
+            specs = structured_specs("苹果17 128G 白色", "可扩容256G " + gift, fields, verified=verified)
+            assert (specs["model"], specs["capacity"], specs["color"]) == ("iPhone 17", "128G", "白色")
+
+
+def assert_active_matches_and_revalidation(source, listings, filters, expected):
+    result = source.matches(filters, active_only=True)
+    matched = {candidate["id"] for candidate in result["candidates"]}
+    revalidated = {item["commodity_id"] for item in listings
+                   if source.revalidate(filters, [item["commodity_id"]], observed_at=result["observed_at"])}
+    assert (matched, revalidated) == (expected, expected)
+
+
+@pytest.mark.parametrize("wrong_base", [False, True])
+def test_version_separators_never_downgrade_to_base(tmp_path, wrong_base):
+    listings = [row("base", title="苹果17 256G"), row("dash", title="iPhone 17-Pro Max 256G"),
+                row("brackets", title="苹果17【ProMax】256G"), row("split", title="苹果17-Pro-Max 256G"),
+                row("pro", title="苹果17（Pro）256G")]
+    catalog = Catalog({"17": [{"brand": "Apple", "model": "iPhone 17"}]}) if wrong_base else None
+    source = pool(tmp_path, QueuedClient([listings, [], [member()]]), catalog=catalog)
+    source.refresh()
+    for model, expected in (("17", {"base"}), ("17 Pro", {"pro"}), ("17 Pro Max", {"dash", "brackets", "split"})):
+        filters = {"brand": "苹果", "model": model, "capacity": "256G"}
+        assert_active_matches_and_revalidation(source, listings, filters, set() if wrong_base and model != "17" else expected)
+
+
+def test_only_handset_colors_count_for_active_matches_and_revalidation(tmp_path):
+    listings = [row("spot", title="苹果17 256G 屏幕有黑色斑点"), row("cable", title="苹果17 256G 带黑色充电线"),
+                row("white", title="苹果17 256G 白色 带黑色充电线"), row("black", title="苹果17 256G 黑色 附带白色充电线"),
+                row("same", title="苹果17 256G 黑色", text="带黑色充电线"),
+                row("white2", title="苹果17 256G 白色", text="屏幕有黑色斑点")]
+    source = pool(tmp_path, QueuedClient([listings, [], [member()]]))
+    source.refresh()
+    for color, expected in (("黑色", {"black", "same"}), ("白色", {"white", "white2"})):
+        filters = {"model": "iPhone 17", "capacity": "256G", "color": color}
+        assert_active_matches_and_revalidation(source, listings, filters, expected)
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_unrelated_extracted_color_cannot_replace_or_conflict_with_handset_color(verified):
+    fields = {"brand": "Apple", "model": "iPhone 17", "color": "黑色钛金属"}
+    for detail in ("屏幕有黑色斑点", "带黑色充电线", "送黑色数据线"):
+        assert structured_specs("苹果17 256G", detail, fields, verified=verified)["color"] is None
+        assert structured_specs("苹果17 256G 白色", detail, fields, verified=verified)["color"] == "白色"

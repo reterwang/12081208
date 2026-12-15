@@ -85,18 +85,19 @@ class AllianceShortlinkClient:
             raise IntegrationUnavailable(str(payload.get("errorMsg") or f"alliance respCode={code}"))
         return payload.get("respData") or {}
 
-    def collection_create(self, group_id, item_ids, *, name="", validity=None):
+    def collection_create(self, group_id, item_ids, *, name="", validity=None, request_key=None):
         """Create a collection; ``item_ids`` order is the collection order."""
         if not item_ids:
             raise ValueError("collection selection requires at least one item")
-        payload = {"requestKey": str(uuid.uuid4()), "groupId": str(group_id),
+        request_key = uuid.uuid4() if request_key is None else uuid.UUID(str(request_key))
+        payload = {"requestKey": str(request_key), "groupId": str(group_id),
                    "selection": {"itemIds": [str(item) for item in item_ids]},
                    "validity": validity or {"mode": "LONG_TERM"}}
         if name:
             payload["name"] = str(name)
         data = self._post("/collection/save", payload)
-        collection_id = data.get("collectionId")
-        if collection_id is None:
+        collection_id = data.get("collectionId") if isinstance(data, dict) else None
+        if type(collection_id) not in (int, str) or not str(collection_id).strip():
             raise IntegrationUnavailable("alliance collection save returned no collection id")
         return {"collection_id": str(collection_id),
                 "version": str(data.get("version") or ""),
@@ -105,7 +106,7 @@ class AllianceShortlinkClient:
     def collection_link(self, collection_id):
         """Issue a fresh share code for an existing collection."""
         data = self._post("/collection/link", {"collectionId": str(collection_id)})
-        link = data.get("link")
+        link = data.get("link") if isinstance(data, dict) else None
         if not isinstance(link, str) or not link.strip():
             raise IntegrationUnavailable("alliance collection link unavailable")
         return link.strip()

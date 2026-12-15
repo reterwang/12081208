@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import configure_local_reply
+import start_workbench
 
 
 @pytest.mark.parametrize("apply", [False, True])
@@ -57,3 +58,76 @@ def test_prepare_includes_remediation_without_enabling_patrol(tmp_path, monkeypa
     else:
         assert saved == initial
         assert set(path.name for path in runtime.iterdir()) == {"deployment.json"}
+
+
+@pytest.mark.parametrize("local,doris,entry", [
+    (None, True, "main_backend.py"),
+    (False, True, "main_backend.py"),
+    (1, True, "main_backend.py"),
+    (True, None, "local_reply_backend.py"),
+    (True, False, "local_reply_backend.py"),
+    (True, 1, "local_reply_backend.py"),
+    (True, "true", "local_reply_backend.py"),
+])
+def test_non_doris_commands_keep_original_switches(tmp_path, local, doris, entry):
+    config = {"alliance_onsale": {"enabled": True}, "alliance_shortlink": {"enabled": True}}
+    if local is not None:
+        config["local_reply"] = {"enabled": local}
+    if doris is not None:
+        config["doris"] = {"enabled": doris}
+    backend, ui = start_workbench.commands(tmp_path / "deployment.json", config, "python")
+    assert backend[4] == str(tmp_path / entry)
+    assert ui[4] == str(tmp_path / "local_admin_ui.py")
+
+
+def test_explicit_doris_uses_the_installed_scripts_without_other_switches(tmp_path):
+    for source in configure_local_reply.DORIS_RUNTIME_SOURCES:
+        assert source.is_file()
+        (tmp_path / source.name).touch()
+    config = {"local_reply": {"enabled": True}, "doris": {"enabled": True}}
+    path = tmp_path / "deployment.json"
+    backend, ui = start_workbench.commands(path, config, "python")
+    assert backend == ["python", "-B", "-X", "utf8", str(tmp_path / "excel_reply_backend.py"), "--config", str(path)]
+    assert ui[4] == str(tmp_path / "local_admin_ui.py")
+    assert config == {"local_reply": {"enabled": True}, "doris": {"enabled": True}}
+
+
+@pytest.mark.parametrize("missing", ["excel_reply_backend.py", "excel_inventory.py", "local_reply_backend.py",
+                                      "main_backend.py", "sample_inventory.py", "wecom_members.py",
+                                      "local_admin_ui.py", "local_posting_remediation.py"])
+def test_doris_missing_script_stops_before_startup(tmp_path, missing, monkeypatch):
+    for source in configure_local_reply.DORIS_RUNTIME_SOURCES:
+        if source.name != missing:
+            (tmp_path / source.name).touch()
+    config = {"local_reply": {"enabled": True}, "doris": {"enabled": True}, "local_patrol": {"enabled": True}}
+    path = tmp_path / "deployment.json"
+    monkeypatch.setattr(start_workbench, "read_config", lambda filename: (path, config, tmp_path, "python"))
+    monkeypatch.setattr(start_workbench, "port_open", lambda port: pytest.fail("unexpected port check"))
+    with pytest.raises(ValueError, match=missing):
+        start_workbench.start(path, 1)
+
+
+def test_doris_dry_run_reports_missing_scripts(tmp_path, monkeypatch, capsys):
+    config = {"local_reply": {"enabled": True}, "doris": {"enabled": True}}
+    path = tmp_path / "deployment.json"
+    monkeypatch.setattr(start_workbench, "read_config", lambda filename: (path, config, tmp_path, "python"))
+    monkeypatch.setattr(start_workbench.sys, "argv", ["start_workbench.py", "--config", str(path)])
+    with pytest.raises(SystemExit) as error:
+        start_workbench.main()
+    assert error.value.code == 1
+    output = capsys.readouterr()
+    assert not output.out and "excel_reply_backend.py" in output.err and "excel_inventory.py" in output.err
+
+
+def test_sample_prepare_never_overwrites_existing_doris_deployment(tmp_path, monkeypatch):
+    runtime = tmp_path / "main-runtime"
+    runtime.mkdir()
+    deployment = runtime / "deployment.json"
+    config = {"source_commit": "a" * 40, "backend_port": 19484, "ui_port": 19483,
+              "local_reply": {"enabled": False}, "doris": {"enabled": True}}
+    deployment.write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setitem(configure_local_reply.USER_CONFIG, "source_commit", config["source_commit"])
+    with pytest.raises(ValueError, match="Doris"):
+        configure_local_reply.prepare(str(tmp_path), True)
+    assert list(runtime.iterdir()) == [deployment]
+    assert json.loads(deployment.read_text(encoding="utf-8")) == config

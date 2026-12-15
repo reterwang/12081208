@@ -9,10 +9,14 @@ import unicodedata
 from copy import deepcopy
 from typing import Callable
 
+from .alliance_recall import ASSISTANT_MENTION_NAMES, MENTION_TOKEN, _mentioned_assistant
+from .alliance_specs import (CAPACITY, CHANNEL, COLOR_PATTERN, LOCATION, MEMORY_LABEL, MEMORY_PAIR, NON_MODEL_SUFFIX,
+                             STORAGE, _colors, normalized_choice, without_gifts)
 from .contracts import IntegrationUnavailable, JsonEndpoint, validate_filters, validate_snapshot
 from .inbound import extract_source_links
-from .phone_catalog import normalize_name, trade_catalog_lookup
-from .purchase import PURCHASE_PROMPT, PURCHASE_RESULT_SCHEMA, PurchaseValidationError, validate_catalog_evidence
+from .phone_catalog import model_aliases, normalize_name, trade_catalog_lookup
+from .purchase import (PURCHASE_PROMPT, PURCHASE_RESULT_SCHEMA, PurchaseValidationError, explicit_brand_in_text,
+                       validate_catalog_evidence)
 from .seller import SELLER_PROMPT, SELLER_RESULT_SCHEMA, seller_result, validate_seller_evidence
 
 
@@ -94,7 +98,7 @@ GROUP_PURCHASE_PROMPT = PURCHASE_PROMPT + """
 输入是企微群内同一发言人的新文本批次。上面的查表和单求购提交规则仅用于此人明确表达的一项新手机求购。先判断语义，不用固定话术；例如口语的“想收”“谁有货”可以是求购，不能仅凭出现机型或关键词判定。
 规格、机况、颜色、电池数字和💰报价本身不代表求购：“国行 双卡 14pm 512g 紫黑 全原 小花靓 🔋73/75 💰3180/5”是卖货帖，finish空intents交给卖货识别，不得转成buy。价格/多台对应关系不明也应留给卖货待核。“准单求”“求台”“补仓”“长期不限量收”才是对应原文中的求购语义；只说长期收以下机型却没列机型，要保留求购待核。
 卖货、单纯问价、闲聊、引用或转述他人的需求、否定或撤销、补充旧事项、多个独立求购或无法确定是否为新求购，都不要生成求购。此时直接 finish {"intents":[]}，无需查目录；这条例外优先于前文要求恰好一项和先查目录的规则。
-同一批次只合并明显在说同一项新求购的条件，不能把无关消息里的参数拼入。同一采购接受两个或更多机型任选不属于多个独立求购，必须用一项buy的model_options保留所有可接受机型。准单求台14pro 14promax、求50台16pro/16pm、求100台苹果11 12 13 14 15均为并列任选，共享数量和后续条件，不能因为没有“或”字返回空。明确表达求购但机型查不清、条件不能表示时仍提交buy并保留model_name、候选或needs_review及reason，不可当非求购静默返回空。同一批次包含多条消息时，每个 buy/revise/cancel/complete/partial 意图必须用 source_message_ids 指向触发它的那一条原消息，不能指到批次里无关的第一条。识别结果由后端复核，不会直接登记、查货盘或发送消息。"""
+同一批次只合并明显在说同一项新求购的条件，不能把无关消息里的参数拼入。同一采购接受两个或更多机型任选不属于多个独立求购，必须用一项buy的model_options保留所有可接受机型。准单求台14pro 14promax、求50台16pro/16pm、求100台苹果11 12 13 14 15均为并列任选，共享数量和后续条件，不能因为没有“或”字返回空。明确表达求购但机型查不清、条件不能表示时仍提交buy并保留model_name、候选或needs_review及reason，不可当非求购静默返回空。消息来源由后端绑定，只提交工具定义的字段。识别结果由后端复核，不会直接登记、查货盘或发送消息。"""
 GROUP_PURCHASE_TOOLS = [PURCHASE_TOOLS[0], _tool(
     "finish", "明确的一项新求购须先查目录；否则提交空 intents。不执行任何业务。",
     {"intents": {**PURCHASE_RESULT_SCHEMA["properties"]["intents"], "minItems": 0}}, ["intents"])]
@@ -134,6 +138,33 @@ def validate_intents(value: dict) -> dict:
                                   or len(set(intent[key])) != len(intent[key])):
                 raise ValueError("invalid original message reference")
     return value
+
+
+def _mentioned_purchase_lookup(messages, lookup):
+    """Seed only a complete, explicitly branded model in a single direct purchase request."""
+    if len(messages) != 1 or lookup is None:
+        return None
+    text = messages[0].get("text", "").strip()
+    mention = MENTION_TOKEN.match(text)
+    if not mention or mention[1] not in ASSISTANT_MENTION_NAMES or len(text) > 200 or "\n" in text:
+        return None
+    request = text[mention.end():].strip(" ，,:：。!！\t\u2005")
+    storage = rf"(?:{STORAGE}|32|64|128|256|512|1024|2048|4096)"
+    color = rf"(?:{COLOR_PATTERN.pattern})"
+    match = re.fullmatch(r"(?:我要|求购|想收|求|收)\s*(?:一台|台)?\s*(.+?)"
+                         rf"(?:[\s，,]+(?:{storage}(?:[\s，,]*{color})?|{color}))?", request, re.IGNORECASE)
+    if not match or re.search(r"\d\s+\d|[、/，,@或]", match[1]):
+        return None
+    query = match[1].strip()
+    try:
+        result = trade_catalog_lookup(lookup, {"query": query}, [text])
+        if (result["match_type"] in {"exact", "alias"} and result["truncated"] is False
+                and result["total"] == 1 and len(result["candidates"]) == 1
+                and explicit_brand_in_text(result["candidates"][0]["brand"], query)):
+            return result
+    except (IntegrationUnavailable, OSError, KeyError, ValueError, TypeError):
+        return None
+    return None
 
 
 class ControlledRecognizer:
@@ -187,6 +218,15 @@ class ControlledRecognizer:
             {"role": "user", "content": content},
         ]
         permitted = tools or {}
+        if self.allow_no_purchase and not has_images:
+            lookup = _mentioned_purchase_lookup(messages, permitted.get("lookup_phone_models"))
+            if lookup is not None:
+                self.last_catalog_lookups.append(lookup)
+                conversation.extend([
+                    {"role": "assistant", "content": None, "tool_calls": [{"id": "catalog_precheck", "type": "function",
+                        "function": {"name": "lookup_phone_models", "arguments": json.dumps({"query": lookup["query"]}, ensure_ascii=False)}}]},
+                    {"role": "tool", "tool_call_id": "catalog_precheck", "content": json.dumps({"result": lookup}, ensure_ascii=False)},
+                ])
         for _attempt in range(self.max_calls):
             result = self.endpoint.request("POST", "/chat/completions", {
                 "model": model, "messages": conversation, "tools": tool_spec, "tool_choice": "required",
@@ -281,6 +321,110 @@ class ControlledRecognizer:
         raise IntegrationUnavailable("trade recognition exhausted its tool-call budget")
 
 
+def _preserves_purchase_conditions(request, filters):
+    """Check the direct request only; never synthesize filters from batch text."""
+    source = without_gifts(unicodedata.normalize("NFKC", request).casefold())
+    bare = r"(?:32|64|128|256|512|1024|2048|4096)"
+    spec = rf"(?:{COLOR_PATTERN.pattern}|{STORAGE}|{MEMORY_PAIR.pattern}|{bare}(?![\d.]|{NON_MODEL_SUFFIX}))"
+    if (re.search(rf"(?:不要|不收|不考虑|不接受|排除|不是|非|除了?)\s*{spec}", source)
+            or re.search(rf"{spec}\s*(?:不要|不收|不考虑|除外)(?=$|[\s,。;!?、])", source)):
+        return False
+    capacities = set(CAPACITY.findall(MEMORY_LABEL.sub(" ", MEMORY_PAIR.sub(" ", source))))
+    memory = set(MEMORY_LABEL.findall(source))
+    for ram, size in MEMORY_PAIR.findall(source):
+        memory.add(ram)
+        capacities.add(size)
+    aliases = tuple(alias for model in filters.get("model_options", [filters]) if model.get("brand") and model.get("model")
+                    for alias in model_aliases(model))
+    number = (rf"(?<![\d.]){bare}(?!{NON_MODEL_SUFFIX}|\s*(?:版|毫安|mah|瓦|w|次))"
+              rf"(?=(?:的(?:就行|就可以)?)?(?:$|[\s,;!?。]|{COLOR_PATTERN.pattern}))")
+    for match in re.finditer(number, source):
+        before = source[max(0, match.start() - 200):match.start()].rstrip(" ,:")
+        prefix = normalize_name(before).removesuffix("要")
+        if prefix.endswith(("预算", "价格", "价位", "报价", "电池", "电池容量", "数量", "版本", "系统", "运存", "运行内存", "¥")):
+            continue
+        if (prefix.endswith(aliases) or prefix.endswith(("容量", "内存")) or before.endswith("只要")
+                or re.search(rf"(?:{LOCATION.pattern})$", prefix)
+                or (re.search(rf"(?:{COLOR_PATTERN.pattern})$", prefix) and _colors(before)[0])
+                or COLOR_PATTERN.match(source, match.end())
+                or source[source.rfind("\n", 0, match.start()) + 1:match.start()].strip() in ("", "要")):
+            capacities.add(match[0])
+    size = bare + r"(?:\s*gb?)?"
+    for group in re.findall(rf"(?<!\d){size}(?:\s*(?:[/、]|或者?)\s*{size})+(?![\da-z])", source):
+        capacities.update(re.findall(r"\d+", group))
+    short_color = r"[黑白银金灰蓝紫红绿粉青米橙黄]"
+    color_source = re.sub(r"(?:颜色|只要|只收|或者?|任选)", " ", source)
+    color_source = re.sub(rf"要?({short_color})的(?:就行|就可以)?(?=$|[\s,。;!?、/\d]|都行|均可|都可以)", r"\1", color_source)
+    color_source = re.sub(rf"({short_color})({short_color})(?=都行|均可|都可以)", r"\1 \2", color_source)
+    colors, _excluded = _colors(re.sub(r"都行|均可|都可以", " ", color_source))
+    if len(colors) > 1:
+        storage = rf"(?<![\d.])({STORAGE}|{bare})(?![a-z0-9]|{NON_MODEL_SUFFIX})"
+        color = rf"(?:{COLOR_PATTERN.pattern})"
+        pairs = re.findall(rf"{storage}\s*{color}|{color}\s*{storage}", color_source)
+        if len({normalized_choice("capacity", first or last) for first, last in pairs}) > 1:
+            return False
+    unrestricted = {before or after for before, after in re.findall(
+        r"(颜色|容量|运存)\s*(?:不限|不挑|随意|都行)|(?:不限|不挑)\s*(颜色|容量|运存)", source)}
+    for field, values, label in (("color", colors, "颜色"), ("capacity", capacities, "容量"),
+                                 ("memory", memory, "运存")):
+        proposed = [filters[field]] if field in filters else filters.get("options", {}).get(field, [])
+        if label in unrestricted:
+            if proposed:
+                return False
+            continue
+        if {normalized_choice(field, value) for value in values} != {normalized_choice(field, value) for value in proposed}:
+            return False
+    return True
+
+
+_LIMIT = re.compile(
+    r"(?:(?P<battery>(?<!充)(?:电池(?:健康(?:度)?)?|电效|🔋|电))|(?P<warranty>保修|质保|在保)(?:剩余|剩|还有)?|"
+    r"(?P<price>预算|单价|价格|价位|报价|¥)|(?<![\d.])(?=\d|不低于|至少|最低|不超过|至多|最高|最多))"
+    r"\s*(?::\s*)?(?:(?:(?P<minimum>不低于|至少|最低)|(?P<maximum>不超过|至多|最高|最多))\s*)?"
+    r"(?P<amount>\d+(?:\.\d+)?)(?:%?\s*[-~到至]\s*(?P<upper>\d+(?:\.\d+)?))?(?![\d.]|\s*(?:毫安|mah|瓦|w))"
+    r"(?:\s*(?P<unit>元|块|%|天|电(?!池|效|\d)))?(?:\s*(?:(?P<above>以上|\+)|(?P<below>以下|以内|内)))?")
+_ORIGINAL_REQUEST = re.compile(r"(?:非|不是)?(?:全原装?|原机(?!型)|原装(?!屏|电池|配件|充电|壳))")
+
+
+def _preserves_purchase_limits(request, filters):
+    """Reject unsupported constraints, missing evidence and model-invented limits before recall."""
+    source = without_gifts(unicodedata.normalize("NFKC", request).casefold())
+    for field, pattern in (("location", LOCATION), ("purchase_channel", CHANNEL), ("original", _ORIGINAL_REQUEST)):
+        stated = set()
+        for match in pattern.finditer(source):
+            if (re.search(r"(?:不要|不收|不考虑|不接受|排除|无需|不要求|不是|非|除了?)\s*$", source[:match.start()])
+                    or re.match(r"\s*(?:不要|不收|除外)", source[match.end():])):
+                return False
+            value = match[0] if field != "original" else not match[0].startswith(("非", "不是"))
+            stated.add(value)
+        if stated != ({filters[field]} if field in filters else set()):
+            return False
+    limits = set()
+    for match in _LIMIT.finditer(source):
+        unit = match["unit"]
+        lower = match["minimum"] or match["above"]
+        upper = match["maximum"] or match["below"]
+        if match["battery"] or unit == "电":
+            field = "battery"
+        elif match["warranty"] and unit == "天":
+            field = "warranty_days"
+        elif match["price"] or unit in ("元", "块") or (
+                not unit and (lower or upper) and len(match["amount"]) >= 3 and match["above"] != "+"):
+            field = "price"
+        else:
+            continue
+        if lower and upper:
+            return False
+        if match["upper"]:
+            limits.add((field + "_min", float(match["amount"])))
+            limits.add((field + "_max", float(match["upper"])))
+        else:
+            suffix = "_min" if lower or not upper and field != "price" else "_max"
+            limits.add((field + suffix, float(match["amount"])))
+    return limits == {(key, filters[key]) for key in ("price_min", "price_max", "battery_min", "battery_max",
+                                                      "warranty_days_min") if key in filters}
+
+
 class CatalogPurchaseTradeRecognizer:
     """Adapt validated text-only catalog evidence to a strict trade buy intent."""
 
@@ -312,9 +456,13 @@ class CatalogPurchaseTradeRecognizer:
         if any(not isinstance(message, dict) or message.get("media", []) != [] or not isinstance(message.get("text"), str)
                or not message["text"].strip() for message in messages):
             return result("needs_review", reason="invalid_text_batch")
-        texts = [{"text": message["text"]} for message in messages]
-        if sum(len(message["text"]) for message in texts) > 10_000:
+        if sum(len(message["text"]) for message in messages) > 10_000:
             return result("needs_review", reason="input_too_large")
+        anchor = next((index for index in reversed(range(len(messages))) if _mentioned_assistant(context, messages[index])), None)
+        texts = [{"text": message["text"]} for message in messages[anchor:]]
+        request = ""
+        if anchor is not None:
+            request = "\n".join(MENTION_TOKEN.sub(" ", message["text"]).strip(" ，,:：。!！\t\u2005\n") for message in texts).strip()
         recognizer = None
         try:
             recognizer = ControlledRecognizer(self.endpoint, self.model, mode="purchase", allow_no_purchase=True,
@@ -328,7 +476,8 @@ class CatalogPurchaseTradeRecognizer:
                                     if field in lookup} for lookup in getattr(recognizer, "last_catalog_lookups", [])]
             return result("needs_review", reason="recognition_unavailable")
         if not purchase["intents"]:
-            if any(re.match(r"\s*(?:准单求|求购|求(?:\d+)?台|高价补仓|长期不限量收)", message["text"]) for message in texts):
+            if any(re.match(r"\s*(?:准单求|求购|求(?:\d+)?台|高价补仓|长期不限量收)", text)
+                   for text in [request, *(message["text"] for message in texts)]):
                 return result("needs_review", reason="purchase_intent_unresolved")
             return result("no_draft")
         raw_intent = evidence["intent"] = purchase["intents"][0]
@@ -364,6 +513,8 @@ class CatalogPurchaseTradeRecognizer:
             return result("needs_review", reason="unsupported_conditions")
         if "version" in raw_intent and not self._has_version(filters["model"], raw_intent["version"]):
             return result("needs_review", reason="version_not_in_model")
+        if request and not (_preserves_purchase_conditions(request, filters) and _preserves_purchase_limits(request, filters)):
+            return result("needs_review", reason="unsupported_conditions")
         intent = {"intent": "buy", "filters": filters}
         if "quantity" in raw_intent:
             intent["quantity"] = raw_intent["quantity"]

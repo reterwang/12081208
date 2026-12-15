@@ -103,13 +103,23 @@ def test_collection_create_defaults_long_term_validity_and_no_name(monkeypatch):
     assert "name" not in body and body["validity"] == {"mode": "LONG_TERM"}
 
 
+def test_collection_create_reuses_caller_request_key_on_retry(monkeypatch):
+    calls = fake_transport(monkeypatch, [FakeResponse(200, {"respCode": 0, "respData": {"collectionId": 9}})] * 2)
+    client = AllianceShortlinkClient(CONFIG)
+    request_key = "85715fd8-f2a1-432f-825b-89fb8f387476"
+    for attempt in range(2):
+        client.collection_create("group-uuid", ["2001"], request_key=request_key)
+        assert json.loads(calls["request"].data)["requestKey"] == request_key
+
+
 def test_collection_link_returns_stripped_link(monkeypatch):
     fake_transport(monkeypatch, [
         FakeResponse(200, {"respCode": 0, "respData": {"link": " #小程序://侠客汇/CODE "}})])
     assert AllianceShortlinkClient(CONFIG).collection_link("9") == "#小程序://侠客汇/CODE"
 
 
-def test_collection_link_rejects_empty_link(monkeypatch):
-    fake_transport(monkeypatch, [FakeResponse(200, {"respCode": 0, "respData": {"link": None}})])
+@pytest.mark.parametrize("data", [{"link": None}, ["invalid"], "invalid"])
+def test_collection_link_rejects_malformed_or_empty_link(monkeypatch, data):
+    fake_transport(monkeypatch, [FakeResponse(200, {"respCode": 0, "respData": data})])
     with pytest.raises(IntegrationUnavailable):
         AllianceShortlinkClient(CONFIG).collection_link("9")

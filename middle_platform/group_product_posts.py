@@ -54,7 +54,7 @@ class GroupProductPosts:
                 return None
             return {field: self.test_route[field] for field in ("group_id", "account_id", "binding_id")}
         if whitelist.managed:
-            if route and self._managed_enabled() and whitelist.permit(route):
+            if route and self._managed_enabled(route) and whitelist.permit(route):
                 return {field: route[field] for field in ("group_id", "account_id", "binding_id")}
             return None
         settings = self.trade.settings
@@ -68,13 +68,15 @@ class GroupProductPosts:
         coordinates = self.batch_coordinates(batch)
         return coordinates is not None and batch["group_id"] == coordinates["group_id"]
 
-    def _managed_enabled(self):
-        return self.test_route is not None or self.evidence.reader is not None or self.trade.settings.posting_compliance_enabled
+    def _managed_enabled(self, route):
+        return (self.test_route is not None or self.evidence.reader is not None
+                or self.trade.settings.posting_compliance_enabled
+                or self.trade.sale_configuration.active_route() == route)
 
     def batch_coordinates(self, batch):
         if not self.trade.group_whitelist.managed:
             return self._coordinates()
-        if not self._managed_enabled() or not batch.get("wecom_epoch") or not self.trade.group_work_current(batch):
+        if not batch.get("wecom_epoch") or not self.trade.group_work_current(batch):
             return None
         event = batch["events"][0]
         return self._coordinates({field: event.get(field) for field in ("scope", "group_id", "account_id", "binding_id")})
@@ -242,6 +244,9 @@ class GroupProductPosts:
                                     slot_count=len(slots), merchant_id=merchant, text=slot["text"],
                                     short_link=slot["link"], state="candidate",
                                     product_ids=[products[slot["index"] - 1]] if products else [])
+                    activation = batch.get("sale_activations", {}).get(event_id)
+                    if activation:
+                        self.trade.sale_announcements.capture(original, event, activation)
                     if not self._withhold_repeat(original, posting):
                         admitted.extend(self._admit(original))
             if not defer_arrivals and admitted and (rules := getattr(self.trade, "group_rules", None)) and rules.routes:
@@ -256,6 +261,24 @@ class GroupProductPosts:
         if original and all(original.get(key) == value for key, value in coordinates.items()):
             return original
         return None
+
+    def seller_sources_verified(self, batch):
+        # Seller recognition cites whole events. A multi-link event is stored
+        # only under its individual slot IDs, and every slot must be present.
+        events = {event["event_id"]: event for event in batch["events"]}
+        required = {source for intent in batch["recognition"]["intents"] if intent.get("intent") == "sell"
+                    for source in intent.get("source_message_ids", [])}
+        for source in required:
+            event = events.get(source)
+            if not event:
+                return False
+            for identity in self._slot_identities(event):
+                post = self.get(identity)
+                if (not post or post.get("source_event_id", post["event_id"]) != source
+                        or post["merchant_id"] != batch["merchant_id"] or post["sender_id"] != event["sender_id"]
+                        or post["message_id"] != event.get("message_id")):
+                    return False
+        return True
 
     def has_unprocessed_originals(self):
         coordinates = self._coordinates()

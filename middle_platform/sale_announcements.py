@@ -153,21 +153,12 @@ class SaleAnnouncements:
             return "短链商品或卖家映射已变化"
         return ""
 
-    def _unprocessed_posts(self, route, settings, posts, active, facts):
+    def _unprocessed_posts(self, route, settings, posts):
         # Recognition can finish while the order lookup is in flight. Read the
         # newly captured slots and batches together so a repost cannot fall
         # between the two snapshots and cause a quote against an older message.
         seen = {post["source_event_id"] for post in posts}
         unresolved = defaultdict(list)
-        # A link that has never resolved could be an earlier post or a repost
-        # of this product. An unrelated, rejected or already mapped link cannot.
-        for post in active:
-            if (post["commodity_id"] or not SINGLE_LINK.fullmatch(post["short_link"] or "")
-                    or post["reason"] in {"短链未指向有效单品", "短链指向冲突", "商品卖家与发帖商户不符"}):
-                continue
-            fact = facts.get(post["event_id"])
-            product = fact.get("commodity_id") if isinstance(fact, dict) else None
-            unresolved[post["sender_id"]].append((post["occurred_at"], post["source_event_id"], product))
         activation = settings["activation_id"]
         with self.store.transaction():
             for post in self._rows(POST, route):
@@ -186,6 +177,28 @@ class SaleAnnouncements:
                         continue
                     if any(SINGLE_LINK.fullmatch(link) for link in extract_source_links(event["content"].get("text", ""))):
                         unresolved[event["sender_id"]].append((event["occurred_at"], event_id, None))
+        return unresolved
+
+    @staticmethod
+    def _waiting_for_source(unprocessed, post, first, paid, tracking):
+        return any(
+            0 < paid - at <= tracking and (not product or product == post["commodity_id"])
+            and source not in (first["source_event_id"], post["source_event_id"])
+            and (at <= first["occurred_at"] or at >= post["occurred_at"])
+            for at, source, product in unprocessed.get(post["sender_id"], ())
+        )
+
+    def _unresolved_sources(self, route, settings, posts, active, facts):
+        unresolved = self._unprocessed_posts(route, settings, posts)
+        # A link that has never resolved could be an earlier post or a repost
+        # of this product. An unrelated, rejected or already mapped link cannot.
+        for post in active:
+            if (post["commodity_id"] or not SINGLE_LINK.fullmatch(post["short_link"] or "")
+                    or post["reason"] in {"短链未指向有效单品", "短链指向冲突", "商品卖家与发帖商户不符"}):
+                continue
+            fact = facts.get(post["event_id"])
+            product = fact.get("commodity_id") if isinstance(fact, dict) else None
+            unresolved[post["sender_id"]].append((post["occurred_at"], post["source_event_id"], product))
         return unresolved
 
     def _poll(self, route, settings, posts, active):
@@ -224,7 +237,7 @@ class SaleAnnouncements:
                 continue
             status = order.get("order_status")
             if unprocessed is None and type(status) is int and status in PAID:
-                unprocessed = self._unprocessed_posts(route, settings, posts, active, facts)
+                unprocessed = self._unresolved_sources(route, settings, posts, active, facts)
             record = self._evaluate(route, settings, by_product[product], order, prior, unprocessed or {})
             if record["status"] == "pending" and not record["eligible"]:
                 pending.add(product)
@@ -256,6 +269,18 @@ class SaleAnnouncements:
         slots = {post["event_id"]: post for post in posts}
         selected, action = self._plan(route, settings, records, slots)
         with self.store.transaction():
+            # A pre-payment message may arrive out of order while composing or
+            # rechecking the payment. Check again atomically with reservation.
+            if action and action["status"] == "unknown":
+                late = self._unprocessed_posts(route, settings, posts)
+                tracking = settings["tracking_hours"] * 3600
+                for row in selected:
+                    post = slots[row["event_id"]]
+                    first = by_product[row["commodity_id"], row["seller_uid"]][0]
+                    if self._waiting_for_source(late, post, first, row["paid_at"], tracking):
+                        self._defer(selected, slots, "支付前的商品帖延迟到达，待重新核实")
+                        action = None
+                        break
             for post in active:
                 if post != previous[post["event_id"]]:
                     self.store.put(POST, post["event_id"], post)
@@ -307,11 +332,15 @@ class SaleAnnouncements:
             else:
                 # A read outage before reservation has no delivery ambiguity.
                 # Keep even a last-minute payment pollable while still fresh.
-                for record in selected:
-                    record.update(eligible=False, reason="提交前支付复核数据不完整，待重新核实")
-                    slots[record["event_id"]].pop("finished_at", None)
+                self._defer(selected, slots, "提交前支付复核数据不完整，待重新核实")
                 return [], None
         return selected, action
+
+    @staticmethod
+    def _defer(selected, slots, reason):
+        for record in selected:
+            record.update(eligible=False, reason=reason)
+            slots[record["event_id"]].pop("finished_at", None)
 
     def _evaluate(self, route, settings, history, order, prior, unprocessed):
         now = self.clock()
@@ -343,12 +372,7 @@ class SaleAnnouncements:
             record["reason"] = "支付时间待核实"
         else:
             tracking = settings["tracking_hours"] * 3600
-            waiting = any(
-                0 < paid - at <= tracking and (not product or product == post["commodity_id"])
-                and source not in (history[0]["source_event_id"], post["source_event_id"])
-                and (at <= history[0]["occurred_at"] or at >= post["occurred_at"])
-                for at, source, product in unprocessed.get(post["sender_id"], ())
-            )
+            waiting = self._waiting_for_source(unprocessed, post, history[0], paid, tracking)
             tracked = bool(before) and paid <= post["occurred_at"] + tracking
             if not tracked and not waiting:
                 reason = "支付已超出成交跟踪期" if before else "支付未发生在有效发帖之后"

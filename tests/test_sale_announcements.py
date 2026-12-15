@@ -416,6 +416,35 @@ def test_repost_recognized_during_order_lookup_defers_the_older_quote(sales):
     assert call["quote"]["message_id"] == target["message_id"]
 
 
+@pytest.mark.parametrize("after_payment", [False, True])
+def test_delayed_repost_arriving_during_copy_is_checked_before_reservation(sales, after_payment):
+    first = sales.post("first")
+    sales.run()
+    sales.facts[LINK + "new"] = sales.facts[LINK + "first"]
+    paid = sales.pay("first")["order_pay_time"]
+    sales.clock.advance(10)
+    discovered = sales.clock()
+    delayed = []
+
+    def rewrite(prompt, text):
+        delayed.append(sales.post("new", occurred_at=paid + (5 if after_payment else -5)))
+        return ""
+
+    sales.engine.writer = rewrite
+    sales.engine.run()
+    sales.engine.writer = None
+    if not after_payment:
+        assert not sales.native.calls and not sales.data()["actions"]
+        assert sales.records()["order-first"]["status"] == "pending"
+    else:
+        assert len(sales.native.calls) == 1
+    sales.run()
+    call, = sales.native.calls
+    target = first if after_payment else delayed[0]
+    assert call["quote"]["message_id"] == target["message_id"]
+    assert sales.records()["order-first"]["discovered_at"] == discovered
+
+
 def test_quiet_batch_does_not_delay_an_unrelated_sale(sales):
     first = sales.post("old")
     sales.post("second", sender="seller-b")

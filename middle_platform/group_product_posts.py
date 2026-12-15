@@ -105,6 +105,10 @@ class GroupProductPosts:
     def _original(self, event, batch_id, coordinates):
         if not self._accepted(event, batch_id, coordinates):
             return None
+        return self.original_posting(event)
+
+    @staticmethod
+    def original_posting(event):
         content = event["content"]
         posting = content.get("wecom_posting", {"quote_status": "none"})
         if (content.get("media") or not isinstance(posting, dict) or posting.get("quote_status") != "none"

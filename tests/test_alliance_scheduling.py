@@ -10,7 +10,9 @@ from middle_platform.alliance_recall import REPLY_KIND, AllianceDemandRecall
 from middle_platform.inbound import WECOM_RECOVERY_MODE
 from middle_platform.recognition import CatalogTradeRecognizer
 from tests.test_alliance_recall import Pool
+from tests.test_catalog_purchase_trade import ScriptedModel, catalog, tool_call
 from tests.test_group_posting_compliance import forbid_network
+from tests.test_sale_announcements import LINK, Sales
 from tests.test_trade_group_patrol import BUYER, ROUTE, STAFF
 from tests.test_wecom_whitelist_enforcement import WhitelistHarness
 
@@ -47,6 +49,55 @@ def test_mention_shortens_existing_context_and_followup_resets_window(alliance):
     assert alliance.store.pending_batch_work() == []
     alliance.clock.advance(1)
     assert alliance.store.pending_batch_work() == [(service._work_key(batch), batch["id"], True)]
+
+
+@pytest.mark.usefixtures("forbid_network")
+@pytest.mark.parametrize("sale_first", [True, False])
+def test_active_sale_post_and_assistant_request_keep_separate_sources(tmp_path, catalog, sale_first):
+    sales = Sales(tmp_path)
+    service = sales.service
+    service.alliance_recall = Mock()
+    service.settings = replace(service.settings, batch_seconds=30)
+    endpoint = ScriptedModel(*(tool_call("finish", {"intents": []}) for index in range(3)))
+    service.recognizer = CatalogTradeRecognizer(endpoint, "offline", catalog, max_calls=3, max_tokens=512)
+    service.recognizer.direct_seller_supply = False
+    links = [LINK + "First", LINK + "Next"]
+    offer = "\n".join("出售 iPhone 15 Pro 256G ¥2800 " + link for link in links)
+    request = "@侠客联盟-AI小助手 求购苹果17"
+    for text in ([offer, request] if sale_first else [request, offer]):
+        event = sales.event(text, sender="seller")
+        receipt = sales.ingest(event)
+        if text == request:
+            buyer, request_id = event, receipt["batch_id"]
+            assert receipt["quiet_at"] == sales.clock() + 5
+        else:
+            seller, offer_id = event, receipt["batch_id"]
+            assert receipt["quiet_at"] == sales.clock() + 30
+        sales.clock.advance(1)
+    assert request_id != offer_id
+    sales.clock.advance(31)
+    for identifier in (request_id, offer_id):
+        service._process_batch(sales.store.get("batch", identifier))
+    demand, = sales.store.list("demand")
+    assert demand["clarify_requested"] and demand["source_message_ids"] == [buyer["event_id"]]
+    assert sorted((post["short_link"], post["source_event_id"]) for post in sales.data()["posts"]) == [
+        (link, seller["event_id"]) for link in links]
+    assert not sales.native.calls
+
+
+@pytest.mark.usefixtures("forbid_network")
+@pytest.mark.parametrize("case", ["inactive", "quote", "other_link"])
+def test_untracked_link_does_not_close_the_assistant_window(tmp_path, case):
+    sales = Sales(tmp_path)
+    sales.service.alliance_recall = Mock()
+    if case == "inactive":
+        sales.activate(False)
+    request = sales.event("@侠客联盟-AI小助手 求购苹果17", sender="seller")
+    first = sales.ingest(request)
+    link = "https://example.invalid/product" if case == "other_link" else LINK + "Next"
+    quote = {"quote_status": "linked", "quoted": request} if case == "quote" else {}
+    followup = sales.ingest(sales.event("参考 " + link, sender="seller", **quote))
+    assert followup["batch_id"] == first["batch_id"]
 
 
 def test_catalog_intake_uses_open_windows_not_full_histories(alliance):

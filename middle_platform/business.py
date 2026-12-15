@@ -21,7 +21,7 @@ from .posting_compliance import (GroupPostingCompliance, INTAKE_REPLY_REVIEW, IS
 from .posting_publication import PostingPublication
 from .posting_roster import PostingRoster
 from .recognition import CatalogTradeRecognizer
-from .sale_announcements import SaleAnnouncements
+from .sale_announcements import SaleAnnouncements, has_sale_link
 from .sale_configuration import SaleConfiguration
 from .store import TradeConflict, TradeStore, encode
 from .seller import SELLER_REASONS
@@ -294,6 +294,9 @@ class TradeService:
             isolated = self.group_rules.isolate_purchase_source(event)
             alliance_input = self.alliance_recall is not None and epoch and not recovered and event["type"] == "wechat.message"
             mentioned = alliance_input and _mentioned_assistant(_coordinates(event), event["content"])
+            activation = None
+            if event["type"] == "wechat.message" and event.get("group_id") and not recovered:
+                activation = self.sale_configuration.effective(_coordinates(event)).get("activation_id")
             candidates = self.store.waiting_batches(subject) if alliance_input else self.store.list("batch")
             pending = [item for item in candidates if item["subject"] == subject
                        and item["state"] == "waiting" and item["type"] == event["type"]
@@ -305,9 +308,14 @@ class TradeService:
                        and not item.get("group_rule_isolated")
                        and item["quiet_at"] >= self.clock()]
             batch = pending[-1] if pending and event["type"] == "wechat.message" else None
-            if alliance_input and batch and batch.get("assistant_mentioned") and has_mention(event["content"]):
-                self.store.put("batch", batch["id"], {**batch, "closed_by_mention": event["event_id"]})
-                batch = None
+            if alliance_input and batch:
+                tracked = batch.get("sale_activations", {})
+                prior_sale = mentioned and any(item["event_id"] in tracked and has_sale_link(item) for item in batch["events"])
+                end_request = batch.get("assistant_mentioned") and (
+                    has_mention(event["content"]) or activation and has_sale_link(event))
+                if prior_sale or end_request:
+                    self.store.put("batch", batch["id"], {**batch, "closed_by_mention": event["event_id"]})
+                    batch = None
             if isolated:
                 batch = None
             if batch is None:
@@ -318,11 +326,8 @@ class TradeService:
                 if isolated:
                     batch["group_rule_isolated"] = True
             batch["events"].append(event)
-            if event["type"] == "wechat.message" and batch["group_id"] and not recovered:
-                # A quiet batch may straddle a disable/re-enable, even within the same second.
-                activation = self.sale_configuration.effective(_coordinates(event)).get("activation_id")
-                if activation:
-                    batch.setdefault("sale_activations", {})[event["event_id"]] = activation
+            if activation:
+                batch.setdefault("sale_activations", {})[event["event_id"]] = activation
             if gate := self.new_seller.intake_gate(event):
                 batch.setdefault("new_seller_intake", {})[event["event_id"]] = gate
             received_at = float(self.clock())

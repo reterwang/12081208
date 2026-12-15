@@ -6,6 +6,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
+from .group_product_posts import GroupProductPosts
 from .inbound import extract_source_links, is_wecom_recovery
 from .sale_copy import compose_sale, sale_sku
 from .sale_facts import SINGLE_LINK
@@ -42,6 +43,11 @@ def _day(at):
 def _within_hours(window, at):
     local = datetime.fromtimestamp(at, BEIJING)
     return _minutes(window["work_start"]) <= local.hour * 60 + local.minute < _minutes(window["work_end"], end=True)
+
+
+def has_sale_link(event):
+    return (GroupProductPosts.original_posting(event) is not None
+            and any(SINGLE_LINK.fullmatch(link) for link in extract_source_links(event["content"].get("text", ""))))
 
 
 class SaleAnnouncements:
@@ -174,7 +180,7 @@ class SaleAnnouncements:
                     posting = self.trade.group_product_posts._original(event, batch["id"], route)
                     if posting is None or posting.get("confirmed_duplicate_of_message_id"):
                         continue
-                    if any(SINGLE_LINK.fullmatch(link) for link in extract_source_links(event["content"].get("text", ""))):
+                    if has_sale_link(event):
                         unresolved[event["sender_id"]].append((event["occurred_at"], event_id, None))
         return unresolved
 

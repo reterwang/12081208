@@ -675,6 +675,35 @@ def register_workbench_bridge(application, service, settings, require, body, run
         operator = actor(payload)
         return jsonify(manager.follow_wecom_group_arrival(identifier, payload, operator))
 
+    @application.get(PREFIX + "/sale-announcements")
+    @require("operator")
+    def bridge_sale_announcements():
+        return jsonify(manager.sale_announcements(actor()))
+
+    @application.post(PREFIX + "/sale-announcements/preview")
+    @require("operator")
+    def bridge_preview_sale_announcements():
+        payload = body()
+        return jsonify(manager.preview_sale_announcements(payload, actor(payload)))
+
+    @application.post(PREFIX + "/sale-announcements/records")
+    @require("operator")
+    def bridge_sale_announcement_records():
+        payload = body()
+        return jsonify(manager.sale_announcement_records(payload, actor(payload)))
+
+    @application.put(PREFIX + "/sale-announcements")
+    @require("operator")
+    def bridge_save_sale_announcements():
+        payload = body()
+        return jsonify(manager.save_sale_announcements(payload, actor(payload)))
+
+    @application.put(PREFIX + "/sale-announcements/activation")
+    @require("operator")
+    def bridge_activate_sale_announcements():
+        payload = body()
+        return jsonify(manager.activate_sale_announcements(payload, actor(payload)))
+
     @application.get(PREFIX + "/wecom-group-rules")
     @require("operator")
     def bridge_wecom_group_rules():

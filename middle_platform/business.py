@@ -21,6 +21,8 @@ from .posting_compliance import (GroupPostingCompliance, INTAKE_REPLY_REVIEW, IS
 from .posting_publication import PostingPublication
 from .posting_roster import PostingRoster
 from .recognition import CatalogTradeRecognizer
+from .sale_announcements import SaleAnnouncements
+from .sale_configuration import SaleConfiguration
 from .store import TradeConflict, TradeStore, encode
 from .seller import SELLER_REASONS
 from .wecom_group_arrival_push import WeComGroupArrivalPush
@@ -57,7 +59,8 @@ class TradeService:
     def __init__(self, store: TradeStore, backend, messenger, recognizer, settings, clock=time.time, *,
                  posting_classifier=None, group_product_reader=None, group_rule_routes=(), group_rule_catalog=None,
                  group_rule_reply=None, group_rule_outbound=None, new_seller_reader=None, posting_roster_reader=None,
-                 posting_product_reader=None, posting_outbound=None, group_route_reader=None, native_groups=False):
+                 posting_product_reader=None, posting_outbound=None, group_route_reader=None, native_groups=False,
+                 sale_reader=None):
         if store.scope != settings.scope:
             raise ValueError("store and deployment scopes must match")
         self.store = store
@@ -95,6 +98,8 @@ class TradeService:
         self.test_purchase_quotes = WeComTestPurchaseQuotes(self)
         self.group_arrival_push = WeComGroupArrivalPush(self)
         self.new_seller = WeComNewSeller(self, new_seller_reader)
+        self.sale_configuration = SaleConfiguration(self)
+        self.sale_announcements = SaleAnnouncements(self, sale_reader)
         self.message_supplies = GroupMessageSupplies(self)
         self.alliance_recall = None
 
@@ -313,6 +318,11 @@ class TradeService:
                 if isolated:
                     batch["group_rule_isolated"] = True
             batch["events"].append(event)
+            if event["type"] == "wechat.message" and batch["group_id"] and not recovered:
+                # A quiet batch may straddle a disable/re-enable, even within the same second.
+                activation = self.sale_configuration.effective(_coordinates(event)).get("activation_id")
+                if activation:
+                    batch.setdefault("sale_activations", {})[event["event_id"]] = activation
             if gate := self.new_seller.intake_gate(event):
                 batch.setdefault("new_seller_intake", {})[event["event_id"]] = gate
             received_at = float(self.clock())
@@ -412,6 +422,7 @@ class TradeService:
         self.test_purchase_quotes.run()
         arrival_due = self.group_arrival_push.run()
         self.new_seller.run()
+        self.sale_announcements.run()
         if arrival_due:
             later.insert(0, self._later("wecom-group-arrival-push", min(arrival_due), "复核企微同日到货"))
         if group_rule_due:
@@ -567,7 +578,8 @@ class TradeService:
         with self.store.transaction():
             if not self._same_batch_version(batch):
                 return
-            batch = self.store.put("batch", batch["id"], {**batch, "state": "processing", "merchant_id": merchant})
+            batch = self.store.put("batch", batch["id"], {**batch, "state": "processing", "merchant_id": merchant,
+                                                          "member_role": member.get("member_role")})
             if claims and all(event["event_id"] in claims or event["event_id"] in patrol_violations for event in batch["events"]):
                 self.store.put("batch", batch["id"], {**batch, "state": "processed"})
                 return
@@ -629,9 +641,7 @@ class TradeService:
         if seller and seller.get("status") != "not_seller":
             reasons = list(seller.get("reasons", []))
             if (direct_seller and not self.message_supplies.accepts(batch, member)
-                    or not direct_seller and any(intent.get("intent") == "sell"
-                    and any(self.group_product_posts.get(event_id) is None for event_id in intent.get("source_message_ids", []))
-                    for intent in batch["recognition"]["intents"])):
+                    or not direct_seller and not self.group_product_posts.seller_sources_verified(batch)):
                 reasons.append("source_unverified")
             if reasons or seller.get("status") in {"needs_review", "unavailable"}:
                 reasons = list(dict.fromkeys(reasons or ["recognition_ambiguous"]))

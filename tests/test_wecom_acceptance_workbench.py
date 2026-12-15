@@ -393,7 +393,8 @@ def test_continuous_purchase_preview_reuses_catalog_and_has_no_business_side_eff
         assert text_message == {"text": text} and model_input["context"] == {}
         serialized = json.dumps(body)
         for local_identity in (ACCOUNT, BINDING, GROUP, options.scope, "buyer-fixture", "seller-fixture",
-                               "chat-fixture", "unavailable-fixture", "merchant_id", "group_id", "message_id"):
+                               "chat-fixture", "unavailable-fixture", "merchant_id", "group_id",
+                               "sample-1", "sample-2", "sample-3", "sample-4"):
             assert local_identity not in serialized
         model_calls.append(text)
         if text == unavailable:

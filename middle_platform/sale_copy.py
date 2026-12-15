@@ -173,14 +173,14 @@ def compose_sale(trade, route, settings, items, number):
     timed = False
     for item in items:
         line = "已售"
+        seconds = item.get("elapsed_seconds")
+        if type(seconds) is int and 0 < seconds <= limit:
+            line = f"发帖后仅用{_duration(seconds)}就卖出了"
+            timed = True
         if multi:
             sku = sale_sku(item, trade)
             if not sku:
                 raise ValueError("多品帖缺少可核实的商品规格")
-            line = f"{sku} 已售"
-        seconds = item.get("elapsed_seconds")
-        if type(seconds) is int and 0 < seconds <= limit:
-            line += f"（{_duration(seconds)}）"
-            timed = True
+            line = f"{sku} {line}"
         lines.append(line)
     return {"text": "\n".join(lines), "types": ["fast" if timed else "normal"], "ai": False}

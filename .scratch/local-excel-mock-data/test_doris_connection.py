@@ -125,7 +125,7 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
     if send_enabled and group_outbound:
         action, = result["actions"]
         assert action["status"] == "submitted"
-        assert action["text"] == "已售（8秒）" and action["ai"] is False
+        assert action["text"] == "发帖后仅用8秒就卖出了" and action["ai"] is False
         assert quotes == [{"conversation_id": harness.route["group_id"], "message_id": original["message_id"],
                            "text": action["text"]}]
     else:

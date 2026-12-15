@@ -391,7 +391,7 @@ function renderSales(ctx) {
     <p class="admin-help">通用配置 v${escape(ctx, snapshot.global.version)}${entry ? ` · 本群配置 v${escape(ctx, entry.version)}` : ""}${entry?.activated_at ? ` · 本次启用 ${escape(ctx, ctx.formatTime(entry.activated_at, true))}` : ""}</p>
     <form class="admin-sale-form">
       <h3>跟踪与频率</h3><div class="admin-field-grid">${Object.entries(SALE_LIMITS).map(([name, label]) => editor(name, label)).join("")}</div>
-      <p class="admin-help">单品帖回复“已售”，多品帖逐项列出已售商品。从首次发帖到支付成功的用时不超过上限时，两种帖子都显示成交用时。</p>
+      <p class="admin-help">从本群首次发帖到买家付款，耗时在上限内就写明多久卖出，超过上限只写“已售”。多品帖逐行列出机型和规格。</p>
       <div class="actions">${button(ctx, "预览草稿", "admin-sale-preview", {disabled: busy})}
       ${editable ? button(ctx, "保存配置", "admin-sale-save", {className: "primary", disabled: busy}) : ""}</div>
       ${preview ? `<div class="admin-field-grid" data-sale-preview>

@@ -103,14 +103,21 @@ def test_ineligible_sources_cannot_prove_active_purchase(group, source):
 
 
 @pytest.mark.parametrize("slots, prefix", [(1, ""), (3, "iPhone 15 Pro 256G ")])
-@pytest.mark.parametrize("seconds, minutes, suffix", [
-    (30, 10, "（30秒）"), (481, 10, "（8分钟1秒）"), (600, 10, "（10分钟）"), (601, 10, ""),
-    (601, 15, ""), (300, 5, "（5分钟）"), (301, 5, ""), (None, 10, ""), (0, 10, ""),
+@pytest.mark.parametrize("seconds, minutes, text, kind", [
+    (30, 10, "发帖后仅用30秒就卖出了", "fast"),
+    (481, 10, "发帖后仅用8分钟1秒就卖出了", "fast"),
+    (600, 10, "发帖后仅用10分钟就卖出了", "fast"),
+    (601, 10, "已售", "normal"),
+    (601, 15, "已售", "normal"),
+    (300, 5, "发帖后仅用5分钟就卖出了", "fast"),
+    (301, 5, "已售", "normal"),
+    (None, 10, "已售", "normal"),
+    (0, 10, "已售", "normal"),
 ])
-def test_elapsed_time_depends_on_the_payment_not_the_post_size(slots, prefix, seconds, minutes, suffix):
+def test_elapsed_time_depends_on_the_payment_not_the_post_size(slots, prefix, seconds, minutes, text, kind):
     item = {**PHONE, "slot_count": slots, "elapsed_seconds": seconds}
     result = compose_sale(None, None, {**DEFAULTS, "fast_minutes": minutes}, [item], 3)
-    assert result == {"text": f"{prefix}已售{suffix}", "types": ["fast" if suffix else "normal"], "ai": False}
+    assert result == {"text": prefix + text, "types": [kind], "ai": False}
 
 
 @pytest.mark.parametrize("title, sku", [
@@ -153,4 +160,5 @@ def test_same_model_units_keep_independent_durations_even_with_matching_purchase
              {**PHONE, "commodity_id": 124, "slot_count": 2, "slot_index": 2, "elapsed_seconds": 33}]
     for number in (3, 4):
         result = compose_sale(group.service, group.route, DEFAULTS, items, number)
-        assert result == {"text": "iPhone 15 Pro 256G 已售\niPhone 15 Pro 256G 已售（33秒）", "types": ["fast"], "ai": False}
+        assert result == {"text": "iPhone 15 Pro 256G 已售\niPhone 15 Pro 256G 发帖后仅用33秒就卖出了",
+                          "types": ["fast"], "ai": False}

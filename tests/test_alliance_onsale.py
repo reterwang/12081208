@@ -35,9 +35,10 @@ class Catalog:
         self.models = dict(models)
 
     def lookup(self, query, brand="", limit=8):
-        for text, models in self.models.items():
-            if text in query:
-                return {"match_type": "exact", "candidates": models}
+        hits = [(text, models) for text, models in self.models.items() if text in query]
+        if hits:
+            text, models = max(hits, key=lambda item: len(item[0]))
+            return {"match_type": "exact", "candidates": models}
         return {"match_type": "none", "candidates": []}
 
 
@@ -104,7 +105,7 @@ def test_refresh_stores_seller_group_and_source_fields(tmp_path):
          "group_name": "侠客联盟麒麟贸易群", "group_state": 1},
     ]
     client = QueuedClient([[row("2001", seller_uid="77")],
-                           [row("2002", seller_uid="88", title="iPhone 15 Pro Max 256G")],
+                           [row("2002", seller_uid="88", title="iPhone 15 Pro 256G 银色")],
                            membership])
     source = pool(tmp_path, client, catalog=catalog)
     status = source.refresh()
@@ -236,7 +237,7 @@ def test_matches_enforces_battery_range_strictly(tmp_path):
     assert all(candidate["matched_fields"].get("battery") is True for candidate in result["candidates"])
 
 
-def test_matches_enforces_condition_options(tmp_path):
+def test_matches_scores_condition_options_without_hard_filter(tmp_path):
     catalog = Catalog({"iPhone 15 Pro": [{"brand": "Apple", "model": "iPhone 15 Pro"}]})
     client = QueuedClient([[row("2001", title="iPhone 15 Pro 256G", text="电池90 小花靓"),
                             row("2002", title="iPhone 15 Pro 256G", text="电池90 小花"),
@@ -245,8 +246,54 @@ def test_matches_enforces_condition_options(tmp_path):
     source.refresh()
     result = source.matches({"model": "iPhone 15 Pro", "capacity": "256G",
                              "options": {"condition": ["小花靓", "靓机"]}})
+    assert {candidate["id"] for candidate in result["candidates"]} == {"2001", "2002", "2003"}
+    conditioned = {candidate["id"] for candidate in result["candidates"]
+                   if candidate["matched_fields"].get("condition") is True}
+    assert conditioned == {"2001", "2003"}
+
+
+def test_matches_enforces_color_hard_filter(tmp_path):
+    catalog = Catalog({"iPhone 15 Pro": [{"brand": "Apple", "model": "iPhone 15 Pro"}]})
+    client = QueuedClient([[row("2001", title="iPhone 15 Pro 256G 黑色"),
+                            row("2002", title="iPhone 15 Pro 256G 白色"),
+                            row("2003", title="iPhone 15 Pro 256G 银色")], [], []])
+    source = pool(tmp_path, client, catalog=catalog)
+    source.refresh()
+    result = source.matches({"model": "iPhone 15 Pro", "capacity": "256G", "color": "黑色"})
+    assert [candidate["id"] for candidate in result["candidates"]] == ["2001"]
+    assert result["candidates"][0]["matched_fields"].get("color") is True
+    unmentioned = source.matches({"model": "iPhone 15 Pro", "capacity": "256G"})
+    assert {candidate["id"] for candidate in unmentioned["candidates"]} == {"2001", "2002", "2003"}
+    assert not any(candidate["matched_fields"].get("color") is True
+                   for candidate in unmentioned["candidates"])
+
+
+def test_matches_enforces_color_options_hard_filter(tmp_path):
+    catalog = Catalog({"iPhone 15 Pro": [{"brand": "Apple", "model": "iPhone 15 Pro"}]})
+    client = QueuedClient([[row("2001", title="iPhone 15 Pro 256G 黑色"),
+                            row("2002", title="iPhone 15 Pro 256G 白色"),
+                            row("2003", title="iPhone 15 Pro 256G 银色")], [], []])
+    source = pool(tmp_path, client, catalog=catalog)
+    source.refresh()
+    result = source.matches({"model": "iPhone 15 Pro", "options": {"color": ["黑色", "银色"]}})
     assert {candidate["id"] for candidate in result["candidates"]} == {"2001", "2003"}
-    assert all(candidate["matched_fields"].get("condition") is True for candidate in result["candidates"])
+
+
+def test_matches_model_exact_does_not_leak_variants(tmp_path):
+    catalog = Catalog({"iPhone 15 Pro": [{"brand": "Apple", "model": "iPhone 15 Pro"}],
+                       "iPhone 15 Pro Max": [{"brand": "Apple", "model": "iPhone 15 Pro Max"}]})
+    client = QueuedClient([[row("2001", title="iPhone 15 Pro 256G 黑色"),
+                            row("2002", title="iPhone 15 Pro Max 256G 银色"),
+                            row("2003", title="苹果 15 ProMax 256G 蓝色"),
+                            row("2004", title="苹果 15 Pro256G 白色")], [], []])
+    source = pool(tmp_path, client, catalog=catalog)
+    source.refresh()
+    assert {candidate["id"] for candidate in
+            source.matches({"model": "iPhone 15 Pro"})["candidates"]} == {"2001", "2004"}
+    assert {candidate["id"] for candidate in
+            source.matches({"model": "iPhone 15 Pro Max"})["candidates"]} == {"2002", "2003"}
+    assert {candidate["id"] for candidate in
+            source.matches({"model": "15 Pro"})["candidates"]} == {"2001", "2004"}
 
 
 def test_matches_enforces_capacity_options(tmp_path):

@@ -66,6 +66,41 @@ def _compact(value):
     return re.sub(r"\s+", "", str(value or "")).casefold()
 
 
+def _model_token_present(model_key, text):
+    """Exact model presence with a trailing ASCII letter boundary.
+
+    ``iPhone 18 Pro`` must not match ``iPhone 18 Pro Max`` or ``iPhone 18
+    ProMax``. Digits and non-ASCII characters may follow the token so that
+    glued capacity suffixes (``iPhone 18 Pro 256G``) and Chinese descriptors
+    (``iPhone 18 Pro 原色``) still count as the same model.
+    """
+    start = text.find(model_key)
+    while start != -1:
+        end = start + len(model_key)
+        if end >= len(text) or not (text[end].isascii() and text[end].isalpha()):
+            return True
+        start = text.find(model_key, start + 1)
+    return False
+
+
+def _model_keys(value):
+    """Compact model tokens including a brand-prefix-stripped fallback.
+
+    Seller titles often drop the brand prefix (``苹果 15 ProMax`` for
+    ``iPhone 15 Pro Max``), so the bare suffix is tried as well. The
+    trailing-letter boundary in :func:`_model_token_present` still keeps
+    ``Pro`` apart from ``Pro Max``.
+    """
+    key = _compact(value)
+    keys = {key}
+    stripped = key
+    while stripped.startswith(("apple", "iphone")):
+        stripped = stripped[5:] if stripped.startswith("apple") else stripped[6:]
+    if stripped != key:
+        keys.add(stripped)
+    return keys
+
+
 def _clean_text(value, limit=240):
     text = str(value or "")
     return text if len(text) <= limit else text[:limit]
@@ -447,8 +482,12 @@ class AllianceOnsalePool:
             extracted = {}
         text = _normalized(row["title"]) + _normalized(row["raw_text"])
         model = branch.get("model")
-        if model and _compact(model) not in _compact(extracted.get("model") or "") + _compact(text):
-            return 0, {}
+        if model:
+            model_keys = _model_keys(model)
+            if not any(_model_token_present(key, _compact(extracted.get("model") or ""))
+                       or _model_token_present(key, _compact(text))
+                       for key in model_keys):
+                return 0, {}
         capacity = branch.get("capacity")
         if capacity and (_normalized(capacity) not in text
                          and _normalized(capacity) != _normalized(extracted.get("capacity") or "")):
@@ -469,6 +508,8 @@ class AllianceOnsalePool:
                       or _normalized(str(choice)) == _normalized(extracted.get(field) or "")
                       for choice in choices)
             if not hit:
+                if field == "condition":
+                    continue
                 return 0, {}
             score += 3 if field == "capacity" else 2
             matched[field] = True
@@ -481,10 +522,17 @@ class AllianceOnsalePool:
             if options.get(field):
                 continue
             token = branch.get(field)
-            if token and (_normalized(token) in text
-                          or _normalized(token) == _normalized(extracted.get(field) or "")):
-                score += 2
-                matched[field] = True
+            if not token:
+                continue
+            hit = (_normalized(token) in text
+                   or _normalized(token) == _normalized(extracted.get(field) or ""))
+            if field == "color":
+                if not hit:
+                    return 0, {}
+            elif not hit:
+                continue
+            score += 2
+            matched[field] = True
         battery_min = branch.get("battery_min")
         battery_max = branch.get("battery_max")
         if battery_min is not None or battery_max is not None:

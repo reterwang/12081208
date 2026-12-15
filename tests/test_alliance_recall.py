@@ -1,6 +1,8 @@
 """Offline unit coverage for demand-side alliance recall and recommendation."""
 
 import json
+import threading
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -9,7 +11,7 @@ from middle_platform.alliance_recall import CHECK_KIND, REPLY_KIND, AllianceDema
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.posting_compliance import wecom_event_id
 from middle_platform.store import TradeStore
-from middle_platform.wecom_group_outbound import OfflineWeComChannel, WeComGroupOutbound
+from middle_platform.wecom_group_outbound import OfflineWeComChannel, WeComExecChannel, WeComGroupOutbound
 from middle_platform.wecom_group_rules import route_key
 from tests.test_trade_business import Clock
 
@@ -449,3 +451,75 @@ def test_send_due_skips_partial_without_candidates(tmp_path):
     record = harness.recall.check(demand, ROUTE)
     assert record["state"] == "partial"
     assert harness.recall.send_due() == 0
+
+
+def test_send_due_dispatches_all_due_records_without_five_cap(tmp_path):
+    harness = Harness(tmp_path, candidates=[])
+    for index in range(7):
+        event = harness.source_event(message_id=f"msg-{index}")
+        harness.demand(event["event_id"], demand_id=f"demand-{index}")
+    assert harness.recall.refresh_active() == 7
+    assert harness.recall.send_due() == 7
+    assert len(harness.recall.outbound.channel.calls) == 7
+
+
+def test_refresh_active_checks_concurrently(tmp_path):
+    class SlowPool:
+        def __init__(self):
+            self.active = 0
+            self.peak = 0
+            self.lock = threading.Lock()
+
+        def status(self):
+            return {"enabled": True, "available": True, "complete": True,
+                    "total_rows": 0, "model_extracted": 0, "observed_at": 100.0, "last_error": ""}
+
+        def matches(self, filters, *, limit=20, active_only=False):
+            with self.lock:
+                self.active += 1
+                self.peak = max(self.peak, self.active)
+            time.sleep(0.2)
+            with self.lock:
+                self.active -= 1
+            return {"source": "alliance_onsale", "dataset_id": "alliance-onsale-v1", "available": True,
+                    "complete": True, "observed_at": 100.0, "total_rows": 0, "candidates": []}
+
+    harness = Harness(tmp_path, candidates=[])
+    slow = SlowPool()
+    harness.recall.pool = slow
+    for index in range(4):
+        harness.demand(demand_id=f"demand-{index}")
+    assert harness.recall.refresh_active() == 4
+    assert slow.peak >= 2
+
+
+def test_send_due_dispatches_concurrently(tmp_path):
+    harness = Harness(tmp_path, candidates=[])
+    state = {"active": 0, "peak": 0, "lock": threading.Lock()}
+
+    def transport(client, command, data):
+        with state["lock"]:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        time.sleep(0.2)
+        with state["lock"]:
+            state["active"] -= 1
+        return {"code": "200", "type": command, "client": client, "data": {}}
+
+    channel = WeComExecChannel(
+        transport=transport,
+        client_for=lambda route: 7,
+        roster_reader=lambda route: {"route": dict(route), "members": [
+            {"merchant_id": "buyer", "member_id": "buyer", "current": True,
+             "verified": True, "mentionable": True}]},
+        merchant_for=lambda route, member: "buyer")
+    outbound = WeComGroupOutbound(harness.store, harness.clock, channel=channel,
+                                  source_current=lambda event, sending=False: True)
+    harness.service.group_replies.outbound = outbound
+    harness.recall.outbound = outbound
+    for index in range(4):
+        event = harness.source_event(message_id=f"msg-{index}")
+        harness.demand(event["event_id"], demand_id=f"demand-{index}")
+    assert harness.recall.refresh_active() == 4
+    assert harness.recall.send_due() == 4
+    assert state["peak"] >= 2

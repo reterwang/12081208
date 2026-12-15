@@ -11,6 +11,7 @@ same link instead of creating duplicate collections.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import re
 from datetime import datetime
@@ -63,19 +64,32 @@ class AllianceDemandRecall:
     """Recall, recommendation and outbound orchestration for group purchases."""
 
     def __init__(self, service, pool, *, endpoint=None, model="", max_candidates=20, max_picks=15,
-                 outbound=None):
+                 outbound=None, workers=8, send_workers=4, send_limit=None):
         if type(max_candidates) is not int or not 1 <= max_candidates <= 50:
             raise ValueError("alliance candidate cap must be between 1 and 50")
         if type(max_picks) is not int or not 1 <= max_picks <= 15:
             raise ValueError("alliance recommendation picks must be between 1 and 15")
+        if type(workers) is not int or not 1 <= workers <= 16:
+            raise ValueError("alliance check workers must be between 1 and 16")
+        if type(send_workers) is not int or not 1 <= send_workers <= 16:
+            raise ValueError("alliance send workers must be between 1 and 16")
+        if send_limit is not None and (type(send_limit) is not int or send_limit < 1):
+            raise ValueError("alliance send limit must be a positive integer or None")
         self.service = service
         self.pool = pool
         self.endpoint = endpoint
         self.model = model
         self.max_candidates = max_candidates
         self.max_picks = max_picks
+        self.workers = workers
+        self.send_workers = send_workers
+        self.send_limit = send_limit
         self.outbound = service.group_replies.outbound if outbound is None else outbound
         self.live_since = service.clock() if outbound is not None else None
+        self._check_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.workers, thread_name_prefix="alliance-check")
+        self._send_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.send_workers, thread_name_prefix="alliance-send")
 
     @property
     def store(self):
@@ -122,7 +136,8 @@ class AllianceDemandRecall:
         pool = self.pool.status() if self.pool is not None else None
         return {"enabled": self.available, "pool": pool,
                 "outbound_transport": "weiling_loopback" if self.live_since is not None else None,
-                "recommendation_model": self.model or None, "max_picks": self.max_picks}
+                "recommendation_model": self.model or None, "max_picks": self.max_picks,
+                "workers": self.workers, "send_workers": self.send_workers}
 
     def _recommend(self, filters, candidates):
         if not (self.endpoint and self.model) or not candidates:
@@ -249,9 +264,9 @@ class AllianceDemandRecall:
         if self.pool is None:
             return 0
         routes = self.service.group_whitelist.routes() if self.service.group_whitelist.managed else {}
-        checked = 0
+        targets = []
         for demand in reversed(self.store.list("demand")):
-            if checked >= limit:
+            if len(targets) >= limit:
                 break
             if demand.get("state") not in ("active", "partial") or demand.get("human_paused"):
                 continue
@@ -259,12 +274,26 @@ class AllianceDemandRecall:
             route = next((entry for entry in routes.values() if entry.get("group_id") == group_id), None)
             if route is None:
                 continue
+            targets.append((demand, route))
+        if not targets:
+            return 0
+        futures = [self._check_executor.submit(self._check_record, demand, route)
+                   for demand, route in targets]
+        checked = 0
+        for future in futures:
             try:
-                self.check(demand, route)
-            except (IntegrationUnavailable, ValueError, TypeError):
+                if future.result():
+                    checked += 1
+            except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
                 continue
-            checked += 1
         return checked
+
+    def _check_record(self, demand, route):
+        try:
+            self.check(demand, route)
+            return True
+        except (IntegrationUnavailable, ValueError, TypeError):
+            return False
 
     def _in_work_window(self, route):
         try:
@@ -289,53 +318,67 @@ class AllianceDemandRecall:
             return "workbench_control_disallowed"
         return None
 
-    def send_due(self, *, limit=5):
+    def send_due(self, *, limit=None):
         if self.pool is None:
             return 0
-        sent = 0
+        if limit is None:
+            limit = self.send_limit
+        targets = []
         for record in reversed(self.store.list(CHECK_KIND)):
-            if sent >= limit:
+            if limit is not None and len(targets) >= limit:
                 break
             if record.get("state") not in ("matched", "empty") or not record.get("text"):
                 continue
             demand = self.store.get("demand", record["demand_id"])
             if not demand or demand.get("state") not in ("active", "partial") or demand.get("human_paused"):
                 continue
-            if not record.get("source_event_id"):
-                prior = self.store.get(REPLY_KIND, record["demand_id"])
-                if prior is None:
-                    self.store.put(REPLY_KIND, record["demand_id"], {"route": record["route"],
-                        "demand_id": record["demand_id"], "condition_version": record.get("condition_version"),
-                        "status": "blocked", "reason": "demand_source_unavailable", "created_at": self.service.clock()},
-                        expected_version=0)
+            targets.append((record, demand))
+        if not targets:
+            return 0
+        futures = [self._send_executor.submit(self._send_record, record, demand)
+                   for record, demand in targets]
+        sent = 0
+        for future in futures:
+            try:
+                if future.result():
+                    sent += 1
+            except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
                 continue
-            if record.get("assistant_mentioned") is not True:
-                prior = self.store.get(REPLY_KIND, record["demand_id"])
-                if prior is None:
-                    self.store.put(REPLY_KIND, record["demand_id"], {"route": record["route"],
-                        "demand_id": record["demand_id"], "condition_version": record.get("condition_version"),
-                        "status": "blocked", "reason": "assistant_not_mentioned", "created_at": self.service.clock()},
-                        expected_version=0)
-                continue
-            prior = self.store.get(REPLY_KIND, record["demand_id"])
-            if self.live_since is not None:
-                source = self.store.event_record(record["source_event_id"])
-                if (not source or source["payload"].get("occurred_at", 0) <= self.live_since
-                        or prior and prior.get("action_key")):
-                    continue
-            if (prior and prior.get("status") == "submitted"
-                    and prior.get("condition_version") == record.get("condition_version")):
-                continue
-            reason = self._send_gate(record, demand)
-            if reason:
-                if prior is None:
-                    self.store.put(REPLY_KIND, record["demand_id"], {"route": record["route"],
-                        "demand_id": record["demand_id"], "condition_version": record["condition_version"],
-                        "status": "blocked", "reason": reason, "created_at": self.service.clock()}, expected_version=0)
-                continue
-            if self._start(record, demand):
-                sent += 1
         return sent
+
+    def _send_record(self, record, demand):
+        """Send one due check record; independent so send_due can fan out concurrently."""
+        if not record.get("source_event_id"):
+            self._block_reply(record, "demand_source_unavailable")
+            return False
+        if record.get("assistant_mentioned") is not True:
+            self._block_reply(record, "assistant_not_mentioned")
+            return False
+        prior = self.store.get(REPLY_KIND, record["demand_id"])
+        if self.live_since is not None:
+            source = self.store.event_record(record["source_event_id"])
+            if (not source or source["payload"].get("occurred_at", 0) <= self.live_since
+                    or prior and prior.get("action_key")):
+                return False
+        if (prior and prior.get("status") == "submitted"
+                and prior.get("condition_version") == record.get("condition_version")):
+            return False
+        reason = self._send_gate(record, demand)
+        if reason:
+            self._block_reply(record, reason)
+            return False
+        return self._start(record, demand)
+
+    def _block_reply(self, record, reason):
+        prior = self.store.get(REPLY_KIND, record["demand_id"])
+        if prior is None:
+            try:
+                self.store.put(REPLY_KIND, record["demand_id"], {"route": record["route"],
+                    "demand_id": record["demand_id"], "condition_version": record.get("condition_version"),
+                    "status": "blocked", "reason": reason, "created_at": self.service.clock()},
+                    expected_version=0)
+            except (ValueError, TypeError):
+                pass
 
     def _start(self, record, demand):
         route = record["route"]

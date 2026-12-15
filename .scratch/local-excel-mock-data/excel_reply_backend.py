@@ -34,6 +34,9 @@ USER_CONFIG = {
     "multigroup_workers": 8,
     "multigroup_batch_limit": 20,
     "multigroup_lease_seconds": 1800,
+    "alliance_workers": 8,
+    "alliance_send_workers": 4,
+    "alliance_send_limit": None,
     "check": False,
 }
 
@@ -388,7 +391,10 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
                     if shortlink["enabled"] and service.settings.send_enabled else None)
         service.alliance_recall = AllianceDemandRecall(service, pool, outbound=outbound,
             endpoint=getattr(service.recognizer, "endpoint", None),
-            model=getattr(service.recognizer, "model", "") or "")
+            model=getattr(service.recognizer, "model", "") or "",
+            workers=USER_CONFIG["alliance_workers"],
+            send_workers=USER_CONFIG["alliance_send_workers"],
+            send_limit=USER_CONFIG["alliance_send_limit"])
     service.backend = backend
     service.recognizer.direct_seller_supply = False
     service.message_supplies = GroupMessageSupplies(service)

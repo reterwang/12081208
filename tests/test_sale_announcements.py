@@ -5,12 +5,13 @@ from threading import Event
 
 import pytest
 
+from middle_platform import sale_announcements
 from middle_platform.recognition import CatalogTradeRecognizer
 from middle_platform.wecom_group_outbound import OfflineWeComChannel, WeComExecChannel, WeComGroupOutbound
 from middle_platform.wecom_group_rules import BEIJING, route_key
 from tests.test_catalog_purchase_trade import ScriptedModel, catalog, tool_call
 from tests.test_doris_supply import QueuedClient, backend as supply_backend, commodity
-from tests.test_group_posting_compliance import PostingHarness, PURCHASE, forbid_network
+from tests.test_group_posting_compliance import PostingHarness, forbid_network
 from tests.test_workbench_wecom_group_rules import run
 
 
@@ -67,12 +68,15 @@ class Sales(PostingHarness):
                                    merchant_for=lambda route, sender: sender)
         self.engine.outbound = WeComGroupOutbound(self.store, self.clock, channel, self.service.wecom_source_current)
 
-    def post(self, *codes, sender="seller", duplicate=None, **envelope):
+    def post(self, *codes, sender="seller", duplicate=None, titles=None, **envelope):
         links = [LINK + code for code in codes]
+        lines = []
         for code, link in zip(codes, links):
+            title = (titles or {}).get(code, "iPhone 15 Pro 256G")
             self.facts.setdefault(link, {"commodity_id": code, "seller_uid": "uid-" + sender,
-                "commodity_title": "iPhone 15 Pro 256G", "commodity_state": 1, "orders": [], "reason": ""})
-        text = "\n".join("出 iPhone 15 Pro 256G 价格 3200 " + link for link in links)
+                "commodity_title": title, "commodity_state": 1, "orders": [], "reason": ""})
+            lines.append(f"出 {title} 价格 3200 {link}")
+        text = "\n".join(lines)
         event = self.event(text, sender=sender, **envelope)
         if duplicate:
             event["content"]["wecom_posting"]["confirmed_duplicate_of_message_id"] = duplicate["message_id"]
@@ -100,30 +104,48 @@ def sales(tmp_path):
     return Sales(tmp_path)
 
 
-def test_regular_cycle_preserves_case_original_and_payment_time(sales):
-    sales.configure(fast_minutes=8, purchase_every=1)
-    event = sales.post("AaBbcC")
+def on_next_copy(monkeypatch, effect):
+    compose = sale_announcements.compose_sale
+
+    def compose_once(*args):
+        monkeypatch.setattr(sale_announcements, "compose_sale", compose)
+        result = compose(*args)
+        effect()
+        return result
+
+    monkeypatch.setattr(sale_announcements, "compose_sale", compose_once)
+
+
+@pytest.mark.parametrize("title, elapsed, text, kind", [
+    ("iPhone 15 Pro 256G", 480, "已售（8分钟）", "fast"),
+    ("", 600, "已售（10分钟）", "fast"),
+    ("iPhone 15 Pro 256G", 601, "已售", "normal"),
+])
+def test_regular_cycle_preserves_case_original_and_payment_time(sales, title, elapsed, text, kind):
+    event = sales.post("AaBbcC", titles={"AaBbcC": title})
     sales.ingest(event)
     sales.run()
     assert len(sales.data()["posts"]) == 1
     assert sales.data()["posts"][0]["short_link"] == LINK + "AaBbcC"
     assert sales.store.list("batch")[0]["member_role"] == "merchant"
     assert not sales.native.calls
-    sales.pay("AaBbcC", event["occurred_at"] + 8 * 60)
-    run(sales, 9 * 60 - 31)
+    paid = event["occurred_at"] + elapsed
+    sales.pay("AaBbcC", paid)
+    run(sales, paid + 60 - sales.clock())
     call, = sales.native.calls
     assert call["operation"] == "native_quote" and not call["mention_member_ids"] and call["route"] == sales.route
     assert call["quote"] == {**{k: event[k] for k in ("sender_id", "message_id", "event_id")},
                              "text": event["content"]["text"]}
-    assert "恭喜老板" in call["text"] and "3200" not in call["text"]
+    assert call["text"] == text
     record, = sales.data()["records"]
-    assert record["elapsed_seconds"] == 480 and record["discovered_at"] == sales.clock()
+    assert record["elapsed_seconds"] == elapsed and record["discovered_at"] == sales.clock()
     assert record["confirmed"] and record["eligible"] and record["status"] == "submitted"
     action, = sales.data()["actions"]
     assert action["action_id"] == record["action_id"] and action["receipt_id"]
     assert action["status"] == "submitted" and action["delivery"] == "unverified"
     view = sales.client.post(PATH + "/records", headers=sales.csrf, json={"route": sales.route}).json
-    assert view["actions"] == [action] and action["types"] == ["fast", "purchase"]
+    assert view["actions"] == [action] and action["text"] == text
+    assert action["types"] == [kind] and action["ai"] is False
     assert view["records"] == [record] and view["posts"][0]["source_text"] == event["content"]["text"]
     assert view["metrics"]["submitted_count"] == view["metrics"]["confirmed_count"] == 1
     assert not sales.channel.calls
@@ -214,7 +236,7 @@ def test_each_order_requires_matching_seller_valid_record_and_paid_timestamp(sal
     sales.pay("item", order_id="missing", order_pay_time=None)
     sales.pay("item", order_id="future", at=int(sales.clock()) + 1)
     for status in (20, 30, 40, 41, 50, 60, 90, 91):
-        sales.pay("item", order_id=str(status), order_status=status)
+        sales.pay("item", post["occurred_at"] + 30, order_id=str(status), order_status=status)
     run(sales)
     records = sales.records()
     assert all(records[key]["status"] == "skipped" for key in ("190", "191", "200", "210", "before"))
@@ -222,7 +244,7 @@ def test_each_order_requires_matching_seller_valid_record_and_paid_timestamp(sal
         "other", "invalid", "missing", "future", "10", "110", "111", "120", "220", "230", "240", "888"))
     action, = sales.data()["actions"]
     assert action["order_ids"] == ["20", "30", "40", "41", "50", "60", "90", "91"]
-    assert action["commodity_ids"] == ["item"] and "8 台" not in action["text"]
+    assert action["commodity_ids"] == ["item"] and action["text"] == "已售（30秒）"
     assert sum(r["confirmed"] for r in records.values()) == 8
 
 
@@ -242,7 +264,25 @@ def test_first_post_starts_clock_latest_before_payment_is_quoted(sales):
     assert record["elapsed_seconds"] == 125 * 60
     assert record["message_id"] == target["message_id"]
     assert sales.native.calls[0]["quote"]["text"] == target["content"]["text"]
+    assert sales.native.calls[0]["text"] == "已售"
     assert len(sales.data()["posts"]) == 4
+
+
+@pytest.mark.parametrize("minutes, expected", [(5, "iPhone 15 Pro 256G 已售（5分钟）"), (4, "iPhone 15 Pro 256G 已售")])
+def test_repost_uses_quoted_slot_count_but_times_from_the_first_post(sales, minutes, expected):
+    sales.configure(fast_minutes=minutes)
+    first = sales.post("first")
+    sales.run()
+    sales.clock.advance(first["occurred_at"] + 180 - sales.clock())
+    sales.facts[LINK + "new"] = sales.facts[LINK + "first"]
+    target = sales.post("other", "new")
+    sales.run()
+    paid = first["occurred_at"] + 300
+    sales.pay("new", paid)
+    run(sales, paid - sales.clock())
+    call, = sales.native.calls
+    assert call["quote"]["message_id"] == target["message_id"] and call["text"] == expected
+    assert sales.records()["order-new"]["elapsed_seconds"] == 300
 
 
 @pytest.mark.parametrize("missing", ["first", "new"])
@@ -417,7 +457,7 @@ def test_repost_recognized_during_order_lookup_defers_the_older_quote(sales):
 
 
 @pytest.mark.parametrize("after_payment", [False, True])
-def test_delayed_repost_arriving_during_copy_is_checked_before_reservation(sales, after_payment):
+def test_delayed_repost_arriving_during_copy_is_checked_before_reservation(sales, after_payment, monkeypatch):
     first = sales.post("first")
     sales.run()
     sales.facts[LINK + "new"] = sales.facts[LINK + "first"]
@@ -426,13 +466,11 @@ def test_delayed_repost_arriving_during_copy_is_checked_before_reservation(sales
     discovered = sales.clock()
     delayed = []
 
-    def rewrite(prompt, text):
+    def receive_repost():
         delayed.append(sales.post("new", occurred_at=paid + (5 if after_payment else -5)))
-        return ""
 
-    sales.engine.writer = rewrite
+    on_next_copy(monkeypatch, receive_repost)
     sales.engine.run()
-    sales.engine.writer = None
     if not after_payment:
         assert not sales.native.calls and not sales.data()["actions"]
         assert sales.records()["order-first"]["status"] == "pending"
@@ -534,15 +572,19 @@ def test_unsynced_order_polling_ends_after_freshness_window(sales):
 
 
 def test_merge_one_original_distinct_units_and_later_only_new_payments(sales):
-    post = sales.post("one", "two", "three", "four", "five")
+    post = sales.post("one", "two", "three", "four", "five", titles={
+        "two": "iPhone 15 Pro 512G", "three": "iPhone 14 Pro 256G", "five": "iPhone 13 Pro 128G"})
     sales.run()
-    for code in ("one", "two", "three"):
-        sales.pay(code)
+    for code, seconds in (("three", 601), ("two", 600), ("one", 480)):
+        sales.pay(code, post["occurred_at"] + seconds)
     for code in ("four", "five"):
         sales.pay(code, order_status=10)
-    run(sales)
+    run(sales, post["occurred_at"] + 601 - sales.clock())
     first, = sales.data()["actions"]
-    assert len(first["order_ids"]) == 3 and "3 台" in first["text"]
+    assert len(first["order_ids"]) == 3 and first["types"] == ["fast"]
+    assert first["text"] == ("iPhone 15 Pro 256G 已售（8分钟）\niPhone 15 Pro 512G 已售（10分钟）\n"
+                             "iPhone 14 Pro 256G 已售")
+    assert sales.native.calls[0]["text"] == first["text"]
     assert sales.native.calls[0]["quote"]["text"] == post["content"]["text"]
     sales.clock.advance(310)
     sales.facts[LINK + "four"]["orders"][0].update(order_status=20, order_pay_time=int(sales.clock()))
@@ -554,7 +596,7 @@ def test_merge_one_original_distinct_units_and_later_only_new_payments(sales):
     run(sales)
     assert len(sales.native.calls) == 2
     assert sales.native.calls[1]["quote"] == sales.native.calls[0]["quote"]
-    assert "第5台" in sales.native.calls[1]["text"]
+    assert sales.native.calls[1]["text"] == "iPhone 13 Pro 128G 已售"
     assert sales.data()["actions"][1]["order_ids"] == ["order-five"]
     assert sales.records()["order-four"]["status"] == "rate_limited"
 
@@ -568,7 +610,43 @@ def test_same_product_with_two_links_only_counts_one_unit(sales):
     run(sales)
     action, = sales.data()["actions"]
     assert len(action["order_ids"]) == len(action["commodity_ids"]) == 2
-    assert "2 台" in action["text"]
+    assert len(action["text"].splitlines()) == 2
+
+
+def test_missing_spec_is_confirmed_but_skipped_before_group_selection(sales):
+    own = sales.post("missing", "known", titles={"missing": ""})
+    sales.run()
+    sales.pay("missing")
+    run(sales)
+    skipped, = sales.data()["records"]
+    assert skipped["confirmed"] and not skipped["eligible"] and not skipped["rate_limited"]
+    assert skipped["status"] == "skipped" and skipped["reason"] == "多品帖缺少可核实的商品规格"
+    assert not skipped["action_id"] and not sales.data()["actions"] and not sales.native.calls
+    sales.restart()
+    sales.pay("known", own["occurred_at"] + 60)
+    run(sales, own["occurred_at"] + 60 - sales.clock())
+    action, = sales.data()["actions"]
+    assert action["order_ids"] == ["order-known"] and action["number"] == action["seller_count"] == 1
+    assert action["text"] == "iPhone 15 Pro 256G 已售（1分钟）"
+    assert sales.records()["order-missing"] == skipped
+
+
+def test_missing_spec_cannot_win_a_slot_or_block_known_specs_in_the_same_post(sales):
+    first = sales.post("unknown", "known", titles={"unknown": ""})
+    sales.run()
+    sales.post("faster", "other", sender="seller-b", titles={"faster": ""})
+    sales.run()
+    for code in ("unknown", "known", "faster"):
+        sales.pay(code, first["occurred_at"] + 480)
+    run(sales, first["occurred_at"] + 480 - sales.clock())
+    call, = sales.native.calls
+    assert call["quote"]["message_id"] == first["message_id"] and call["text"] == "iPhone 15 Pro 256G 已售（8分钟）"
+    action, = sales.data()["actions"]
+    assert action["order_ids"] == ["order-known"] and action["commodity_ids"] == ["known"]
+    for order_id in ("order-unknown", "order-faster"):
+        skipped = sales.records()[order_id]
+        assert skipped["confirmed"] and skipped["status"] == "skipped" and not skipped["rate_limited"]
+        assert skipped["reason"] == "多品帖缺少可核实的商品规格"
 
 
 def test_unchanged_pending_orders_are_not_rewritten_and_failed_final_lookup_can_recover(sales):
@@ -649,14 +727,14 @@ def test_activation_during_quiet_batch_requires_the_exact_intake_activation(sale
 
 
 @pytest.mark.parametrize("change", ["deactivate", "remove_group", "outbound", "pause", "merchant", "refund", "expiry"])
-def test_final_check_uses_current_gates_and_prevents_replay(sales, change):
+def test_final_check_uses_current_gates_and_prevents_replay(sales, change, monkeypatch):
     sales.post("post")
     sales.run()
     order = sales.pay("post")
     previous = sales.backend.resolve_member
     control = sales.service.workbench_control
 
-    def writer(prompt, text):
+    def change_before_preflight():
         if change == "deactivate":
             sales.activate(False)
         elif change == "remove_group":
@@ -675,11 +753,10 @@ def test_final_check_uses_current_gates_and_prevents_replay(sales, change):
             order["order_status"] = 110
         elif change == "expiry":
             sales.clock.advance(70)
-        return text.splitlines()[0]
 
     if change == "expiry":
         sales.configure(freshness_minutes=1)
-    sales.engine.writer = writer
+    on_next_copy(monkeypatch, change_before_preflight)
     sales.engine.run()
     blocked, = sales.data()["actions"]
     assert blocked["status"] == "not_sent" and blocked["reason"] and blocked["seller_count"] == 0
@@ -687,7 +764,6 @@ def test_final_check_uses_current_gates_and_prevents_replay(sales, change):
     assert not sales.native.calls
     sales.service.workbench_control = control
     sales.backend.resolve_member = previous
-    sales.engine.writer = None
     order["order_status"] = 20
     sales.whitelist(True)
     if change in {"deactivate", "remove_group"}:
@@ -739,7 +815,8 @@ def test_hourly_quota_final_slot_prefers_least_exposed_then_shortest_and_advance
     run(sales)
     assert sales.records()["order-last"]["status"] == "submitted"
     assert all(sales.records()[key]["rate_limited"] for key in ("order-again", "order-another"))
-    assert sales.data()["actions"][2]["types"] == ["normal", "purchase"]
+    third = sales.data()["actions"][2]
+    assert third["types"] == ["normal"] and third["number"] == 3
     sales.clock.advance(300)
     sales.pay("rapid")
     run(sales)
@@ -793,14 +870,14 @@ def test_day_boundary_and_restart_reset_quotas_but_not_copy_sequence_or_order_id
     assert "工作时段" in sales.records()["order-night"]["reason"]
     sales.clock.advance(12 * 3600)
     sales.restart()
-    sales.post("tomorrow")
+    tomorrow = sales.post("tomorrow")
     sales.run()
-    sales.pay("tomorrow")
+    sales.pay("tomorrow", tomorrow["occurred_at"] + 30)
     run(sales)
     actions = sales.data()["actions"]
     assert [a["seller_count"] for a in actions] == [1, 2, 1]
     assert [a["number"] for a in actions] == [1, 2, 3]
-    assert "purchase" in actions[-1]["types"] and len(sales.native.calls) == 3
+    assert actions[-1]["text"] == "已售（30秒）" and len(sales.native.calls) == 3
     assert sales.records()["order-first"]["status"] == "submitted"
 
 
@@ -834,18 +911,18 @@ def test_only_submitted_receipts_consume_slots_and_advance_the_copy_sequence(sal
     assert [a["status"] for a in actions] == ["submitted", "submitted", "not_sent", "failed", "unknown", "submitted"]
     assert [a["number"] for a in actions] == [1, 2, 3, 3, 3, 3]
     assert [a["seller_count"] for a in actions] == [1, 2, 2, 2, 2, 3]
-    assert actions[-1]["types"] == ["fast", "purchase"]
+    assert actions[-1]["types"] == ["fast"]
     assert all(a["submitted_at"] is None for a in actions[2:5])
     run(sales, 3600)
     assert len(sales.native.calls) == 5 and sales.data()["actions"] == actions
 
 
 def test_concurrent_cycles_keep_one_reservation_without_blocking_readback_during_submission(sales):
-    event = sales.post("one", "two")
+    event = sales.post("one", "two", titles={"two": "iPhone 16 Pro 512G"})
     sales.post("competing", sender="seller-b")
     sales.run()
-    sales.pay("one")
-    sales.pay("two")
+    sales.pay("one", event["occurred_at"] + 15)
+    sales.pay("two", event["occurred_at"] + 30)
     calls = []
     entered, resume = Event(), Event()
 
@@ -882,6 +959,7 @@ def test_concurrent_cycles_keep_one_reservation_without_blocking_readback_during
     assert action["submitted_at"] == submitted_at == action["attempted_at"] + 310
     assert "群播报间隔" in sales.records()["order-competing"]["reason"]
     assert action["status"] == "submitted" and action["delivery"] == "unverified"
+    assert action["text"] == "iPhone 15 Pro 256G 已售（15秒）\niPhone 16 Pro 512G 已售（30秒）"
     assert calls == [(1, 11068, {"conversation_id": event["group_id"], "message_id": event["message_id"],
                                 "text": action["text"]})]
     assert not sales.native.calls
@@ -909,7 +987,8 @@ def test_interrupted_submission_survives_restart_and_a_changed_merge_set(sales):
     assert first["reason"] and first["attempted_at"] and first["submitted_at"] is None
     assert second["order_ids"] == ["order-three"] and second["status"] == "submitted" and second["number"] == 1
     assert calls == [11068] and len(sales.native.calls) == 1
-    assert "第3台" in sales.native.calls[0]["text"]
+    assert sales.native.calls[0]["text"].startswith("iPhone 15 Pro 256G 已售")
+    assert len(sales.native.calls[0]["text"].splitlines()) == 1
 
 
 def test_previous_work_window_is_never_replayed_after_a_polling_gap(sales):
@@ -924,29 +1003,24 @@ def test_previous_work_window_is_never_replayed_after_a_polling_gap(sales):
     assert not sales.native.calls
 
 
-def test_midnight_during_generation_rechecks_restock_and_daily_seller_count(sales):
+def test_midnight_during_composition_rechecks_daily_seller_count(sales, monkeypatch):
     rules = sales.service.group_rules
     sales.store.put(rules.settings_kind, route_key(sales.route), {
         "settings": {"work_start": "00:00", "work_end": "24:00"}})
-    sales.ingest(sales.event(PURCHASE))
     sales.post("first", "late")
     sales.run()
     sales.pay("first")
     run(sales)
-    assert "restock" in sales.data()["actions"][0]["types"]
+    assert sales.data()["actions"][0]["seller_count"] == 1
     before_midnight = datetime.fromtimestamp(sales.clock(), BEIJING).replace(hour=23, minute=59, second=59)
     sales.clock.advance(before_midnight.timestamp() - sales.clock())
     sales.pay("late")
 
-    def writer(prompt, text):
-        sales.clock.advance(2)
-        return text.splitlines()[0]
-
-    sales.engine.writer = writer
+    on_next_copy(monkeypatch, lambda: sales.clock.advance(2))
     run(sales)
     action = sales.data()["actions"][1]
     assert action["seller_count"] == 1 and action["number"] == 2
-    assert "restock" not in action["types"] and "今天" not in sales.native.calls[1]["text"]
+    assert action["types"] == ["normal"] and sales.native.calls[1]["text"] == "iPhone 15 Pro 256G 已售"
 
 
 def test_last_native_check_can_stop_a_quote_when_control_changes(sales):

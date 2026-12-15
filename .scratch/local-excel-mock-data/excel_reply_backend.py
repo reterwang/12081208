@@ -20,7 +20,6 @@ from middle_platform.group_message_supplies import GroupMessageSupplies
 from middle_platform.inbound import is_wecom_recovery
 from middle_platform.recognition import CatalogTradeRecognizer
 from middle_platform.posting_compliance import valid_id
-from middle_platform.sale_copy import model_writer
 from middle_platform.sale_facts import DorisSaleReader
 from sample_inventory import LocalSampleInventoryBackend
 from middle_platform.supply_bridge import SupplyBridge
@@ -393,8 +392,6 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
         catalog=getattr(service.recognizer, "catalog", None), whitelist=service.group_whitelist,
         shortlink=shortlink.get("client"))
     service.sale_announcements.reader = DorisSaleReader(client, bridge)
-    if getattr(service.recognizer, "endpoint", None) and getattr(service.recognizer, "model", None):
-        service.sale_announcements.writer = model_writer(service.recognizer.endpoint, service.recognizer.model)
     outbound = None
     if service.settings.send_enabled:
         import wecom_members

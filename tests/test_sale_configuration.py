@@ -3,13 +3,16 @@
 import pytest
 
 from middle_platform.wecom_group_rules import WeComGroupRules
-from middle_platform.wecom_group_whitelist import WeComGroupWhitelist
+from middle_platform.wecom_group_whitelist import WeComGroupWhitelist, route_key
 from tests.test_workbench_end_to_end import connected
 from tests.test_workbench_wecom_group_rules import case, offline
 from tests.test_workbench_wecom_group_whitelist import submission
 
 
 PATH = "/api/workbench/bridge/sale-announcements"
+OLD_COPY = {"normal_enabled": True, "normal_every": 1, "fast_enabled": False, "fast_every": 1,
+            "purchase_enabled": True, "purchase_every": 3, "restock_enabled": True, "restock_every": 1,
+            "prompt": "旧版自定义提示词"}
 
 
 def draft(snapshot, route=None):
@@ -34,22 +37,14 @@ def test_draft_preview_on_existing_installation_is_private_and_does_not_enable_o
     assert not any(row["enabled"] for row in snapshot["routes"])
     assert case.service.sale_configuration.active_route() is None
     change = draft(snapshot)
-    change["values"].update(fast_minutes=6, purchase_every=1, prompt="更简练一点")
-    prompts = []
-
-    def choose(prompt, text):
-        prompts.append(prompt)
-        return text.splitlines()[-1]
-
+    assert change["values"]["fast_minutes"] == 10 and not OLD_COPY.keys() & change["values"].keys()
+    change["values"]["fast_minutes"] = 6
     engine = case.service.sale_announcements
-    engine.writer = choose
     preview = case.client.post(PATH + "/preview", headers=case.csrf, json=change).json
-    assert preview["ai"] and "更简练一点" in prompts[0]
-    assert preview["types"] == ["normal", "purchase"] and preview["number"] == 1
-    assert "恭喜老板" in preview["text"] and "iPhone" in preview["quote"]
-    engine.writer = lambda prompt, text: "买家老王以 3000 元成交"
-    fallback = case.client.post(PATH + "/preview", headers=case.csrf, json=change).json
-    assert not fallback["ai"] and "3000" not in fallback["text"] and "老王" not in fallback["text"]
+    assert preview["types"] == ["normal"] and preview["number"] == 1 and preview["ai"] is False
+    assert preview["text"] == "已售" and "iPhone" in preview["quote"] and preview["synthetic"]
+    assert preview["multi"]["text"] == "iPhone 15 Pro 256G 已售" and preview["multi"]["types"] == ["normal"]
+    assert preview["multi"]["ai"] is False and len(preview["multi"]["quote"].splitlines()) == 2
     assert case.client.get(PATH).json == snapshot and case.store.evidence() == before
     persisted = case.client.put(PATH, headers=case.csrf, json=change).json
     assert persisted["global"]["version"] == 1 and case.client.get(PATH).json == persisted
@@ -67,9 +62,10 @@ def test_group_override_restore_and_concurrent_global_and_group_versions(case):
     assert case.client.put(PATH, headers=case.csrf, json=stale).status_code == 409
     local = draft(saved, case.route)
     local["modes"]["fast_minutes"] = "override"
-    local["values"]["fast_minutes"] = 9
+    local["values"]["fast_minutes"] = 8
     preview = case.client.post(PATH + "/preview", headers=case.csrf, json=local).json
-    assert preview["types"] == ["fast"]
+    assert preview["text"] == "已售（8分钟）" and preview["types"] == ["fast"]
+    assert preview["multi"]["types"] == ["fast"] and preview["multi"]["text"] == "iPhone 15 Pro 256G 已售（8分钟）"
     saved = case.client.put(PATH, headers=case.csrf, json=local).json
     assert case.client.put(PATH, headers=case.csrf, json=local).status_code == 409
     entries = {row["route"]["group_id"]: row for row in saved["routes"]}
@@ -78,21 +74,61 @@ def test_group_override_restore_and_concurrent_global_and_group_versions(case):
     assert activate(case, case.route, 0).status_code == 200
     config = case.service.sale_configuration
     active = config.effective(case.route)
-    assert active["fast_minutes"] == 9 and active["enabled"]
+    assert active["fast_minutes"] == 8 and active["enabled"]
     restored = draft(saved, case.route)
     restored["modes"]["fast_minutes"] = "inherit"
-    assert case.client.post(PATH + "/preview", headers=case.csrf, json=restored).json["types"] == ["normal"]
+    preview = case.client.post(PATH + "/preview", headers=case.csrf, json=restored).json
+    assert preview["types"] == preview["multi"]["types"] == ["normal"]
+    assert preview["text"] == "已售" and preview["multi"]["text"] == "iPhone 15 Pro 256G 已售"
     assert case.client.put(PATH, headers=case.csrf, json=restored).status_code == 200
     assert config.effective(case.route) == {**active, "fast_minutes": 4}
     assert not config.effective(case.other)["enabled"]
 
 
-@pytest.mark.parametrize("change", [dict(fast_minutes=True), dict(hourly_limit=0), dict(purchase_every=-1),
-                                    dict(fast_enabled="true"), dict(prompt="   "), dict(enabled=True)])
+def test_saved_legacy_settings_are_read_without_migration_and_old_clients_can_update(case):
+    settings = "sale_announcement_settings"
+    global_values = {**draft(case.client.get(PATH).json)["values"], **OLD_COPY, "fast_minutes": 15}
+    modes = {key: "inherit" for key in global_values}
+    modes.update(fast_minutes="override", prompt="override")
+    case.store.put(settings, "global", {"values": global_values, "modes": {}})
+    key = route_key(case.route)
+    case.store.put(settings, key, {"values": {**global_values, "fast_minutes": 25}, "modes": modes})
+    snapshot = case.client.get(PATH).json
+    assert snapshot["global"]["values"]["fast_minutes"] == 10
+    assert case.store.get(settings, "global")["values"] == global_values
+    for entry in [snapshot["global"], *snapshot["routes"]]:
+        for field in ["values", "modes", "effective", "sources"]:
+            assert not OLD_COPY.keys() & entry[field].keys()
+        assert entry["effective"]["fast_minutes"] == 10
+    assert activate(case, case.route, 0).status_code == 200
+    config = case.service.sale_configuration
+    assert config.effective(case.route)["fast_minutes"] == 10
+    general = draft(snapshot)
+    general["values"] = {**global_values, "fast_minutes": 1}
+    saved = case.client.put(PATH, headers=case.csrf, json=general).json
+    assert draft(saved, case.other)["values"]["fast_minutes"] == 1
+    assert config.effective(case.route)["fast_minutes"] == 10
+    local = draft(saved, case.route)
+    local.update(values=global_values, modes={**modes, "fast_minutes": "inherit"})
+    preview = case.client.post(PATH + "/preview", headers=case.csrf, json=local).json
+    assert preview["text"] == "已售" and preview["multi"]["text"] == "iPhone 15 Pro 256G 已售"
+    saved = case.client.put(PATH, headers=case.csrf, json=local).json
+    assert draft(saved, case.route)["values"]["fast_minutes"] == 10
+    assert config.effective(case.route)["fast_minutes"] == 1
+    for name in ["global", key]:
+        row = case.store.get(settings, name)
+        assert not OLD_COPY.keys() & (row["modes"].keys() | row["values"].keys())
+
+
+@pytest.mark.parametrize("change", [dict(fast_minutes=True), dict(fast_minutes=0), dict(fast_minutes=11),
+                                    dict(hourly_limit=0), dict(prompt="旧版部分字段"), dict(enabled=True),
+                                    dict(OLD_COPY, purchase_every=-1), dict(OLD_COPY, fast_enabled="true"),
+                                    dict(OLD_COPY, prompt="   ")])
 def test_invalid_config_cannot_save_or_preview(case, change):
     initial = case.client.get(PATH).json
     local = draft(initial, case.route)
     local["values"].update(change)
+    local["modes"] = dict.fromkeys(local["values"], "inherit")
     assert case.client.put(PATH, headers=case.csrf, json=local).status_code == 400
     assert case.client.post(PATH + "/preview", headers=case.csrf, json=local).status_code == 400
     assert case.client.get(PATH).json == initial
@@ -160,7 +196,8 @@ def test_preview_uses_submitted_count_only_and_leaves_actions_untouched(case, mo
     payload = draft(case.client.get(PATH).json, case.route)
     for _ in range(2):
         preview = case.client.post(PATH + "/preview", headers=case.csrf, json=payload).json
-        assert preview["number"] == 3 and preview["types"] == ["fast", "purchase"]
+        assert preview["number"] == 3 and preview["types"] == ["fast"]
+        assert preview["multi"]["types"] == ["fast"] and preview["multi"]["ai"] is False
     assert not case.messenger.sends and not case.store.actions()
 
 
@@ -177,7 +214,8 @@ def test_connected_workbench_reads_writes_and_enforces_local_authority(connected
     change = draft(operator.get(path).json)
     change["values"]["daily_limit"] = 10
     activation = {"route": route, "enabled": True, "expected_version": 0}
-    assert operator.post(path + "/preview", headers=read_headers, json=change).status_code == 200
+    preview = operator.post(path + "/preview", headers=read_headers, json=change).json
+    assert preview["text"] == "已售（8分钟）" and preview["multi"]["text"] == "iPhone 15 Pro 256G 已售（8分钟）"
     assert operator.put(path, headers=read_headers, json=change).status_code == 403
     assert operator.put(path + "/activation", headers=read_headers, json=activation).status_code == 403
     assert admin.put(path, json=change).status_code == 403

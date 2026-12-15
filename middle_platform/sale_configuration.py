@@ -12,27 +12,37 @@ from .wecom_group_whitelist import ROUTE_FIELD_SET, route_key
 DEFAULTS = {
     "tracking_hours": 24, "freshness_minutes": 30,
     "group_interval_minutes": 5, "seller_interval_minutes": 30,
-    "hourly_limit": 6, "daily_limit": 30, "fast_minutes": 15,
-    "normal_enabled": True, "normal_every": 1, "fast_enabled": True, "fast_every": 1,
-    "purchase_enabled": True, "purchase_every": 3, "restock_enabled": True, "restock_every": 1,
-    "prompt": "用自然、简短的商户口吻祝贺成交，称呼恭喜老板。",
+    "hourly_limit": 6, "daily_limit": 30, "fast_minutes": 10,
 }
+LEGACY_FIELDS = {"normal_enabled", "normal_every", "fast_enabled", "fast_every", "purchase_enabled",
+                 "purchase_every", "restock_enabled", "restock_every", "prompt"}
 SETTINGS = "sale_announcement_settings"
 ACTIVATION = "sale_announcement_activation"
 
 
+def _settings(values, defaults=DEFAULTS):
+    """Project stored or validated legacy settings onto the current form without rewriting history."""
+    settings = {key: values.get(key, defaults[key]) for key in DEFAULTS}
+    settings["fast_minutes"] = min(settings["fast_minutes"], 10)
+    return settings
+
+
 def _validate(values):
-    if not isinstance(values, dict) or values.keys() != DEFAULTS.keys():
+    if not isinstance(values, dict) or values.keys() not in (DEFAULTS.keys(), DEFAULTS.keys() | LEGACY_FIELDS):
         raise ValueError("请提交完整的成交播报配置")
-    for key, default in DEFAULTS.items():
-        value = values[key]
-        if type(value) is not type(default):
-            raise ValueError("成交播报配置类型错误")
-        if type(value) is int and not 1 <= value <= 100000:
-            raise ValueError("时间、次数和频率须为 1 至 100000 的整数")
-    prompt = values["prompt"]
-    if not prompt.strip() or len(prompt) > 2000 or any(not c.isprintable() and c not in "\n\r\t" for c in prompt):
-        raise ValueError("请填写 2000 字以内的提示词")
+    for key, value in values.items():
+        if key == "fast_minutes" and "prompt" not in values:
+            if type(value) is not int or not 1 <= value <= 10:
+                raise ValueError("成交用时显示上限须为 1 至 10 分钟的整数")
+        elif key == "prompt":
+            if (not isinstance(value, str) or not value.strip() or len(value) > 2000
+                    or any(not c.isprintable() and c not in "\n\r\t" for c in value)):
+                raise ValueError("旧版成交播报配置无效")
+        elif key.endswith("_enabled"):
+            if type(value) is not bool:
+                raise ValueError("旧版成交播报配置无效")
+        elif type(value) is not int or not 1 <= value <= 100000:
+            raise ValueError("时间和次数须为 1 至 100000 的整数")
 
 
 def _resolve(values, modes, defaults):
@@ -90,7 +100,7 @@ class SaleConfiguration:
     def _entry(self, route=None, defaults=None):
         key = route_key(route) if route else "global"
         row = self.store.get(SETTINGS, key) or {}
-        values = {**(defaults or DEFAULTS), **row.get("values", {})}
+        values = _settings(row.get("values", {}), defaults or DEFAULTS)
         modes = {field: row.get("modes", {}).get(field, "inherit") for field in DEFAULTS} if route else {}
         effective, sources = _resolve(values, modes, defaults or values)
         return {"route": route, "version": row.get("_version", 0), "values": values, "modes": modes,
@@ -124,24 +134,23 @@ class SaleConfiguration:
     def _draft(self, payload):
         if set(payload) != {"route", "values", "modes", "expected_version", "expected_global_version"}:
             raise ValueError("成交播报配置字段不完整")
-        route, modes = payload["route"], payload["modes"]
+        route, values, modes = payload["route"], payload["values"], payload["modes"]
         key = self._authorize(route) if route is not None else "global"
-        if (not isinstance(modes, dict) or set(modes) != (set(DEFAULTS) if route else set())
+        _validate(values)
+        if (not isinstance(modes, dict) or set(modes) != (set(values) if route else set())
                 or any(value not in ("inherit", "override") for value in modes.values())):
             raise ValueError("请指定各项配置的生效来源")
-        _validate(payload["values"])
         defaults = self._entry()
         current = self._entry(route, defaults["values"]) if route else defaults
         _check_version(payload["expected_global_version"], defaults["version"])
         _check_version(payload["expected_version"], current["version"])
-        values = dict(payload["values"])
-        effective, _ = _resolve(values, modes, defaults["values"] if route else values)
-        return key, current, effective
+        draft = {"values": _settings(values), "modes": {field: modes[field] for field in DEFAULTS} if route else {}}
+        effective, _ = _resolve(draft["values"], draft["modes"], defaults["values"] if route else draft["values"])
+        return key, current, draft, effective
 
     def save(self, payload, operator):
         with self.store.transaction():
-            key, current, _ = self._draft(payload)
-            draft = {"values": payload["values"], "modes": payload["modes"]}
+            key, current, draft, _ = self._draft(payload)
             if any(current[field] != draft[field] for field in draft):
                 row = self.store.put(SETTINGS, key, draft, expected_version=current["version"])
                 self.store.audit("sale-settings:" + uuid4().hex, "sale_announcement_settings_changed",
@@ -175,16 +184,19 @@ class SaleConfiguration:
 
     def preview(self, payload):
         with self.store.transaction():
-            _, current, effective = self._draft(payload)
+            _, current, _, effective = self._draft(payload)
             route = current["route"]
             engine = self.trade.sale_announcements
             number = 1
             if route:
                 number += sum(action["status"] == "submitted" for action in engine.snapshot(route)["actions"])
         title = "iPhone 15 Pro 256G"
-        item = {"commodity_id": "preview", "commodity_title": title, "elapsed_seconds": 480, "text": title}
-        copy = compose_sale(self.trade if route else None, route, effective, [item], number, writer=engine.writer)
-        return {**copy, "number": number, "quote": title + " 现货一台", "synthetic": True}
+        item = {"commodity_id": "preview", "commodity_title": title, "elapsed_seconds": 480,
+                "text": title, "slot_index": 1, "slot_count": 1}
+        single = compose_sale(self.trade, route, effective, [item], number)
+        multi = compose_sale(self.trade, route, effective, [{**item, "slot_count": 2}], number)
+        return {**single, "number": number, "quote": title + " 现货一台", "synthetic": True,
+                "multi": {**multi, "quote": title + "\niPhone 14 128G"}}
 
     def records(self, payload):
         if set(payload) != {"route"}:

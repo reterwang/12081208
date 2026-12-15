@@ -58,7 +58,7 @@ class TradeService:
                  posting_classifier=None, group_product_reader=None, group_rule_routes=(), group_rule_catalog=None,
                  group_rule_reply=None, group_rule_outbound=None, new_seller_reader=None, posting_roster_reader=None,
                  posting_product_reader=None, posting_outbound=None, group_route_reader=None, native_groups=False,
-                 sale_reader=None, sale_writer=None):
+                 sale_reader=None):
         if store.scope != settings.scope:
             raise ValueError("store and deployment scopes must match")
         self.store = store
@@ -97,7 +97,7 @@ class TradeService:
         self.group_arrival_push = WeComGroupArrivalPush(self)
         self.new_seller = WeComNewSeller(self, new_seller_reader)
         self.sale_configuration = SaleConfiguration(self)
-        self.sale_announcements = SaleAnnouncements(self, sale_reader, sale_writer)
+        self.sale_announcements = SaleAnnouncements(self, sale_reader)
         self.message_supplies = GroupMessageSupplies(self)
         self.alliance_recall = None
 

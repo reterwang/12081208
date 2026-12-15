@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .inbound import extract_source_links, is_wecom_recovery
-from .sale_copy import compose_sale
+from .sale_copy import compose_sale, sale_sku
 from .sale_facts import SINGLE_LINK
 from .wecom_group_outbound import WeComGroupOutbound, outbound_key
 from .wecom_group_rules import BEIJING, _coordinates, _minutes, route_key
@@ -45,12 +45,11 @@ def _within_hours(window, at):
 
 
 class SaleAnnouncements:
-    def __init__(self, trade, sale_reader=None, sale_writer=None):
+    def __init__(self, trade, sale_reader=None):
         self.trade = trade
         self.store = trade.store
         self.clock = trade.clock
         self.reader = sale_reader
-        self.writer = sale_writer
         self.outbound = WeComGroupOutbound(self.store, self.clock, source_current=trade.wecom_source_current)
 
     def capture(self, original, event, activation):
@@ -307,10 +306,9 @@ class SaleAnnouncements:
         if not selected:
             return [], None
         number = len(submitted) + 1
-        action = self._compose(route, settings, selected, slots, number, self.writer)
+        action = self._compose(route, settings, selected, slots, number)
         if _day(self.clock()) != selection_day:
-            # A slow rewrite may cross midnight. Recheck daily fairness and
-            # regenerate the invitation from today's requests without model I/O.
+            # Recheck daily quotas and seller counts if composition crossed midnight.
             for record in records:
                 if record["eligible"]:
                     record.update(rate_limited=False, status="pending", reason="")
@@ -318,7 +316,7 @@ class SaleAnnouncements:
             selected = self._select(records, submitted, settings)
             if not selected:
                 return [], None
-            action = self._compose(route, settings, selected, slots, number, None)
+            action = self._compose(route, settings, selected, slots, number)
 
         check = self._check_payment(selected, slots)
         if _day(self.clock()) != selection_day:
@@ -390,6 +388,8 @@ class SaleAnnouncements:
                 record["reason"] = "支付前同一发帖人的商品帖或短链仍待核实"
             elif not post.get("verified"):
                 record["reason"] = "支付前末次原帖待重新核实"
+            elif post["slot_count"] > 1 and not sale_sku(post, self.trade):
+                record.update(status="skipped", reason="多品帖缺少可核实的商品规格")
             else:
                 record["eligible"] = True
         return record
@@ -467,12 +467,12 @@ class SaleAnnouncements:
                 record.update(rate_limited=True, status="rate_limited", reason="同轮按卖家当日播报次数和成交耗时择优")
         return selected
 
-    def _compose(self, route, settings, selected, slots, number, writer):
+    def _compose(self, route, settings, selected, slots, number):
         products = {}
         for record in sorted(selected, key=lambda r: (slots[r["event_id"]]["slot_index"], r["paid_at"])):
             post = slots[record["event_id"]]
             products.setdefault(post["commodity_id"], {**post, "elapsed_seconds": record["elapsed_seconds"]})
-        copy = compose_sale(self.trade, route, settings, list(products.values()), number, writer=writer)
+        copy = compose_sale(self.trade, route, settings, list(products.values()), number)
         first = selected[0]
         orders = sorted(record["order_id"] for record in selected)
         return {"action_id": outbound_key(ACTION, route, orders), "route": route,

@@ -40,7 +40,7 @@ const SALE_RECEIPTS = {
 const SALE_LIMITS = {
   tracking_hours: "成交跟踪期（小时）", freshness_minutes: "付款后播报有效期（分钟）",
   group_interval_minutes: "本群最短间隔（分钟）", seller_interval_minutes: "同卖家最短间隔（分钟）",
-  hourly_limit: "每小时上限（条）", daily_limit: "每日上限（条）", fast_minutes: "快速成交阈值（分钟）",
+  hourly_limit: "每小时上限（条）", daily_limit: "每日上限（条）", fast_minutes: "成交用时显示上限（1–10 分钟）",
 };
 const ALLIANCE_ONSALE_PATH = "/api/workbench/alliance-onsale";
 const GROUP_INVITE_SYNC_PATH = "/api/workbench/group-invite-sync";
@@ -280,7 +280,7 @@ function saleInput(ctx, element, value) {
     store.draft.modes[name.slice(7)] = value;
     ctx.render();
   } else if (Object.hasOwn(store.draft.values, name)) {
-    store.draft.values[name] = name.endsWith("_enabled") ? value === "true" : value;
+    store.draft.values[name] = value;
     element.closest?.("form")?.querySelector("[data-sale-preview]")?.remove();
   }
 }
@@ -293,14 +293,8 @@ function saleField(ctx, store, name, label, readonly) {
   const attributes = `data-action="admin-input" data-draft="sale"`;
   const source = route ? `<select name="source_${name}" aria-label="${label}的来源" ${attributes}${readonly ? " disabled" : ""}>
     ${renderOptions(ctx, [{value: "inherit", label: "继承通用"}, {value: "override", label: "本群覆盖"}], modes[name])}</select>` : "";
-  let editor;
-  if (name === "prompt") {
-    editor = `<label class="field admin-field"><span>${label}</span><textarea name="prompt" rows="3" ${attributes} maxlength="2000" required${disabled ? " disabled" : ""}>\n${escape(ctx, value)}</textarea></label>`;
-  } else if (name.endsWith("_enabled")) {
-    editor = select(ctx, label, name, [{value: "true", label: "开启"}, {value: "false", label: "关闭"}], value, attributes + (disabled ? " disabled" : ""));
-  } else {
-    editor = field(ctx, label, name, value, {type: "number", min: 1, max: 100000, step: 1, required: true, disabled, draft: "sale"});
-  }
+  const editor = field(ctx, label, name, value, {type: "number", min: 1, max: name === "fast_minutes" ? 10 : 100000,
+    step: 1, required: true, disabled, draft: "sale"});
   return `<div class="sale-field">${editor}${source}</div>`;
 }
 
@@ -397,13 +391,14 @@ function renderSales(ctx) {
     <p class="admin-help">通用配置 v${escape(ctx, snapshot.global.version)}${entry ? ` · 本群配置 v${escape(ctx, entry.version)}` : ""}${entry?.activated_at ? ` · 本次启用 ${escape(ctx, ctx.formatTime(entry.activated_at, true))}` : ""}</p>
     <form class="admin-sale-form">
       <h3>跟踪与频率</h3><div class="admin-field-grid">${Object.entries(SALE_LIMITS).map(([name, label]) => editor(name, label)).join("")}</div>
-      <h3>播报文案</h3><p class="admin-help">每 N 条使用一次，按本群已提交条数跨天累计。求购与补货同时满足时优先引导求购。未命中任何类型时使用基础文案。</p>
-      <div class="admin-field-grid">${Object.entries(SALE_TYPES).map(([type, label]) => editor(type + "_enabled", label) + editor(type + "_every", `${label}频率（每 N 条）`)).join("")}</div>
-      ${editor("prompt", "AI 提示词")}
+      <p class="admin-help">单品帖回复“已售”，多品帖逐项列出已售商品。从首次发帖到支付成功的用时不超过上限时，两种帖子都显示成交用时。</p>
       <div class="actions">${button(ctx, "预览草稿", "admin-sale-preview", {disabled: busy})}
       ${editable ? button(ctx, "保存配置", "admin-sale-save", {className: "primary", disabled: busy}) : ""}</div>
-      ${preview ? `<div class="admin-readout" data-sale-preview><small>模拟引用 · 第 ${escape(ctx, preview.number)} 条 · ${saleTypes(ctx, preview.types)} · ${preview.ai ? "AI 文案" : "基础模板"}</small>
-        <blockquote>${escape(ctx, preview.quote)}</blockquote><p>${escape(ctx, preview.text)}</p></div>` : ""}
+      ${preview ? `<div class="admin-field-grid" data-sale-preview>
+        <div class="admin-readout"><small>单品帖 · 发帖后 8 分钟售出</small>
+          <blockquote>${escape(ctx, preview.quote)}</blockquote><p>${escape(ctx, preview.text)}</p></div>
+        ${preview.multi ? `<div class="admin-readout"><small>多品帖 · 发帖后 8 分钟售出第一台</small>
+          <blockquote>${escape(ctx, preview.multi.quote)}</blockquote><p>${escape(ctx, preview.multi.text)}</p></div>` : ""}</div>` : ""}
     </form>
     ${entry ? `<div class="admin-card-heading"><h3>成交与求购记录</h3>${button(ctx, store.records ? "刷新记录" : "读取记录", "admin-sale-records", {disabled: busy})}</div>` : ""}
     ${store.records ? renderSaleRecords(ctx, store.records) : ""}</section>`;
@@ -429,7 +424,7 @@ async function useSales(ctx, action, element) {
     const values = {...draft.values};
     for (const key of Object.keys(values)) {
       if (draft.modes[key] === "inherit") values[key] = snapshot.routes.find(item => groupSendKey(item.route) === scope).values[key];
-      if (Object.hasOwn(SALE_LIMITS, key) || key.endsWith("_every")) values[key] = Number(values[key]);
+      values[key] = Number(values[key]);
     }
     if (action === "admin-sale-preview") suffix = "/preview";
     options = {method: suffix ? "POST" : "PUT", body: {...draft, values}};

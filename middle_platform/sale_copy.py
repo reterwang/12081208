@@ -1,11 +1,9 @@
-"""Keep sale claims and calls to action bound to verified, public facts."""
+"""Format verified sale facts and identify original purchase posts for metrics."""
 
 import re
-from collections import Counter
 from datetime import datetime
 
 from .alliance_onsale import COLOR_TOKENS, CONDITION_TOKENS
-from .contracts import filter_branches, match_conditions
 from .inbound import is_wecom_recovery
 from .phone_catalog import normalize_name, trade_catalog_lookup
 from .wecom_group_rules import BEIJING
@@ -13,6 +11,13 @@ from .wecom_group_rules import BEIJING
 
 CAPACITY = re.compile(r"(?<![0-9])(?:(32|64|128|256|512|1024|2048)\s*G|([12])\s*T)B?(?![0-9a-z])", re.I)
 MEMORY = re.compile(r"(?<!\d)([468]|12|16|18|24)\s*(?:GB?)?\s*\+\s*$", re.I)
+BARE_STORAGE = re.compile(r"(?<!\d)(?:[468]|12|16|18|24)\s*(?:GB?)?\s*\+\s*"
+                          r"(?:64|128|256|512|1024|2048)(?=$|[\s，,。])", re.I)
+ALTERNATE_STORAGE = re.compile(r"(?:[/／、]|或(?:者)?)\s*(?:32|64|128|256|512|1024|2048)(?!\d)")
+TABLET = re.compile(r"平板 (?:苹果 (?P<ipad>iPad(?: (?:Air|mini|Pro)?\d{0,2})? \(20\d\d\))|"
+                    r"小米 (?P<pad>小米 Pad \d{1,2}(?: Pro| Ultra)?(?: 柔光版)?)) (?P<screen>\d{1,2}(?:\.\d)?英寸)")
+COLOR_SUFFIX = re.compile("(?:" + "|".join(map(re.escape, COLOR_TOKENS)) + ")$")
+COLOR_ABBREVIATION = re.compile(r"[黑白蓝绿紫粉黄灰橙金青红棕银]{1,3}色?")
 REGION = re.compile(r"国行|美版|日版|港版|韩版|欧版|台版|澳版|加版")
 APPLE = re.compile(r"^(?P<brand>(?:(?:苹果|apple)\s*)?iphone|苹果|apple)?\s*(?P<gen>[1-2]\d)\s*"
                    r"(?P<version>pro\s*max|pro|pm|plus|mini|air|p|e)?$", re.I)
@@ -87,191 +92,95 @@ def _apple_model(name, region=None):
     return f"iPhone {match['gen']} {version}".strip()
 
 
-def _phone(title, catalog):
-    # Never forward the merchant's raw title, free text, price, link or identities.
+def _catalog_model(name, catalog):
+    # Some product names include a model-specific colour before the storage.
+    base, _, color = name.rpartition(" ")
+    for query in (name, base):
+        if not query or query.isdecimal():
+            continue
+        try:
+            result = trade_catalog_lookup(catalog.lookup, {"query": query}, [name])
+            if result["match_type"] not in ("exact", "alias") or result["total"] != 1 or result["truncated"]:
+                continue
+            candidate = result["candidates"][0]
+            if query == name or color in candidate.get("attributes", {}).get("颜色", []):
+                return candidate["model"]
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return ""
+    return ""
+
+
+def sale_sku(item, trade):
+    """Only expose recognized models and sizes from the verified commodity title."""
+    title = item.get("commodity_title")
     if not isinstance(title, str):
-        return {}
-    title = re.split(r"[¥￥💰]", title, maxsplit=1)[0]
+        return ""
+    title = re.split(r"[¥￥💰]", title, maxsplit=1)[0].strip()
+    title = BARE_STORAGE.sub(r"\g<0>G", title)
+    # The commodity index formats titles as category, brand, model, size, colour.
+    # The model may already include the brand, e.g. 手机 华为 华为 Mate 70 ...
+    title = re.sub(r"^手机\s+(?:(\S+)\s+(?=\1\s))?", "", title, count=1, flags=re.I)
     capacities = list(CAPACITY.finditer(title))
-    if len(capacities) > 1:
-        return {}
-    product = {}
+    if len(capacities) > 1 or ALTERNATE_STORAGE.search(title):
+        return ""
+    size = ""
     if capacities:
         capacity = capacities[0]
-        product["capacity"] = f"{capacity[1]}G" if capacity[1] else f"{capacity[2]}T"
-        prefix = title[:capacity.start()]
+        size = f"{capacity[1]}G" if capacity[1] else f"{capacity[2]}T"
+        prefix = title[:capacity.start()].rstrip()
         if memory := MEMORY.search(prefix):
-            product["memory"] = f"{memory[1]}G"
-            prefix = prefix[:memory.start()]
-        # Keep version suffixes on either side of the storage specification.
-        title = prefix + " " + title[capacity.end():]
-    location = set(REGION.findall(title))
-    if len(location) == 1:
-        product["location"] = location.pop()
+            size = f"{memory[1]}G+{size}"
+            prefix = prefix[:memory.start()].rstrip()
+        suffix = re.split(r"电池|成色|保修", title[capacity.end():], maxsplit=1)[0].strip()
+        # Tablets are absent from the phone catalog. Accept only the complete
+        # structured model and screen fields, never an arbitrary title fragment.
+        if tablet := TABLET.fullmatch(prefix):
+            if suffix and not re.fullmatch(r"[\u4e00-\u9fff]{0,6}[黑白蓝绿紫粉黄灰橙金青色红棕银]", suffix):
+                return ""
+            return f"{tablet['ipad'] or tablet['pad']} {tablet['screen']} {size}"
+        # Keep versions after storage (e.g. 1TB Max) in the model lookup.
+        if memory:
+            suffix = re.split(r"[，,。\n]", suffix, maxsplit=1)[0].strip()
+        if COLOR_ABBREVIATION.fullmatch(suffix):
+            suffix = ""
+        title = COLOR_SUFFIX.sub("", prefix) + " " + suffix
+    regions = set(REGION.findall(title))
     words = re.split(r"[\s，,|【】()（）]+", REGION.sub(" ", title))
-    for field, known in (("color", COLOR_TOKENS), ("condition", CONDITION_TOKENS)):
-        matches = set(words).intersection(known)
-        if len(matches) == 1:
-            product[field] = matches.pop()
-            words = [word for word in words if word != product[field]]
-    if product.get("condition") == "原机":
-        product["original"] = True
-    name = " ".join(words).strip(" -/")
+    name = " ".join(w for w in words if w and w not in COLOR_TOKENS and w not in CONDITION_TOKENS).strip(" -/")
     if not name or len(name) > 120:
-        return product
+        return ""
     # The local catalog may cover only some generations. Keep explicit, complete
     # Apple names and the trade group's approved Pro/PM/Plus shorthand intact.
-    model = _apple_model(name, product.get("location"))
-    if model and not model.endswith(" Air"):
-        product.update(brand="苹果", model=model)
-    elif catalog and not name.isdecimal():
-        try:
-            result = trade_catalog_lookup(catalog.lookup, {"query": name}, [title])
-            if result.get("match_type") in ("exact", "alias") and result.get("total") == 1 and not result.get("truncated"):
-                candidate = result["candidates"][0]
-                product.update(brand=candidate["brand"], model=candidate["model"])
-        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-            pass
-    return product
-
-
-def _same_product(product, filters):
-    if not product.get("model"):
-        return False
-    try:
-        for branch in filter_branches(filters):
-            if not branch.get("model"):
-                continue
-            expected = branch["model"]
-            if product.get("brand") == "苹果":
-                expected = _apple_model(expected) or expected
-            if normalize_name(product["model"]) != normalize_name(expected):
-                continue
-            remaining = {key: value for key, value in branch.items() if key != "model"}
-            if match_conditions(product, remaining) is True:
-                return True
-    except (TypeError, ValueError):
-        return False
-    return False
-
-
-def _restock(trade, route, products):
-    if trade is None:
-        return None
-    today = datetime.fromtimestamp(trade.clock(), BEIJING).date()
-    # Read the source, current conditions and processing receipt together.
-    # Release the database before requesting the model rewrite.
-    with trade.store.transaction():
-        for _, demand in purchase_posts(trade, route, day=today):
-            for index, product in enumerate(products):
-                if _same_product(product, demand["filters"]):
-                    return index
-    return None
+    model = _apple_model(name, regions.pop() if len(regions) == 1 else None)
+    if not model or model.endswith(" Air"):
+        catalog = getattr(getattr(trade, "recognizer", None), "catalog", None)
+        model = _catalog_model(name, catalog) if catalog else ""
+    return f"{model} {size}".strip() if model else ""
 
 
 def _duration(seconds):
-    hours, seconds = divmod(seconds, 3600)
     minutes, seconds = divmod(seconds, 60)
-    parts = [f"{count} {unit}" for count, unit in ((hours, "小时"), (minutes, "分钟"), (seconds, "秒")) if count]
-    return " ".join(parts)
+    return (f"{minutes}分钟" if minutes else "") + (f"{seconds}秒" if seconds else "")
 
 
-def _labels(items, products):
-    names = []
-    for product in products:
-        model = product.get("model", "").removeprefix("iPhone ")
-        if product.get("brand") == "苹果":
-            model = model.replace(" Pro Max", " PM")
-        names.append(f"{model} {product.get('capacity', '')}".strip() if model else "")
-    counts = Counter(names)
-    # Collapse a repeated specification only when this sale covers the full post.
-    # The speed and restock clauses still refer to individual source slots.
-    complete = all(item.get("slot_count", len(items)) == len(items) for item in items)
-    details = ""
-    if complete and all(names) and len(counts) < len(names):
-        details = "、".join(f"{count} 台 {name}" for name, count in counts.items())
-    for index, (item, name) in enumerate(zip(items, names)):
-        if item.get("slot_count", 1) > len(items) or counts[name] > 1 or not name:
-            if item.get("slot_index") and item.get("slot_count", 1) > 1:
-                names[index] = f"第{item['slot_index']}台 {name}".strip()
-            elif not name:
-                names[index] = "这台手机"
-    return names, details or "、".join(names)
-
-
-def model_writer(endpoint, model):
-    def write(prompt, text):
-        response = endpoint.request("POST", "/chat/completions", {
-            "model": model, "stream": False, "max_tokens": 256,
-            "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": text}]})
-        choice, = response["choices"]
-        if choice.get("finish_reason") not in (None, "stop"):
-            return ""
-        return choice["message"]["content"]
-    return write
-
-
-def _rewrite(writer, prompt, phrases, invitation):
-    # Keep the noun phrases, elapsed times and action together as indivisible facts.
-    variants = [line + invitation for phrase in phrases for line in (
-        f"恭喜老板！{phrase}。", f"{phrase}，恭喜老板！", f"恭喜老板，{phrase}！")]
-    if writer:
-        instructions = ("\n请参考下列示例润色一条简短的群内成交祝贺，只输出正文。保留‘恭喜老板’、商品、"
-                        "台数、时间和引导原意。可调换祝贺语顺序、标点，‘成交了’可改成‘已成交’，"
-                        "‘出了’可改成‘卖出去了’，‘发出来’可改成‘发帖后’，末尾可加一个🎉或👏。")
-        try:
-            chosen = writer(prompt + instructions, "\n".join(variants)).strip()
-            normalized = re.sub(r"[🎉👏]$", "", chosen).rstrip()
-            normalized = normalized.replace("已成交", "成交了").replace("卖出去了", "出了")
-            normalized = re.sub(r"发帖后(?= \d)", "发出来", normalized)
-            if normalized.replace("！", "。") in [line.replace("！", "。") for line in variants]:
-                return chosen, True
-        except Exception:
-            pass
-    return variants[0], False
-
-
-def compose_sale(trade, route, settings, items, number, writer=None):
-    """Select verified claims, then let the model vary only the approved wording."""
-    def due(kind):
-        every = settings.get(f"{kind}_every", 3 if kind == "purchase" else 1)
-        return settings.get(f"{kind}_enabled", True) and number % every == 0
-
+def compose_sale(trade, route, settings, items, number):
+    """The original post determines the format even when only one of several items sold."""
     if not items:
         raise ValueError("成交播报需要已核实的商品")
-    catalog = getattr(getattr(trade, "recognizer", None), "catalog", None)
-    products = [_phone(item.get("commodity_title") or "", catalog) for item in items]
-    names, details = _labels(items, products)
-    types = []
-    quick = [i for i, item in enumerate(items) if type(item.get("elapsed_seconds")) is int
-             and 0 < item["elapsed_seconds"] <= settings.get("fast_minutes", 15) * 60]
-    if quick and due("fast"):
-        types.append("fast")
-    elif due("normal"):
-        types.append("normal")
-    if len(items) == 1:
-        name = names[0]
-        subject = name if name.startswith(("第", "这台")) else f"这台 {name}"
-        if "fast" in types:
-            subject += f" 发出来 {_duration(items[0]['elapsed_seconds'])}就"
-        elif subject[-1].isascii():
-            subject += " "
-        phrases = [f"{subject}成交了", f"{subject}出了"]
-    else:
-        phrases = [f"这批成交了 {len(items)} 台，{details}", f"这批出了 {len(items)} 台，{details}"]
-        if "fast" in types:
-            index = min(quick, key=lambda i: items[i]["elapsed_seconds"])
-            speed = f"，其中 {names[index]} 发出来 {_duration(items[index]['elapsed_seconds'])}就出了"
-            phrases = [phrase + speed for phrase in phrases]
-    invitation = ""
-    if due("purchase"):
-        invitation = "想收同款的老板可以直接在群里发求购。"
-        types.append("purchase")
-    elif due("restock"):
-        index = _restock(trade, route, products)
-        if index is not None:
-            target = "这款" if len(items) == 1 else f"{names[index]} 这个型号"
-            invitation = f"今天有老板求过{target}，有货的可以发出来看看。"
-            types.append("restock")
-    text, ai = _rewrite(writer, settings.get("prompt", ""), phrases, invitation)
-    return {"text": text, "types": types, "ai": ai}
+    multi = len(items) > 1 or items[0].get("slot_count", 1) > 1
+    limit = min(10, settings.get("fast_minutes", 10)) * 60
+    lines = []
+    timed = False
+    for item in items:
+        line = "已售"
+        if multi:
+            sku = sale_sku(item, trade)
+            if not sku:
+                raise ValueError("多品帖缺少可核实的商品规格")
+            line = f"{sku} 已售"
+        seconds = item.get("elapsed_seconds")
+        if type(seconds) is int and 0 < seconds <= limit:
+            line += f"（{_duration(seconds)}）"
+            timed = True
+        lines.append(line)
+    return {"text": "\n".join(lines), "types": ["fast" if timed else "normal"], "ai": False}

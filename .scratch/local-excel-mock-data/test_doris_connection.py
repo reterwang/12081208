@@ -82,7 +82,6 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
     assert callable(getattr(service.backend, "supply_check", None))
     assert service.group_product_posts.test_route is None
     assert isinstance(service.sale_announcements.reader, excel_reply_backend.DorisSaleReader)
-    assert callable(service.sale_announcements.writer) is configured_model
     assert service.sale_configuration.active_route() is None
     assert service.group_whitelist.mode == ("production" if send_enabled else "test")
     assert service.alliance_recall is None and service.group_replies.outbound.channel is None
@@ -126,6 +125,7 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
     if send_enabled and group_outbound:
         action, = result["actions"]
         assert action["status"] == "submitted"
+        assert action["text"] == "已售（8秒）" and action["ai"] is False
         assert quotes == [{"conversation_id": harness.route["group_id"], "message_id": original["message_id"],
                            "text": action["text"]}]
     else:

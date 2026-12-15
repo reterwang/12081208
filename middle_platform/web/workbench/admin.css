@@ -106,7 +106,7 @@ input.admin-toggle { appearance: none; box-sizing: border-box; width: 34px; min-
 .admin-sale details { min-width: 160px; }
 .admin-sale summary { cursor: pointer; color: var(--brand); }
 .admin-sale details p { margin-top: 8px; white-space: pre-wrap; }
-.admin-sale blockquote { margin: 8px 0; padding-left: 12px; border-left: 3px solid var(--border); color: var(--muted); }
+.admin-sale blockquote { margin: 8px 0; padding-left: 12px; border-left: 3px solid var(--border); color: var(--muted); white-space: pre-line; }
 .admin-wecom-rule-form, .admin-wecom-rule-toggles { display: grid; gap: 12px; }
 .admin-wecom-rule-card td { overflow-wrap: anywhere; }
 .admin-table-heading { display: flex; align-items: baseline; gap: 16px; padding: 16px 24px 12px; }

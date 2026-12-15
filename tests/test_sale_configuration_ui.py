@@ -10,8 +10,7 @@ import assert from 'node:assert/strict';
 import {renderAdminPage, handleAdminAction} from './middle_platform/web/workbench/admin.js';
 const route = {scope: 'offline', account_id: 'receiver', binding_id: 'binding', group_id: 'R:fixture'};
 const values = {tracking_hours: 24, freshness_minutes: 30, group_interval_minutes: 5, seller_interval_minutes: 30,
-  hourly_limit: 6, daily_limit: 30, fast_minutes: 15, normal_enabled: true, normal_every: 1, fast_enabled: true,
-  fast_every: 1, purchase_enabled: true, purchase_every: 3, restock_enabled: true, restock_every: 1, prompt: '简短'};
+  hourly_limit: 6, daily_limit: 30, fast_minutes: 10};
 const group = {route, name: '测试贸易群', enabled: false, version: 2, values: {...values}, work_start: '09:00',
   work_end: '21:00', outbound: false, modes: Object.fromEntries(Object.keys(values).map(name => [name,'inherit']))};
 const snapshot = {global: {route: null, version: 4, values, modes: {}}, routes: [group], activation_version: 1};
@@ -40,7 +39,8 @@ const calls = [];
 const ctx = {ui: {}, state: {}, session: {role: 'admin', operator: 'admin'}, escape: String, icon: () => '',
   formatTime: String, badge: String, render() {}, toast() {}, api: async (path, options) => {
     calls.push([path, options]);
-    if (path.endsWith('/preview')) return {number: 3, types: ['purchase'], text: '草稿正文', quote: '引用对象', ai: true};
+    if (path.endsWith('/preview')) return {number: 3, types: ['fast'], text: '已售（8分钟）', quote: '单品原帖', ai: false,
+      multi: {text: 'iPhone 15 Pro 256G 已售（8分钟）', types: ['fast'], quote: '多品原帖', ai: false}};
     if (path.endsWith('/records')) return records;
     if (path.endsWith('/activation')) {
       group.enabled = options.body.enabled;
@@ -67,31 +67,28 @@ assert.match(render(), /群外发关闭/);
 assert.match(render(), /09:00–21:00/);
 assert.match(render(), /通用配置 v4 · 本群配置 v2/);
 assert.match(render(), /本群覆盖/);
-assert.match(render(), /name="fast_minutes" type="number" value="15" required disabled/);
+assert.match(render(), /name="fast_minutes" type="number" value="10" required disabled min="1" max="10"/);
+const saleForm = () => render().split('<form class="admin-sale-form">')[1].split('</form>')[0];
+assert.match(saleForm(), /成交用时显示上限（1–10 分钟）/);
+assert.doesNotMatch(saleForm(), /引导求购|引导补货|AI|提示词|prompt|_enabled|_every|每 N 条/);
 await input('source_fast_minutes', 'override');
-await input('fast_minutes', '5');
-await input('source_restock_enabled', 'override');
-await input('restock_enabled', 'false');
-await input('source_prompt', 'override');
-await input('prompt', '口吻更轻松');
+await input('fast_minutes', '8');
 await action('admin-sale-preview', form);
 const [path, options] = calls.at(-1);
 assert.equal(path, '/api/workbench/sale-announcements/preview');
 assert.equal(options.method, 'POST');
-assert.equal(options.body.values.fast_minutes, 5);
-assert.equal(options.body.values.restock_enabled, false);
-assert.equal(options.body.values.prompt, '口吻更轻松');
+assert.deepEqual(options.body.values, {...values, fast_minutes: 8});
 assert.equal(options.body.expected_version, 2);
 assert.equal(options.body.expected_global_version, 4);
-assert.match(render(), /引用对象/);
-assert.match(render(), /草稿正文/);
-assert.match(render(), /第 3 条 · 引导求购/);
+assert.match(saleForm(), /单品原帖<\/blockquote><p>已售（8分钟）<\/p>/);
+assert.match(saleForm(), /多品原帖<\/blockquote><p>iPhone 15 Pro 256G 已售（8分钟）<\/p>/);
+assert.doesNotMatch(saleForm(), /AI|引导求购|引导补货|恭喜老板/);
 await action('admin-sale-save', form);
 assert.equal(calls.at(-1)[1].method, 'PUT');
 assert.equal(group.enabled, false);
 assert.equal(group.modes.fast_minutes, 'override');
 await input('source_fast_minutes', 'inherit');
-assert.match(render(), /name="fast_minutes" type="number" value="15" required disabled/);
+assert.match(render(), /name="fast_minutes" type="number" value="10" required disabled/);
 await action('admin-sale-save', form);
 assert.equal(group.modes.fast_minutes, 'inherit');
 await action('admin-sale-activate', {dataset: {enabled: 'true'}});

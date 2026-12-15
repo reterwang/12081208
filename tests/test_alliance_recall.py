@@ -566,3 +566,34 @@ def test_send_due_retries_after_shortlink_recovers(tmp_path):
     action = harness.service.group_replies.outbound.channel.calls[-1]
     assert action["text"].endswith(harness.link)
     assert harness.service.backend.product_link.call_count == 2
+
+
+def test_check_prefers_assistant_mentioning_message_in_multi_event_batch(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    first = harness.source_event(message_id="msg-1", at_assistant=False, text="我想要一顿毒打")
+    second = harness.source_event(message_id="msg-2", at_assistant=True, text="我要一台 iPhone 17 Pro 256G")
+    harness.store.put("batch", "batch-1", {"group_id": ROUTE["group_id"],
+                                           "events": [first, second], "state": "waiting"})
+    demand = harness.demand(source="", demand_id="demand-multi", extra={
+        "last_batch_id": "batch-1", "source_batch_ids": ["batch-1"]})
+    record = harness.recall.check(demand, ROUTE)
+    assert record["source_event_id"] == second["event_id"]
+    assert record["assistant_mentioned"] is True
+    assert harness.recall.send_due() == 1
+    action = harness.service.group_replies.outbound.channel.calls[-1]
+    assert "iPhone 17 Pro" in action["quote"]["text"]
+    assert "我想要一顿毒打" not in action["quote"]["text"]
+
+
+def test_check_prefers_stored_intent_source_message_ids(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    first = harness.source_event(message_id="msg-1", at_assistant=True, text="我要一台 iPhone 15 Pro 256G")
+    second = harness.source_event(message_id="msg-2", at_assistant=False, text="补充：颜色不限")
+    harness.store.put("batch", "batch-1", {"group_id": ROUTE["group_id"],
+                                           "events": [first, second], "state": "waiting"})
+    demand = harness.demand(source="", demand_id="demand-pinned", extra={
+        "last_batch_id": "batch-1", "source_batch_ids": ["batch-1"],
+        "source_message_ids": [second["event_id"]]})
+    record = harness.recall.check(demand, ROUTE)
+    assert record["source_event_id"] == second["event_id"]
+    assert record["assistant_mentioned"] is False

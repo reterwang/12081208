@@ -744,6 +744,16 @@ class TradeService:
             raise ValueError("invalid product references")
         return list(dict.fromkeys(value))
 
+    @staticmethod
+    def _intent_source_fields(intent: dict, batch: dict) -> dict:
+        """Keep recognition-bound message ids when they exist in this batch."""
+        event_ids = {event.get("event_id") for event in batch.get("events", ()) if isinstance(event, dict)}
+        identifiers = [item for item in (intent.get("source_message_ids") or ())
+                       if isinstance(item, str) and item in event_ids]
+        if not identifiers:
+            return {}
+        return {"source_message_ids": list(dict.fromkeys(identifiers))}
+
     def _buy(self, intent: dict, filters: dict, batch: dict, key: str) -> None:
         source = self.group_rules.purchase_source(intent, batch)
         owned = self.group_rules.purchase_takeover(intent, batch)
@@ -793,6 +803,7 @@ class TradeService:
         demand = self.store.put("demand", demand["id"], {**demand, "state": "active" if not demand.get("human_paused") else demand["state"],
                                  "unanswered": 0, "last_buyer_at": self.clock(), "last_batch_id": batch["id"],
                                  **rule_fields,
+                                 **self._intent_source_fields(intent, batch),
                                  "source_batch_ids": list(dict.fromkeys([*demand.get("source_batch_ids", []), batch["id"]]))})
         if source:
             self.group_rules.register(source, demand)
@@ -840,6 +851,7 @@ class TradeService:
         name = intent["intent"]
         changes = {"last_buyer_at": self.clock(), "unanswered": 0, "last_batch_id": batch["id"],
                    "source_batch_ids": list(dict.fromkeys([*demand.get("source_batch_ids", []), batch["id"]]))}
+        changes.update(self._intent_source_fields(intent, batch))
         if name == "cancel":
             changes["state"] = "cancelled"
         elif name in {"complete", "partial"}:

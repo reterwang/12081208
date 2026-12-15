@@ -29,6 +29,14 @@ def request(harness, text, filters, *, quantity=5, **fields):
     return intent
 
 
+def test_intent_source_fields_keeps_only_batch_message_ids():
+    batch = {"events": [{"event_id": "e1"}, {"event_id": "e2"}]}
+    intent = {"intent": "buy", "source_message_ids": ["e2", "e2", "missing", 42]}
+    assert TradeService._intent_source_fields(intent, batch) == {"source_message_ids": ["e2"]}
+    assert TradeService._intent_source_fields({"intent": "buy"}, batch) == {}
+    assert TradeService._intent_source_fields({"intent": "buy", "source_message_ids": None}, batch) == {}
+
+
 def source_batch(text, *, intents=None, extra_events=None, media=None):
     return {"events": [{"content": {"text": text, "media": media or []}}, *(extra_events or [])],
             "recognition": {"intents": [{"intent": "buy"}] if intents is None else intents}}

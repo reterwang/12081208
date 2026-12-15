@@ -102,18 +102,22 @@ class AllianceDemandRecall:
     def record(self, demand_id):
         return self.store.get(CHECK_KIND, demand_id)
 
-    def _demand_source_event(self, demand):
+    def _demand_source_event(self, demand, route=None):
         """Resolve the demand's own inbound message when no quote-pipeline source exists.
 
         Group purchases normally arrive as plain 求购 messages; the quote-pipeline
         ``group_rule_source`` is only populated by the legacy purchase lookup flow.
-        Fall back to the demand's latest inbound wechat message so the reply chain
-        has a verifiable native source to quote instead of being silently skipped.
+        A batch can carry several messages from the same sender, so prefer the
+        message the recognition explicitly bound to the demand
+        (``source_message_ids``), then the newest assistant-mentioning message,
+        then the newest message overall; never assume the first message in the
+        batch is the one being answered.
         """
         merchant = str(demand.get("merchant_id") or "")
         batch_ids = [demand.get("last_batch_id"), *demand.get("source_batch_ids", ())]
         sender = merchant.rsplit(":", 1)[-1] if ":" in merchant else ""
         seen = set()
+        candidates = []
         for batch_id in batch_ids:
             if not batch_id or batch_id in seen:
                 continue
@@ -129,8 +133,19 @@ class AllianceDemandRecall:
                     continue
                 if sender and event.get("sender_id") != sender:
                     continue
-                return event.get("event_id") or ""
-        return ""
+                if event.get("event_id"):
+                    candidates.append(event)
+        if not candidates:
+            return ""
+        candidates.sort(key=lambda event: event.get("occurred_at", 0))
+        by_id = {event.get("event_id"): event for event in candidates}
+        for event_id in demand.get("source_message_ids", ()):
+            if event_id in by_id:
+                return event_id
+        mentioned = [event for event in candidates
+                     if _mentioned_assistant(route or {}, event.get("content"))]
+        preferred = mentioned or candidates
+        return preferred[-1].get("event_id") or ""
 
     def status(self):
         pool = self.pool.status() if self.pool is not None else None
@@ -212,7 +227,7 @@ class AllianceDemandRecall:
     def check(self, demand, route, *, force=False):
         """Recompute one demand's alliance recall record; idempotent per pool version."""
         observed = (self.pool.status() if self.pool is not None else {}).get("observed_at")
-        source_event_id = demand.get("group_rule_source") or self._demand_source_event(demand) or ""
+        source_event_id = demand.get("group_rule_source") or self._demand_source_event(demand, route) or ""
         record = self.store.get(CHECK_KIND, demand["id"])
         if (not force and record and record.get("pool_observed_at") == observed
                 and record.get("condition_version") == demand.get("condition_version")

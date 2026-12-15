@@ -4,6 +4,38 @@ from .contracts import IntegrationUnavailable
 from .wecom_group_outbound import WeComExecChannel, WeComGroupOutbound
 
 
+def _receipt(response, client, command, route):
+    """Classify synchronous evidence only. Never persist vendor text, IDs or exception details."""
+    if not isinstance(response, dict):
+        return "unknown", "response_invalid"
+    data = response.get("data")
+    layers = (response, data) if isinstance(data, dict) else (response,)
+    expected = {"client": client, "type": command, "conversation_id": route["group_id"],
+                "group_id": route["group_id"], "account_id": route["account_id"], "binding_id": route["binding_id"]}
+    for layer in layers:
+        for field, value in expected.items():
+            if field in layer and str(layer[field]) != str(value):
+                return "unknown", field + "_mismatch"
+    if WeComExecChannel._submitted(response, client, command):
+        return "submitted", ""
+    for layer in layers:
+        if layer.get("success") is False:
+            return "failed", "rejected"
+        if layer.get("error_code") not in (None, "", 0, "0"):
+            return "failed", "error_code"
+        if layer.get("error"):
+            return "unknown", "error_reported"
+    if response.get("code") is None:
+        return "unknown", "code_missing"
+    if response["code"] not in (200, "200"):
+        return "unknown", "code_unverified"
+    if isinstance(data, str):
+        return "unknown", "data_empty" if not data.strip() else "data_string"
+    if data is not None and not isinstance(data, dict):
+        return "unknown", "data_invalid"
+    return "unknown", "result_unverified"
+
+
 def alliance_outbound(service, options, *, directory):
     endpoint = options["endpoint"]
     if endpoint.lower() != "http://127.0.0.1:8060/api/client/execcommand":
@@ -43,5 +75,6 @@ def alliance_outbound(service, options, *, directory):
         return directory.post_command(endpoint, {"client": client, "type": command, "data": data}, timeout)
 
     channel = WeComExecChannel(transport=transport, client_for=client_for, roster_reader=roster,
-                               merchant_for=merchant_for)
+                               merchant_for=merchant_for, receipt_check=_receipt,
+                               mention_text="请查看引用您消息的那条回复。")
     return WeComGroupOutbound(service.store, service.clock, channel, service.wecom_source_current)

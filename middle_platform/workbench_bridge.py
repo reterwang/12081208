@@ -169,7 +169,8 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             controls = self.management.list("control")
         if not policy_values["automation_enabled"]:
             result.append({"scope_type": "policy", "scope_id": "automation_enabled", "reason": "自动化策略已关闭"})
-        accounts = self._accounts(group, account_index)
+        accounts = (self._accounts(group, account_index) if any(
+            control["paused"] and control["scope_type"] == "account" for control in controls) else set())
         result.extend(control for control in controls if control["paused"] and
                       (control["scope_type"] == "global" or control["scope_type"] == "group" and control["scope_id"] == group
                        or control["scope_type"] == "account" and control["scope_id"] in accounts))

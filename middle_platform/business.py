@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .alliance_recall import _mentioned_assistant
+from .alliance_recall import _mentioned_assistant, has_mention
 from .contracts import (IntegrationUnavailable, MissingTradeBackend, exact_match, normalize_filters, query_goods_options,
                         validate_filters, validate_snapshot)
 from .group_product_csv import GroupTestInventory
@@ -20,7 +20,8 @@ from .posting_compliance import (GroupPostingCompliance, INTAKE_REPLY_REVIEW, IS
                                  posting_verdict, valid_id, wecom_event_id)
 from .posting_publication import PostingPublication
 from .posting_roster import PostingRoster
-from .sale_announcements import SaleAnnouncements
+from .recognition import CatalogTradeRecognizer
+from .sale_announcements import SaleAnnouncements, has_sale_link
 from .sale_configuration import SaleConfiguration
 from .store import TradeConflict, TradeStore, encode
 from .seller import SELLER_REASONS
@@ -44,6 +45,7 @@ SIMPLE_BUY_CONDITION = re.compile(
     re.IGNORECASE,
 )
 NATIVE_MAX_INTAKE_DELAY = 30
+ALLIANCE_MENTION_SECONDS = 5
 
 
 def stable_id(*parts: Any) -> str:
@@ -290,15 +292,32 @@ class TradeService:
                 return result
             subject = "trade:" + stable_id(self.store.scope, event.get("conversation_id", ""), event.get("sender_id", ""))
             isolated = self.group_rules.isolate_purchase_source(event)
-            pending = [item for item in self.store.list("batch") if item["subject"] == subject
+            alliance_input = self.alliance_recall is not None and epoch and not recovered and event["type"] == "wechat.message"
+            mentioned = alliance_input and _mentioned_assistant(_coordinates(event), event["content"])
+            activation = None
+            if event["type"] == "wechat.message" and event.get("group_id") and not recovered:
+                activation = self.sale_configuration.effective(_coordinates(event)).get("activation_id")
+            candidates = self.store.waiting_batches(subject) if alliance_input else self.store.list("batch")
+            pending = [item for item in candidates if item["subject"] == subject
                        and item["state"] == "waiting" and item["type"] == event["type"]
                        and self._wecom_recovery_batch(item) == recovered
                        and item.get("wecom_epoch") == epoch
                        and all(item["events"][0].get(field, "") == event.get(field, "")
                                for field in ("group_id", "account_id", "binding_id"))
-                       and not item.get("closed_by_outbound") and not item.get("group_rule_isolated")
+                       and not item.get("closed_by_outbound") and not item.get("closed_by_mention")
+                       and not item.get("group_rule_isolated")
                        and item["quiet_at"] >= self.clock()]
-            batch = pending[-1] if pending and not isolated and event["type"] == "wechat.message" else None
+            batch = pending[-1] if pending and event["type"] == "wechat.message" else None
+            if alliance_input and batch:
+                tracked = batch.get("sale_activations", {})
+                prior_sale = mentioned and any(item["event_id"] in tracked and has_sale_link(item) for item in batch["events"])
+                end_request = batch.get("assistant_mentioned") and (
+                    has_mention(event["content"]) or activation and has_sale_link(event))
+                if prior_sale or end_request:
+                    self.store.put("batch", batch["id"], {**batch, "closed_by_mention": event["event_id"]})
+                    batch = None
+            if isolated:
+                batch = None
             if batch is None:
                 identifier = stable_id(self.store.scope, event["event_id"])
                 batch = {"id": identifier, "subject": subject, "type": event["type"], "state": "waiting",
@@ -307,14 +326,19 @@ class TradeService:
                 if isolated:
                     batch["group_rule_isolated"] = True
             batch["events"].append(event)
-            if event["type"] == "wechat.message" and batch["group_id"] and not recovered:
-                # A quiet batch may straddle a disable/re-enable, even within the same second.
-                activation = self.sale_configuration.effective(_coordinates(event)).get("activation_id")
-                if activation:
-                    batch.setdefault("sale_activations", {})[event["event_id"]] = activation
+            if activation:
+                batch.setdefault("sale_activations", {})[event["event_id"]] = activation
             if gate := self.new_seller.intake_gate(event):
                 batch.setdefault("new_seller_intake", {})[event["event_id"]] = gate
-            batch["quiet_at"] = float(self.clock()) + (self.settings.batch_seconds if event["type"] == "wechat.message" else 0)
+            received_at = float(self.clock())
+            quiet_seconds = self.settings.batch_seconds if event["type"] == "wechat.message" else 0
+            if alliance_input:
+                batch["last_ingested_at"] = received_at
+                if mentioned:
+                    batch["assistant_mentioned"] = True
+                if batch.get("assistant_mentioned"):
+                    quiet_seconds = min(quiet_seconds, ALLIANCE_MENTION_SECONDS)
+            batch["quiet_at"] = received_at + quiet_seconds
             batch = self.store.put("batch", batch["id"], batch)
             key = "batch:" + batch["id"]
             payload = {"id": key, "type": "trade.work", "subject": subject, "summary": "处理贸易事项",
@@ -483,15 +507,25 @@ class TradeService:
             raise IntegrationUnavailable("approved merchant identity mapping is unavailable")
         return member
 
+    def _same_batch_version(self, batch):
+        current = self.store.get("batch", batch["id"])
+        return bool(current and current["_version"] == batch["_version"] and not current.get("human_paused")
+                    and current["state"] in {"waiting", "processing"})
+
     def _cancel_group_batch(self, batch):
         with self.store.transaction():
+            if not self._same_batch_version(batch):
+                return
             self.store.put("batch", batch["id"], {**batch, "state": "cancelled", "reason": "wecom_group_not_active"})
             self.store.settle(self._work_key(batch), "cancelled", {"reason": "wecom_group_not_active"})
 
     def _hold_native_identity(self, batch):
-        self.store.put("batch", batch["id"], {**batch, "state": "blocked", "reason": "wecom_business_identity_pending"})
-        self._issue("batch", batch["id"], "wecom_business_identity_pending",
-                    "Current group membership and independent merchant approval are required.", batch)
+        with self.store.transaction():
+            if not self._same_batch_version(batch):
+                return
+            self.store.put("batch", batch["id"], {**batch, "state": "blocked", "reason": "wecom_business_identity_pending"})
+            self._issue("batch", batch["id"], "wecom_business_identity_pending",
+                        "Current group membership and independent merchant approval are required.", batch)
 
     def _batch_native_identity_current(self, batch, merchant):
         if not self.group_whitelist.native or not self._group_related(batch):
@@ -530,7 +564,9 @@ class TradeService:
                            for event in batch["events"]} if self.settings.posting_compliance_enabled else {}
         patrol_violations = {event_id for event_id, verdict in patrol_verdicts.items() if verdict[0] == "violation"}
         if patrol_violations and all(event["event_id"] in patrol_violations for event in batch["events"]):
-            self.store.put("batch", batch["id"], {**batch, "state": "processed"})
+            with self.store.transaction():
+                if self._same_batch_version(batch):
+                    self.store.put("batch", batch["id"], {**batch, "state": "processed"})
             return
         try:
             member = self._resolve(batch["sender_id"], batch["group_id"], event=batch["events"][0])
@@ -544,23 +580,35 @@ class TradeService:
             self._hold_native_identity(batch)
             return
         claims = self.group_product_posts.evidence.observe_claims(batch, member)
-        batch = self.store.put("batch", batch["id"], {**batch, "state": "processing", "merchant_id": merchant,
-                                                      "member_role": member.get("member_role")})
-        if claims and all(event["event_id"] in claims or event["event_id"] in patrol_violations for event in batch["events"]):
-            self.store.put("batch", batch["id"], {**batch, "state": "processed"})
-            return
+        with self.store.transaction():
+            if not self._same_batch_version(batch):
+                return
+            batch = self.store.put("batch", batch["id"], {**batch, "state": "processing", "merchant_id": merchant,
+                                                          "member_role": member.get("member_role")})
+            if claims and all(event["event_id"] in claims or event["event_id"] in patrol_violations for event in batch["events"]):
+                self.store.put("batch", batch["id"], {**batch, "state": "processed"})
+                return
         if "recognition" not in batch:
             context = {"merchant_id": merchant, "group_id": batch["group_id"], "conversation_id": batch["conversation_id"], "sender_id": batch["sender_id"],
-                       "publication_links_required": self.settings.publication_links_required or self.group_product_posts.handles(batch),
-                       "demands": [item for item in self.store.list("demand") if item["merchant_id"] == merchant],
-                       "publications": [item for item in self.store.list("publication") if item["merchant_id"] == merchant],
-                       "clarifications": [item for item in self.store.list("clarification") if item["merchant_id"] == merchant and item["state"] == "waiting"]}
+                       "publication_links_required": self.settings.publication_links_required or self.group_product_posts.handles(batch)}
+            if self.alliance_recall is None or type(self.recognizer) is not CatalogTradeRecognizer:
+                context.update(demands=[item for item in self.store.list("demand") if item["merchant_id"] == merchant],
+                               publications=[item for item in self.store.list("publication") if item["merchant_id"] == merchant],
+                               clarifications=[item for item in self.store.list("clarification") if item["merchant_id"] == merchant and item["state"] == "waiting"])
+            else:
+                context["account_id"] = batch["events"][0].get("account_id")
             messages = [{"message_id": item["event_id"], **item["content"]} for item in batch["events"]
                         if item["event_id"] not in claims and item["event_id"] not in patrol_violations]
+            if self.alliance_recall is not None:
+                batch["recognition_started_at"] = self.clock()
             recognition = self.recognizer.recognize(messages, context)
+            if self.alliance_recall is not None:
+                batch["recognition_finished_at"] = self.clock()
             if not isinstance(recognition, dict) or not isinstance(recognition.get("intents"), list):
                 raise ValueError("recognition must contain intents")
             with self.store.transaction():
+                if not self._same_batch_version(batch):
+                    return
                 if not self.group_work_current(batch):
                     self._cancel_group_batch(batch)
                     return
@@ -570,10 +618,13 @@ class TradeService:
                 batch = self.store.put("batch", batch["id"], {**batch, "recognition": recognition})
         intake = batch["recognition"].get("purchase_intake") or {}
         if intake.get("status") == "needs_review":
-            fallback_mode, fallback_model = self._purchase_fallback(intake)
+            fallback_mode, fallback_model = self._purchase_fallback(intake, alliance=self.alliance_recall is not None)
+            source = self._assistant_source(batch) if fallback_mode else None
             with self.store.transaction():
-                if fallback_mode and self._assistant_mentioned(batch):
-                    self._fallback_demand(batch, mode=fallback_mode, model_name=fallback_model)
+                if not self._same_batch_version(batch):
+                    return
+                if source:
+                    self._fallback_demand(batch, source, mode=fallback_mode, model_name=fallback_model)
                 self._issue("batch", batch["id"], "purchase_conditions_need_review", "求购条件未能完整用于查货，请核对原文和识别依据", batch)
                 self.store.put("batch", batch["id"], {**batch, "state": "blocked"})
             return
@@ -582,8 +633,11 @@ class TradeService:
         if ((not intake.get("status") or intake.get("status") == "no_draft")
                 and not any(isinstance(item, dict) and item.get("intent") in actionable_intents
                             for item in batch["recognition"].get("intents", []))
-                and self._assistant_mentioned(batch)):
-            self._fallback_demand(batch, mode="guide")
+                and (source := self._assistant_source(batch))):
+            with self.store.transaction():
+                if not self._same_batch_version(batch):
+                    return
+                self._fallback_demand(batch, source, mode="guide")
         direct_seller = self.message_supplies.handles(batch)
         defer_arrivals = direct_seller and self.group_arrival_push.local is not None
         admitted = (self.group_product_posts.collect(batch, member, defer_arrivals=True) if defer_arrivals
@@ -597,6 +651,8 @@ class TradeService:
             if reasons or seller.get("status") in {"needs_review", "unavailable"}:
                 reasons = list(dict.fromkeys(reasons or ["recognition_ambiguous"]))
                 with self.store.transaction():
+                    if not self._same_batch_version(batch):
+                        return
                     seller = {**seller, "status": "needs_review", "reasons": reasons}
                     batch = self.store.put("batch", batch["id"], {**batch,
                         "recognition": {**batch["recognition"], "seller_intake": seller}, "state": "blocked"})
@@ -615,6 +671,8 @@ class TradeService:
         for index, intent in enumerate(batch["recognition"]["intents"]):
             key = f"intent:{batch['id']}:{batch.get('recognition_revision', 0)}:{index}"
             with self.store.transaction():
+                if not self._same_batch_version(batch):
+                    return
                 if not self.group_work_current(batch):
                     self._cancel_group_batch(batch)
                     return
@@ -658,7 +716,10 @@ class TradeService:
                         for index, intent in sells):
                     WeComGroupArrivals(self).observe_batch(admitted)
         else:
-            self.store.put("batch", batch["id"], {**self.store.get("batch", batch["id"]), "state": "processed"})
+            with self.store.transaction():
+                if not self._same_batch_version(batch):
+                    return
+                self.store.put("batch", batch["id"], {**batch, "state": "processed"})
         if batch.get("prior_recognition"):
             for issue in self.store.list("issue"):
                 if (issue.get("kind") == "batch" and issue.get("subject_id") == batch["id"] and issue.get("state") == "open"
@@ -775,19 +836,21 @@ class TradeService:
             return {}
         return {"source_message_ids": list(dict.fromkeys(identifiers))}
 
-    def _assistant_mentioned(self, batch: dict) -> bool:
-        routes = self.group_whitelist.routes() if self.group_whitelist.managed else {}
-        for event in batch.get("events", ()):
-            if not isinstance(event, dict):
-                continue
-            route = next((entry for entry in routes.values()
-                          if entry.get("group_id") == event.get("group_id")), None)
-            if route and _mentioned_assistant(route, event.get("content")):
-                return True
-        return False
+    def _assistant_source(self, batch: dict) -> str | None:
+        events = batch.get("events") or []
+        if not events or not self.group_whitelist.managed or self._wecom_recovery_batch(batch):
+            return None
+        route = _coordinates(events[0])
+        if route["group_id"] != batch["group_id"] or route not in self.group_whitelist.routes().values():
+            return None
+        for event in reversed(events):
+            if (event.get("direction") == "in" and event.get("sender_id") == batch["sender_id"]
+                    and _coordinates(event) == route and _mentioned_assistant(route, event.get("content"))):
+                return event["event_id"]
+        return None
 
     @staticmethod
-    def _purchase_fallback(intake: dict) -> tuple[str, str]:
+    def _purchase_fallback(intake: dict, *, alliance=False) -> tuple[str, str]:
         """Map an unresolved purchase intake to a bounded fallback reply mode.
 
         ``nomatch`` claims no matching goods with the unresolved model name;
@@ -795,6 +858,10 @@ class TradeService:
         (system-side failures such as oversized or unreadable input).
         """
         reason = intake.get("reason")
+        if alliance and reason == "recognition_unavailable":
+            return "system_unavailable", ""
+        if alliance and reason in {"model_unresolved", "invalid_text_batch", "input_too_large"}:
+            return "clarify", ""
         intent = intake.get("intent") if isinstance(intake.get("intent"), dict) else {}
         if reason == "model_unresolved":
             filters = intent.get("filters") if isinstance(intent.get("filters"), dict) else {}
@@ -811,14 +878,12 @@ class TradeService:
             return "clarify", ""
         return "", ""
 
-    def _fallback_demand(self, batch: dict, *, mode: str, model_name: str = "") -> dict:
+    def _fallback_demand(self, batch: dict, source_event_id: str, *, mode: str, model_name: str = "") -> dict:
         """Reserve a demand-shaped fallback reply that the alliance recall can send."""
         key = "fallback:" + batch["id"]
-        event_ids = [event.get("event_id") for event in batch.get("events", ())
-                     if isinstance(event, dict) and event.get("event_id")]
         filters = {"model": model_name} if mode == "nomatch" else {}
-        flags = ({"clarify_requested": True} if mode == "clarify" else
-                 {"guide_reply": True} if mode == "guide" else {})
+        flag = {"clarify": "clarify_requested", "guide": "guide_reply", "system_unavailable": "system_unavailable"}.get(mode)
+        flags = {flag: True} if flag else {}
         demand = self.store.put("demand", stable_id(key), {
             "merchant_id": batch["merchant_id"], "buyer_id": batch["merchant_id"],
             "group_id": batch["group_id"], "conversation_id": batch["conversation_id"],
@@ -826,7 +891,7 @@ class TradeService:
             "completed_quantity": 0, "state": "active", "unanswered": 0,
             "quota": {}, "current_matches": {}, "notified_tokens": [],
             "pending_since": None, "pending_notification": "", "human_paused": False,
-            "source": "buyer_request", "source_message_ids": event_ids,
+            "source": "buyer_request", "source_message_ids": [source_event_id],
             "source_batch_ids": [batch["id"]], "last_batch_id": batch["id"],
             "last_buyer_at": self.clock(), **flags})
         self.store.audit(key, "demand_created", batch["group_id"], demand["id"], "fallback_reply")
@@ -859,11 +924,24 @@ class TradeService:
                 self._issue("batch", batch["id"], "buy_conditions_missing", "需要明确求购条件", batch)
                 return
             quantity = self._quantity(intent.get("quantity"))
-            matches = [item for item in self.store.list("demand") if not rule_fields
-                       and not (item.get("group_rule_source") or item.get("group_rule_routes"))
-                       and self._same_group_work(batch, self._source_batch(item) or item)
-                       and item["merchant_id"] == batch["merchant_id"]
-                       and item["state"] not in TERMINAL and normalize_filters(item["filters"]) == filters and item.get("quantity") == quantity]
+            alliance = self.alliance_recall is not None and batch.get("wecom_epoch")
+            independent = alliance and batch.get("assistant_mentioned")
+            matches = []
+            for item in self.store.list("demand"):
+                paused = alliance and item.get("human_paused")
+                if not paused and (independent or rule_fields or item.get("group_rule_source") or item.get("group_rule_routes")):
+                    continue
+                if (item["merchant_id"] != batch["merchant_id"] or item["state"] in TERMINAL
+                        or item.get("quantity") != quantity or normalize_filters(item["filters"]) != filters):
+                    continue
+                previous = self._source_batch(item) or item
+                if not self._same_group_work(batch, previous):
+                    continue
+                if paused:
+                    self._issue("batch", batch["id"], "demand_paused", "相同条件求购已人工暂停，须复核后续办", batch)
+                    return
+                if not alliance or not previous.get("assistant_mentioned"):
+                    matches.append(item)
             if len(matches) == 1:
                 demand = matches[0]
             elif len(matches) > 1:

@@ -147,8 +147,11 @@ class DorisIdentityBackend(ExcelIdentityBackend):
     def member_rows(self):
         return self.supply_backend.member_rows()
 
-    def product_link(self, product_ids, viewer_id):
-        return self.supply_backend.product_link(product_ids, viewer_id)
+    def product_link(self, product_ids, viewer_id, **kwargs):
+        return self.supply_backend.product_link(product_ids, viewer_id, **kwargs)
+
+    def verify_product_link(self, product_ids, **kwargs):
+        return self.supply_backend.verify_product_link(product_ids, **kwargs)
 
     def summary(self):
         return {"inventory_source": "doris_alliance", "data_source": "doris",
@@ -188,6 +191,9 @@ class MultigroupSupplyRunner:
         self._sale_worker = None
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers,
                                                                thread_name_prefix="trade-batch")
+        self._running = {}
+        self._maintenance = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="trade-maintenance")
+        self._maintenance_job = None
 
     @property
     def store(self):
@@ -196,10 +202,7 @@ class MultigroupSupplyRunner:
     def recover_stale(self):
         """Requeue orphaned batch work left by a previous process before claiming."""
         with self.manager.lock:
-            for action in self.store.actions(("executing", "unknown")):
-                if action["kind"] != "batch_work":
-                    continue
-                self.store.settle(action["action_key"], "queued", {"restart_resume": True})
+            self.store.recover_batch_work(startup=True, running=self._running)
 
     def start_alliance_refresh_worker(self):
         if self.alliance is None or self._refresh_worker is not None:
@@ -269,67 +272,85 @@ class MultigroupSupplyRunner:
 
     def _process_claimed(self, batch, key, action):
         service, store = self.service, self.store
+        failure = None
         try:
             service._process_batch(batch)
         except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError, PermissionError) as error:
-            service._issue("batch", batch["id"], "doris_supply_processing_unavailable",
-                           type(error).__name__, batch)
+            failure = type(error).__name__
+        with store.transaction():
             current = store.get("batch", batch["id"])
-            store.put("batch", batch["id"], {**current, "state": "blocked"})
-            store.settle(key, "blocked", {"reason": "doris_supply_processing_unavailable"},
-                         token=action["lease_token"])
-            return False
-        store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"])
+            if (not current or current.get("human_paused") or current.get("human_dismissed")
+                    or service._work_key(current) != key or current["state"] == "cancelled"):
+                store.settle(key, "cancelled", {"reason": "batch_changed"}, token=action["lease_token"])
+                return False
+            if failure:
+                if store.settle(key, "blocked", {"reason": "doris_supply_processing_unavailable"},
+                                token=action["lease_token"]):
+                    service._issue("batch", batch["id"], "doris_supply_processing_unavailable", failure, current)
+                    store.put("batch", batch["id"], {**current, "state": "blocked"})
+                return False
+            if not store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"]):
+                return False
+        if self._sale_worker is not None:
+            self._sale_wake.set()
+        if self.alliance is not None and batch.get("assistant_mentioned") is True:
+            self.alliance.schedule_due(batch_id=batch["id"])
         return True
 
-    def run(self, _context=None):
-        service, store = self.service, self.store
-        claimed = []
-        with self.manager.lock:
-            for action in store.actions(("executing", "unknown")):
-                if action["kind"] != "batch_work":
+    def _submit_batches(self):
+        capacity = self.workers if self.alliance is not None else self.limit
+        reserve = int(self.alliance is not None and capacity > 1)
+        self.store.recover_batch_work(running=self._running)
+        if len(self._running) >= capacity:
+            return
+        submitted = 0
+        for key, batch_id, priority in self.store.pending_batch_work():
+            if submitted >= self.limit or len(self._running) >= capacity - (0 if priority else reserve):
+                break
+            if key in self._running:
+                continue
+            with self.store.transaction():
+                batch = self.store.get("batch", batch_id)
+                if (not batch or batch["state"] not in {"waiting", "processing"} or batch.get("human_paused")
+                        or self.service._work_key(batch) != key or not self.eligible(batch)):
                     continue
-                if action["state"] == "executing":
-                    store.recover_expired(action["action_key"])
-                elif not store.settle(action["action_key"], "queued", {"internal_resume": True}):
-                    continue
-            for batch in list(store.list("batch")):
-                if (len(claimed) >= self.limit or batch["state"] not in {"waiting", "processing"}
-                        or not self.eligible(batch)):
-                    continue
-                key = service._work_key(batch)
-                action = store.claim(key, lease_seconds=self.lease_seconds)
+                action = self.store.claim(key, lease_seconds=self.lease_seconds)
                 if not action:
                     continue
-                claimed.append((batch, key, action))
-            service.group_product_posts.maintain()
-        futures = [self._executor.submit(self._process_claimed, batch, key, action)
-                   for batch, key, action in claimed]
-        processed = sum(future.result() for future in futures)
-        # Manual cycles run synchronously. The managed poller keeps external
-        # order, copy and quote calls off the purchase and supply workers.
-        if self._sale_worker is None:
-            service.sale_announcements.run()
-        elif processed:
-            self._sale_wake.set()
-        if self.alliance is not None and service.clock() >= self.next_alliance_refresh_at:
-            self._request_alliance_refresh()
-        if self.alliance is not None:
-            try:
-                self.alliance.refresh_active()
-            except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
-                pass
-            try:
-                self.alliance.send_due()
-            except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
-                pass
-        if service.clock() >= self.next_repair_at:
+                batch = self.store.put("batch", batch_id, {**batch, "state": "processing"})
+            self._running[key] = self._executor.submit(self._process_claimed, batch, key, action)
+            submitted += 1
+
+    def _maintain(self):
+        self.service.group_product_posts.maintain()
+        if self.service.clock() >= self.next_repair_at:
             for group_id in self._managed_production_groups():
                 try:
                     self.supply.repair_pairings(group_id)
                 except Exception:
                     continue
-            self.next_repair_at = service.clock() + self.repair_seconds
+            self.next_repair_at = self.service.clock() + self.repair_seconds
+
+    def run(self, _context=None):
+        with self.manager.lock:
+            completed = [self._running.pop(key) for key in list(self._running) if self._running[key].done()]
+            self._submit_batches()
+            if self.alliance is None:
+                completed.extend(self._running.values())
+                self._running.clear()
+            elif self._maintenance_job is None or self._maintenance_job.done():
+                if self._maintenance_job is not None and self._maintenance_job.exception():
+                    server.LOGGER.error("Doris supply maintenance failed")
+                self._maintenance_job = self._maintenance.submit(self._maintain)
+        if self.alliance is None:
+            self._maintain()
+        else:
+            if self.service.clock() >= self.next_alliance_refresh_at:
+                self._request_alliance_refresh()
+            self.alliance.schedule_due()
+        processed = sum(future.result() for future in completed)
+        if self._sale_worker is None:
+            self.service.sale_announcements.run()
         return {"outcome": "done" if processed else "nothing",
                 "summary": f"已处理 {processed} 个白名单群新批次", "processed": processed}
 
@@ -349,7 +370,8 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
     deployment = json.loads(Path(filename).read_text(encoding="utf-8-sig"))
     alliance = alliance_settings(deployment, filename)
     shortlink = shortlink_settings(deployment)
-    application = local_reply_backend.create_app(filename, members_reader=members_reader, group_directory=group_directory,
+    application = local_reply_backend.create_app(filename, members_reader=members_reader,
+                                                 group_directory=group_directory,
                                                  recognizer=recognizer, start_worker=False)
     service = application.extensions["trade_service"]
     manager = application.extensions["workbench_bridge"]
@@ -406,6 +428,7 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
             model=getattr(service.recognizer, "model", "") or "",
             refresh_seconds=alliance["refresh_seconds"])
         service.alliance_recall = AllianceDemandRecall(service, pool, outbound=outbound if shortlink["enabled"] else None,
+            live_since=service.posting.started_at,
             endpoint=getattr(service.recognizer, "endpoint", None),
             model=getattr(service.recognizer, "model", "") or "",
             workers=USER_CONFIG["alliance_workers"],
@@ -438,10 +461,8 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
     service.store.action_guard = allowed
     application.extensions.update(local_doris_source={"enabled": True, "inventory_source": "doris_alliance",
         "data_source": "doris", "dataset_id": DATASET_ID, "match_from": "bridged_merchant_uid",
-        "recheck_before_reply": False, "historical_processing_held": True,
+        "recheck_before_reply": service.alliance_recall is not None, "historical_processing_held": True,
         "pending_batch_scope": "fresh_whitelisted_groups", "bridge": "decrypted_nickname_exact_match"})
-    application.extensions["alliance_onsale"] = (service.alliance_recall.status()
-                                                  if service.alliance_recall else {"enabled": False})
     application.extensions["alliance_shortlink"] = {"enabled": shortlink["enabled"]}
 
     @application.after_request
@@ -451,7 +472,7 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
         if request.path == "/healthz" and response.status_code == 200 and response.is_json:
             response.set_data(application.json.dumps({**response.get_json(),
                 "local_doris_source": application.extensions["local_doris_source"],
-                "alliance_onsale": application.extensions["alliance_onsale"],
+                "alliance_onsale": service.alliance_recall.status() if service.alliance_recall else {"enabled": False},
                 "alliance_shortlink": application.extensions["alliance_shortlink"]}))
         return response
 

@@ -31,6 +31,10 @@ BRIDGE = {"aes_key": "00" * 16}
 ENDPOINT = wecom_members.USER_CONFIG["endpoint"]
 
 
+def members_reader(route):
+    return {"route": route, "members": []}
+
+
 def configure_doris(deployment, *, send_enabled=False, **sections):
     config = deployment["config"]
     config.update(doris=DORIS, supply_bridge=BRIDGE)
@@ -62,12 +66,17 @@ def install_weiling_transport(harness, monkeypatch):
     return quotes
 
 
+@pytest.mark.parametrize("alliance_enabled", [False, True])
 @pytest.mark.parametrize("configured_model,send_enabled,group_outbound", [
     (False, False, True), (True, False, False), (False, True, False), (False, True, True),
 ])
 def test_doris_deployment_config_validates_and_builds_without_any_connection(
-        deployment, monkeypatch, configured_model, send_enabled, group_outbound):
+        deployment, monkeypatch, configured_model, send_enabled, group_outbound, alliance_enabled):
     harness = ReplyHarness(deployment, monkeypatch)
+    if alliance_enabled:
+        deployment["config"]["alliance_onsale"] = {"enabled": True, "refresh_seconds": 600,
+            "db_file": str(Path(deployment["file"]).with_name("alliance.sqlite3"))}
+    monkeypatch.setattr(excel_reply_backend.AllianceOnsalePool, "refresh", lambda self: pytest.fail("unexpected refresh"))
     configure_doris(deployment, send_enabled=send_enabled)
     checked, inventory, doris = excel_reply_backend.validate_config(deployment["file"])
     assert doris["enabled"] is True and inventory is None
@@ -77,17 +86,48 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
                                                  start_worker=False)
     source = application.extensions["local_doris_source"]
     assert source["enabled"] is True and source["inventory_source"] == "doris_alliance"
+    assert source["recheck_before_reply"] is alliance_enabled
     service = application.extensions["trade_service"]
+    runner = service.run.__self__
+    assert runner.alliance is service.alliance_recall
+    assert runner._refresh_worker is None
+    if alliance_enabled:
+        assert isinstance(runner.alliance, excel_reply_backend.AllianceDemandRecall)
+        assert runner.alliance.live_since == service.posting.started_at
+        assert runner.alliance.status()["outbound_transport"] is None
+        runner.alliance.check = Mock(side_effect=AssertionError("unexpected synchronous recall"))
+        service._refresh({}, initial=True)
+        runner.alliance.check.assert_not_called()
+        supply = service.backend.supply_backend
+        supply.verify_product_link = Mock(return_value=True)
+        supply.product_link = Mock(return_value="offline-link")
+        assert service.backend.verify_product_link(["item"], expected_items=[]) is True
+        supply.verify_product_link.assert_called_once_with(["item"], expected_items=[])
+        assert service.backend.product_link(["item"], "buyer", expected_items=[]) == "offline-link"
+        supply.product_link.assert_called_once_with(["item"], "buyer", expected_items=[])
+    else:
+        assert runner.alliance is None
     assert service.recognizer.direct_seller_supply is False
     assert callable(getattr(service.backend, "supply_check", None))
     assert service.group_product_posts.test_route is None
     assert isinstance(service.sale_announcements.reader, excel_reply_backend.DorisSaleReader)
     assert service.sale_configuration.active_route() is None
     assert service.group_whitelist.mode == ("production" if send_enabled else "test")
-    assert service.alliance_recall is None and service.group_replies.outbound.channel is None
+    assert service.group_replies.outbound.channel is None
     assert isinstance(service.sale_announcements.outbound.channel, WeComExecChannel) is send_enabled
     health = application.test_client().get("/healthz").json
     assert health["local_doris_source"]["match_from"] == "bridged_merchant_uid"
+    assert health["local_doris_source"]["recheck_before_reply"] is alliance_enabled
+    if alliance_enabled:
+        assert health["alliance_onsale"]["pool"]["pending_refresh"] is True
+        states = [{"available": True, "pending_refresh": False, "total_rows": 3},
+                  {"available": False, "pending_refresh": False, "last_error": "offline"}]
+        with monkeypatch.context() as patch:
+            patch.setattr(runner.alliance.pool, "status", Mock(side_effect=states))
+            for state in states:
+                assert application.test_client().get("/healthz").json["alliance_onsale"]["pool"] == state
+    else:
+        assert health["alliance_onsale"] == {"enabled": False}
     if configured_model:
         return
 
@@ -118,6 +158,8 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
         return future
 
     monkeypatch.setattr(excel_reply_backend.concurrent.futures.ThreadPoolExecutor, "submit", inline_submit)
+    if alliance_enabled:
+        assert service.run()["processed"] == 0
     assert service.run()["processed"] == 1
     result = service.sale_configuration.records({"route": harness.route})
     record, = result["records"]
@@ -130,6 +172,24 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
                            "text": action["text"]}]
     else:
         assert record["reason"] == "群外发未开启" and not result["actions"] and not quotes
+
+
+def test_doris_default_reader_preserves_native_directory_and_refreshes_members(deployment, monkeypatch):
+    harness = ReplyHarness(deployment, monkeypatch)
+    configure_doris(deployment, native_group_onboarding=True,
+        alliance_onsale={"enabled": True, "refresh_seconds": 600, "db_file": None})
+    route = {**harness.route, "group_id": "R:synthetic-native"}
+    reader = Mock(return_value=members_reader(route))
+    reader.group_directory.return_value = [{"route": route, "name": "Synthetic", "binding_revision": "client-proof"}]
+    monkeypatch.setattr(wecom_members, "WeComMembers", Mock(return_value=reader))
+    application = excel_reply_backend.create_app(deployment["file"], recognizer=harness.recognizer, start_worker=False)
+    service = application.extensions["trade_service"]
+    assert service.alliance_recall is not None and service.run.__self__._refresh_worker is None
+    groups = service.group_whitelist.snapshot()
+    assert groups["native"] and groups["available"]
+    assert [(entry["route"], entry["active"]) for entry in groups["routes"]] == [(route, False)]
+    assert service.posting.roster.reader(route) == members_reader(route)
+    reader.assert_called_with(route, force_refresh=True)
 
 
 @pytest.mark.parametrize("send_enabled,shortlink", [(True, False), (True, True), (False, True), (False, False)])
@@ -150,10 +210,11 @@ def test_native_directory_and_outbound_are_independent_of_shortlink_generation(
     assert service.sale_configuration.active_route() is None
     assert isinstance(service.sale_announcements.outbound.channel, WeComExecChannel) is send_enabled
     assert service.group_replies.outbound.channel is None
+    assert service.alliance_recall.live_since == service.posting.started_at
     if send_enabled and shortlink:
         assert service.alliance_recall.outbound is service.sale_announcements.outbound
     else:
-        assert service.alliance_recall.live_since is None and service.alliance_recall.outbound.channel is None
+        assert not service.alliance_recall.live_transport and service.alliance_recall.outbound.channel is None
 
 
 @pytest.mark.usefixtures("forbid_network")
@@ -182,11 +243,14 @@ def test_multigroup_cycle_quotes_payment_without_another_inbound_message(tmp_pat
 
 
 @pytest.mark.usefixtures("forbid_network")
-def test_slow_sale_check_does_not_hold_up_group_processing_or_queue_multiple_polls(tmp_path):
+@pytest.mark.parametrize("alliance_enabled", [False, True])
+def test_slow_sale_check_does_not_hold_up_group_processing_or_queue_multiple_polls(tmp_path, alliance_enabled):
     sales = Sales(tmp_path)
     stop, entered, release, rerun = Event(), Event(), Event(), Event()
+    alliance = Mock() if alliance_enabled else None
     runner = excel_reply_backend.MultigroupSupplyRunner(None, sales.service, SimpleNamespace(lock=RLock()),
-                                                       Mock(), sales.clock() - 1, stop_event=stop, workers=1)
+                                                       Mock(), sales.clock() - 1, stop_event=stop, workers=1,
+                                                       alliance=alliance)
 
     def check():
         if entered.is_set():
@@ -198,10 +262,15 @@ def test_slow_sale_check_does_not_hold_up_group_processing_or_queue_multiple_pol
     sales.engine.run = Mock(side_effect=check)
     runner.start_sale_worker(60)
     try:
-        with runner._executor:
+        with runner._executor, runner._maintenance:
             for code in ("one", "two", "three"):
                 sales.post(code)
                 sales.clock.advance(31)
+                if alliance_enabled:
+                    assert runner.run()["processed"] == 0
+                    job, = runner._running.values()
+                    assert job.result(timeout=2)
+                    alliance.schedule_due.assert_called_with()
                 assert runner.run()["processed"] == 1
                 assert entered.wait(2)
             assert sales.engine.run.call_count == 1

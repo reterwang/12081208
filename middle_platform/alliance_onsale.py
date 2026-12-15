@@ -17,16 +17,24 @@ import json
 import math
 import re
 import sqlite3
+from contextlib import closing, contextmanager
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
 
-from .contracts import IntegrationUnavailable, filter_branches, validate_filters
-from .doris_supply import EXTERNAL_VIEW, GROUP_TABLE, INTERNAL_INDEX, MEMBER_TABLE, STATE_TABLE
+from .alliance_specs import (QILIN_GROUP_NAME, SPEC_TYPES, model_identity, normalized_choice,
+                             numeric_model_in_title, other_product, structured_specs, without_gifts)
+from .contracts import IntegrationUnavailable, SPEC_FILTER_FIELDS, filter_branches
+from .doris_supply import (EXTERNAL_VIEW, INTERNAL_INDEX, OWN_UID_TABLE, STATE_TABLE,
+                           clean_listing_text as _clean_text, listing_digest, seller_membership)
 
 
 SOURCE = "alliance_onsale"
 DATASET_ID = "alliance-onsale-v1"
+SCHEMA_VERSION = "2"
 DEFAULT_REFRESH_SECONDS = 300
 MAX_POOL_ROWS = 20000
+MAX_LISTING_CHARS = 8192
+SUMMARY_CHARS = 240
 MODEL_BATCH_SIZE = 2
 SOURCE_EXTERNAL = "external_view"
 SOURCE_INTERNAL = "internal_index"
@@ -39,13 +47,29 @@ ITEM_EXTRA_COLUMNS = (
     ("seller_join_type", "INTEGER"),
     ("seller_joined_time", "TEXT NOT NULL DEFAULT ''"),
     ("seller_left_time", "TEXT NOT NULL DEFAULT ''"),
+    ("onsale_state", "INTEGER"),
+    ("other_product", "INTEGER NOT NULL DEFAULT 0"),
+    *((f"spec_{name}", kind) for name, kind in SPEC_TYPES.items()),
 )
-BATTERY_PATTERN = re.compile(r"(?:电池|电)\s*(\d{1,3})")
+SPEC_COLUMNS = tuple(f"spec_{name}" for name in SPEC_TYPES)
+ITEM_COLUMNS = ("commodity_id", "seller_uid", "price_fen", "title", "raw_text", "extracted",
+                "extraction_source", *(column for column, _kind in ITEM_EXTRA_COLUMNS), "refreshed_at")
+ITEM_FIELDS = ",".join(ITEM_COLUMNS)
+ITEM_VALUES = ",".join("?" for _ in ITEM_COLUMNS)
+UPSERT_ITEM = (f"INSERT INTO items ({ITEM_FIELDS}) VALUES ({ITEM_VALUES}) "
+               "ON CONFLICT(commodity_id) DO UPDATE SET "
+               + ",".join(f"{name}=excluded.{name}" for name in ITEM_COLUMNS[1:]))
+LEGACY_STATE = -1
+VISIBLE_ITEM = f"onsale_state IN (1, {LEGACY_STATE})"
+ACTIVE_SELLER = ("NULLIF(price_fen, 0) > 0 AND NULLIF(seller_group_name, '') = ? "
+                 "AND seller_group_state = 1 AND seller_active_flag = 1 AND seller_left_time = '' "
+                 "AND NULLIF(TRIM(seller_group_id), '') <> '' AND NULLIF(TRIM(seller_uid), '') <> ''")
+ACTIVE_ITEM = f"NULLIF(onsale_state, {LEGACY_STATE}) = 1 AND {ACTIVE_SELLER}"
 
 PRICE_RE = re.compile(r"[¥￥]\s*(\d+(?:\.\d+)?)")
-CAPACITY_RE = re.compile(r"\b(\d+)\s*[gG](?![0-9a-zA-Z])")
+CAPACITY_RE = re.compile(r"(?<!\d)(32|64|128|256|512|1024|2048|4096)\s*gb?(?![0-9a-z])", re.I)
 
-COLOR_TOKENS = ("深空黑", "深空灰", "曜石黑", "星光色", "钛金属", "原色", "黑色", "白色", "银色",
+COLOR_TOKENS = ("深空黑", "深空灰", "曜石黑", "星光色", "沙漠色", "深蓝色", "宇宙橙", "原色", "黑色", "白色", "银色",
                 "金色", "灰色", "蓝色", "紫色", "红色", "绿色", "粉色", "青色", "米色", "橙色")
 CONDITION_TOKENS = ("全新未拆", "未拆封", "充新", "99新", "95新", "9成新", "8成新", "靓机",
                     "小花靓", "小靓", "靓", "小花", "大花", "全原", "原机", "换电芯", "换电池")
@@ -66,46 +90,6 @@ def _compact(value):
     return re.sub(r"\s+", "", str(value or "")).casefold()
 
 
-def _model_token_present(model_key, text):
-    """Exact model presence with a trailing ASCII letter boundary.
-
-    ``iPhone 18 Pro`` must not match ``iPhone 18 Pro Max`` or ``iPhone 18
-    ProMax``. Digits and non-ASCII characters may follow the token so that
-    glued capacity suffixes (``iPhone 18 Pro 256G``) and Chinese descriptors
-    (``iPhone 18 Pro 原色``) still count as the same model.
-    """
-    start = text.find(model_key)
-    while start != -1:
-        end = start + len(model_key)
-        if end >= len(text) or not (text[end].isascii() and text[end].isalpha()):
-            return True
-        start = text.find(model_key, start + 1)
-    return False
-
-
-def _model_keys(value):
-    """Compact model tokens including a brand-prefix-stripped fallback.
-
-    Seller titles often drop the brand prefix (``苹果 15 ProMax`` for
-    ``iPhone 15 Pro Max``), so the bare suffix is tried as well. The
-    trailing-letter boundary in :func:`_model_token_present` still keeps
-    ``Pro`` apart from ``Pro Max``.
-    """
-    key = _compact(value)
-    keys = {key}
-    stripped = key
-    while stripped.startswith(("apple", "iphone")):
-        stripped = stripped[5:] if stripped.startswith("apple") else stripped[6:]
-    if stripped != key:
-        keys.add(stripped)
-    return keys
-
-
-def _clean_text(value, limit=240):
-    text = str(value or "")
-    return text if len(text) <= limit else text[:limit]
-
-
 def _first_token(haystack, tokens):
     normalized = _normalized(haystack)
     for token in sorted(tokens, key=len, reverse=True):
@@ -116,7 +100,8 @@ def _first_token(haystack, tokens):
 
 def extract_commodity(title, text, catalog=None):
     """Deterministic extraction; the model fills only rows this cannot name."""
-    haystack = " ".join(filter(None, (_clean_text(title), _clean_text(text))))
+    title, text = without_gifts(_clean_text(title)), without_gifts(_clean_text(text))
+    haystack = " ".join(filter(None, (title, text)))
     result = {"brand": None, "model": None, "capacity": None, "color": None, "condition": None, "price": None}
     price = PRICE_RE.search(haystack)
     if price:
@@ -126,15 +111,17 @@ def extract_commodity(title, text, catalog=None):
         result["capacity"] = str(int(capacity.group(1))) + "G"
     if catalog is not None:
         try:
-            lookup = catalog.lookup(_clean_text(title) or _clean_text(text), limit=8)
+            lookup = catalog.lookup(title or text, limit=8)
         except Exception:
             lookup = {}
         if isinstance(lookup, dict) and lookup.get("match_type") in {"exact", "alias"}:
             candidates = [candidate for candidate in lookup.get("candidates", [])
                           if isinstance(candidate, dict) and candidate.get("model")]
-            if candidates:
+            if len(candidates) == 1 and lookup.get("total", 1) == 1 and not lookup.get("truncated"):
                 result["model"] = candidates[0]["model"]
                 result["brand"] = candidates[0].get("brand") or None
+            elif candidates:
+                result["ambiguous_model"] = True
     result["color"] = _first_token(title, COLOR_TOKENS) or _first_token(text, COLOR_TOKENS)
     result["condition"] = _first_token(title, CONDITION_TOKENS) or _first_token(text, CONDITION_TOKENS)
     return result
@@ -149,14 +136,24 @@ def _model_item_valid(item, rows):
     model = item.get("model")
     if not isinstance(model, str) or not model.strip() or len(model) > 60 or not model.isprintable():
         return False
-    source = " ".join(filter(None, (rows[index]["title"], rows[index]["text"])))
-    if _compact(model) not in _compact(source):
+    if _compact(model).isdecimal():
+        if not numeric_model_in_title(rows[index]["title"], _compact(model)):
+            return False
+    elif _compact(model) not in _compact(rows[index]["title"]) and _compact(model) not in _compact(rows[index]["text"]):
         return False
     for field in ("brand", "capacity", "color", "condition"):
         value = item.get(field)
         if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > 40):
             return False
     return True
+
+
+def _timestamp(value):
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        return None
+    return stamp if math.isfinite(stamp) else None
 
 
 class AllianceOnsalePool:
@@ -179,13 +176,24 @@ class AllianceOnsalePool:
         self.refresh_seconds = refresh_seconds
         self.max_rows = max_rows
         self.model_budget = model_budget
+        self._schema_ready = False
 
+    @contextmanager
     def _connect(self):
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(str(self.db_path), timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout=30000")
-        connection.execute("PRAGMA journal_mode=WAL")
+        with closing(sqlite3.connect(str(self.db_path), timeout=30)) as connection:
+            connection.row_factory = sqlite3.Row
+            if not self._schema_ready:
+                with connection:
+                    connection.execute("PRAGMA journal_mode=WAL")
+                    connection.execute("BEGIN IMMEDIATE")
+                    self._migrate(connection)
+                self._schema_ready = True
+            with connection:
+                yield connection
+
+    @staticmethod
+    def _migrate(connection):
         connection.execute(
             "CREATE TABLE IF NOT EXISTS items (commodity_id TEXT PRIMARY KEY, seller_uid TEXT NOT NULL, "
             "price_fen INTEGER NOT NULL, title TEXT NOT NULL, raw_text TEXT NOT NULL, extracted TEXT NOT NULL, "
@@ -194,33 +202,60 @@ class AllianceOnsalePool:
         for name, declaration in ITEM_EXTRA_COLUMNS:
             if name not in existing:
                 connection.execute(f"ALTER TABLE items ADD COLUMN {name} {declaration}")
+        if "onsale_state" not in existing:
+            connection.execute("UPDATE items SET onsale_state=?", (LEGACY_STATE,))
         connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        return connection
+        connection.execute(f"CREATE TABLE IF NOT EXISTS conflicts AS SELECT {ITEM_FIELDS} FROM items WHERE 0")
+        if any(name not in existing for name, _kind in ITEM_EXTRA_COLUMNS):
+            connection.execute("DELETE FROM meta WHERE key='schema_version'")
+        if not existing.issuperset(SPEC_COLUMNS) or "other_product" not in existing:
+            assignments = ",".join(f"{column}=?" for column in SPEC_COLUMNS)
+            for row in connection.execute("SELECT commodity_id,title,raw_text,extracted,extraction_source FROM items"):
+                if len(row["title"]) + len(row["raw_text"]) > MAX_LISTING_CHARS:
+                    continue
+                try:
+                    extracted = json.loads(row["extracted"])
+                except (TypeError, ValueError):
+                    extracted = {}
+                specs = structured_specs(row["title"], row["raw_text"], extracted if isinstance(extracted, dict) else {},
+                                         verified=row["extraction_source"] == "deterministic")
+                connection.execute(f"UPDATE items SET other_product=?, {assignments} WHERE commodity_id=?",
+                                   [other_product(row["title"], row["raw_text"]),
+                                    *(specs[name] for name in SPEC_TYPES),
+                                    row["commodity_id"]])
+        connection.execute("CREATE INDEX IF NOT EXISTS items_model ON items "
+                           "(spec_brand, spec_model, refreshed_at, spec_capacity, spec_color, price_fen)")
+        connection.execute("CREATE INDEX IF NOT EXISTS items_member ON items "
+                           "(seller_group_name, seller_active_flag, seller_group_state, refreshed_at, price_fen)")
 
     def _meta(self):
         try:
             with self._connect() as connection:
-                rows = connection.execute("SELECT key, value FROM meta").fetchall()
-        except sqlite3.Error:
+                return self._read_meta(connection)
+        except (sqlite3.Error, OSError, TypeError, ValueError):
             return None
-        meta = {row["key"]: row["value"] for row in rows}
-        observed = meta.get("observed_at")
-        return {"observed_at": float(observed) if observed is not None else None,
-                "complete": meta.get("complete") == "1",
-                "available": meta.get("available", "1") == "1", "total_rows": int(meta.get("total_rows", 0)),
+
+    def _read_meta(self, connection):
+        meta = dict(connection.execute("SELECT key, value FROM meta"))
+        observed = _timestamp(meta.get("observed_at"))
+        refreshed = _timestamp(meta.get("refreshed_at"))
+        failed = bool(meta.get("last_error")) or meta.get("available") == "0"
+        current = (meta.get("schema_version") == SCHEMA_VERSION and meta.get("available") == "1"
+                   and observed is not None and refreshed == observed
+                   and -1 <= self.clock() - observed <= max(2 * self.refresh_seconds, 60))
+        available = current and not failed
+        return {"observed_at": observed, "refreshed_at": refreshed, "schema_version": meta.get("schema_version"),
+                "complete": available and meta.get("complete") == "1", "available": available,
+                "pending_refresh": not current and not failed, "total_rows": int(meta.get("total_rows", 0)),
                 "model_extracted": int(meta.get("model_extracted", 0)),
-                "last_error": meta.get("last_error", ""),
-                "refreshed_at": float(meta["refreshed_at"]) if meta.get("refreshed_at") else None}
+                "last_error": meta.get("last_error", "")}
 
     def status(self):
         meta = self._meta()
         if meta is None:
-            return {"enabled": True, "available": False, "complete": False, "total_rows": 0,
-                    "model_extracted": 0, "observed_at": None, "last_error": "尚未完成首次导出"}
-        if meta["observed_at"] is None:
-            return {"enabled": True, "available": False, "complete": False, "total_rows": 0,
-                    "model_extracted": 0, "observed_at": None, "last_error": meta["last_error"]}
-        return {"enabled": True, **meta, "last_error": meta["last_error"]}
+            return {"enabled": True, "available": False, "pending_refresh": False, "complete": False, "total_rows": 0,
+                    "model_extracted": 0, "observed_at": None, "last_error": "无法读取货盘镜像"}
+        return {"enabled": True, **meta}
 
     def list_rows(self, *, limit=1000, offset=0, group_names=(), active_only=False):
         """Read-only paged listing of the mirrored on-sale pool for the operator UI."""
@@ -237,13 +272,14 @@ class AllianceOnsalePool:
                     "observed_at": None, "refreshed_at": None, "total_rows": 0, "rows": [],
                     "limit": limit, "offset": offset, "truncated": False,
                     "last_error": meta.get("last_error", "尚未完成首次导出") if meta else "尚未完成首次导出"}
-        clauses, parameters = [], []
+        clauses, parameters = ["refreshed_at = ?", VISIBLE_ITEM], [meta["observed_at"]]
         if normalized_groups:
             placeholders = ",".join("?" for _ in normalized_groups)
             clauses.append(f"seller_group_name IN ({placeholders})")
             parameters.extend(normalized_groups)
         if active_only:
-            clauses.append("seller_active_flag = 1")
+            clauses.append(ACTIVE_SELLER)
+            parameters.append(QILIN_GROUP_NAME)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._connect() as connection:
             total = int(connection.execute("SELECT COUNT(*) FROM items" + where, parameters).fetchone()[0])
@@ -263,7 +299,8 @@ class AllianceOnsalePool:
                 extracted = {}
             rows.append({"id": record["commodity_id"], "seller_uid": record["seller_uid"],
                          "price_fen": record["price_fen"], "price": record["price_fen"] / 100.0,
-                         "title": record["title"], "raw_text": record["raw_text"], "extracted": extracted,
+                         "title": _clean_text(record["title"], SUMMARY_CHARS),
+                         "raw_text": _clean_text(record["raw_text"], SUMMARY_CHARS), "extracted": extracted,
                          "extraction_source": record["extraction_source"], "source": record["source"],
                          "refreshed_at": record["refreshed_at"],
                          "seller_group_id": record["seller_group_id"],
@@ -282,55 +319,51 @@ class AllianceOnsalePool:
     def _fetch(self):
         limit = self.max_rows + 1
         external = self.client.query(
-            f"SELECT commodity_id, seller_uid, commodity_title, commodity_text, commodity_price, commodity_state "
-            f"FROM {EXTERNAL_VIEW} WHERE commodity_state=1 AND state=1 ORDER BY commodity_id LIMIT %s", (limit,))
+            f"SELECT e.commodity_id, e.seller_uid, e.commodity_title, e.commodity_text, e.commodity_price, "
+            f"CASE WHEN e.state=1 THEN e.commodity_state END AS commodity_state, other.commodity_id AS duplicate_id "
+            f"FROM {EXTERNAL_VIEW} e LEFT JOIN (SELECT c.commodity_id FROM {INTERNAL_INDEX} c "
+            f"JOIN {OWN_UID_TABLE} owner ON owner.uid=c.seller_uid WHERE c.terminal_source=2) other "
+            f"ON other.commodity_id=e.commodity_id WHERE (e.commodity_state=1 OR e.commodity_state IS NULL) "
+            f"AND (e.state=1 OR e.state IS NULL) ORDER BY commodity_state DESC, e.commodity_id LIMIT %s", (limit,))
         internal = self.client.query(
             f"SELECT c.commodity_id AS commodity_id, c.seller_uid AS seller_uid, "
             f"c.commodity_title AS commodity_title, c.commodity_text AS commodity_text, "
-            f"c.commodity_price AS commodity_price, COALESCE(s.commodity_state, 1) AS commodity_state "
-            f"FROM {INTERNAL_INDEX} c "
+            f"c.commodity_price AS commodity_price, CASE WHEN c.state=1 THEN s.commodity_state END AS commodity_state, "
+            f"other.commodity_id AS duplicate_id "
+            f"FROM {INTERNAL_INDEX} c JOIN {OWN_UID_TABLE} owner ON owner.uid=c.seller_uid "
             f"LEFT JOIN {STATE_TABLE} s ON s.commodity_id=c.commodity_id AND s.is_latest_by_commodity=1 "
-            f"WHERE c.terminal_source=2 AND COALESCE(s.commodity_state, 1)=1 AND c.state=1 "
-            f"ORDER BY c.commodity_id LIMIT %s", (limit,))
+            f"LEFT JOIN {EXTERNAL_VIEW} other ON other.commodity_id=c.commodity_id "
+            f"WHERE c.terminal_source=2 AND (s.commodity_state=1 OR s.commodity_state IS NULL) "
+            f"AND (c.state=1 OR c.state IS NULL) ORDER BY commodity_state DESC, c.commodity_id LIMIT %s", (limit,))
         complete = len(external) <= self.max_rows and len(internal) <= self.max_rows
-        rows, seen = [], set()
+        rows = []
+        seen = set()
+        duplicates = set()
         for batch, source in ((external, SOURCE_EXTERNAL), (internal, SOURCE_INTERNAL)):
-            for row in batch:
-                try:
-                    identifier = str(row["commodity_id"])
-                    price = int(row["commodity_price"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if not identifier or identifier in seen or price < 0:
-                    continue
+            for row in batch[:self.max_rows]:
+                identifier = str(row.get("commodity_id") or "")
+                if identifier in seen or row.get("duplicate_id") is not None:
+                    duplicates.add(identifier)
                 seen.add(identifier)
+                try:
+                    price = int(row["commodity_price"])
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    complete = False
+                    continue
+                title = _clean_text(row.get("commodity_title"))
+                text = _clean_text(row.get("commodity_text"))
+                if not identifier or not 0 <= price < 2**63 or len(title) + len(text) > MAX_LISTING_CHARS:
+                    complete = False
+                    continue
+                state = row.get("commodity_state")
+                if state is not None and str(state) != "1":
+                    continue
                 rows.append({"id": identifier, "seller_uid": str(row.get("seller_uid") or ""),
-                             "price_fen": price, "title": _clean_text(row.get("commodity_title")),
-                             "text": _clean_text(row.get("commodity_text")),
-                             "state": row.get("commodity_state"), "source": source})
+                             "price_fen": price, "title": title, "text": text, "state": state, "source": source})
+        for row in rows:
+            if row["id"] in duplicates:
+                row.update(state=None, conflict=True)
         return rows, complete
-
-    def _seller_membership(self, rows):
-        """Latest member-period row per seller joined with the trade-group table."""
-        uids = sorted({row["seller_uid"] for row in rows if row.get("seller_uid")})
-        if not uids:
-            return {}
-        membership = {}
-        for offset in range(0, len(uids), 500):
-            chunk = uids[offset:offset + 500]
-            placeholders = ",".join("%s" for _ in chunk)
-            result = self.client.query(
-                "SELECT m.uid, m.group_id, m.active_group_id, m.active_flag, m.join_type, "
-                "m.joined_time, m.left_time, g.group_name, g.state AS group_state "
-                f"FROM {MEMBER_TABLE} m "
-                f"LEFT JOIN {GROUP_TABLE} g ON g.group_id = COALESCE(m.active_group_id, m.group_id) "
-                f"WHERE m.uid IN ({placeholders})", tuple(chunk))
-            grouped = {}
-            for entry in result:
-                grouped.setdefault(str(entry["uid"]), []).append(entry)
-            for uid, entries in grouped.items():
-                membership[uid] = max(entries, key=lambda entry: str(entry.get("joined_time") or ""))
-        return membership
 
     def _extract_with_model(self, backlog):
         extracted = {}
@@ -340,7 +373,8 @@ class AllianceOnsalePool:
         for offset in range(0, len(backlog), MODEL_BATCH_SIZE):
             chunk = backlog[offset:offset + MODEL_BATCH_SIZE]
             calls += 1
-            payload = {"items": [{"index": index, "title": row["title"], "text": row["text"]}
+            payload = {"items": [{"index": index, "title": _clean_text(row["title"], SUMMARY_CHARS),
+                                  "text": _clean_text(row["text"], SUMMARY_CHARS)}
                                  for index, row in enumerate(chunk)]}
             try:
                 result = self.endpoint.request("POST", "/chat/completions", {
@@ -357,7 +391,7 @@ class AllianceOnsalePool:
                 if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
                     continue
                 for item in parsed["items"]:
-                    if not _model_item_valid(item, chunk):
+                    if not _model_item_valid(item, payload["items"]):
                         continue
                     source = chunk[item["index"]]
                     extracted[source["id"]] = {"brand": item.get("brand"), "model": item["model"],
@@ -371,13 +405,16 @@ class AllianceOnsalePool:
         """Re-export Doris rows into the local cache; degrade rather than erase."""
         try:
             rows, complete = self._fetch()
+            membership = seller_membership(self.client, sorted({row["seller_uid"] for row in rows if row["seller_uid"]}))
         except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError) as error:
             with self._connect() as connection:
                 connection.execute("INSERT INTO meta(key, value) VALUES('available', '0') "
                                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+                connection.execute("INSERT INTO meta(key, value) VALUES('complete', '0') "
+                                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
                 connection.execute("INSERT INTO meta(key, value) VALUES('last_error', ?) "
                                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                                   (_clean_text(str(error), 200),))
+                                   (_clean_text(str(error), 200) or "货盘导出失败",))
                 connection.commit()
             return self.status()
         extracted_rows = []
@@ -396,15 +433,14 @@ class AllianceOnsalePool:
                     previous_record = json.loads(previous_row["extracted"])
                 except (TypeError, ValueError, json.JSONDecodeError):
                     previous_record = {}
-                if previous_record.get("model"):
+                if isinstance(previous_record, dict) and previous_record.get("model"):
                     extracted_rows.append((row, previous_record, "model"))
                     continue
-            base = extract_commodity(row["title"], row["text"], self.catalog)
-            record = {"brand": base["brand"], "model": base["model"], "capacity": base["capacity"],
-                      "color": base["color"], "condition": base["condition"], "price": base["price"]}
+            record = extract_commodity(row["title"], row["text"], self.catalog)
             source = "deterministic"
             if not record["model"]:
-                backlog.append(row)
+                if row["state"] is not None:
+                    backlog.append(row)
                 source = "deterministic_partial"
             extracted_rows.append((row, record, source))
         model_extracted, calls = {}, 0
@@ -414,45 +450,40 @@ class AllianceOnsalePool:
             final_rows = []
             for row, record, source in extracted_rows:
                 if row["id"] in model_extracted:
-                    final_rows.append((row, {**record, **model_extracted[row["id"]]}, "model"))
+                    fields = {key: value for key, value in model_extracted[row["id"]].items() if value is not None}
+                    final_rows.append((row, {**record, **fields}, "model"))
                 else:
                     final_rows.append((row, record, source))
             extracted_rows = final_rows
-        try:
-            membership = self._seller_membership(rows)
-        except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError):
-            membership = {}
-        now = float(self.clock())
+        prepared, conflicts = [], []
+        for row, record, source in extracted_rows:
+            member = membership.get(row["seller_uid"]) or {}
+            specs = structured_specs(row["title"], row["text"], record, verified=source == "deterministic")
+            destination = conflicts if row.get("conflict") else prepared
+            destination.append((row["id"], row["seller_uid"], row["price_fen"], row["title"], row["text"],
+                             json.dumps(record, ensure_ascii=False), source, row["source"],
+                             str(member.get("active_group_id") or member.get("group_id") or ""),
+                             str(member.get("group_name") or ""), member.get("group_state"), member.get("active_flag"),
+                             member.get("join_type"), str(member.get("joined_time") or ""), str(member.get("left_time") or ""),
+                             row["state"], other_product(row["title"], row["text"]),
+                             *(specs[name] for name in SPEC_TYPES)))
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            previous = self._read_meta(connection)["observed_at"]
+            now = float(self.clock())
+            if previous is not None and now <= previous <= now + 1:
+                now = math.nextafter(previous, math.inf)
+            connection.executemany(UPSERT_ITEM, ((*values, now) for values in prepared))
+            connection.execute("DELETE FROM conflicts")
+            connection.executemany(f"INSERT INTO conflicts ({ITEM_FIELDS}) VALUES ({ITEM_VALUES})",
+                                   ((*values, now) for values in conflicts))
             if complete:
-                placeholders = ",".join("?" for _ in rows)
-                connection.execute(f"DELETE FROM items WHERE commodity_id NOT IN ({placeholders})",
-                                   [row["id"] for row in rows])
-            for row, record, source in extracted_rows:
-                member = membership.get(row["seller_uid"]) or {}
-                joined = member.get("joined_time")
-                left = member.get("left_time")
-                connection.execute(
-                    "INSERT INTO items(commodity_id, seller_uid, price_fen, title, raw_text, extracted, "
-                    "extraction_source, source, seller_group_id, seller_group_name, seller_group_state, "
-                    "seller_active_flag, seller_join_type, seller_joined_time, seller_left_time, refreshed_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(commodity_id) DO UPDATE SET seller_uid=excluded.seller_uid, "
-                    "price_fen=excluded.price_fen, title=excluded.title, raw_text=excluded.raw_text, "
-                    "extracted=excluded.extracted, extraction_source=excluded.extraction_source, "
-                    "source=excluded.source, seller_group_id=excluded.seller_group_id, "
-                    "seller_group_name=excluded.seller_group_name, seller_group_state=excluded.seller_group_state, "
-                    "seller_active_flag=excluded.seller_active_flag, seller_join_type=excluded.seller_join_type, "
-                    "seller_joined_time=excluded.seller_joined_time, seller_left_time=excluded.seller_left_time, "
-                    "refreshed_at=excluded.refreshed_at",
-                    (row["id"], row["seller_uid"], row["price_fen"], row["title"], row["text"],
-                     json.dumps(record, ensure_ascii=False), source, row["source"],
-                     str(member.get("group_id") or ""), str(member.get("group_name") or ""),
-                     member.get("group_state"), member.get("active_flag"), member.get("join_type"),
-                     str(joined) if joined is not None else "", str(left) if left is not None else "", now))
-            count = sum(1 for _, _, extraction_source in extracted_rows if extraction_source == "model")
-            for key, value in (("observed_at", str(now)), ("complete", "1" if complete else "0"),
-                               ("available", "1"), ("total_rows", str(len(rows))),
+                connection.execute("DELETE FROM items WHERE refreshed_at <> ?", (now,))
+            count = sum(1 for row, _, source in extracted_rows if source == "model" and row["state"] is not None)
+            visible = sum(row["state"] is not None for row in rows)
+            for key, value in (("schema_version", SCHEMA_VERSION), ("observed_at", str(now)),
+                               ("complete", "1" if complete else "0"),
+                               ("available", "1"), ("total_rows", str(visible)),
                                ("model_extracted", str(count)), ("refreshed_at", str(now)),
                                ("last_error", "")):
                 connection.execute("INSERT INTO meta(key, value) VALUES(?,?) "
@@ -460,137 +491,128 @@ class AllianceOnsalePool:
             connection.commit()
         return self.status()
 
-    def _branch_rows(self, connection, branch, *, active_only=False):
-        minimum = int(math.floor(float(branch.get("price_min", 0)) * 100))
-        maximum = branch.get("price_max")
-        maximum = int(math.ceil(float(maximum) * 100)) if maximum is not None else 10 ** 12
-        clauses = "price_fen >= ? AND price_fen <= ?"
-        if active_only:
-            clauses += " AND seller_active_flag = 1 AND seller_group_state = 1"
-        return connection.execute(
-            "SELECT commodity_id, seller_uid, price_fen, title, raw_text, extracted, source, "
-            "seller_group_id, seller_group_name, seller_group_state, seller_active_flag, "
-            "seller_join_type, seller_joined_time, seller_left_time FROM items "
-            f"WHERE {clauses} ORDER BY price_fen ASC",
-            (minimum, maximum)).fetchall()
-
     @staticmethod
-    def _score(row, branch):
+    def _predicates(filters):
+        """SQLite's NULL result means at least one requirement lacks evidence and none contradict it."""
         try:
-            extracted = json.loads(row["extracted"])
-        except (TypeError, ValueError, json.JSONDecodeError):
-            extracted = {}
-        text = _normalized(row["title"]) + _normalized(row["raw_text"])
-        model = branch.get("model")
-        if model:
-            model_keys = _model_keys(model)
-            if not any(_model_token_present(key, _compact(extracted.get("model") or ""))
-                       or _model_token_present(key, _compact(text))
-                       for key in model_keys):
-                return 0, {}
-        capacity = branch.get("capacity")
-        if capacity and (_normalized(capacity) not in text
-                         and _normalized(capacity) != _normalized(extracted.get("capacity") or "")):
-            return 0, {}
-        score, matched = 1, {}
-        if model:
-            score += 5
-            matched["model"] = True
-        if capacity:
-            score += 3
-            matched["capacity"] = True
-        options = branch.get("options") if isinstance(branch.get("options"), dict) else {}
-        for field in ("capacity", "color", "condition"):
-            choices = options.get(field)
-            if not choices:
-                continue
-            hit = any(_normalized(str(choice)) in text
-                      or _normalized(str(choice)) == _normalized(extracted.get(field) or "")
-                      for choice in choices)
-            if not hit:
-                if field == "condition":
-                    continue
-                return 0, {}
-            score += 3 if field == "capacity" else 2
-            matched[field] = True
-        brand = branch.get("brand")
-        if brand and (_normalized(brand) in text
-                      or _normalized(brand) == _normalized(extracted.get("brand") or "")):
-            score += 1
-            matched["brand"] = True
-        for field in ("color", "condition"):
-            if options.get(field):
-                continue
-            token = branch.get(field)
-            if not token:
-                continue
-            hit = (_normalized(token) in text
-                   or _normalized(token) == _normalized(extracted.get(field) or ""))
-            if field == "color":
-                if not hit:
-                    return 0, {}
-            elif not hit:
-                continue
-            score += 2
-            matched[field] = True
-        battery_min = branch.get("battery_min")
-        battery_max = branch.get("battery_max")
-        if battery_min is not None or battery_max is not None:
-            battery = None
-            for found in BATTERY_PATTERN.finditer(str(row["title"]) + " " + str(row["raw_text"])):
-                value = int(found.group(1))
-                if 0 <= value <= 100:
-                    battery = value
-                    break
-            if (battery is None or battery_min is not None and battery < battery_min
-                    or battery_max is not None and battery > battery_max):
-                return 0, {}
-            score += 2
-            matched["battery"] = True
-        return score, matched
-
-    def matches(self, filters, *, limit=20, active_only=False):
-        """Match purchase conditions against the mirror; never claim no-goods on partial data.
-
-        With ``active_only`` the mirror is restricted to merchants currently active in a
-        valid alliance group, which is the on-sale source exposed to group purchases.
-        """
-        if type(active_only) is not bool:
-            raise ValueError("alliance recall active-only filter must be a boolean")
-        try:
-            branches = filter_branches(validate_filters(filters))
+            branches = filter_branches(filters)
         except (ValueError, TypeError):
             raise IntegrationUnavailable("alliance recall requires valid structured purchase conditions")
-        meta = self._meta()
-        if meta is None or meta.get("observed_at") is None:
-            raise IntegrationUnavailable("alliance on-sale pool has not been refreshed")
-        if not meta["available"]:
-            raise IntegrationUnavailable("alliance on-sale pool export is stale after a failed refresh")
-        seen = {}
-        with self._connect() as connection:
+        shared = dict(branches[0])
+        clauses, parameters, matched = [], [], {}
+        if "model" in shared:
+            pairs = []
             for branch in branches:
-                for row in self._branch_rows(connection, branch, active_only=active_only):
-                    score, matched = self._score(row, branch)
-                    if not matched:
-                        continue
-                    identifier = row["commodity_id"]
-                    candidate = {"id": identifier, "seller_uid": row["seller_uid"],
-                                 "price": row["price_fen"] / 100.0, "title": row["title"],
-                                 "source": row["source"],
-                                 "seller_group_id": row["seller_group_id"],
-                                 "seller_group_name": row["seller_group_name"],
-                                 "seller_group_state": row["seller_group_state"],
-                                 "seller_active_flag": row["seller_active_flag"],
-                                 "seller_join_type": row["seller_join_type"],
-                                 "seller_joined_time": row["seller_joined_time"],
-                                 "seller_left_time": row["seller_left_time"],
-                                 "matched_fields": matched}
-                    if identifier not in seen or score > seen[identifier]["score"]:
-                        candidate["score"] = score
-                        seen[identifier] = candidate
-        candidates = sorted(seen.values(), key=lambda item: (-item["score"], item["price"], item["id"]))[:limit]
-        for candidate in candidates:
-            candidate.pop("score", None)
+                identity = model_identity(branch.get("brand", ""), branch["model"])
+                if not identity:
+                    raise IntegrationUnavailable("alliance recall requires an unambiguous model and brand")
+                pairs.append("(spec_brand = ? AND spec_model = ?)")
+                parameters.extend(identity)
+            clauses.append("(" + " OR ".join(pairs) + ")")
+            matched["model"] = True
+            shared.pop("model")
+            if shared.pop("brand", None):
+                matched["brand"] = True
+        choices = dict(shared.pop("options", {}))
+        for key, value in shared.items():
+            if key not in SPEC_FILTER_FIELDS:
+                choices[key] = [value]
+                continue
+            field = SPEC_FILTER_FIELDS[key]
+            minimum = key.endswith("_min")
+            if field == "price":
+                rounding = ROUND_CEILING if minimum else ROUND_FLOOR
+                value = int((Decimal(str(value)) * 100).to_integral_value(rounding=rounding))
+                column = "price_fen"
+            else:
+                column = "spec_" + field
+            clauses.append(f"{column} {'>=' if minimum else '<='} ?")
+            parameters.append(value)
+            matched["battery" if field == "battery_health" else field] = True
+        condition = choices.pop("condition", [])
+        for field, values in choices.items():
+            if field not in SPEC_TYPES:
+                raise IntegrationUnavailable("unsupported alliance purchase field")
+            clauses.append(f"spec_{field} IN ({','.join('?' for _ in values)})")
+            parameters.extend(normalized_choice(field, value) for value in values)
+            matched[field] = True
+        if not clauses:
+            raise IntegrationUnavailable("alliance recall needs structured purchase conditions")
+        return " AND ".join(clauses), parameters, condition, matched
+
+    def _snapshot(self, connection, *, active_only=True):
+        connection.execute("BEGIN")
+        meta = self._read_meta(connection)
+        if meta["observed_at"] is None or (active_only and meta["pending_refresh"]):
+            raise IntegrationUnavailable("alliance on-sale pool has not been refreshed")
+        if not meta["available"] and not meta["pending_refresh"]:
+            raise IntegrationUnavailable("alliance on-sale pool export is stale after a failed refresh")
+        return meta
+
+    @staticmethod
+    def _candidate(row, matched):
+        specs = {name: row["spec_" + name] for name in SPEC_TYPES if row["spec_" + name] is not None}
+        if "original" in specs:
+            specs["original"] = bool(specs["original"])
+        specs["price"] = row["price_fen"] / 100.0
+        fields = dict(matched)
+        if row["preferred"]:
+            fields["condition"] = True
+        return {"id": row["commodity_id"], "price": specs["price"], "title": _clean_text(row["title"], SUMMARY_CHARS),
+                "listing_digest": listing_digest(row["title"], row["raw_text"]),
+                "source": row["source"], "specs": specs, "matched_fields": fields,
+                **{name: row[name] for name in row.keys() if name.startswith("seller_")}}
+
+    def matches(self, filters, *, limit=20, active_only=False):
+        """Match structured evidence in one snapshot. Only condition affects ranking."""
+        if type(active_only) is not bool or type(limit) is not int or limit <= 0:
+            raise ValueError("invalid alliance recall query options")
+        predicate, values, conditions, matched = self._predicates(filters)
+        preference = "0"
+        if conditions:
+            preference = f"CASE WHEN spec_condition IN ({','.join('?' for _ in conditions)}) THEN 1 ELSE 0 END"
+        try:
+            with self._connect() as connection:
+                meta = self._snapshot(connection, active_only=active_only)
+                scope = "refreshed_at = ? AND other_product = 0"
+                parameters = [meta["observed_at"]]
+                if active_only:
+                    predicate = f"{ACTIVE_ITEM} AND ({predicate})"
+                    parameters.append(QILIN_GROUP_NAME)
+                else:
+                    predicate = f"{VISIBLE_ITEM} AND ({predicate})"
+                parameters.extend(values)
+                records = connection.execute(
+                    f"SELECT *, {preference} AS preferred FROM items WHERE {scope} AND ({predicate}) "
+                    "ORDER BY preferred DESC, price_fen, commodity_id LIMIT ?",
+                    [*conditions, *parameters, limit]).fetchall()
+                unknown = f"WHERE {scope} AND ({predicate}) IS NULL"
+                missing = connection.execute(f"SELECT COUNT(*) FROM items {unknown}", parameters).fetchone()[0]
+                missing += connection.execute(f"SELECT COUNT(DISTINCT commodity_id) FROM conflicts {unknown}",
+                                              parameters).fetchone()[0]
+        except (sqlite3.Error, ValueError, OverflowError) as error:
+            raise IntegrationUnavailable("alliance on-sale mirror is unavailable") from error
         return {"source": SOURCE, "dataset_id": DATASET_ID, "available": meta["available"],
-                "complete": meta["complete"], "observed_at": meta["observed_at"],
-                "total_rows": meta["total_rows"], "candidates": candidates}
+                "complete": meta["complete"] and not missing, "observed_at": meta["observed_at"],
+                "total_rows": meta["total_rows"], "stats": {"missing_evidence": missing},
+                "candidates": [self._candidate(row, matched) for row in records]}
+
+    def revalidate(self, filters, item_ids, *, observed_at):
+        """Verify each selected item against the exact same published mirror generation."""
+        if (not isinstance(item_ids, (list, tuple)) or not item_ids
+                or not all(isinstance(value, str) and value for value in item_ids)
+                or len(set(item_ids)) != len(item_ids) or type(observed_at) not in (int, float)):
+            return False
+        predicate, values, _conditions, _matched = self._predicates(filters)
+        placeholders = ",".join("?" for _ in item_ids)
+        try:
+            with self._connect() as connection:
+                if self._snapshot(connection)["observed_at"] != observed_at:
+                    return False
+                count = connection.execute(
+                    f"SELECT COUNT(*) FROM items WHERE commodity_id IN ({placeholders}) "
+                    f"AND refreshed_at = ? AND other_product = 0 AND {ACTIVE_ITEM} AND ({predicate})",
+                    [*item_ids, observed_at, QILIN_GROUP_NAME, *values]).fetchone()[0]
+                return count == len(item_ids)
+        except (sqlite3.Error, ValueError, OverflowError) as error:
+            raise IntegrationUnavailable("alliance on-sale mirror is unavailable") from error

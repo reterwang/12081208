@@ -109,9 +109,10 @@ class TradeStore:
     def list(self, kind: str) -> list[dict]:
         """List one entity kind in stable creation order."""
         with self.transaction() as connection:
-            rows = connection.execute("SELECT id FROM trade_entities WHERE scope=? AND kind=? ORDER BY created_at,id",
+            rows = connection.execute("SELECT * FROM trade_entities WHERE scope=? AND kind=? ORDER BY created_at,id",
                                       (self.scope, kind)).fetchall()
-            return [self.get(kind, row["id"]) for row in rows]
+        return [{**json.loads(row["body"]), "id": row["id"], "_version": row["version"],
+                 "created_at": row["created_at"], "updated_at": row["updated_at"]} for row in rows]
 
     def event(self, event_key: str) -> dict | None:
         """Return a previously committed processing receipt."""
@@ -189,6 +190,40 @@ class TradeStore:
             rows = connection.execute("SELECT * FROM trade_actions WHERE scope=? ORDER BY created_at,action_key",
                                       (self.scope,)).fetchall()
         return [self._action(row) for row in rows if states is None or row["state"] in states]
+
+    def waiting_batches(self, subject: str) -> list[dict]:
+        """Find open merge windows without loading processed message history."""
+        with self.transaction() as connection:
+            rows = connection.execute(
+                "SELECT batch.id, batch.body FROM trade_actions AS action JOIN trade_entities AS batch "
+                "ON batch.scope=action.scope AND batch.kind='batch' AND batch.id=json_extract(action.payload,'$.batch_id') "
+                "WHERE action.scope=? AND action.state='queued' AND action.due_at>=? "
+                "AND action.kind='batch_work' AND action.subject=? AND json_extract(batch.body,'$.state')='waiting' "
+                "ORDER BY batch.created_at,batch.rowid", (self.scope, self.clock(), subject)).fetchall()
+        return [{**json.loads(row["body"]), "id": row["id"]} for row in rows]
+
+    def pending_batch_work(self) -> list[tuple[str, str, bool]]:
+        """List due internal batches by priority. Claim still checks the current action guard."""
+        with self.transaction() as connection:
+            rows = connection.execute(
+                "SELECT action.action_key, batch.id, COALESCE(json_extract(batch.body, '$.assistant_mentioned'), 0) AS priority "
+                "FROM trade_actions AS action JOIN trade_entities AS batch ON batch.scope=action.scope "
+                "AND batch.kind='batch' AND batch.id=json_extract(action.payload, '$.batch_id') "
+                "WHERE action.scope=? AND action.state='queued' AND action.due_at<=? AND action.kind='batch_work' "
+                "AND json_extract(batch.body, '$.state') IN ('waiting','processing') "
+                "ORDER BY priority DESC, action.due_at, action.action_key", (self.scope, self.clock())).fetchall()
+        return [(row["action_key"], row["id"], bool(row["priority"])) for row in rows]
+
+    def recover_batch_work(self, *, startup=False, running=()) -> None:
+        """Resume orphaned internal leases only, leaving all channel actions untouched."""
+        with self.transaction() as connection:
+            rows = connection.execute(
+                "SELECT action_key FROM trade_actions WHERE scope=? AND kind='batch_work' "
+                "AND state IN ('executing','unknown') AND (? OR state='unknown' OR lease_until<=?)",
+                (self.scope, startup, self.clock())).fetchall()
+            for row in rows:
+                if row["action_key"] not in running:
+                    self.settle(row["action_key"], "queued", {"restart_resume" if startup else "internal_resume": True})
 
     def due(self, kinds: tuple | None = None, *, limit: int = 100) -> list[dict]:
         """Select bounded due work without claiming it."""

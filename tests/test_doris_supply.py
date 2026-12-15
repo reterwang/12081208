@@ -5,7 +5,8 @@ import pytest
 from unittest.mock import Mock
 
 from middle_platform.contracts import IntegrationUnavailable
-from middle_platform.doris_supply import DorisClient, DorisSupplyBackend, parse_product_conditions
+from middle_platform.doris_supply import (DorisClient, DorisSupplyBackend, clean_listing_text, listing_digest,
+                                          parse_product_conditions)
 from tests.test_trade_business import Clock
 
 
@@ -54,11 +55,18 @@ def commodity(commodity_id="2001", price=280000, title="iPhone 15 Pro 256G 国�
 
 
 def seller(commodity_id="2001", seller_uid="100"):
-    return {"commodity_id": commodity_id, "seller_uid": seller_uid}
+    return {"commodity_id": commodity_id, "seller_uid": seller_uid, "state": 1, "commodity_state": 1,
+            "commodity_price": 280000}
+
+
+def selection(**overrides):
+    return [{"id": "2001", "seller_uid": "100", "price": 2800.0, "seller_group_id": member()["group_id"],
+             **overrides}]
 
 
 def member(uid="100", group_id="c8bc7821-ea2f-463f-a3ad-f5749fb85fce", group_name="侠客联盟麒麟贸易群"):
-    return {"uid": uid, "group_id": group_id, "group_name": group_name}
+    return {"uid": uid, "group_id": group_id, "group_name": group_name, "active_flag": 1, "group_state": 1,
+            "joined_time": "2026-01-01", "left_time": None}
 
 
 def shortlink(link="#小程序://侠客汇/TEST"):
@@ -210,6 +218,7 @@ def test_product_link_creates_collection_and_returns_short_link():
 
 def test_product_link_preserves_product_order_in_collection_selection():
     fake = shortlink()
+    fake.collection_create.return_value["selected_item_count"] = 2
     client = QueuedClient([[seller("2002", "100"), seller("2001", "100")], [member()]])
     backend(client, shortlink=fake).product_link(["2002", "2001"], "viewer")
     assert fake.collection_create.call_args.args[1] == ["2002", "2001"]
@@ -227,7 +236,7 @@ def test_product_link_requires_a_single_alliance_group():
 def test_product_link_unavailable_when_commodity_unknown():
     fake = shortlink()
     with pytest.raises(IntegrationUnavailable, match="不在在架目录"):
-        backend(QueuedClient([[], []]), shortlink=fake).product_link(["2001"], "viewer")
+        backend(QueuedClient([[]]), shortlink=fake).product_link(["2001"], "viewer")
     assert not fake.collection_create.called
 
 
@@ -241,10 +250,154 @@ def test_product_link_rejects_offshelf_commodity_state():
 
 def test_product_link_rejects_duplicate_or_empty_identities():
     fake = shortlink()
-    for broken in ([], ["2001", "2001"]):
+    for broken in ([], ["2001", "2001"], [2001, "2001"], [None], ["  "]):
         with pytest.raises(ValueError):
             backend(QueuedClient([]), shortlink=fake).product_link(broken, "viewer")
     assert not fake.collection_create.called
+
+
+def test_verify_product_link_checks_both_sources_without_calling_shortlink():
+    fake = shortlink()
+    client = QueuedClient([[seller()], [member()]])
+    group = backend(client, shortlink=fake).verify_product_link(["2001"], expected_items=selection())
+    assert group["group_id"] == member()["group_id"]
+    listings, members = client.queries
+    assert "UNION ALL" in listings[0] and "hero_own_uid" in listings[0]
+    assert "s.is_latest_by_commodity=1" in listings[0] and "COALESCE" not in listings[0]
+    assert listings[1] == ("2001", "2001")
+    assert "m.state=1 AND m.left_time IS NULL THEN m.active_flag" in members[0]
+    assert "m.joined_time" in members[0] and "g.state AS group_state" in members[0]
+    assert not fake.mock_calls
+
+
+def test_listing_digest_uses_both_full_fields_and_preserves_explicit_limits():
+    title, text = "标题" * 120 + "甲", "正文" * 120 + "乙"
+    assert clean_listing_text(title) == title
+    assert clean_listing_text(title, limit=240) == title[:240]
+    assert clean_listing_text(text, limit=0) == ""
+    assert listing_digest(title, None) == listing_digest(title, "")
+    assert listing_digest("苹果17", "256G") != listing_digest("苹果", "17256G")
+    client = QueuedClient([[{**seller(), "commodity_title": title, "commodity_text": text}], [member()]])
+    expected = selection(listing_digest=listing_digest(title, text))
+    assert backend(client).verify_product_link(["2001"], expected_items=expected)["group_id"] == member()["group_id"]
+
+
+@pytest.mark.parametrize("field", ["commodity_title", "commodity_text"])
+def test_changed_content_after_character_240_blocks_collection(field):
+    fake = shortlink()
+    title, text = "标题" * 120 + "苹果17", "正文" * 120 + "256G"
+    expected = selection(listing_digest=listing_digest(title, text))
+    current = {**seller(), "commodity_title": title, "commodity_text": text}
+    current[field] = current[field][:240] + "小米17 128G"
+    client = QueuedClient([[current], [member()]])
+    with pytest.raises(IntegrationUnavailable, match="商品信息已变更或无法核实"):
+        backend(client, shortlink=fake).product_link(["2001"], "viewer", expected_items=expected)
+    assert not fake.mock_calls
+
+
+@pytest.mark.parametrize("fields", [
+    {"commodity_title": "小米17", "commodity_text": "256G"},
+    {"commodity_title": "苹果17", "commodity_text": "128G"},
+    {"commodity_title": "苹果17"}, {"commodity_text": "256G"},
+])
+def test_listing_digest_blocks_changed_or_missing_content_before_issuing_a_link(fields):
+    fake = shortlink()
+    expected = selection(listing_digest=listing_digest("苹果17", "256G"))
+    client = QueuedClient([[{**seller(), **fields}]])
+    with pytest.raises(IntegrationUnavailable, match="商品信息已变更或无法核实"):
+        backend(client, shortlink=fake).product_link(["2001"], "viewer", expected_items=expected, collection_id="9")
+    assert not fake.mock_calls
+
+
+def test_partially_missing_digests_cannot_downgrade_a_collection_check():
+    expected = selection(listing_digest=listing_digest("苹果17", "256G")) + selection(id="2002")
+    with pytest.raises(IntegrationUnavailable, match="清单信息不完整"):
+        backend(QueuedClient([])).verify_product_link(["2001", "2002"], expected_items=expected)
+
+
+@pytest.mark.parametrize("updated", [{"commodity_state": None}, {"commodity_state": 0}, {"state": None},
+                                     {"state": True}, {"seller_uid": None}, {"seller_uid": "200"},
+                                     {"commodity_price": None}, {"commodity_price": "nan"},
+                                     {"commodity_price": 280000.5}, {"commodity_price": 280001}])
+def test_alliance_selection_requires_current_state_price_and_owner(updated):
+    fake = shortlink()
+    client = QueuedClient([[{**seller(), **updated}]])
+    with pytest.raises(IntegrationUnavailable):
+        backend(client, shortlink=fake).product_link(["2001"], "viewer", expected_items=selection())
+    assert not fake.mock_calls
+
+
+@pytest.mark.parametrize("listings", [[seller(), seller()], [seller(), seller(seller_uid="200")], [seller("9")]])
+def test_alliance_selection_rejects_duplicate_or_unexpected_listings(listings):
+    with pytest.raises(IntegrationUnavailable):
+        backend(QueuedClient([listings])).verify_product_link(["2001"])
+
+
+@pytest.mark.parametrize("members", [[], [member(group_id="")], [member(group_name="其他联盟群")],
+                                      [member(group_id="moved")], [member(), member(group_id="another")]])
+def test_alliance_selection_rejects_changed_inactive_or_ambiguous_group(members):
+    fake = shortlink()
+    client = QueuedClient([[seller()], members])
+    with pytest.raises(IntegrationUnavailable):
+        backend(client, shortlink=fake).product_link(["2001"], "viewer", expected_items=selection())
+    assert not fake.mock_calls
+
+
+def test_alliance_selection_accepts_other_active_membership_only_with_confirmed_qilin_group():
+    fake = shortlink()
+    other = member(group_id="other", group_name="其他联盟群")
+    client = QueuedClient([[seller()], [other, member()]])
+    backend(client, shortlink=fake).product_link(["2001"], "viewer", expected_items=selection())
+    assert fake.collection_create.call_args.args == (member()["group_id"], ["2001"])
+    with pytest.raises(IntegrationUnavailable, match="多个联盟群"):
+        backend(QueuedClient([[seller()], [other, member()]]), shortlink=fake).product_link(["2001"], "viewer")
+    assert fake.collection_create.call_count == 1
+
+
+def test_other_active_membership_cannot_replace_one_sellers_qilin_membership():
+    expected = selection() + selection(id="2002", seller_uid="101")
+    client = QueuedClient([[seller(), seller("2002", "101")],
+                           [member(), member("101", group_id="other", group_name="其他联盟群")]])
+    with pytest.raises(IntegrationUnavailable):
+        backend(client).verify_product_link(["2001", "2002"], expected_items=expected)
+
+
+def test_generic_product_link_still_supports_other_alliance_groups():
+    fake = shortlink()
+    client = QueuedClient([[seller()], [member(group_name="其他联盟群")]])
+    backend(client, shortlink=fake).product_link(["2001"], "viewer")
+    assert "commodity_title" not in client.queries[0][0] and "commodity_text" not in client.queries[0][0]
+    assert fake.collection_create.call_args.kwargs["name"].startswith("其他联盟群-")
+
+
+def test_alliance_link_failure_resumes_collection_only_after_reverification():
+    fake = shortlink()
+    fake.collection_link.side_effect = [IntegrationUnavailable("timeout"), "#小程序://侠客汇/TEST"]
+    client = QueuedClient([[seller()], [member()], [{**seller(), "commodity_state": 0}], [seller()], [member()]])
+    supply = backend(client, shortlink=fake)
+    saved = []
+    request_key = "85715fd8-f2a1-432f-825b-89fb8f387476"
+    with pytest.raises(IntegrationUnavailable, match="timeout"):
+        supply.product_link(["2001"], "viewer", expected_items=selection(), on_created=saved.append,
+                            request_key=request_key)
+    assert saved == ["9"]
+    assert fake.collection_create.call_args.kwargs["request_key"] == request_key
+    with pytest.raises(IntegrationUnavailable, match="已下架"):
+        supply.product_link(["2001"], "viewer", expected_items=selection(), collection_id=saved[0])
+    assert fake.collection_link.call_count == 1
+    link = supply.product_link(["2001"], "viewer", expected_items=selection(), collection_id=saved[0])
+    assert link == "#小程序://侠客汇/TEST"
+    assert fake.collection_create.call_count == 1
+    assert fake.collection_link.call_args.args == ("9",)
+
+
+def test_incomplete_collection_never_issues_link():
+    fake = shortlink()
+    fake.collection_create.return_value["selected_item_count"] = 0
+    with pytest.raises(IntegrationUnavailable, match="数量"):
+        backend(QueuedClient([[seller()], [member()]]), shortlink=fake).product_link(
+            ["2001"], "viewer", expected_items=selection())
+    assert not fake.collection_link.called
 
 
 def test_repair_pairings_delegates_to_bridge():

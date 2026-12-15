@@ -215,10 +215,15 @@ class WeComGroupWhitelist:
     def permit(self, route, *, sending=False):
         if not self.managed:
             return True
-        if self.epoch(route) is None:
+        if not _route_valid(route, self.store.scope):
             return False
-        toggles = self.toggles(route)
-        return toggles["outbound"] if sending else toggles["intake"]
+        with self.store.transaction():
+            entries, saved = self._current()
+            key = route_key(route)
+            if not saved or not entries or entries.get(key, {}).get("route") != route or not saved["epochs"].get(key):
+                return False
+            toggles = saved.get("toggles", {}).get(key, {})
+            return toggles.get("outbound", False) if sending else toggles.get("intake", True)
 
     def toggles(self, route):
         """Per-group intake/outbound switches; outbound defaults to off."""

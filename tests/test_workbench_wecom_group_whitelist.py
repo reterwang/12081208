@@ -76,6 +76,20 @@ def test_whitelist_requires_an_explicit_category_and_exact_route_for_each_mode(p
     assert not policies.store.actions()
 
 
+def test_permission_checks_read_one_fresh_catalog_per_decision(policies):
+    whitelist = policies.production
+    route = policies.catalog[0]["route"]
+    payload = submission(whitelist.snapshot(), {route["group_id"]: "production"})
+    for selection in payload["selections"]:
+        if selection["route"] == route:
+            selection["outbound"] = True
+    whitelist.save(payload, "synthetic-admin")
+    catalogs = iter([policies.catalog, []])
+    whitelist.reader = lambda: next(catalogs)
+    assert whitelist.permit(route, sending=True)
+    assert not whitelist.permit(route, sending=True)
+
+
 def test_group_switches_gate_intake_and_outbound_independently(policies):
     whitelist = policies.production
     production, test = policies.catalog[0]["route"], policies.catalog[1]["route"]

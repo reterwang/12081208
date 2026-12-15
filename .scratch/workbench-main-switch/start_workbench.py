@@ -54,7 +54,18 @@ def health(port, component):
 
 
 def commands(path, config, python):
-    entry = "local_reply_backend.py" if config.get("local_reply", {}).get("enabled") is True else "main_backend.py"
+    local_enabled = config.get("local_reply", {}).get("enabled") is True
+    entry = "local_reply_backend.py" if local_enabled else "main_backend.py"
+    doris = config.get("doris")
+    if local_enabled and isinstance(doris, dict) and doris.get("enabled") is True:
+        entry = "excel_reply_backend.py"
+        required = [entry, "excel_inventory.py", "local_reply_backend.py", "main_backend.py",
+                    "sample_inventory.py", "wecom_members.py", "local_admin_ui.py"]
+        if config.get("local_patrol"):
+            required.append("local_posting_remediation.py")
+        missing = [name for name in required if not path.with_name(name).is_file()]
+        if missing:
+            raise ValueError("missing Doris runtime scripts: " + ", ".join(missing))
     backend = [str(python), "-B", "-X", "utf8", str(path.with_name(entry)), "--config", str(path)]
     ui = [str(python), "-B", "-X", "utf8", str(path.with_name("local_admin_ui.py")), "--config", str(path)]
     return backend, ui
@@ -71,10 +82,10 @@ def child_environment(source):
 
 def start(filename, timeout):
     path, config, source, python = read_config(filename)
+    backend, ui = commands(path, config, python)
     if any(port_open(port) for port in (config["backend_port"], config["ui_port"])):
         raise ValueError("a workbench port is already occupied; no existing process was changed")
     environment = child_environment(source)
-    backend, ui = commands(path, config, python)
     checked = subprocess.run([*backend, "--check"], cwd=source, env=environment, stdin=subprocess.DEVNULL,
                              creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0, check=False)
     if checked.returncode:
@@ -133,6 +144,7 @@ def main():
             start(options.config, options.startup_timeout)
         else:
             path, config, source, python = read_config(options.config)
+            commands(path, config, python)
             print(json.dumps({"status": "planned", "source_commit": config["source_commit"],
                               "backend_port": config["backend_port"], "ui_port": config["ui_port"]}))
     except (OSError, ValueError, RuntimeError) as error:

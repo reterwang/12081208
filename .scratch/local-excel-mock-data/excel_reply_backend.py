@@ -33,6 +33,7 @@ USER_CONFIG = {
     "port": 19484,
     "multigroup_workers": 8,
     "multigroup_batch_limit": 20,
+    "multigroup_lease_seconds": 1800,
     "check": False,
 }
 
@@ -176,11 +177,13 @@ class MultigroupSupplyRunner:
     """Process fresh batches from every whitelisted group and maintain supply checks."""
 
     def __init__(self, application, service, manager, supply, started_at, *, limit=20, repair_seconds=86400,
-                 alliance=None, stop_event=None, workers=8):
+                 alliance=None, stop_event=None, workers=8, lease_seconds=1800):
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("invalid multigroup batch limit")
         if type(workers) is not int or not 1 <= workers <= 16:
             raise ValueError("invalid multigroup worker count")
+        if type(lease_seconds) is not int or not 300 <= lease_seconds <= 86400:
+            raise ValueError("invalid multigroup batch lease")
         if type(repair_seconds) is not int or not 3600 <= repair_seconds <= 7 * 86400:
             raise ValueError("invalid bridge repair interval")
         self.application = application
@@ -190,6 +193,7 @@ class MultigroupSupplyRunner:
         self.started_at = started_at
         self.limit = limit
         self.workers = workers
+        self.lease_seconds = lease_seconds
         self.repair_seconds = repair_seconds
         self.alliance = alliance
         self.stop_event = stop_event
@@ -204,6 +208,14 @@ class MultigroupSupplyRunner:
     @property
     def store(self):
         return self.service.store
+
+    def recover_stale(self):
+        """Requeue orphaned batch work left by a previous process before claiming."""
+        with self.manager.lock:
+            for action in self.store.actions(("executing", "unknown")):
+                if action["kind"] != "batch_work":
+                    continue
+                self.store.settle(action["action_key"], "queued", {"restart_resume": True})
 
     def start_alliance_refresh_worker(self):
         if self.alliance is None or self._refresh_worker is not None:
@@ -282,7 +294,7 @@ class MultigroupSupplyRunner:
                         or not self.eligible(batch)):
                     continue
                 key = service._work_key(batch)
-                action = store.claim(key)
+                action = store.claim(key, lease_seconds=self.lease_seconds)
                 if not action:
                     continue
                 claimed.append((batch, key, action))
@@ -389,8 +401,10 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
     runner = MultigroupSupplyRunner(application, service, manager, backend.supply_backend, service.posting.started_at,
                                     alliance=service.alliance_recall, stop_event=stop,
                                     workers=USER_CONFIG["multigroup_workers"],
-                                    limit=USER_CONFIG["multigroup_batch_limit"])
+                                    limit=USER_CONFIG["multigroup_batch_limit"],
+                                    lease_seconds=USER_CONFIG["multigroup_lease_seconds"])
     service.run = runner.run
+    runner.recover_stale()
     runner.start_alliance_refresh_worker()
     previous_guard = service.store.action_guard
 

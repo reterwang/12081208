@@ -295,6 +295,22 @@ class WorkbenchRemoteRuntime:
         return self._request("POST", "/wecom-group-arrivals/" + _segment(identifier) + "/followed",
                              _payload(payload, operator), object_path=True)
 
+    def sale_announcements(self, operator):
+        _operator(operator)
+        return self._request("GET", "/sale-announcements")
+
+    def preview_sale_announcements(self, payload, operator):
+        return self._request("POST", "/sale-announcements/preview", _payload(payload, operator))
+
+    def sale_announcement_records(self, payload, operator):
+        return self._request("POST", "/sale-announcements/records", _payload(payload, operator))
+
+    def save_sale_announcements(self, payload, operator):
+        return self._request("PUT", "/sale-announcements", _payload(payload, operator))
+
+    def activate_sale_announcements(self, payload, operator):
+        return self._request("PUT", "/sale-announcements/activation", _payload(payload, operator))
+
     def wecom_group_rules(self, operator):
         _operator(operator)
         return self._request("GET", "/wecom-group-rules")

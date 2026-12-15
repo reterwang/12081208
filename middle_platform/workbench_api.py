@@ -490,6 +490,39 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
             raise ValueError("follow-up accepts no client-supplied fields")
         return call_runtime("follow_wecom_group_arrival", identifier, payload, operator)
 
+    @application.get("/api/workbench/sale-announcements")
+    @require()
+    def sale_announcements():
+        operator = current_operator()
+        authorize_operator(operator)
+        return call_runtime("sale_announcements", operator)
+
+    def sale_request(operation):
+        payload = body()
+        if "_operator" in payload:
+            raise ValueError("operator identity must come from the local session")
+        return call_runtime(operation, payload, current_operator())
+
+    @application.post("/api/workbench/sale-announcements/preview")
+    @require()
+    def preview_sale_announcements():
+        return sale_request("preview_sale_announcements")
+
+    @application.post("/api/workbench/sale-announcements/records")
+    @require()
+    def sale_announcement_records():
+        return sale_request("sale_announcement_records")
+
+    @application.put("/api/workbench/sale-announcements")
+    @require("admin")
+    def save_sale_announcements():
+        return sale_request("save_sale_announcements")
+
+    @application.put("/api/workbench/sale-announcements/activation")
+    @require("admin")
+    def activate_sale_announcements():
+        return sale_request("activate_sale_announcements")
+
     @application.get("/api/workbench/wecom-group-rules")
     @require()
     def wecom_group_rules():

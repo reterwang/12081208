@@ -5,10 +5,10 @@ import concurrent.futures
 import ipaddress
 import json
 from pathlib import Path
-import re
 import threading
 
 import local_reply_backend
+from main_backend import doris_settings
 from middle_platform import server
 from middle_platform.alliance_shortlink import AllianceShortlinkClient
 from middle_platform.alliance_weiling import alliance_outbound
@@ -20,6 +20,7 @@ from middle_platform.group_message_supplies import GroupMessageSupplies
 from middle_platform.inbound import is_wecom_recovery
 from middle_platform.recognition import CatalogTradeRecognizer
 from middle_platform.posting_compliance import valid_id
+from middle_platform.sale_facts import DorisSaleReader
 from sample_inventory import LocalSampleInventoryBackend
 from middle_platform.supply_bridge import SupplyBridge
 from excel_inventory import (EXCEL_SOURCE, ExcelInventory, ExcelMessageSupplies, ExcelPostingProductLinks,
@@ -41,29 +42,7 @@ USER_CONFIG = {
 }
 
 
-DORIS_CONFIG_FIELDS = {"enabled", "host", "port", "user", "password", "database"}
-BRIDGE_CONFIG_FIELDS = {"aes_key"}
 ALLIANCE_CONFIG_FIELDS = {"enabled", "refresh_seconds", "db_file"}
-
-
-def doris_settings(deployment):
-    doris = deployment.get("doris")
-    bridge = deployment.get("supply_bridge")
-    if doris is None and bridge is None:
-        return {"enabled": False}
-    if (not isinstance(doris, dict) or set(doris) != DORIS_CONFIG_FIELDS
-            or type(doris.get("enabled")) is not bool or doris.get("enabled") is not True
-            or not isinstance(bridge, dict) or set(bridge) != BRIDGE_CONFIG_FIELDS):
-        raise ValueError("Doris supply checks require explicit doris and supply_bridge settings")
-    if (not isinstance(doris["host"], str) or not doris["host"]
-            or type(doris["port"]) is not int or not 1 <= doris["port"] <= 65535
-            or not isinstance(doris["user"], str) or not doris["user"]
-            or not isinstance(doris["password"], str)
-            or not isinstance(doris["database"], str) or not doris["database"]
-            or not isinstance(bridge["aes_key"], str) or not re.fullmatch(r"[0-9a-fA-F]{32}", bridge["aes_key"])):
-        raise ValueError("invalid Doris or supply bridge settings")
-    return {"enabled": True, "conn": {field: doris[field] for field in ("host", "port", "user", "password", "database")},
-            "aes_key": bridge["aes_key"].lower()}
 
 
 def alliance_settings(deployment, config_path):
@@ -205,6 +184,8 @@ class MultigroupSupplyRunner:
         self._refresh_lock = threading.Lock()
         self._refresh_wake = threading.Event()
         self._refresh_worker = None
+        self._sale_wake = threading.Event()
+        self._sale_worker = None
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers,
                                                                thread_name_prefix="trade-batch")
 
@@ -229,6 +210,26 @@ class MultigroupSupplyRunner:
 
     def _request_alliance_refresh(self):
         self._refresh_wake.set()
+
+    def start_sale_worker(self, poll_seconds):
+        if self._sale_worker is not None:
+            return
+
+        def poll_sales():
+            while not self.stop_event.is_set():
+                # A newly processed batch wakes the poll early. Multiple batches
+                # during a slow query only request one subsequent check.
+                self._sale_wake.wait(poll_seconds)
+                self._sale_wake.clear()
+                if self.stop_event.is_set():
+                    return
+                try:
+                    self.service.sale_announcements.run()
+                except Exception:
+                    server.LOGGER.exception("Sale announcement check failed")
+
+        self._sale_worker = threading.Thread(target=poll_sales, name="trade-sale-announcements", daemon=True)
+        self._sale_worker.start()
 
     def _alliance_refresh_loop(self):
         while not (self.stop_event is not None and self.stop_event.is_set()):
@@ -305,6 +306,12 @@ class MultigroupSupplyRunner:
         futures = [self._executor.submit(self._process_claimed, batch, key, action)
                    for batch, key, action in claimed]
         processed = sum(future.result() for future in futures)
+        # Manual cycles run synchronously. The managed poller keeps external
+        # order, copy and quote calls off the purchase and supply workers.
+        if self._sale_worker is None:
+            service.sale_announcements.run()
+        elif processed:
+            self._sale_wake.set()
         if self.alliance is not None and service.clock() >= self.next_alliance_refresh_at:
             self._request_alliance_refresh()
         if self.alliance is not None:
@@ -331,15 +338,18 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
                              start_worker=True, purchase_arrival_enabled=False):
     if type(purchase_arrival_enabled) is not bool:
         raise ValueError("local purchase arrival requires an explicit boolean")
+    group_directory = None
     if members_reader is None:
         from wecom_members import WeComMembers
 
         reader = WeComMembers(config["members_options"])
         members_reader = lambda route: reader(route, force_refresh=True)
+        if config["native"]:
+            group_directory = reader.group_directory
     deployment = json.loads(Path(filename).read_text(encoding="utf-8-sig"))
     alliance = alliance_settings(deployment, filename)
     shortlink = shortlink_settings(deployment)
-    application = local_reply_backend.create_app(filename, members_reader=members_reader,
+    application = local_reply_backend.create_app(filename, members_reader=members_reader, group_directory=group_directory,
                                                  recognizer=recognizer, start_worker=False)
     service = application.extensions["trade_service"]
     manager = application.extensions["workbench_bridge"]
@@ -349,9 +359,11 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
     backend.group_whitelist = service.group_whitelist
     import pymysql
 
-    service.recognizer = CatalogTradeRecognizer(service.recognizer.endpoint, service.recognizer.model,
-        service.recognizer.catalog, max_calls=service.recognizer.max_calls,
-        max_tokens=service.recognizer.max_tokens)
+    if recognizer is None:
+        purchase = service.recognizer
+        service.recognizer = CatalogTradeRecognizer(purchase.endpoint, purchase.model, purchase.catalog,
+            max_calls=purchase.max_calls, max_tokens=purchase.max_tokens)
+
     def dict_connect(**keywords):
         return pymysql.connect(**keywords, cursorclass=pymysql.cursors.DictCursor)
 
@@ -379,17 +391,21 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
     backend.supply_backend = DorisSupplyBackend(client, bridge, service.clock,
         catalog=getattr(service.recognizer, "catalog", None), whitelist=service.group_whitelist,
         shortlink=shortlink.get("client"))
+    service.sale_announcements.reader = DorisSaleReader(client, bridge)
+    outbound = None
+    if service.settings.send_enabled:
+        import wecom_members
+
+        members_options = {**wecom_members.USER_CONFIG, **config["members_options"]}
+        outbound = alliance_outbound(service, members_options, directory=wecom_members)
+        service.sale_announcements.outbound = outbound
     if alliance["enabled"]:
         pool = AllianceOnsalePool(alliance["db_file"], client, service.clock,
             catalog=getattr(service.recognizer, "catalog", None),
             endpoint=getattr(service.recognizer, "endpoint", None),
             model=getattr(service.recognizer, "model", "") or "",
             refresh_seconds=alliance["refresh_seconds"])
-        import wecom_members
-
-        outbound = (alliance_outbound(service, config["members_options"], directory=wecom_members)
-                    if shortlink["enabled"] and service.settings.send_enabled else None)
-        service.alliance_recall = AllianceDemandRecall(service, pool, outbound=outbound,
+        service.alliance_recall = AllianceDemandRecall(service, pool, outbound=outbound if shortlink["enabled"] else None,
             endpoint=getattr(service.recognizer, "endpoint", None),
             model=getattr(service.recognizer, "model", "") or "",
             workers=USER_CONFIG["alliance_workers"],
@@ -411,7 +427,6 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
                                     lease_seconds=USER_CONFIG["multigroup_lease_seconds"])
     service.run = runner.run
     runner.recover_stale()
-    runner.start_alliance_refresh_worker()
     previous_guard = service.store.action_guard
 
     def allowed(action):
@@ -441,6 +456,9 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
         return response
 
     if start_worker:
+        runner.start_alliance_refresh_worker()
+        runner.start_sale_worker(config["reply"]["poll_seconds"])
+
         def poll():
             while not stop.wait(config["reply"]["poll_seconds"]):
                 try:

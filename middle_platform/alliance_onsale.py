@@ -248,14 +248,15 @@ class AllianceOnsalePool:
         limit = self.max_rows + 1
         external = self.client.query(
             f"SELECT commodity_id, seller_uid, commodity_title, commodity_text, commodity_price, commodity_state "
-            f"FROM {EXTERNAL_VIEW} WHERE commodity_state=1 ORDER BY commodity_id LIMIT %s", (limit,))
+            f"FROM {EXTERNAL_VIEW} WHERE commodity_state=1 AND state=1 ORDER BY commodity_id LIMIT %s", (limit,))
         internal = self.client.query(
             f"SELECT c.commodity_id AS commodity_id, c.seller_uid AS seller_uid, "
             f"c.commodity_title AS commodity_title, c.commodity_text AS commodity_text, "
             f"c.commodity_price AS commodity_price, COALESCE(s.commodity_state, 1) AS commodity_state "
             f"FROM {INTERNAL_INDEX} c "
             f"LEFT JOIN {STATE_TABLE} s ON s.commodity_id=c.commodity_id AND s.is_latest_by_commodity=1 "
-            f"WHERE c.terminal_source=2 AND COALESCE(s.commodity_state, 1)=1 ORDER BY c.commodity_id LIMIT %s", (limit,))
+            f"WHERE c.terminal_source=2 AND COALESCE(s.commodity_state, 1)=1 AND c.state=1 "
+            f"ORDER BY c.commodity_id LIMIT %s", (limit,))
         complete = len(external) <= self.max_rows and len(internal) <= self.max_rows
         rows, seen = [], set()
         for batch, source in ((external, SOURCE_EXTERNAL), (internal, SOURCE_INTERNAL)):

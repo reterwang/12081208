@@ -82,6 +82,15 @@ def test_refresh_stores_rows_and_meta(tmp_path):
     assert result["candidates"][0]["price"] == 2800.0
 
 
+def test_refresh_queries_filter_to_on_sale_publish_state(tmp_path):
+    catalog = Catalog({"iPhone 15 Pro": [{"brand": "Apple", "model": "iPhone 15 Pro"}]})
+    client = QueuedClient([[row()], [], []])
+    source = pool(tmp_path, client, catalog=catalog)
+    source.refresh()
+    assert "state=1" in client.queries[0][0]
+    assert "c.state=1" in client.queries[1][0]
+
+
 def test_refresh_stores_seller_group_and_source_fields(tmp_path):
     catalog = Catalog({})
     membership = [

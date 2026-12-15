@@ -231,6 +231,14 @@ def test_product_link_unavailable_when_commodity_unknown():
     assert not fake.collection_create.called
 
 
+def test_product_link_rejects_offshelf_commodity_state():
+    fake = shortlink()
+    offshelf = {**seller(), "state": 0}
+    with pytest.raises(IntegrationUnavailable, match="已下架"):
+        backend(QueuedClient([[offshelf]]), shortlink=fake).product_link(["2001"], "viewer")
+    assert not fake.collection_create.called
+
+
 def test_product_link_rejects_duplicate_or_empty_identities():
     fake = shortlink()
     for broken in ([], ["2001", "2001"]):

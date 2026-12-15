@@ -222,23 +222,30 @@ class DorisSupplyBackend:
         """Map commodity ids to their sellers' single active alliance group."""
         placeholders = ",".join("%s" for _ in commodity_ids)
         external = self.client.query(
-            f"SELECT commodity_id, seller_uid FROM {EXTERNAL_VIEW} "
+            f"SELECT commodity_id, seller_uid, state FROM {EXTERNAL_VIEW} "
             f"WHERE commodity_id IN ({placeholders})", tuple(commodity_ids))
         sellers = {}
+        states = {}
         for row in external:
             sellers.setdefault(str(row["commodity_id"]), str(row["seller_uid"]))
+            states.setdefault(str(row["commodity_id"]), row.get("state"))
         missing = [identifier for identifier in commodity_ids if identifier not in sellers]
         if missing:
             missing_placeholders = ",".join("%s" for _ in missing)
             internal = self.client.query(
-                f"SELECT c.commodity_id AS commodity_id, c.seller_uid AS seller_uid "
+                f"SELECT c.commodity_id AS commodity_id, c.seller_uid AS seller_uid, c.state AS state "
                 f"FROM {INTERNAL_INDEX} c WHERE c.terminal_source=2 "
                 f"AND c.commodity_id IN ({missing_placeholders})", tuple(missing))
             for row in internal:
                 sellers.setdefault(str(row["commodity_id"]), str(row["seller_uid"]))
+                states.setdefault(str(row["commodity_id"]), row.get("state"))
         missing = [identifier for identifier in commodity_ids if identifier not in sellers]
         if missing:
             raise IntegrationUnavailable("商品不存在或已不在在架目录，无法生成商品集")
+        offshelf = [identifier for identifier in commodity_ids
+                    if states.get(identifier) is not None and states.get(identifier) not in (1, "1")]
+        if offshelf:
+            raise IntegrationUnavailable("商品已下架或未上架，无法生成商品集")
         uids = sorted(set(sellers.values()))
         uid_placeholders = ",".join("%s" for _ in uids)
         members = self.client.query(

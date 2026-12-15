@@ -27,6 +27,21 @@ const GLOBAL_EMPLOYEES_PATH = "/api/workbench/wecom-global-employees";
 const GROUP_WHITELIST_LABELS = {off: "不参与", test: "测试群", production: "正式群"};
 const GROUP_WHITELIST_MODES = {test: "测试模式", production: "正式模式"};
 const WECOM_RULE_PATH = "/api/workbench/wecom-group-rules";
+const SALE_PATH = "/api/workbench/sale-announcements";
+const SALE_TYPES = {normal: "普通成交", fast: "快速成交", purchase: "引导求购", restock: "引导补货"};
+const SALE_RECEIPTS = {
+  attempt_not_reconciled: "引用结果待核实", offline_receipt_verified: "离线通道回执已核实",
+  offline_receipt_unverified: "离线通道回执待核实", offline_channel_unavailable: "引用通道未接入",
+  weiling_submitted: "企微已接受引用", weiling_unknown: "企微回执待核实", weiling_failed: "企微提交失败",
+  native_action_unverified: "原生引用内容待核实", native_capability_unverified: "引用能力待核实",
+  current_member_unverified: "在群身份待核实", preflight_evidence_unavailable: "提交前复核依据不足",
+  wecom_recovery_no_send: "历史恢复消息", native_source_not_authorized: "原帖来源授权已失效",
+};
+const SALE_LIMITS = {
+  tracking_hours: "成交跟踪期（小时）", freshness_minutes: "付款后播报有效期（分钟）",
+  group_interval_minutes: "本群最短间隔（分钟）", seller_interval_minutes: "同卖家最短间隔（分钟）",
+  hourly_limit: "每小时上限（条）", daily_limit: "每日上限（条）", fast_minutes: "快速成交阈值（分钟）",
+};
 const ALLIANCE_ONSALE_PATH = "/api/workbench/alliance-onsale";
 const GROUP_INVITE_SYNC_PATH = "/api/workbench/group-invite-sync";
 const GROUP_INVITE_SYNC_ACCOUNT_FIELDS = {name: "名称", base_url: "WeLing 地址", client_id: "client_id（兜底）", binding_user_id: "绑定 user_id"};
@@ -231,6 +246,212 @@ function ruleState(ctx) {
   const store = ui(ctx);
   if (store.wecomRules?.key !== key) store.wecomRules = {key};
   return store.wecomRules;
+}
+
+function saleState(ctx) {
+  const key = JSON.stringify([ctx.session?.operator, ctx.session?.role]);
+  const store = ui(ctx);
+  if (store.sales?.key !== key) store.sales = {key};
+  return store.sales;
+}
+
+function selectSaleScope(store, key) {
+  const entry = store.snapshot.routes.find(item => groupSendKey(item.route) === key) || store.snapshot.global;
+  store.scope = entry.route ? groupSendKey(entry.route) : "global";
+  store.draft = {route: entry.route, values: {...entry.values}, modes: {...entry.modes},
+    expected_version: entry.version, expected_global_version: store.snapshot.global.version};
+  store.preview = null;
+  store.records = null;
+  store.error = "";
+}
+
+function saleInput(ctx, element, value) {
+  const store = saleState(ctx);
+  if (store.busy || !store.draft) return;
+  const name = element.name;
+  if (name === "sale_scope") {
+    selectSaleScope(store, value);
+    ctx.render();
+    return;
+  }
+  if (!admin(ctx) || mobile()) return;
+  store.preview = null;
+  if (name.startsWith("source_")) {
+    store.draft.modes[name.slice(7)] = value;
+    ctx.render();
+  } else if (Object.hasOwn(store.draft.values, name)) {
+    store.draft.values[name] = name.endsWith("_enabled") ? value === "true" : value;
+    element.closest?.("form")?.querySelector("[data-sale-preview]")?.remove();
+  }
+}
+
+function saleField(ctx, store, name, label, readonly) {
+  const {values, modes, route} = store.draft;
+  const inherited = route && modes[name] === "inherit";
+  const value = inherited ? store.snapshot.global.values[name] : values[name];
+  const disabled = readonly || inherited;
+  const attributes = `data-action="admin-input" data-draft="sale"`;
+  const source = route ? `<select name="source_${name}" aria-label="${label}的来源" ${attributes}${readonly ? " disabled" : ""}>
+    ${renderOptions(ctx, [{value: "inherit", label: "继承通用"}, {value: "override", label: "本群覆盖"}], modes[name])}</select>` : "";
+  let editor;
+  if (name === "prompt") {
+    editor = `<label class="field admin-field"><span>${label}</span><textarea name="prompt" rows="3" ${attributes} maxlength="2000" required${disabled ? " disabled" : ""}>\n${escape(ctx, value)}</textarea></label>`;
+  } else if (name.endsWith("_enabled")) {
+    editor = select(ctx, label, name, [{value: "true", label: "开启"}, {value: "false", label: "关闭"}], value, attributes + (disabled ? " disabled" : ""));
+  } else {
+    editor = field(ctx, label, name, value, {type: "number", min: 1, max: 100000, step: 1, required: true, disabled, draft: "sale"});
+  }
+  return `<div class="sale-field">${editor}${source}</div>`;
+}
+
+function saleTypes(ctx, types) {
+  return list(types).map(type => escape(ctx, SALE_TYPES[type] || type)).join("、") || "基础文案";
+}
+
+function renderSaleRecords(ctx, data) {
+  const metric = data.metrics;
+  const count = value => escape(ctx, value ?? "待核实");
+  const ratio = value => Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : "待核实";
+  const beijing = new Intl.DateTimeFormat("zh-CN", {timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "medium", hour12: false});
+  const dateTime = value => value ? beijing.format(value * 1000) : "—";
+  const summary = {post_count: "商品原帖", slot_count: "识别商品段", product_count: "关联平台商品",
+    confirmed_count: "确认成交订单", eligible_count: "限频前符合条件", limited_count: "限频跳过", submitted_count: "已提交播报"};
+  const days = list(metric.daily).map(day => {
+    const weekday = new Date(`${day.date}T00:00:00Z`).getUTCDay();
+    return [`${escape(ctx, day.date)} 周${"日一二三四五六"[weekday] || "—"}`, `<strong>${count(day.buyers)}</strong>`,
+      count(day.purchases), count(day.working_buyers), count(day.working_purchases), count(day.first_buyers),
+      count(day.sellers), ratio(day.buyer_share), count(day.after_30m), ratio(day.sale_rate)];
+  });
+  const statuses = {pending: "待核实", skipped: "已跳过", rate_limited: "限频跳过", submitted: "已提交",
+    unknown: "结果待核实", not_sent: "未发", failed: "失败"};
+  const actions = new Map(data.actions.map(item => [item.action_id, item]));
+  const orders = new Map();
+  for (const row of data.records) {
+    if (!orders.has(row.event_id)) orders.set(row.event_id, []);
+    orders.get(row.event_id).push(row);
+  }
+  const productKey = post => JSON.stringify([post.commodity_id, post.seller_uid]);
+  const orderSources = new Map();
+  for (const post of data.posts) {
+    if (!orders.has(post.event_id) || !post.commodity_id || !post.seller_uid) continue;
+    const key = productKey(post);
+    if (!orderSources.has(key)) orderSources.set(key, new Set());
+    const slot = post.slot_count > 1 ? ` 第 ${post.slot_index} 台` : "";
+    orderSources.get(key).add(post.message_id + slot);
+  }
+  const rows = [];
+  for (const post of [...data.posts].sort((a, b) => b.occurred_at - a.occurred_at)) {
+    const source = `<details><summary>${escape(ctx, post.message_id)} · ${dateTime(post.occurred_at)}</summary><p>${escape(ctx, post.source_text || post.text)}</p></details>
+      <span class="admin-cell-meta">发帖商户 ${escape(ctx, post.merchant_id || "待核实")} · 卖家 UID ${escape(ctx, post.seller_uid || "待核实")}</span>`;
+    const position = post.slot_count > 1 ? `第 ${count(post.slot_index)} 台 · ` : "";
+    const product = `${position}${escape(ctx, post.commodity_title || "待核实")}<span class="admin-cell-meta">${escape(ctx, post.commodity_id || "待关联")} · ${escape(ctx, post.short_link || "短链待核实")}</span>`;
+    const related = orderSources.get(productKey(post));
+    if (!orders.has(post.event_id) && !post.reason && related) {
+      rows.push([source, product, "—", "—", `同一商品的订单见原帖 ${escape(ctx, [...related].join("、"))}`, "—"]);
+      continue;
+    }
+    for (const record of orders.get(post.event_id) || [null]) {
+      const action = actions.get(record?.action_id);
+      const status = action?.status || record?.status;
+      const reason = action?.reason || record?.reason || post.reason;
+      const sellerCount = action?.status === "submitted" ? action.seller_count : record?.seller_count;
+      const result = `<strong>${escape(ctx, statuses[status] || status || "待核实")}</strong><span class="admin-cell-meta">${escape(ctx, SALE_RECEIPTS[reason] || reason)}</span>
+        ${record ? `<span class="admin-cell-meta">卖家当日播报 ${sellerCount == null ? "待核实" : `${count(sellerCount)} 条`}</span>` : ""}`;
+      const message = action ? `<details><summary>${saleTypes(ctx, action.types)}<span class="admin-cell-meta">尝试 ${dateTime(action.attempted_at)}<br>提交 ${dateTime(action.submitted_at)}</span></summary>
+        <p>${escape(ctx, action.text)}</p><span class="admin-cell-meta">引用 ${escape(ctx, action.action_id)} · 订单 ${escape(ctx, action.order_ids.join("、"))}
+        ${action.receipt_id ? ` · 回执 ${escape(ctx, action.receipt_id)}` : ""} · ${action.delivery === "verified" ? "收件人可见已核实" : "收件人可见待核实"}</span></details>` : "—";
+      const timing = record ? `支付 ${dateTime(record.paid_at)}<br>发现 ${dateTime(record.discovered_at)}<br>耗时 ${record.elapsed_seconds == null ? "—" : count(record.elapsed_seconds) + " 秒"}` : "—";
+      const order = record ? `${escape(ctx, record.order_id)}<span class="admin-cell-meta">状态码 ${count(record.order_status)} · 对账码 ${count(record.middle_ground_order_status)}</span>` : "—";
+      rows.push([source, product, order, timing, result, message]);
+    }
+  }
+  return `<div class="sale-summary">${Object.entries(summary).map(([key, label]) => `<div><span>${label}</span><strong>${count(metric[key])}</strong></div>`).join("")}</div>
+    <h3>每日主动求购 · 北京时间</h3>${table(ctx, ["日期", "求购买家", "求购帖", "工作时段买家", "工作时段求购帖", "首次求购", "发帖卖家", "买家发言占比", "播报后 30 分钟求购", "成交率"], days, "暂无求购记录")}
+    <p class="admin-help">买家发言占比按当日主动求购商户的发言数占已核实商户发言数计算。成交率按当日发布、已核实关联的商品去重计算。首次求购以本群已收录历史为准。</p>
+    <h3>原帖与播报明细</h3>${table(ctx, ["原帖与卖家", "商品与短链", "订单", "成交时间", "处理结果", "引用与回执"], rows, "暂无商品记录")}`;
+}
+
+function renderSales(ctx) {
+  const store = saleState(ctx);
+  const {snapshot, preview, busy, scope} = store;
+  const editable = admin(ctx) && !mobile() && !ctx.ui.connectionError;
+  const entry = snapshot?.routes.find(item => groupSendKey(item.route) === scope);
+  const scopes = [{label: "通用配置", value: "global"}, ...list(snapshot?.routes).map(item => ({
+    value: groupSendKey(item.route), label: `${item.name} · ${item.route.group_id} · ${item.route.account_id} / ${item.route.binding_id}${item.enabled ? " · 已启用" : ""}`,
+  }))];
+  const editor = (name, label) => saleField(ctx, store, name, label, busy || !editable);
+  const read = button(ctx, snapshot ? "重新读取配置" : "读取成交播报", "admin-sale-read", {disabled: busy});
+  const error = store.error ? `<p class="form-error" role="alert">${escape(ctx, store.error)}</p>` : "";
+  const header = `<div class="admin-card-heading"><div><h2 id="sale-title">成交播报</h2><p class="muted">核实付款后引用商品原帖。每次可启用一个群，按本群工作时间发送。</p></div>${read}</div>`;
+  const opening = `<section class="card admin-policy-card admin-sale" aria-labelledby="sale-title">${header}${error}`;
+  if (!snapshot) return opening + "</section>";
+  const active = snapshot.routes.find(item => item.enabled);
+  const activation = entry && editable ? button(ctx, entry.enabled ? "停用成交播报" : "按已保存配置启用", "admin-sale-activate", {
+    data: {enabled: String(!entry.enabled)}, disabled: busy || (active && active !== entry),
+    disabledReason: active && active !== entry ? `请先停用 ${active.name}` : "正在处理请求",
+  }) : "";
+  return `${opening}${select(ctx, "配置范围", "sale_scope", scopes, scope, `data-action="admin-input" data-draft="sale"${busy ? " disabled" : ""}`)}
+    ${entry ? `<div class="admin-card-footer"><span>${ctx.badge(entry.enabled ? "已启用" : "已停用", entry.enabled ? "brand" : "muted")}
+      北京时间 ${escape(ctx, entry.work_start)}–${escape(ctx, entry.work_end)}${entry.intake === false ? " · 群收件关闭" : ""}${entry.outbound === false ? " · 群外发关闭" : ""}</span>${activation}</div>`
+    : `<p class="admin-help">${snapshot.routes.length ? "继承通用配置的群将使用下方设置。选择群可逐项覆盖、启停并查看记录。" : "暂无已获准的群。"}</p>`}
+    <p class="admin-help">通用配置 v${escape(ctx, snapshot.global.version)}${entry ? ` · 本群配置 v${escape(ctx, entry.version)}` : ""}${entry?.activated_at ? ` · 本次启用 ${escape(ctx, ctx.formatTime(entry.activated_at, true))}` : ""}</p>
+    <form class="admin-sale-form">
+      <h3>跟踪与频率</h3><div class="admin-field-grid">${Object.entries(SALE_LIMITS).map(([name, label]) => editor(name, label)).join("")}</div>
+      <h3>播报文案</h3><p class="admin-help">每 N 条使用一次，按本群已提交条数跨天累计。求购与补货同时满足时优先引导求购。未命中任何类型时使用基础文案。</p>
+      <div class="admin-field-grid">${Object.entries(SALE_TYPES).map(([type, label]) => editor(type + "_enabled", label) + editor(type + "_every", `${label}频率（每 N 条）`)).join("")}</div>
+      ${editor("prompt", "AI 提示词")}
+      <div class="actions">${button(ctx, "预览草稿", "admin-sale-preview", {disabled: busy})}
+      ${editable ? button(ctx, "保存配置", "admin-sale-save", {className: "primary", disabled: busy}) : ""}</div>
+      ${preview ? `<div class="admin-readout" data-sale-preview><small>模拟引用 · 第 ${escape(ctx, preview.number)} 条 · ${saleTypes(ctx, preview.types)} · ${preview.ai ? "AI 文案" : "基础模板"}</small>
+        <blockquote>${escape(ctx, preview.quote)}</blockquote><p>${escape(ctx, preview.text)}</p></div>` : ""}
+    </form>
+    ${entry ? `<div class="admin-card-heading"><h3>成交与求购记录</h3>${button(ctx, store.records ? "刷新记录" : "读取记录", "admin-sale-records", {disabled: busy})}</div>` : ""}
+    ${store.records ? renderSaleRecords(ctx, store.records) : ""}</section>`;
+}
+
+async function useSales(ctx, action, element) {
+  const store = saleState(ctx);
+  if (store.busy || !["admin", "operator"].includes(ctx.session?.role)) return;
+  const {scope, draft, snapshot} = store;
+  if (action !== "admin-sale-read" && !draft) return;
+  if (["admin-sale-save", "admin-sale-activate"].includes(action) && (!admin(ctx) || mobile() || ctx.ui.connectionError)) return;
+  let options, suffix = "";
+  if (action === "admin-sale-activate") {
+    if (!draft.route) return;
+    suffix = "/activation";
+    options = {method: "PUT", body: {route: draft.route, enabled: element.dataset.enabled === "true", expected_version: snapshot.activation_version}};
+  } else if (action === "admin-sale-records") {
+    if (!draft.route) return;
+    suffix = "/records";
+    options = {method: "POST", body: {route: draft.route}};
+  } else if (["admin-sale-preview", "admin-sale-save"].includes(action)) {
+    if (!element.closest("form")?.reportValidity()) return;
+    const values = {...draft.values};
+    for (const key of Object.keys(values)) {
+      if (draft.modes[key] === "inherit") values[key] = snapshot.routes.find(item => groupSendKey(item.route) === scope).values[key];
+      if (Object.hasOwn(SALE_LIMITS, key) || key.endsWith("_every")) values[key] = Number(values[key]);
+    }
+    if (action === "admin-sale-preview") suffix = "/preview";
+    options = {method: suffix ? "POST" : "PUT", body: {...draft, values}};
+  } else if (action !== "admin-sale-read") return;
+  store.busy = true;
+  store.error = "";
+  ctx.render();
+  try {
+    const result = await ctx.api(SALE_PATH + suffix, options);
+    if (suffix === "/preview") store.preview = result;
+    else if (suffix === "/records") store.records = result;
+    else {
+      store.snapshot = result;
+      selectSaleScope(store, scope);
+      if (options) ctx.toast(suffix ? "已更新成交播报启停状态" : "已保存成交播报配置");
+    }
+  } catch (error) {
+    store.error = error.status === 409 ? "配置或启用群已变化，请重新读取配置后再操作。" : error.message || "成交播报操作失败";
+  } finally {
+    store.busy = false;
+    ctx.render();
+  }
 }
 
 function groupInviteSyncState(ctx) {
@@ -1956,7 +2177,7 @@ function renderSettings(ctx) {
 }
 
 export function renderAdminPage(page, ctx) {
-  const renderers = {policies: (ctx) => renderPolicies(ctx) + (ctx.session?.role === "reply_admin" ? "" : renderWecomRules(ctx) + renderGroupInviteSync(ctx) + renderGroupInvite(ctx)), accounts: (ctx) => renderAccounts(ctx) + renderGroupSends(ctx), simulation: renderSimulation, settings: renderSettings};
+  const renderers = {policies: (ctx) => renderPolicies(ctx) + (ctx.session?.role === "reply_admin" ? "" : renderSales(ctx) + renderWecomRules(ctx) + renderGroupInviteSync(ctx) + renderGroupInvite(ctx)), accounts: (ctx) => renderAccounts(ctx) + renderGroupSends(ctx), simulation: renderSimulation, settings: renderSettings};
   return renderers[page] ? `<div class="admin-page">${renderers[page](ctx)}</div>` : "";
 }
 
@@ -2325,6 +2546,7 @@ async function exportRun(ctx) {
 
 function updateDraft(ctx, element) {
   const value = element.type === "checkbox" ? element.checked : element.value;
+  if (element.dataset.draft === "sale") return saleInput(ctx, element, value);
   if (element.dataset.draft === "reply-configuration") {
     const store = replyConfigurationState(ctx);
     if (store.busy) return;
@@ -2568,6 +2790,10 @@ export async function handleAdminAction(action, element, ctx) {
     if (action === "admin-patrol-members-read") await reloadPatrolMembers(ctx);
     if (action === "admin-patrol-members-groups") await reloadPatrolMembers(ctx, true);
     if (action === "admin-patrol-members-confirm") confirmPatrolMembers(ctx);
+    return true;
+  }
+  if (action.startsWith("admin-sale-")) {
+    await useSales(ctx, action, element);
     return true;
   }
   if (action.startsWith("admin-wecom-rules-")) {

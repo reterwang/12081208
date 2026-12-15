@@ -369,6 +369,24 @@ class WorkbenchRuntime:
         with self.lock:
             return WeComGroupArrivals(self.service).follow(identifier, actor)
 
+    def sale_announcements(self, operator):
+        require_operator(operator)
+        return self.service.sale_configuration.snapshot()
+
+    def preview_sale_announcements(self, payload, operator):
+        require_operator(operator)
+        return self.service.sale_configuration.preview(payload)
+
+    def sale_announcement_records(self, payload, operator):
+        require_operator(operator)
+        return self.service.sale_configuration.records(payload)
+
+    def save_sale_announcements(self, payload, operator):
+        return self.service.sale_configuration.save(payload, require_operator(operator, admin=True))
+
+    def activate_sale_announcements(self, payload, operator):
+        return self.service.sale_configuration.activate(payload, require_operator(operator, admin=True))
+
     def wecom_group_rules(self, operator):
         require_operator(operator)
         return self.service.group_rules.snapshot()

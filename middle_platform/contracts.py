@@ -190,19 +190,39 @@ def normalize_filters(filters: dict) -> dict:
             for field, value in filters.items()}
 
 
+def _model_branch(shared: dict, model: dict) -> dict:
+    common_options = shared.get("options", {})
+    local_options = model.get("options", {})
+    for common, local in ((shared, model), (common_options, local_options)):
+        if any(common[key] != local[key] for key in common.keys() & local.keys() if key != "options"):
+            raise ValueError("model-specific conditions cannot override shared conditions")
+    branch = {**shared, **model}
+    if common_options or local_options:
+        branch["options"] = {**common_options, **local_options}
+    return branch
+
+
 def validate_filters(filters: dict, *, text_limit: int = 120) -> dict:
     """Explicit requirements must be representable and finite, never silently removed."""
     if not isinstance(filters, dict) or set(filters) - FILTER_KEYS:
         raise ValueError("unsupported explicit demand conditions")
+    if "model_options" in filters:
+        models = filters["model_options"]
+        if (not isinstance(models, list) or not 2 <= len(models) <= 10 or set(filters) & {"brand", "model"}
+                or any(not isinstance(model, dict) or "model_options" in model or not {"brand", "model"} <= model.keys()
+                       for model in models)):
+            raise ValueError("accepted models require separate brand/model pairs")
+        shared = validate_filters({key: value for key, value in filters.items() if key != "model_options"},
+                                  text_limit=text_limit)
+        normalized = [validate_filters(model, text_limit=text_limit) for model in models]
+        identities = {(model["brand"].strip().casefold(), model["model"].strip().casefold()) for model in normalized}
+        if len(identities) != len(models):
+            raise ValueError("accepted models must be distinct")
+        for model in normalized:
+            validate_filters(_model_branch(shared, model), text_limit=text_limit)
+        return {**shared, "model_options": normalized}
     for key, value in filters.items():
-        if key == "model_options":
-            if (not isinstance(value, list) or not 2 <= len(value) <= 10 or set(filters) & {"brand", "model"}
-                    or any(not isinstance(option, dict) or set(option) != {"brand", "model"} for option in value)):
-                raise ValueError("accepted models require separate brand/model pairs and shared conditions")
-            normalized = [validate_filters(option) for option in value]
-            if len({json.dumps(option, sort_keys=True, ensure_ascii=False) for option in normalized}) != len(value):
-                raise ValueError("accepted models must be distinct")
-        elif key == "options":
+        if key == "options":
             if (not isinstance(value, dict) or not value or set(value) - {"capacity", "color", "condition"}
                     or set(value) & set(filters)):
                 raise ValueError("alternative specifications conflict with scalar conditions")
@@ -233,7 +253,7 @@ def filter_branches(filters: dict) -> list[dict]:
     if options is None:
         return [filters]
     shared = {key: value for key, value in filters.items() if key != "model_options"}
-    return [{**shared, **option} for option in options]
+    return [_model_branch(shared, option) for option in options]
 
 
 def query_goods_options(backend, viewer_id: str, filters: dict, **scope) -> dict:

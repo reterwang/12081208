@@ -15,6 +15,7 @@ globalThis.document = {body: {style: {}}, querySelector: selector => nodes[selec
 globalThis.window = {scrollY: 0, scrollTo() {}, addEventListener() {}, matchMedia: () => ({matches: false})};
 globalThis.location = {hash: '#business'};
 globalThis.setInterval = () => {};
+globalThis.setTimeout = () => {};
 const models = [{brand: '苹果', model: 'iPhone 17 Pro'}, {brand: '苹果', model: 'iPhone 18 Pro'}];
 const intake = {status: 'recognized', model: 'offline', intent: {intent: 'buy', quantity: 1,
   filters: {capacity: '256G'}, model_options: models.map((filters, index) => ({filters, brand_source: 'catalog',
@@ -31,9 +32,9 @@ let saved;
 globalThis.fetch = async (path, options) => {
   let payload;
   if (options.method === 'POST') {
-    assert.equal(path, '/api/matters/demand/either/decisions');
+    assert.equal(path, savedPath);
     saved = JSON.parse(options.body);
-    payload = demand;
+    payload = savedPath.includes('/batch/') ? batch : demand;
   } else payload = path === '/api/session' ? {authenticated: true, mode: 'connected', role: 'operator'} :
     path === '/api/workbench/state' ? current : path === '/api/matters/demand/either' ? demand :
     path === '/api/matters/batch/pending' ? batch : null;
@@ -63,11 +64,11 @@ assert.match(drawer.innerHTML, /苹果 \| iPhone 17 Pro\n苹果 \| iPhone 18 Pro
 assert.match(drawer.innerHTML, /name="battery_min"/);
 assert.match(drawer.innerHTML, /name="original"/);
 assert.match(drawer.innerHTML, /name="condition_options"/);
-globalThis.FormData = class {
-  *[Symbol.iterator]() { yield* Object.entries({model_options: '苹果 | iPhone 17 Pro\n苹果 | iPhone 18 Pro',
-    capacity: '256G', quantity: '1', battery_min: '86', original: 'true', color: '',
-    color_options: '白色 / 金色', condition_options: '靓 / 小靓', reason: '已核对原文'}); }
-};
+let savedPath = '/api/matters/demand/either/decisions';
+let values = {model_options: '苹果 | iPhone 17 Pro\n苹果 | iPhone 18 Pro',
+  capacity: '256G', quantity: '1', battery_min: '86', original: 'true', color: '',
+  color_options: '白色 / 金色', condition_options: '靓 / 小靓', reason: '已核对原文'};
+globalThis.FormData = class { *[Symbol.iterator]() { yield* Object.entries(values); } };
 nodes['#toast-root'] = {append() {}, replaceChildren() {}};
 document.createElement = () => ({className: '', textContent: '', remove() {}});
 const form = {dataset: {form: 'correction'}, querySelector: () => null, closest: () => null};
@@ -81,6 +82,43 @@ assert.equal(saved.filters.battery_min, 86);
 assert.equal(saved.filters.original, true);
 assert.deepEqual(saved.filters.options, {color: ['白色', '金色'], condition: ['靓', '小靓']});
 assert.equal(saved.filters.location, '国行');
+
+const apple = {brand: '苹果', model: 'iPhone 13', capacity: '128G', color: '黑色', price_max: 1800};
+const xiaomi = {brand: '小米', model: '14', capacity: '256G', color: '白色'};
+const requirements = {battery_min: 80, original: false, warranty_days_min: 0};
+const options = {condition: ['靓', '小靓']};
+const variants = [apple, {...xiaomi, memory: '12G', ...requirements, options}];
+demand.filters = {model_options: variants, location: '国行'};
+batch.recognition.purchase_intake.intent = {intent: 'buy', quantity: 1, requirements: {location: '国行'},
+  model_options: [{filters: apple}, {filters: xiaomi, memory: '12G', requirements, options}]};
+await click({action: 'refresh'});
+assert.match(page.innerHTML, /苹果 iPhone 13（128G，黑色，单价 ≤ ¥1800） 或 小米 14（运行内存 12G，256G，白色/);
+await click({action: 'matter', kind: 'demand', id: 'either'});
+assert.match(drawer.innerHTML, /可接受机型<\/dt><dd>苹果 iPhone 13（128G，黑色.*小米 14（运行内存 12G，256G，白色/);
+await click({action: 'correct'});
+assert.match(drawer.innerHTML, /name="model_0_capacity"[^>]*value="128G"/);
+assert.match(drawer.innerHTML, /name="model_1_color"[^>]*value="白色"/);
+const identities = '小米 | 14\n苹果 | iPhone 13';
+values = {quantity: '2', reason: '核对每款规格', model_0_capacity: '512G', model_1_color: '蓝色'};
+saved = null;
+for (const changed of ['', '小米 | 14', '小米 | 14\n苹果 | iPhone 15', `${identities}\n小米 | 14`]) {
+  values.model_options = changed;
+  await handlers.submit({target: form, preventDefault() {}});
+  assert.equal(saved, null);
+  assert.match(nodes['#toast-root'].innerHTML, /带单独条件/);
+}
+values.model_options = identities;
+await handlers.submit({target: form, preventDefault() {}});
+assert.deepEqual(saved.filters, {location: '国行', model_options: [
+  {...variants[1], color: '蓝色'}, {...apple, capacity: '512G'}]});
+
+await click({action: 'matter', kind: 'batch', id: 'pending'});
+assert.match(drawer.innerHTML, /小米 14（运行内存 12G，256G，白色，电池下限 80%，原机 否，保修期下限 0 天，成色任选 靓 \/ 小靓）/);
+await click({action: 'correct'});
+savedPath = '/api/matters/batch/pending/decisions';
+values = {model_options: '苹果 | iPhone 13\n小米 | 14', quantity: '1', intent: 'buy', reason: '确认原文'};
+await handlers.submit({target: form, preventDefault() {}});
+assert.deepEqual(saved.recognition.intents[0].filters, {location: '国行', model_options: variants});
 """
     result = run(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
                  cwd=Path(__file__).resolve().parents[1], timeout=15)

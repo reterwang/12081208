@@ -491,30 +491,38 @@ class AllianceOnsalePool:
             connection.commit()
         return self.status()
 
-    @staticmethod
-    def _predicates(filters):
-        """SQLite's NULL result means at least one requirement lacks evidence and none contradict it."""
+    @classmethod
+    def _predicates(cls, filters):
         try:
             branches = filter_branches(filters)
         except (ValueError, TypeError):
             raise IntegrationUnavailable("alliance recall requires valid structured purchase conditions")
-        shared = dict(branches[0])
-        clauses, parameters, matched = [], [], {}
-        if "model" in shared:
-            pairs = []
-            for branch in branches:
+        identities = set()
+        predicates = []
+        for branch in branches:
+            identity = None
+            if "model" in branch:
                 identity = model_identity(branch.get("brand", ""), branch["model"])
-                if not identity:
-                    raise IntegrationUnavailable("alliance recall requires an unambiguous model and brand")
-                pairs.append("(spec_brand = ? AND spec_model = ?)")
-                parameters.extend(identity)
-            clauses.append("(" + " OR ".join(pairs) + ")")
+                if not identity or identity in identities:
+                    raise IntegrationUnavailable("alliance recall requires distinct unambiguous models and brands")
+                identities.add(identity)
+            predicates.append(cls._branch_predicate(branch, identity))
+        return predicates
+
+    @staticmethod
+    def _branch_predicate(branch, identity):
+        """SQLite's NULL result means at least one requirement lacks evidence and none contradict it."""
+        filters = dict(branch)
+        clauses, parameters, matched = [], [], {}
+        if identity:
+            clauses.append("spec_brand = ? AND spec_model = ?")
+            parameters.extend(identity)
             matched["model"] = True
-            shared.pop("model")
-            if shared.pop("brand", None):
+            filters.pop("model")
+            if filters.pop("brand", None):
                 matched["brand"] = True
-        choices = dict(shared.pop("options", {}))
-        for key, value in shared.items():
+        choices = dict(filters.pop("options", {}))
+        for key, value in filters.items():
             if key not in SPEC_FILTER_FIELDS:
                 choices[key] = [value]
                 continue
@@ -564,55 +572,83 @@ class AllianceOnsalePool:
                 **{name: row[name] for name in row.keys() if name.startswith("seller_")}}
 
     def matches(self, filters, *, limit=20, active_only=False):
-        """Match structured evidence in one snapshot. Only condition affects ranking."""
+        """Take up to limit listings per distinct model from the same published snapshot."""
         if type(active_only) is not bool or type(limit) is not int or limit <= 0:
             raise ValueError("invalid alliance recall query options")
-        predicate, values, conditions, matched = self._predicates(filters)
-        preference = "0"
-        if conditions:
-            preference = f"CASE WHEN spec_condition IN ({','.join('?' for _ in conditions)}) THEN 1 ELSE 0 END"
+        predicates = self._predicates(filters)
+        eligibility = ACTIVE_ITEM if active_only else VISIBLE_ITEM
+        scope = "refreshed_at = ? AND other_product = 0"
+        records = {}
+        missing = set()
+        model_complete = []
         try:
             with self._connect() as connection:
                 meta = self._snapshot(connection, active_only=active_only)
-                scope = "refreshed_at = ? AND other_product = 0"
-                parameters = [meta["observed_at"]]
+                base = [meta["observed_at"]]
                 if active_only:
-                    predicate = f"{ACTIVE_ITEM} AND ({predicate})"
-                    parameters.append(QILIN_GROUP_NAME)
-                else:
-                    predicate = f"{VISIBLE_ITEM} AND ({predicate})"
-                parameters.extend(values)
-                records = connection.execute(
-                    f"SELECT *, {preference} AS preferred FROM items WHERE {scope} AND ({predicate}) "
-                    "ORDER BY preferred DESC, price_fen, commodity_id LIMIT ?",
-                    [*conditions, *parameters, limit]).fetchall()
-                unknown = f"WHERE {scope} AND ({predicate}) IS NULL"
-                missing = connection.execute(f"SELECT COUNT(*) FROM items {unknown}", parameters).fetchone()[0]
-                missing += connection.execute(f"SELECT COUNT(DISTINCT commodity_id) FROM conflicts {unknown}",
-                                              parameters).fetchone()[0]
+                    base.append(QILIN_GROUP_NAME)
+                for index, (predicate, values, conditions, matched) in enumerate(predicates):
+                    preference = "0"
+                    if conditions:
+                        choices = ",".join("?" for _ in conditions)
+                        preference = f"CASE WHEN spec_condition IN ({choices}) THEN 1 ELSE 0 END"
+                    where = f"WHERE {scope} AND ({eligibility} AND ({predicate}))"
+                    parameters = [*base, *values]
+                    rows = connection.execute(
+                        f"SELECT *, {preference} AS preferred FROM items {where} "
+                        "ORDER BY preferred DESC, price_fen, commodity_id LIMIT ?",
+                        [*conditions, *parameters, limit])
+                    for row in rows:
+                        records[row["commodity_id"]] = (row, matched, index)
+                    unknown = {row[0] for table in ("items", "conflicts") for row in connection.execute(
+                        f"SELECT commodity_id FROM {table} {where} IS NULL", parameters)}
+                    model_complete.append(meta["complete"] and not unknown)
+                    missing.update(unknown)
         except (sqlite3.Error, ValueError, OverflowError) as error:
             raise IntegrationUnavailable("alliance on-sale mirror is unavailable") from error
+        stats = {"missing_evidence": len(missing)}
+        ordered = records.values()
+        if len(predicates) > 1:
+            stats["model_complete"] = model_complete
+            ordered = sorted(ordered, key=lambda entry: (-entry[0]["preferred"], entry[0]["price_fen"],
+                                                        entry[0]["commodity_id"]))
+        candidates = []
+        for row, matched, index in ordered:
+            item = self._candidate(row, matched)
+            if len(predicates) > 1:
+                item["model_index"] = index
+            candidates.append(item)
         return {"source": SOURCE, "dataset_id": DATASET_ID, "available": meta["available"],
                 "complete": meta["complete"] and not missing, "observed_at": meta["observed_at"],
-                "total_rows": meta["total_rows"], "stats": {"missing_evidence": missing},
-                "candidates": [self._candidate(row, matched) for row in records]}
+                "total_rows": meta["total_rows"], "stats": stats, "candidates": candidates}
 
-    def revalidate(self, filters, item_ids, *, observed_at):
-        """Verify each selected item against the exact same published mirror generation."""
+    def revalidate(self, filters, item_ids, *, observed_at, model_indices=None):
+        """Verify selected items against the same mirror generation and their assigned models."""
         if (not isinstance(item_ids, (list, tuple)) or not item_ids
                 or not all(isinstance(value, str) and value for value in item_ids)
                 or len(set(item_ids)) != len(item_ids) or type(observed_at) not in (int, float)):
             return False
-        predicate, values, _conditions, _matched = self._predicates(filters)
-        placeholders = ",".join("?" for _ in item_ids)
+        predicates = self._predicates(filters)
+        if model_indices is not None and (
+                not isinstance(model_indices, (list, tuple)) or len(model_indices) != len(item_ids)
+                or any(type(index) is not int or not 0 <= index < len(predicates) for index in model_indices)):
+            return False
         try:
             with self._connect() as connection:
                 if self._snapshot(connection)["observed_at"] != observed_at:
                     return False
-                count = connection.execute(
-                    f"SELECT COUNT(*) FROM items WHERE commodity_id IN ({placeholders}) "
-                    f"AND refreshed_at = ? AND other_product = 0 AND {ACTIVE_ITEM} AND ({predicate})",
-                    [*item_ids, observed_at, QILIN_GROUP_NAME, *values]).fetchone()[0]
-                return count == len(item_ids)
+                verified = set()
+                for index, (predicate, values, _conditions, _matched) in enumerate(predicates):
+                    identifiers = item_ids if model_indices is None else [
+                        item for item, model_index in zip(item_ids, model_indices) if model_index == index]
+                    if not identifiers:
+                        continue
+                    placeholders = ",".join("?" for _ in identifiers)
+                    rows = connection.execute(
+                        f"SELECT commodity_id FROM items WHERE commodity_id IN ({placeholders}) "
+                        f"AND refreshed_at = ? AND other_product = 0 AND {ACTIVE_ITEM} AND ({predicate})",
+                        [*identifiers, observed_at, QILIN_GROUP_NAME, *values])
+                    verified.update(row[0] for row in rows)
+                return len(verified) == len(item_ids)
         except (sqlite3.Error, ValueError, OverflowError) as error:
             raise IntegrationUnavailable("alliance on-sale mirror is unavailable") from error

@@ -33,8 +33,8 @@ version须单独提取原机型片段中已出现的版本后缀，即使它已�
 缺少品牌、容量、数量、预算、颜色、成色或版本都不追问；仍提交能确定的信息。不输出澄清正文或后续执行指令。
 finish必须符合工具JSON Schema：已确定品牌时filters.brand必填；提交catalog_model_id时标准品牌、机型必填；model_confirmation必须同时给目录编号和原文model_name。未知参数仍省略。校验失败时读取validation_errors中的字段路径和规则，用已收到的候选修正finish；不能靠改成unresolved抹掉明示品牌，也不必重新查询。"""
 PURCHASE_PROMPT += "\n" + TRADE_BRAND_PROMPT + """
-同一采购接受多个机型任选时仍只提交一项buy，使用model_options数组逐项保存brand_source、model_name、filters.brand/model、catalog_model_id和已出现的version；每一项都先查目录。它们是买家可接受的机型，不是model_candidates歧义候选。不把任选的机型拆成多份数量，不选择其中一个，不返回空intents。并列机型无需出现“或”字：“准单求台14pro 14promax 256白色 电池70以上就行 靓/小靓 原机 价好说”是14 Pro或14 Pro Max，共享256G、白色、电池至少70、原机、靓或小靓、总数量1；“求50台16pro 16pm”是两款合计50台。“苹果11 12 13 14 15 128/256g 求100台”是五款合计100台且容量任选，原文空格分开的数字不是一个长型号。“14Pro14ProMax”连写仍拆两个完整片段，不让Pro Max覆盖Pro。仅明确每款各自数量、不同条件或不同事项才视为独立求购。
-共同的容量、颜色、成色、预算写顶层filters，共同运行内存及总数量写顶层memory和quantity。使用model_options时不填顶层brand_source/model_name/catalog_model_id/version/model_candidates或filters.brand/model。选项只能保存品牌与机型；其他共同条件只存顶层，无法表示的差异条件逐字写reason并置needs_review=true，不能丢弃或错误组合条件。某个选项未查清仍保留该选项的model_name和候选，以便后端显示待核。"""
+同一采购接受多个品牌或机型任选时仍只提交一项buy，使用model_options数组按原文顺序逐项保存brand_source、model_name、filters.brand/model、catalog_model_id和已出现的version；每一项都先查目录。它们是买家可接受的机型，不是model_candidates歧义候选。不把任选的机型拆成多份数量，不选择其中一个，不返回空intents。并列机型无需出现“或”字：“准单求台14pro 14promax 256白色 电池70以上就行 靓/小靓 原机 价好说”是14 Pro或14 Pro Max，共享256G、白色、电池至少70、原机、靓或小靓、总数量1；“求50台16pro 16pm”是两款合计50台。“苹果11 12 13 14 15 128/256g 求100台”是五款合计100台且容量任选，原文空格分开的数字不是一个长型号。“14Pro14ProMax”连写仍拆两个完整片段，不让Pro Max覆盖Pro。
+使用model_options时不填顶层brand_source/model_name/catalog_model_id/version/model_candidates或filters.brand/model。机型清单后统一说明的共同条件只存顶层，不能只给最后一款。“给我找苹果13、14、15，内存256的机器”是三个标准版，顶层filters.capacity=256G，不是运行内存。不同款的专属条件写入各自选项的filters（容量、颜色、成色、预算）、memory（运行内存）、requirements、options，不与顶层重复。如“苹果13 128G黑色 或 小米14 256G白色”，分别在苹果13的filters中保存128G和黑色，在小米14的filters中保存256G和白色；绝不能合成共同的容量或颜色任选。每款各自数量或无法判断条件归属时逐字写reason并置needs_review=true。某个选项未查清仍保留该选项的model_name和候选，以便后端显示待核。"""
 PURCHASE_PROMPT += "\n并列基础代际的原词必须逐字保留：原文苹果11 12 13 14 15，对应model_name依次为苹果11、12、13、14、15；不能给后四个model_name补苹果或iPhone。品牌可以共同采用原文苹果，标准filters.model分别由各自目录填写iPhone 11至15。needs_review放buy项内，finish顶层只有intents。"
 
 TEXT = {"type": "string", "minLength": 1, "maxLength": 200, "pattern": r"\S"}
@@ -88,10 +88,8 @@ PURCHASE_INTENT_SCHEMA = {"type": "object", "properties": {
 MODEL_OPTION_FIELDS = {"brand_source", "model_name", "catalog_model_id", "model_confirmation", "model_candidates", "version"}
 MODEL_OPTION_SCHEMA = {
     **{key: value for key, value in PURCHASE_INTENT_SCHEMA.items() if key not in {"properties", "required"}},
-    "properties": {**{key: value for key, value in PURCHASE_INTENT_SCHEMA["properties"].items()
-                       if key in MODEL_OPTION_FIELDS},
-                   "filters": {"type": "object", "properties": {key: TEXT for key in ("brand", "model")},
-                               "additionalProperties": False}},
+    "properties": {key: value for key, value in PURCHASE_INTENT_SCHEMA["properties"].items()
+                   if key in MODEL_OPTION_FIELDS | {"filters", "memory", "requirements", "options"}},
     "required": ["brand_source", "model_name"],
 }
 PURCHASE_INTENT_SCHEMA["properties"]["model_options"] = {
@@ -163,6 +161,8 @@ def validate_purchase(value):
         identities = []
         for option in intent["model_options"]:
             validate_purchase({"intents": [{"intent": "buy", **option}]})
+            if set(intent.get("unrestricted", [])) & (set(option.get("filters", {})) | set(option.get("options", {}))):
+                raise ValueError("unrestricted field also has a model restriction")
             identity = option.get("catalog_model_id") or normalize_name(option["model_name"])
             if identity in identities:
                 raise ValueError("model options must refer to different models")

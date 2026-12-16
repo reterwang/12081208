@@ -74,16 +74,27 @@ function extraConditionFields(filters) {
     ...Object.entries(filters.options || {}).map(([key, choices]) => [`${{capacity: '容量', color: '颜色', condition: '成色'}[key]}任选`, choices.join(' / ')])]
     .filter(([, value]) => value != null && value !== '');
 }
+function intakeFilters(raw) {
+  return {...raw.filters, ...raw.requirements, ...(raw.options ? {options: raw.options} : {}),
+    ...(raw.memory ? {memory: raw.memory} : {})};
+}
+function intakeModel(option) {
+  return {...intakeFilters(option), brand: option.filters?.brand || '', model: option.filters?.model || option.model_name || ''};
+}
 function editableFilters(subject) {
   if (subject.filters) return subject.filters;
   const raw = subject.recognition?.purchase_intake?.intent || {};
-  return {...raw.filters, ...raw.requirements, ...(raw.options ? {options: raw.options} : {}),
-    ...(raw.memory ? {memory: raw.memory} : {}),
-    ...(raw.model_options ? {model_options: raw.model_options.map(option => ({brand: option.filters?.brand || '', model: option.filters?.model || option.model_name || ''}))} : {})};
+  return {...intakeFilters(raw), ...(raw.model_options ? {model_options: raw.model_options.map(intakeModel)} : {})};
+}
+function modelTitle(option) {
+  const specs = [option.memory && `运行内存 ${option.memory}`, option.capacity, option.color, option.condition,
+    option.price_min != null && `单价 ≥ ¥${option.price_min}`, option.price_max != null && `单价 ≤ ¥${option.price_max}`,
+    ...extraConditionFields(option).map(([name, value]) => `${name} ${value}`)].filter(Boolean);
+  return [option.brand, option.model].filter(Boolean).join(' ') + (specs.length ? `（${specs.join('，')}）` : '');
 }
 function conditionTitle(entity) {
   const filters = entity.filters || {};
-  const models = filters.model_options?.map(option => `${option.brand} ${option.model}`).join(' 或 ');
+  const models = filters.model_options?.map(modelTitle).join(' 或 ');
   return [models || filters.brand, models ? '' : filters.model, filters.memory, filters.capacity, filters.condition].filter(Boolean).join(' · ') || entity.title || '条件待确认';
 }
 function conditionSummary(entity) {
@@ -345,7 +356,8 @@ function renderPurchaseDrafts() {
   const rows = entries => entries.map(batch => {
     const [label, tone] = purchasePreviewStatus(batch);
     const intent = batch.purchase_intake?.intent;
-    const title = intent && [intent.filters?.brand, intent.filters?.model || intent.model_name].filter(Boolean).join(' · ');
+    const title = intent && (intent.model_options?.map(option => modelTitle(intakeModel(option))).join(' 或 ') ||
+      [intent.filters?.brand, intent.filters?.model || intent.model_name].filter(Boolean).join(' · '));
     return `<article class="pending-item"><div class="pending-item-copy"><h3 class="source-quote">${escape(title || label)}</h3><p class="pending-description source-quote">${escape(groupName(batch.group_id))} · ${formatTime(batch.updated_at, true)}</p><div>${badge(label, tone)}</div></div><button type="button" class="text-button" data-action="matter" data-kind="batch" data-id="${escape(batch.id)}">查看批次</button></article>`;
   }).join('');
   return `<section class="card stack" aria-labelledby="purchase-preview-heading"><div class="card-header"><h2 id="purchase-preview-heading">企微测试求购草稿</h2>${badge('只读预览')}</div><p class="muted">${PURCHASE_PREVIEW_BOUNDARY}</p>
@@ -881,7 +893,7 @@ function renderPurchaseIntakeFields(intent) {
     ['偏好', [preferences.price === 'lower' && '价格较低', preferences.battery === 'higher' && '电池较好', preferences.condition === 'newer' && '成色较新'].filter(Boolean).join('、')],
     ['原文条件说明', intent.reason],
   ].filter(([, value]) => value != null && value !== '');
-  const models = intent.model_options?.map((option, index) => `<div class="key-value"><dt>可接受机型 ${index + 1}</dt><dd class="source-quote">${escape([option.filters?.brand, option.filters?.model || option.model_name].filter(Boolean).join(' · '))}${option.catalog_model_id ? ' · 已核实目录' : ' · 机型待核实'}</dd></div>`).join('') || '';
+  const models = intent.model_options?.map((option, index) => `<div class="key-value"><dt>可接受机型 ${index + 1}</dt><dd class="source-quote">${escape(modelTitle(intakeModel(option)))}${option.catalog_model_id ? ' · 已核实目录' : ' · 机型待核实'}</dd></div>`).join('') || '';
   return `<section class="detail-block"><h2>系统识别结果</h2>${models ? '<p>同一项求购，机型任选，共享一份总数量和共同条件。</p>' : ''}<dl class="key-values">${models}${fields.map(([label, value]) => `<div class="key-value"><dt>${label}</dt><dd class="source-quote">${escape(value)}</dd></div>`).join('')}</dl><p class="caption muted">这是原消息的识别记录，不等同于当前生效条件。未提及或无法确认的条件不作默认补全。</p>${intent.reason ? `<p class="source-quote">${escape(intent.reason)}</p>` : ''}</section>`;
 }
 
@@ -1023,7 +1035,7 @@ function renderDrawer() {
   const historical = kind === 'batch' && Boolean(subject.purchase_intake);
   const canDecide = session.role !== 'reply_admin';
   const filters = subject.filters || {};
-  const fields = [['品牌', filters.brand], ['机型', filters.model], ['可接受机型', filters.model_options?.map(option => `${option.brand} ${option.model}`).join(' 或 ')], ['运行内存', filters.memory], ['容量', filters.capacity],
+  const fields = [['品牌', filters.brand], ['机型', filters.model], ['可接受机型', filters.model_options?.map(modelTitle).join(' 或 ')], ['运行内存', filters.memory], ['容量', filters.capacity],
     ['需求数量', subject.quantity == null ? null : `${subject.quantity} 台`], ['成色', filters.condition], ['颜色', filters.color],
     ['单价下限', filters.price_min == null ? null : `¥ ${filters.price_min} / 台`], ['单价上限', filters.price_max == null ? null : `¥ ${filters.price_max} / 台`], ...extraConditionFields(filters)];
   const productIds = subject.product_ids || [];
@@ -1044,6 +1056,20 @@ function renderDrawer() {
     ${canDecide && !historical && (kind === 'batch' || selected.kind === 'issue' && detail.state === 'open') ? '<button class="button primary desktop-only" data-action="correct">核对并纠正条件</button>' : ''}${canDecide ? '<div class="mobile-only notice"><p>请在电脑端完成纠正、拆分与合并。</p></div>' : ''}`, kindName);
 }
 
+function hasModelSpecs(option) {
+  return Object.keys(option).some(key => key !== 'brand' && key !== 'model');
+}
+
+function modelSpecFields(options = [], prefix) {
+  const rows = options.map((option, index) => {
+    if (!hasModelSpecs(option)) return '';
+    const fields = ['capacity', 'color'].filter(key => option[key] != null).map(key =>
+      `<label class="field">${key === 'capacity' ? '容量' : '颜色'}<input name="${prefix}model_${index}_${key}" required maxlength="120" value="${escape(option[key])}"></label>`);
+    return `<div class="detail-block"><h3>${escape(modelTitle(option))}</h3><div class="field-grid">${fields.join('')}</div></div>`;
+  }).join('');
+  return rows ? `<p class="caption muted">以下条件仅适用于对应机型。可调整机型顺序，请保留带单独条件的品牌和机型。</p>${rows}` : '';
+}
+
 function decisionFields(subject, prefix = '') {
   const filters = editableFilters(subject);
   const draft = ui.drafts[identifier(subject)] || {};
@@ -1051,7 +1077,8 @@ function decisionFields(subject, prefix = '') {
   return `<div class="field-grid">${[['brand', '品牌', 'text'], ['model', '机型', 'text'], ['memory', '运行内存', 'text'], ['capacity', '容量', 'text'], ['quantity', '数量', 'number'], ['condition', '成色', 'text'], ['color', '颜色', 'text'], ['price_min', '单价下限', 'number'], ['price_max', '单价上限', 'number'], ['battery_min', '电池下限（%）', 'number'], ['battery_max', '电池上限（%）', 'number'], ['location', '地区（原词）', 'text'], ['warranty_days_min', '保修至少天数', 'number']].map(([name, label, type]) => `<label class="field">${label}<input name="${prefix}${name}" data-draft="${name}" type="${type}" ${models && ['brand', 'model'].includes(name) ? 'disabled' : ''} ${name === 'quantity' ? 'min="1" max="1000000" step="1"' : name.startsWith('battery_') ? 'min="0" max="100" step="0.1"' : type === 'number' ? 'min="0" step="0.01"' : ''} value="${escape(draft[name] ?? (name === 'quantity' ? subject.quantity ?? subject.recognition?.purchase_intake?.intent?.quantity : filters[name]) ?? '')}"></label>`).join('')}
     <label class="field">渠道（原词）<input name="${prefix}purchase_channel" data-draft="purchase_channel" value="${escape(draft.purchase_channel ?? filters.purchase_channel ?? '')}" maxlength="120"></label>
     <label class="field">原机要求<select name="${prefix}original" data-draft="original">${[['', '未指定'], ['true', '要求原机'], ['false', '明确要求非原机']].map(([value, label]) => `<option value="${value}" ${String(draft.original ?? filters.original ?? '') === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
-    ${['capacity', 'color', 'condition'].map(name => `<label class="field">${{capacity: '容量', color: '颜色', condition: '成色'}[name]}任选（用 / 分隔）<input name="${prefix}${name}_options" data-draft="${name}_options" value="${escape(draft[`${name}_options`] ?? filters.options?.[name]?.join(' / ') ?? '')}" maxlength="2400"></label>`).join('')}</div><label class="field">可接受机型（每行：品牌 | 机型）<textarea name="${prefix}model_options" data-draft="model_options" maxlength="3000" placeholder="苹果 | iPhone 17 Pro&#10;苹果 | iPhone 18 Pro">${escape(draft.model_options ?? models)}</textarea></label><p class="caption muted">多行表示任选，共享上方的数量与其他条件；一行改为单一机型。不填写时使用上方的品牌与机型。填写任选后替代该项单值；原机未指定表示未限制，不代表允许忽略已有原机要求。</p>`;
+    ${['capacity', 'color', 'condition'].map(name => `<label class="field">${{capacity: '容量', color: '颜色', condition: '成色'}[name]}任选（用 / 分隔）<input name="${prefix}${name}_options" data-draft="${name}_options" value="${escape(draft[`${name}_options`] ?? filters.options?.[name]?.join(' / ') ?? '')}" maxlength="2400"></label>`).join('')}</div><label class="field">可接受机型（每行：品牌 | 机型）<textarea name="${prefix}model_options" data-draft="model_options" maxlength="3000" placeholder="苹果 | iPhone 17 Pro&#10;苹果 | iPhone 18 Pro">${escape(draft.model_options ?? models)}</textarea></label><p class="caption muted">多行表示任选，共享上方的数量与其他条件。${filters.model_options?.some(hasModelSpecs) ? '含单独条件时需保留至少两款机型。' : '一行改为单一机型。不填写时使用上方的品牌与机型。'}填写任选后替代该项单值；原机未指定表示未限制，不代表允许忽略已有原机要求。</p>
+    ${modelSpecFields(filters.model_options, prefix)}`;
 }
 
 function renderCorrection() {
@@ -1088,13 +1115,28 @@ function formConditions(data, existing = {}) {
   else delete filters.options;
   if (data.model_options != null) {
     delete filters.model_options;
-    if (data.model_options.trim()) {
-      const choices = data.model_options.trim().split(/\r?\n/).filter(line => line.trim()).map(line => {
-        const fields = line.split('|').map(value => value.trim());
-        if (fields.length !== 2 || fields.some(value => !value || value.length > 120)) throw new Error('每行可接受机型须填写“品牌 | 机型”。');
-        return {brand: fields[0], model: fields[1]};
-      });
-      if (choices.length > 10) throw new Error('一次最多接受十个机型。');
+    const choices = data.model_options.split(/\r?\n/).filter(line => line.trim()).map(line => {
+      const fields = line.split('|').map(value => value.trim());
+      if (fields.length !== 2 || fields.some(value => !value || value.length > 120)) throw new Error('每行可接受机型须填写“品牌 | 机型”。');
+      return {brand: fields[0], model: fields[1]};
+    });
+    if (choices.length > 10) throw new Error('一次最多接受十个机型。');
+    existing.model_options?.forEach((option, index) => {
+      if (!hasModelSpecs(option)) return;
+      const {brand, model, ...specs} = option;
+      const matches = choices.filter(choice => (!brand || choice.brand === brand) && choice.model === model);
+      if (choices.length < 2 || matches.length !== 1 || hasModelSpecs(matches[0])) {
+        throw new Error(`请保留至少两款机型，并确保带单独条件的“${brand} ${model}”只出现一次。`);
+      }
+      for (const key of ['capacity', 'color']) {
+        const value = data[`model_${index}_${key}`];
+        if (specs[key] == null || value == null) continue;
+        if (!value.trim()) throw new Error('请填写该机型原有的容量或颜色。');
+        specs[key] = value.trim();
+      }
+      Object.assign(matches[0], specs);
+    });
+    if (choices.length) {
       delete filters.brand;
       delete filters.model;
       if (choices.length === 1) Object.assign(filters, choices[0]);

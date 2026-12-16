@@ -4,6 +4,7 @@ import argparse
 import concurrent.futures
 import ipaddress
 import json
+import logging
 from pathlib import Path
 import threading
 
@@ -13,7 +14,7 @@ from middle_platform import server
 from middle_platform.alliance_shortlink import AllianceShortlinkClient
 from middle_platform.alliance_weiling import alliance_outbound
 from middle_platform.alliance_onsale import AllianceOnsalePool
-from middle_platform.alliance_recall import AllianceDemandRecall
+from middle_platform.alliance_recall import DEEPSEEK_FLASH_MODEL, RECOMMENDATION_LOGGER, AllianceDemandRecall
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.doris_supply import DATASET_ID, DorisClient, DorisSupplyBackend
 from middle_platform.group_message_supplies import GroupMessageSupplies
@@ -35,6 +36,7 @@ USER_CONFIG = {
     "multigroup_workers": 8,
     "multigroup_batch_limit": 20,
     "multigroup_lease_seconds": 1800,
+    "alliance_recommendation_model": DEEPSEEK_FLASH_MODEL,
     "alliance_workers": 8,
     "alliance_send_workers": 4,
     "alliance_send_limit": None,
@@ -422,15 +424,16 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
         outbound = alliance_outbound(service, members_options, directory=wecom_members)
         service.sale_announcements.outbound = outbound
     if alliance["enabled"]:
+        recognition_model = getattr(service.recognizer, "model", "") or ""
         pool = AllianceOnsalePool(alliance["db_file"], client, service.clock,
             catalog=getattr(service.recognizer, "catalog", None),
             endpoint=getattr(service.recognizer, "endpoint", None),
-            model=getattr(service.recognizer, "model", "") or "",
+            model=recognition_model,
             refresh_seconds=alliance["refresh_seconds"])
         service.alliance_recall = AllianceDemandRecall(service, pool, outbound=outbound if shortlink["enabled"] else None,
             live_since=service.posting.started_at,
             endpoint=getattr(service.recognizer, "endpoint", None),
-            model=getattr(service.recognizer, "model", "") or "",
+            model=USER_CONFIG["alliance_recommendation_model"] if recognition_model else "",
             workers=USER_CONFIG["alliance_workers"],
             send_workers=USER_CONFIG["alliance_send_workers"],
             send_limit=USER_CONFIG["alliance_send_limit"])
@@ -585,6 +588,12 @@ def main(argv=None):
         validate_config(options.config, options.excel_config)
         print("Excel test source validated; no application, worker, or sender was started.")
         return
+    RECOMMENDATION_LOGGER.setLevel(logging.INFO)
+    RECOMMENDATION_LOGGER.propagate = False
+    if not RECOMMENDATION_LOGGER.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        RECOMMENDATION_LOGGER.addHandler(handler)
     create_app(options.config, excel_config=options.excel_config).run(
         host=options.host, port=options.port, debug=False, use_reloader=False)
 

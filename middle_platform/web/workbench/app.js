@@ -67,7 +67,8 @@ function groupName(groupId) { return state.directory.groups.find(group => group.
 function merchantName(merchantId) { return state.directory.merchants.find(merchant => merchant.id === merchantId)?.name || merchantId || '—'; }
 function accountId(entity) { return entity.account_id || state.directory.groups.find(group => group.id === entity.group_id)?.account_id || ''; }
 function extraConditionFields(filters) {
-  return [['电池下限', filters.battery_min == null ? null : `${filters.battery_min}%`],
+  return [['目标单价', filters.price_prefer == null ? null : `¥ ${filters.price_prefer}`],
+    ['电池下限', filters.battery_min == null ? null : `${filters.battery_min}%`],
     ['电池上限', filters.battery_max == null ? null : `${filters.battery_max}%`],
     ['原机', filters.original == null ? null : filters.original ? '是' : '否'], ['地区', filters.location], ['渠道', filters.purchase_channel],
     ['保修期下限', filters.warranty_days_min == null ? null : `${filters.warranty_days_min} 天`],
@@ -906,6 +907,7 @@ function renderSourceRecognition(subject) {
   if (!purchase) return '';
   const reasons = {model_option_unresolved: '某个可接受机型尚未核实，整项求购待核对，尚未完成查货。',
     model_unresolved: '机型尚未核实，求购待核对。', unsupported_conditions: '部分原文条件尚不能完整用于查货，求购待核对。',
+    recognition_unclear: '重复查表或校验后仍无法确定求购条件，原文已保留。',
     recognition_unavailable: '求购识别调用或结果校验失败，原文已保留，可重新识别或人工纠正。',
     purchase_intent_unresolved: '原文有明确求购表达，但尚未取得有效机型和条件，已保留待核，不能当作处理完成。',
     version_not_in_model: '目录机型与原文版本不一致，求购待核对。'};
@@ -976,7 +978,7 @@ function renderPurchaseIntakeEvidence(intake) {
   const intent = intake.intent || {};
   if (intent.model_options) return intent.model_options.map((option, index) => `<h3>可接受机型 ${index + 1} 的依据</h3>${renderPurchaseIntakeEvidence({...intake, intent: option})}`).join('');
   const confirmation = intent.model_confirmation;
-  const confirmationKind = { typo: '错字纠正', homophone: '谐音核对', mixed_attributes: '属性拆分' }[confirmation?.kind];
+  const confirmationKind = { typo: '错字纠正', homophone: '谐音核对', mixed_attributes: '属性拆分', model_choice: '同系列机型推断' }[confirmation?.kind];
   const candidates = intent.model_candidates || [];
   const lookups = intake.lookups || [];
   if (!intake.model && !intake.catalog_sha256 && !intent.catalog_model_id && !confirmation && !candidates.length && !lookups.length) return '';
@@ -984,7 +986,7 @@ function renderPurchaseIntakeEvidence(intake) {
     ${intent.catalog_model_id ? `<p class="source-quote">标准目录编号：${escape(intent.catalog_model_id)}</p>` : ''}
     ${confirmation ? `<p class="source-quote">原文片段：${escape(confirmation.source_text)}${confirmationKind ? `<br>核对方式：${confirmationKind}` : ''}<br>核对依据：${escape(confirmation.reason)}</p>` : ''}
     ${candidates.length ? `<div><p>目录候选</p><ul>${candidates.map(item => `<li class="source-quote">${escape(item.brand)} · ${escape(item.model)} · ${escape(item.model_id)}</li>`).join('')}</ul></div>` : ''}
-    ${lookups.length ? `<div><p>模型查表记录</p><ul>${lookups.map(item => `<li class="source-quote">${escape(item.query)} · ${escape({ exact: '精确', alias: '别名', partial: '部分', fuzzy: '近似', none: '未查到' }[item.match_type] || item.match_type)} · ${escape(item.total)} 个候选${item.truncated ? '（候选未完整返回）' : ''}${escape({unbranded_pro_apple: ' · 未注明品牌的数字 + Pro／Pro Max，按苹果规则查表', mainland_generation_apple: ' · 国行加基础代际，按本群苹果规则查表', apple_shorthand: ' · 苹果机型简称，按本群规则查表'}[item.brand_policy] || '')}</li>`).join('')}</ul></div>` : ''}
+    ${lookups.length ? `<div><p>模型查表记录</p><ul>${lookups.map(item => `<li class="source-quote">${escape(item.query)} · ${escape({ exact: '精确', alias: '别名', partial: '部分', fuzzy: '近似', none: '未查到' }[item.match_type] || item.match_type)} · ${escape(item.total)} 个候选${item.truncated ? '（候选未完整返回）' : ''}${escape({unbranded_pro_apple: ' · 未注明品牌的数字 + Pro／Pro Max，按苹果规则查表', mainland_generation_apple: ' · 国行加基础代际，按本群苹果规则查表', apple_shorthand: ' · 苹果机型简称，按本群规则查表', samsung_fold8: ' · 三星 Fold8 系列简称，已核对目录'}[item.brand_policy] || '')}</li>`).join('')}</ul></div>` : ''}
     ${intake.model ? `<p class="caption muted source-quote">模型：${escape(intake.model)}</p>` : ''}
     ${intake.catalog_sha256 ? `<p class="caption muted source-quote">目录 SHA-256：${escape(intake.catalog_sha256)}</p>` : ''}
     <p class="caption muted">目录提供机型参考，不代表实际库存。</p></section>`;
@@ -1099,6 +1101,7 @@ function formConditions(data, existing = {}) {
     if (data[key] === '') delete filters[key];
     else if (data[key] != null) filters[key] = key.startsWith('price_') || key.startsWith('battery_') || key === 'warranty_days_min' ? Number(data[key]) : data[key].trim();
   }
+  if (filters.price_min !== existing.price_min || filters.price_max !== existing.price_max) delete filters.price_prefer;
   if (data.original != null) {
     if (data.original === '') delete filters.original;
     else filters.original = data.original === 'true';

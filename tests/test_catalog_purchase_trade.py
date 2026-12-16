@@ -58,6 +58,8 @@ def test_catalog_purchase_keeps_full_evidence_and_submits_only_bounded_text(cata
     endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": COLLECTOR}), tool_call("finish", {"intents": [intent]}))
     result = recognize(catalog, endpoint, [{"text": COLLECTOR_TEXT, "message_id": "local-message", "sender_id": "local-sender"}],
                        {"group_id": "local-group", "merchant_id": "local-merchant", "account_id": "local-account"})
+    diagnostics = result["purchase_intake"].pop("diagnostics")
+    assert diagnostics[0]["tools"] == [{"name": "lookup_phone_models", "match_type": "exact", "total": 1, "truncated": False}]
     assert result == {
         "intents": [{"intent": "buy", "filters": {"brand": "华为", "model": COLLECTOR, "memory": "16G", "capacity": "512G"},
                      "quantity": 1}],
@@ -384,6 +386,11 @@ def test_attached_compound_version_can_be_represented_by_the_model(catalog):
 def test_an_ordinary_message_has_no_intent_and_no_catalog_calls(catalog):
     endpoint = ScriptedModel(tool_call("finish", {"intents": []}))
     result = recognize(catalog, endpoint, [{"text": "这个手机发布会昨晚开了"}])
+    diagnostics = result["purchase_intake"].pop("diagnostics")
+    assert len(diagnostics) == 1
+    assert {key: diagnostics[0][key] for key in ("model", "call_index", "finish_reason", "tools")} == {
+        "model": "offline-model", "call_index": 1, "finish_reason": "tool_calls", "tools": [{"name": "finish"}]}
+    assert isinstance(diagnostics[0]["elapsed_ms"], int)
     assert result == {"intents": [], "purchase_intake": {
         "status": "no_draft", "model": "offline-model", "catalog_sha256": "catalog-digest", "lookups": [],
     }}

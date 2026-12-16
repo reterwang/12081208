@@ -22,6 +22,7 @@ import hashlib
 import json
 import math
 import re
+import time
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
@@ -43,6 +44,15 @@ DATASET_ID = "doris-alliance-v1"
 
 PRICE_RE = re.compile(r"[¥￥]\s*(\d+(?:\.\d+)?)")
 CAPACITY_RE = re.compile(r"\b(\d+)\s*[gG](?![0-9a-zA-Z])")
+
+
+def _timed(timings, metric, operation, *args, **kwargs):
+    started = time.monotonic()
+    try:
+        return operation(*args, **kwargs)
+    finally:
+        if timings is not None:
+            timings[metric] = timings.get(metric, 0) + round((time.monotonic() - started) * 1000)
 
 
 def clean_listing_text(value, limit=None):
@@ -292,7 +302,8 @@ class DorisSupplyBackend:
                 or listing_digest(row["commodity_title"], row["commodity_text"]) != expected["listing_digest"]):
             raise IntegrationUnavailable("商品信息已变更或无法核实，无法生成商品集")
 
-    def _collection_group(self, product_ids, expected_items=None, *, alliance=False):
+    def _collection_group(self, product_ids, expected_items=None, *, alliance=False, member_snapshot=None,
+                          timings=None):
         """Require one current listing per item and a single active group for all sellers."""
         if (not isinstance(product_ids, list) or not product_ids
                 or any(type(item) not in (int, str) or not str(item).strip() for item in product_ids)):
@@ -312,7 +323,7 @@ class DorisSupplyBackend:
         external_fields = ", commodity_title, commodity_text" if verify_content else ""
         internal_fields = ", c.commodity_title, c.commodity_text" if verify_content else ""
         placeholders = ",".join("%s" for _ in identifiers)
-        rows = self.client.query(
+        rows = _timed(timings, "product_sql_ms", self.client.query,
             f"SELECT commodity_id, seller_uid, state, commodity_state, commodity_price{external_fields} "
             f"FROM {EXTERNAL_VIEW} "
             f"WHERE commodity_id IN ({placeholders}) UNION ALL "
@@ -335,9 +346,15 @@ class DorisSupplyBackend:
             raise IntegrationUnavailable("商品不存在或已不在在架目录，无法生成商品集")
         uids = sorted(set(sellers.values()))
         if alliance:
-            members = [entry for entry in seller_membership(self.client, uids).values()
-                       if entry.get("group_name") == QILIN_GROUP_NAME and entry.get("active_flag") == 1
-                       and entry.get("group_state") == 1 and entry.get("left_time") is None]
+            members = member_snapshot(sellers) if member_snapshot and expected else None
+            if timings is not None:
+                timings["member_snapshot_hit"] = int(members is not None)
+                timings.setdefault("member_sql_ms", 0)
+            if members is None:
+                live = _timed(timings, "member_sql_ms", seller_membership, self.client, uids)
+                members = [entry for entry in live.values()
+                           if entry.get("group_name") == QILIN_GROUP_NAME and entry.get("active_flag") == 1
+                           and entry.get("group_state") == 1 and entry.get("left_time") is None]
         else:
             uid_placeholders = ",".join("%s" for _ in uids)
             members = self.client.query(
@@ -353,36 +370,39 @@ class DorisSupplyBackend:
         if len(groups) != 1:
             raise IntegrationUnavailable("商品分属多个联盟群，无法合并为一个商品集")
         group_id, group_name = groups.pop()
-        if not group_id.strip() or any("seller_group_id" in item and str(item["seller_group_id"]) != group_id
-                                       for item in expected.values()):
+        if (not group_id.strip() or alliance and group_name != QILIN_GROUP_NAME
+                or any("seller_group_id" in item and str(item["seller_group_id"]) != group_id
+                       for item in expected.values())):
             raise IntegrationUnavailable("卖家所属联盟群已变更或无法核实，无法生成商品集")
         return {"group_id": group_id, "group_name": group_name}
 
-    def verify_product_link(self, product_ids, *, expected_items=None):
+    def verify_product_link(self, product_ids, *, expected_items=None, timings=None):
         """Check the live alliance selection without creating a collection or issuing a link."""
-        return self._collection_group(product_ids, expected_items, alliance=True)
+        return self._collection_group(product_ids, expected_items, alliance=True, timings=timings)
 
     def product_link(self, product_ids, viewer_id, *, expected_items=None, collection_id=None,
-                     on_created=None, request_key=None):
+                     on_created=None, request_key=None, member_snapshot=None, timings=None):
         if self.shortlink is None:
             raise IntegrationUnavailable("Doris 货源核对不生成自动外发入口，链接需人工或正式接口提供")
         if expected_items is None:
             group = self._collection_group(product_ids)
         else:
-            group = self.verify_product_link(product_ids, expected_items=expected_items)
+            group = self._collection_group(product_ids, expected_items, alliance=True, timings=timings,
+                                           member_snapshot=member_snapshot if collection_id is None else None)
         if collection_id is None:
             identifiers = [str(identifier) for identifier in product_ids]
             timestamp = datetime.fromtimestamp(self.clock()).strftime("%m-%d %H:%M")
             name = f"{group['group_name'] or '联盟'}-商品集-{timestamp}"
             options = {"request_key": request_key} if request_key is not None else {}
-            created = self.shortlink.collection_create(group["group_id"], identifiers, name=name, **options)
+            created = _timed(timings, "collection_create_ms", self.shortlink.collection_create,
+                             group["group_id"], identifiers, name=name, **options)
             count = created.get("selected_item_count")
             if count is not None and str(count) != str(len(identifiers)):
                 raise IntegrationUnavailable("商品集数量与推荐清单不一致")
             collection_id = created["collection_id"]
             if on_created is not None:
                 on_created(collection_id)
-        return self.shortlink.collection_link(collection_id)
+        return _timed(timings, "shortlink_ms", self.shortlink.collection_link, collection_id)
 
     def repair_pairings(self, group_id, *, limit=None):
         try:

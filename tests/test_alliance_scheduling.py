@@ -32,6 +32,7 @@ def alliance(tmp_path):
     "求购 iPhone 15 Pro 256G 白色", "给我找苹果 13、14、15，内存256的机器，成色好一点",
     "找苹果14 Pro电池70以上", "我要一台17 PRO，256G，颜色不限。", "想收一台小米14 12+256",
     "求购苹果14pro紫色256G", "帮我找华为 Mate 60 Pro 512G",
+    "找一台16pro 4000", "找一台Fold8U 256", "求购三星Flod8U 4千",
 ])
 def test_complete_direct_purchase_becomes_runnable_after_one_second(alliance, request_text):
     event = alliance.event("@侠客联盟-AI小助手\u2005" + request_text, sender=BUYER)
@@ -313,6 +314,7 @@ def test_ordinary_window_without_live_assistant_mention(alliance, case):
 
 
 @pytest.mark.parametrize("reason,flag", [("model_unresolved", "clarify_requested"),
+                                          ("recognition_unclear", "clarify_requested"),
                                           ("invalid_text_batch", "clarify_requested"),
                                           ("input_too_large", "clarify_requested"),
                                           ("recognition_unavailable", "system_unavailable")])
@@ -356,6 +358,36 @@ def runner(alliance, monkeypatch, request):
     yield worker
     worker._executor.shutdown(wait=True)
     worker._maintenance.shutdown(wait=True)
+
+
+def test_poll_dispatches_by_deadline_and_leaves_maintenance_on_its_own_clock(alliance, runner):
+    runner.stop_event = Event()
+    start = alliance.clock()
+    activities = []
+    runner.run = Mock(side_effect=lambda: activities.append(("maintain", alliance.clock() - start)))
+
+    def dispatch():
+        activities.append(("batch", alliance.clock() - start))
+        return []
+
+    def advance(delay):
+        if len(activities) >= 3:
+            runner.stop_event.set()
+            return
+        alliance.clock.advance(delay)
+
+    runner._dispatch_batches = dispatch
+    runner._batch_wake.wait = advance
+    runner.notify_batch({"batch_id": "first", "quiet_at": start + 1})
+    runner.notify_batch({"batch_id": "first", "quiet_at": start + 5})
+    runner.notify_batch({"batch_id": "second", "quiet_at": start + 2})
+    runner.notify_batch({"batch_id": "second", "quiet_at": start, "duplicate": True})
+    runner.notify_batch({"batch_id": "ignored"})
+    runner.notify_batch({"ignored": "outbound"})
+    assert runner._batch_wake.is_set()
+    runner.poll(4)
+    assert activities == [("batch", 2), ("maintain", 4), ("batch", 5)]
+    assert not runner._batch_deadlines
 
 
 @pytest.mark.parametrize("outcome", ["recognized", "needs_review", "error", "resumed", "dismissed"])

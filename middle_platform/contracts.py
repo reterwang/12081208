@@ -16,6 +16,10 @@ class IntegrationUnavailable(RuntimeError):
     """A required verified contract is missing or temporarily unavailable."""
 
 
+class PurchaseInterpretationStopped(IntegrationUnavailable):
+    """Model output needs clarification rather than a service-availability reply."""
+
+
 class TradeBackend(Protocol):
     def resolve_member(self, wechat_id: str, group_id: str) -> dict: ...
     def query_goods(self, viewer_id: str, filters: dict, *, seller_id: str = "", group_id: str = "") -> dict: ...
@@ -50,7 +54,7 @@ class JsonEndpoint:
             if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
                 raise ValueError("integration URL must be an HTTP address without embedded credentials")
 
-    def request(self, method: str, path: str, body=None) -> dict:
+    def request(self, method: str, path: str, body=None, *, timeout=None) -> dict:
         if not self.url:
             raise IntegrationUnavailable("integration endpoint is not configured")
         token = read_secret(self.key_file)
@@ -68,7 +72,7 @@ class JsonEndpoint:
                                              headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
             try:
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-                with opener.open(request, timeout=self.timeout) as response:
+                with opener.open(request, timeout=self.timeout if timeout is None else timeout) as response:
                     raw = response.read(2 * 1024 * 1024 + 1)
                 if len(raw) > 2 * 1024 * 1024:
                     raise IntegrationUnavailable("integration response exceeds limit")
@@ -157,7 +161,7 @@ class Messenger:
         })
 
 
-FILTER_KEYS = frozenset({"brand", "model", "memory", "capacity", "condition", "color", "price_min", "price_max",
+FILTER_KEYS = frozenset({"brand", "model", "memory", "capacity", "condition", "color", "price_min", "price_max", "price_prefer",
                          "model_options", "options", "battery_min", "battery_max", "original", "location", "purchase_channel", "warranty_days_min"})
 SPEC_FILTER_FIELDS = {"price_min": "price", "price_max": "price", "battery_min": "battery_health",
                       "battery_max": "battery_health", "warranty_days_min": "warranty_days"}
@@ -233,7 +237,7 @@ def validate_filters(filters: dict, *, text_limit: int = 120) -> dict:
         elif key == "original":
             if type(value) is not bool:
                 raise ValueError("original condition requires a verified boolean")
-        elif key in {"price_min", "price_max", "battery_min", "battery_max", "warranty_days_min"}:
+        elif key in {"price_min", "price_max", "price_prefer", "battery_min", "battery_max", "warranty_days_min"}:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
                 raise ValueError("invalid numeric condition")
             if key.startswith("battery_") and value > 100 or key == "warranty_days_min" and type(value) is not int:
@@ -242,6 +246,8 @@ def validate_filters(filters: dict, *, text_limit: int = 120) -> dict:
             raise ValueError("invalid explicit condition")
     if filters.get("price_min", 0) > filters.get("price_max", float("inf")):
         raise ValueError("price range is reversed")
+    if "price_prefer" in filters and not filters.get("price_min", 0) <= filters["price_prefer"] <= filters.get("price_max", float("inf")):
+        raise ValueError("preferred price must be inside the price range")
     if filters.get("battery_min", 0) > filters.get("battery_max", 100):
         raise ValueError("battery range is reversed")
     return normalize_filters(filters)
@@ -290,6 +296,8 @@ def match_conditions(product: dict, filters: dict) -> bool | None:
         return True if True in matches else None if None in matches else False
     missing = False
     for key, expected in filters.items():
+        if key == "price_prefer":
+            continue
         if key == "options":
             for field, choices in expected.items():
                 value = product.get(field)

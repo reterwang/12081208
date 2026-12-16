@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -203,6 +204,14 @@ def _lookup_evidence(lookup):
             tuple(item.get("model_id") for item in lookup["candidates"]))
 
 
+def _accepts_timeout(request):
+    try:
+        parameters = inspect.signature(request).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(item.name == "timeout" or item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters)
+
+
 def _validation_branch(error):
     if isinstance(error, PurchaseValidationError):
         return tuple(sorted({detail["rule"] for detail in error.errors}))
@@ -283,6 +292,7 @@ class ControlledRecognizer:
                 ])
         group_purchase = self.mode == "purchase" and self.allow_no_purchase
         deadline = None if self.deadline_seconds is None else time.monotonic() + self.deadline_seconds
+        bounded_transport = isinstance(self.endpoint, JsonEndpoint) and _accepts_timeout(self.endpoint.request)
         seen = set()
         previous_failure = None
         for _attempt in range(self.max_calls):
@@ -299,7 +309,7 @@ class ControlledRecognizer:
                 metadata["tools"] = tools_seen
                 self.last_response_metadata.append(metadata)
             try:
-                if remaining is not None and isinstance(self.endpoint, JsonEndpoint):
+                if remaining is not None and bounded_transport:
                     timeout = min(self.endpoint.timeout, remaining)
                     result = self.endpoint.request("POST", "/chat/completions", request, timeout=timeout)
                 else:

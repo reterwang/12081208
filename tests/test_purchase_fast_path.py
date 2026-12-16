@@ -215,6 +215,20 @@ def test_group_deadline_shrinks_transport_timeout(phones, phrase, deadline, monk
     assert intake["diagnostics"][0]["elapsed_ms"] == 2000
 
 
+def test_group_deadline_keeps_legacy_three_argument_transport_overrides(phones, monkeypatch):
+    endpoint = JsonEndpoint("https://offline.invalid", "", timeout=120)
+    calls = []
+
+    def request(method, path, body):
+        calls.append((method, path, body["model"]))
+        return lookup("16pro")
+
+    monkeypatch.setattr(endpoint, "request", request)
+    intake = group_result(phones, endpoint, "求购16pro", limit=1)["purchase_intake"]
+    assert calls == [("POST", "/chat/completions", "offline")]
+    assert intake["stop_reason"] == "call_budget_exhausted" and intake["reason"] == "recognition_unclear"
+
+
 @pytest.mark.parametrize("response,reason", [(IntegrationUnavailable("private-error"), "provider_unavailable"),
                                              ({"choices": []}, "invalid_response")])
 def test_provider_failure_is_not_an_unclear_order(phones, response, reason):

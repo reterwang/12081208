@@ -469,6 +469,84 @@ def test_multi_model_options_apply_all_common_fields_and_rank_condition_only(tmp
     assert not source.revalidate(filters, ["0", "2"], observed_at=result["observed_at"])
 
 
+def test_multi_model_limit_is_per_model_in_one_snapshot(tmp_path, monkeypatch):
+    rows = [row(str(index), title="苹果 13 256G", price=100000 + index) for index in range(25)]
+    rows.extend([row("mid", title="iPhone 14 256G", price=200000),
+                 row("high", title="iPhone 15 256G", price=300000),
+                 row("wrong", title="iPhone 15 Pro 256G", price=80000)])
+    source = pool(tmp_path, QueuedClient([rows, [], [member()], [row("new", title="苹果 14 256G")], [], [member()]]))
+    version = source.refresh()["observed_at"]
+    filters = {"model_options": [{"brand": "苹果", "model": f"iPhone {model}"} for model in (13, 14, 15)],
+               "capacity": "256G"}
+    assert [item["id"] for item in source.matches(filters, active_only=True, limit=1)["candidates"]] == [
+        "0", "mid", "high"]
+    snapshot = source._snapshot
+
+    def refresh_after_snapshot(connection, **kwargs):
+        meta = snapshot(connection, **kwargs)
+        assert source.refresh()["observed_at"] > version
+        return meta
+
+    with monkeypatch.context() as patch:
+        patch.setattr(source, "_snapshot", refresh_after_snapshot)
+        result = source.matches(filters, active_only=True)
+    assert result["observed_at"] == version
+    assert result["stats"]["model_complete"] == [True, True, True]
+    assert [(item["id"], item["model_index"]) for item in result["candidates"]] == [
+        *((str(index), 0) for index in range(20)), ("mid", 1), ("high", 2)]
+    assert not source.revalidate(filters, ["mid", "high"], observed_at=version, model_indices=[1, 2])
+
+
+def test_multi_model_pairs_specs_and_rechecks_each_selection(tmp_path):
+    rows = [row("apple", title="苹果13 128G 黑色 电90 小花", price=180000),
+            row("xiaomi", title="小米14 256G 白色 电92 靓机", price=220000),
+            row("wrong-apple", title="苹果13 256G 白色 电91", price=150000),
+            row("wrong-xiaomi", title="小米14 128G 黑色 电96", price=180000),
+            row("wrong-color", title="小米14 256G 黑色 电95", price=180000),
+            row("expensive", title="苹果13 128G 黑色 电90", price=200001),
+            row("low-battery", title="小米14 256G 白色 电89", price=210000)]
+    source = pool(tmp_path, QueuedClient([rows, [], [member()]]))
+    version = source.refresh()["observed_at"]
+    filters = {"model_options": [
+        {"brand": "苹果", "model": "13", "capacity": "128G", "color": "黑色", "price_max": 2000, "condition": "靓机"},
+        {"brand": "小米", "model": "小米 14", "capacity": "256G", "color": "白色", "price_max": 2300, "condition": "靓机"}],
+        "battery_min": 90}
+    result = source.matches(filters, active_only=True)
+    assert result["complete"]
+    assert [(item["id"], item["model_index"]) for item in result["candidates"]] == [("xiaomi", 1), ("apple", 0)]
+    selected = ["apple", "xiaomi"]
+    assert source.revalidate(filters, selected, observed_at=version)
+    assert source.revalidate(filters, selected, observed_at=version, model_indices=[0, 1])
+    for invalid in ([1, 0], [0], [0, 2], [0, -1], [False, True], [0, 1, 1], "01"):
+        assert not source.revalidate(filters, selected, observed_at=version, model_indices=invalid)
+    for listing in rows[2:]:
+        assert not source.revalidate(filters, [listing["commodity_id"]], observed_at=version)
+
+
+def test_multi_model_missing_evidence_is_scoped_and_counted_once(tmp_path):
+    filters = {"model_options": [{"brand": "苹果", "model": "13"}, {"brand": "苹果", "model": "14"}],
+               "capacity": "256G"}
+    source = pool(tmp_path, QueuedClient([[row("unknown-size", title="苹果13")], [], [member()],
+                                         [row("unknown-model", title="苹果 手机 256G")], [], [member()]]))
+    source.refresh()
+    first = source.matches(filters, active_only=True)
+    assert not first["complete"] and not first["candidates"]
+    assert first["stats"] == {"missing_evidence": 1, "model_complete": [False, True]}
+    source.refresh()
+    second = source.matches(filters, active_only=True)
+    assert second["stats"] == {"missing_evidence": 1, "model_complete": [False, False]}
+
+
+def test_multi_model_aliases_cannot_duplicate_a_quota(tmp_path):
+    source = pool(tmp_path, QueuedClient([[row("apple", title="苹果13 256G")], [], [member()]]))
+    version = source.refresh()["observed_at"]
+    filters = {"model_options": [{"brand": "苹果", "model": "13"}, {"brand": "Apple", "model": "iPhone 13"}]}
+    with pytest.raises(IntegrationUnavailable):
+        source.matches(filters, active_only=True)
+    with pytest.raises(IntegrationUnavailable):
+        source.revalidate(filters, ["apple"], observed_at=version)
+
+
 def test_additional_purchase_requirements_need_explicit_consistent_evidence(tmp_path):
     source = pool(tmp_path, QueuedClient([[
         row("exact", title="iPhone 17 8+256G 黑色 国行 原机 卡贴 电池健康度91% 保修30天"),

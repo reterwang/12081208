@@ -3,7 +3,7 @@
 import json
 import sqlite3
 from contextlib import closing
-from threading import Event
+from threading import Barrier, Event
 from unittest.mock import Mock
 
 import pytest
@@ -13,7 +13,7 @@ from middle_platform.alliance_recall import REPLY_KIND, VERIFY_REPLY_TEXT, Allia
 from middle_platform.alliance_shortlink import AllianceShortlinkClient
 from middle_platform.alliance_specs import QILIN_GROUP_NAME
 from middle_platform.alliance_weiling import _receipt
-from middle_platform.contracts import IntegrationUnavailable
+from middle_platform.contracts import IntegrationUnavailable, filter_branches, validate_filters
 from middle_platform.doris_supply import (EXTERNAL_VIEW, GROUP_TABLE, INTERNAL_INDEX, MEMBER_TABLE,
                                           OWN_UID_TABLE, STATE_TABLE, DorisSupplyBackend)
 from middle_platform.wecom_group_outbound import WeComExecChannel
@@ -96,6 +96,151 @@ class RecallFlow(Harness):
 def flow(tmp_path):
     with closing(sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)) as database:
         yield RecallFlow(tmp_path, SyntheticDoris(database))
+
+
+def test_per_model_filters_preserve_common_and_specific_requirements():
+    first = {"brand": "苹果", "model": "iPhone 13", "capacity": "128GB", "color": "黑色"}
+    second = {"brand": "小米", "model": "小米 14", "options": {"capacity": ["256G", "512G"]}}
+    shared = {"battery_min": 85, "options": {"condition": ["小花", "靓机"]}}
+    filters = {**shared, "model_options": [first, second]}
+    assert filter_branches(filters) == [
+        {**shared, **first, "capacity": "128G"},
+        {**shared, **second, "options": {**shared["options"], **second["options"]}},
+    ]
+    for extra in ({"capacity": "128G"}, {"color": "白色"}, {"options": {"color": ["红色"]}}):
+        with pytest.raises(ValueError):
+            validate_filters({**filters, **extra})
+    for changes in ({"battery_max": 80}, {"model_options": [first, second]}, {"unsupported": True},
+                    {"brand": "Apple", "model": "iPhone 13", "capacity": "256G"}):
+        with pytest.raises(ValueError):
+            validate_filters({**filters, "model_options": [first, {**second, **changes}]})
+
+
+def apple_models():
+    return {"capacity": "256G", "model_options": [{"brand": "苹果", "model": f"iPhone {generation}"}
+                                                 for generation in (13, 14, 15)]}
+
+
+def test_three_models_rank_in_parallel_with_one_45_item_collection(flow):
+    expected = []
+    for generation in (13, 14, 15):
+        for index in range(24):
+            flow.doris.external(f"{generation}{index:02d}", f"苹果{generation} 256G", price=generation * 10000 + index)
+        expected.extend(f"{generation}{index:02d}" for index in reversed(range(15)))
+    flow.doris.external("998", "苹果14 128G", price=1000)
+    flow.doris.external("999", "苹果15 Pro 256G", price=1000)
+    ready = Barrier(3)
+
+    def rank(method, path, body):
+        data = json.loads(body["messages"][-1]["content"])
+        assert data["filters"]["capacity"] == "256G" and "model_options" not in data["filters"]
+        assert len(data["candidates"]) == 20
+        assert {candidate["specs"]["model"] for candidate in data["candidates"]} == {data["filters"]["model"]}
+        ready.wait(timeout=8)
+        return completion(json.dumps({"selected": list(reversed(range(15)))}))
+
+    flow.recall.endpoint.request = Mock(side_effect=rank)
+    record = flow.check("给我找苹果 13、14、15，内存256的机器？", apple_models())
+    assert len(record["candidates"]) == 60
+    assert [item["id"] for item in record["recommendation"]["selected"]] == expected
+    assert record["text"].count("15 台") == 3 and "找到 45 台" in record["text"]
+    assert flow.recall.check(flow.store.get("demand", record["demand_id"]), ROUTE) == record
+    assert flow.recall.endpoint.request.call_count == 3
+    flow.assert_collection(record, expected)
+
+
+def test_per_model_fallback_does_not_exclude_more_expensive_models(flow):
+    for index in range(25):
+        flow.doris.external(str(100 + index), "苹果13 256G", price=100000 + index)
+    flow.doris.external("200", "苹果14 256G")
+    flow.doris.internal("300", "苹果15 256G")
+    record = flow.check(filters=apple_models(), selected=IntegrationUnavailable("offline"))
+    assert "找到 17 台" in record["text"] and record["text"].count("：1 台") == 2
+    flow.assert_collection(record, [str(100 + index) for index in range(15)] + ["200", "300"])
+
+
+def test_cross_brand_conditions_and_actual_counts_do_not_mix_or_claim_unverified_stock(flow):
+    filters = {"model_options": [
+        {"brand": "苹果", "model": "iPhone 13", "capacity": "128G", "color": "黑色"},
+        {"brand": "小米", "model": "小米 14", "capacity": "256G", "color": "白色"},
+        {"brand": "苹果", "model": "iPhone 15", "capacity": "512G"},
+        {"brand": "苹果", "model": "iPhone 16", "capacity": "256G"},
+    ]}
+    for index, title in enumerate(("苹果13 256G 白色", "小米14 128G 黑色", "小米14 256G 白色", "苹果13 128G 黑色",
+                                   "苹果15 128G", "苹果16")):
+        flow.doris.external(str(200 + index), title)
+    flow.recall.endpoint.request = Mock(return_value=completion('{"selected":[0]}'))
+    record = flow.check(filters=filters)
+    assert flow.recall.endpoint.request.call_count == 2
+    text = record["text"]
+    assert "13 128G 黑色：1 台" in text and "小米 14 256G 白色：1 台" in text
+    assert "小米 小米" not in text and "15 512G：暂时无货" in text and "16 256G：待核实" in text
+    flow.assert_collection(record, ["203", "202"])
+
+
+def test_per_model_decline_is_distinct_from_no_stock_and_malformed_ranking(flow):
+    flow.doris.external("401", "苹果13 256G")
+    flow.doris.external("402", "苹果14 256G")
+
+    def rank(method, path, body):
+        model = json.loads(body["messages"][-1]["content"])["filters"]["model"]
+        return completion('{"selected":[]}' if model == "iPhone 13" else '{"selected":[1]}')
+
+    flow.recall.endpoint.request = rank
+    record = flow.check(filters=apple_models())
+    assert "13 256G：暂无合适推荐" in record["text"] and "15 256G：暂时无货" in record["text"]
+    assert "14 256G：1 台" in record["text"]
+    flow.assert_collection(record, ["402"])
+
+
+@pytest.mark.parametrize("title,state,detail", [
+    ("苹果13 512G", "empty", "暂时无货"),
+    ("苹果13", "partial", "待核实"),
+    ("苹果13 256G", "declined", "暂无合适推荐"),
+])
+def test_multi_model_no_selection_replies_once_without_a_collection(flow, title, state, detail):
+    flow.doris.external("501", title)
+    record = flow.check(filters=apple_models(), selected=[])
+    assert record["state"] == state and len(flow.model_calls) == int(state == "declined")
+    assert flow.recall.send_due() == 1 and flow.recall.send_due() == 0
+    action, = flow.actions
+    assert f"苹果 13 256G：{detail}" in action["text"]
+    assert "苹果 14 256G：暂时无货" in action["text"] and "苹果 15 256G：暂时无货" in action["text"]
+    assert "#小程序" not in action["text"]
+    flow.post.assert_not_called()
+
+
+def test_multi_model_without_mention_skips_ranking_and_reply(flow):
+    flow.doris.external("601", "苹果13 256G")
+    flow.doris.external("602", "苹果14 256G")
+    assert flow.pool.refresh()["available"]
+    event = flow.source_event(text="求购苹果13、14、15，都是256G", at_assistant=False)
+    demand = flow.demand(event["event_id"], filters=apple_models())
+    record = flow.recall.check(demand, ROUTE)
+    assert len(record["candidates"]) == 2 and not record["recommendation"] and not flow.model_calls
+    assert not record["text"] and flow.recall.send_due() == 0 and not flow.actions
+    flow.post.assert_not_called()
+
+
+def test_multi_model_dispatch_requires_verified_per_model_counts(flow):
+    flow.doris.external("701", "苹果13 256G")
+    record = flow.check(filters=apple_models())
+    models = record["recommendation"].pop("models")
+    with pytest.raises(IntegrationUnavailable):
+        flow.recall._selected_items(record)
+    record["recommendation"]["models"] = list(reversed(models))
+    with pytest.raises(IntegrationUnavailable):
+        flow.recall._selected_items(record)
+
+
+def test_multi_model_dispatch_rejects_overflow_even_when_below_combined_cap(flow):
+    for index in range(16):
+        flow.doris.external(str(100 + index), "苹果13 256G")
+    flow.doris.external("200", "苹果14 256G")
+    record = flow.check(filters=apple_models(), selected=IntegrationUnavailable("offline"))
+    record["recommendation"]["selected"] = record["candidates"][:16]
+    with pytest.raises(IntegrationUnavailable):
+        flow.recall._selected_items(record)
 
 
 def test_apple_17_only_exposes_matching_phones_and_creates_one_ordered_collection(flow):

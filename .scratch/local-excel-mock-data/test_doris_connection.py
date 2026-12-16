@@ -1,6 +1,7 @@
 """Offline deployment compatibility for the Doris supply-check branch."""
 
 import json
+import logging
 import sys
 from concurrent.futures import Future
 from pathlib import Path
@@ -33,6 +34,23 @@ ENDPOINT = wecom_members.USER_CONFIG["endpoint"]
 
 def members_reader(route):
     return {"route": route, "members": []}
+
+
+def test_runtime_logs_successful_recommendations_once_with_warning_only_parent(monkeypatch, capsys):
+    logger = logging.Logger("offline.recommendation")
+    logger.parent = logging.Logger("offline")
+    parent_handler = logging.StreamHandler()
+    parent_handler.setLevel(logging.WARNING)
+    logger.parent.addHandler(parent_handler)
+    monkeypatch.setattr(excel_reply_backend, "RECOMMENDATION_LOGGER", logger)
+    monkeypatch.setattr(excel_reply_backend, "create_app", Mock())
+    excel_reply_backend.main([])
+    excel_reply_backend.main([])
+    logger.info("alliance_recommendation success")
+    logger.warning("alliance_recommendation failure")
+    stderr = capsys.readouterr().err
+    assert stderr.count("alliance_recommendation success") == 1
+    assert stderr.count("alliance_recommendation failure") == 1
 
 
 def configure_doris(deployment, *, send_enabled=False, **sections):
@@ -119,6 +137,10 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
     assert health["local_doris_source"]["match_from"] == "bridged_merchant_uid"
     assert health["local_doris_source"]["recheck_before_reply"] is alliance_enabled
     if alliance_enabled:
+        expected_model = "synthetic-recognition-model" if configured_model else ""
+        assert getattr(service.recognizer, "model", "") == runner.alliance.pool.model == expected_model
+        assert runner.alliance.endpoint is runner.alliance.pool.endpoint is getattr(service.recognizer, "endpoint", None)
+        assert health["alliance_onsale"]["recommendation_model"] == ("deepseek-flash" if configured_model else None)
         assert health["alliance_onsale"]["pool"]["pending_refresh"] is True
         states = [{"available": True, "pending_refresh": False, "total_rows": 3},
                   {"available": False, "pending_refresh": False, "last_error": "offline"}]

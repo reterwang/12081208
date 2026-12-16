@@ -28,6 +28,64 @@ def alliance(tmp_path):
     return harness
 
 
+@pytest.mark.parametrize("request_text", [
+    "求购 iPhone 15 Pro 256G 白色", "给我找苹果 13、14、15，内存256的机器，成色好一点",
+    "找苹果14 Pro电池70以上", "我要一台17 PRO，256G，颜色不限。", "想收一台小米14 12+256",
+    "求购苹果14pro紫色256G", "帮我找华为 Mate 60 Pro 512G",
+])
+def test_complete_direct_purchase_becomes_runnable_after_one_second(alliance, request_text):
+    event = alliance.event("@侠客联盟-AI小助手\u2005" + request_text, sender=BUYER)
+    receipt = alliance.trade.ingest(event)
+    assert receipt["quiet_at"] == alliance.clock() + 1
+    batch = alliance.store.get("batch", receipt["batch_id"])
+    work = alliance.trade._work_key(batch)
+    assert alliance.store.action(work)["due_at"] == alliance.store.action("batch:" + batch["id"])["due_at"] == receipt["quiet_at"]
+    assert alliance.store.pending_batch_work() == []
+    alliance.clock.advance(1)
+    assert alliance.store.pending_batch_work() == [(work, batch["id"], True)]
+
+
+@pytest.mark.parametrize("text", [
+    "", "你好", "求购", "求购苹果17", "求购 iPhone 256G", "求购苹果17 256G，", "求购苹果17 256G 预算",
+    "求购苹果17 256G 或者", "出售苹果17 256G", "求购苹果17 256G\n等一下", "求购苹果17 256G @别人",
+])
+def test_incomplete_or_ambiguous_mentions_keep_five_seconds(alliance, text):
+    receipt = alliance.trade.ingest(alliance.event("@侠客联盟-AI小助手 " + text, sender=BUYER))
+    assert receipt["quiet_at"] == alliance.clock() + 5
+
+
+@pytest.mark.parametrize("content", [
+    {"media": [{"type": "image"}]}, {"wecom_posting": {"quote_status": "linked"}},
+    {"mentions": [ROUTE["account_id"], "another"]},
+])
+def test_non_standalone_requests_keep_five_seconds(alliance, content):
+    event = alliance.event("@侠客联盟-AI小助手 求购苹果17 256G", sender=BUYER)
+    event["content"].update(content)
+    assert alliance.trade.ingest(event)["quiet_at"] == alliance.clock() + 5
+
+
+def test_structured_mention_fast_path_reopens_normal_window_on_supplement(alliance):
+    original = alliance.event("求购苹果17 256G", sender=BUYER)
+    original["content"]["mentions"] = [{"user_id": ROUTE["account_id"]}]
+    first = alliance.trade.ingest(original)
+    assert first["quiet_at"] == alliance.clock() + 1
+    alliance.clock.advance(0.5)
+    extra = alliance.trade.ingest(alliance.event("成色好一点", sender=BUYER))
+    assert extra["batch_id"] == first["batch_id"] and extra["quiet_at"] == alliance.clock() + 5
+    alliance.clock.advance(1)
+    assert alliance.store.pending_batch_work() == []
+
+
+def test_fast_path_does_not_extend_zero_policy_or_shorten_non_assistant_messages(alliance):
+    text = "求购苹果17 256G"
+    normal = alliance.trade.ingest(alliance.event(text, sender=BUYER))
+    assert normal["quiet_at"] == alliance.clock() + 30
+    alliance.clock.advance(31)
+    alliance.trade.settings = replace(alliance.trade.settings, batch_seconds=0)
+    receipt = alliance.trade.ingest(alliance.event("@侠客联盟-AI小助手 " + text, sender=BUYER))
+    assert receipt["quiet_at"] == alliance.clock()
+
+
 def test_mention_shortens_existing_context_and_followup_resets_window(alliance):
     service = alliance.trade
     first = service.ingest(alliance.event("求购黑色", sender=BUYER))

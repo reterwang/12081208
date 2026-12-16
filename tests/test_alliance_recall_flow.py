@@ -125,28 +125,56 @@ def test_three_models_rank_in_parallel_with_one_45_item_collection(flow):
     expected = []
     for generation in (13, 14, 15):
         for index in range(24):
-            flow.doris.external(f"{generation}{index:02d}", f"苹果{generation} 256G", price=generation * 10000 + index)
+            flow.doris.external(f"{generation}{index:02d}", f"苹果{generation} 256G", price=generation * 10000 + index,
+                                text=f"苹果{generation} 框有轻微使用痕迹")
         expected.extend(f"{generation}{index:02d}" for index in reversed(range(15)))
     flow.doris.external("998", "苹果14 128G", price=1000)
     flow.doris.external("999", "苹果15 Pro 256G", price=1000)
     ready = Barrier(3)
+    request = "给我找苹果 13、14、15，内存256的机器，成色好一点"
 
     def rank(method, path, body):
         data = json.loads(body["messages"][-1]["content"])
+        assert body["model"] == "deepseek-flash" and body["thinking"] == {"type": "disabled"}
+        assert data["request_text"] == "@侠客联盟-AI小助手 " + request
         assert data["filters"]["capacity"] == "256G" and "model_options" not in data["filters"]
         assert len(data["candidates"]) == 20
         assert {candidate["specs"]["model"] for candidate in data["candidates"]} == {data["filters"]["model"]}
+        assert all(candidate["description"].split()[0] == candidate["title"].split()[0] for candidate in data["candidates"])
         ready.wait(timeout=8)
         return completion(json.dumps({"selected": list(reversed(range(15)))}))
 
     flow.recall.endpoint.request = Mock(side_effect=rank)
-    record = flow.check("给我找苹果 13、14、15，内存256的机器？", apple_models())
+    record = flow.check(request, apple_models())
     assert len(record["candidates"]) == 60
     assert [item["id"] for item in record["recommendation"]["selected"]] == expected
     assert record["text"].count("15 台") == 3 and "找到 45 台" in record["text"]
     assert flow.recall.check(flow.store.get("demand", record["demand_id"]), ROUTE) == record
     assert flow.recall.endpoint.request.call_count == 3
     flow.assert_collection(record, expected)
+
+
+def test_ranker_gets_condition_evidence_without_repeating_title_or_persisting_descriptions(flow, caplog):
+    caplog.set_level("INFO", logger="middle_platform.alliance_recall.recommendation")
+    detail = "机况说明" * 65 + "屏幕外碎，边框变形"
+    title = "苹果17 256G 靓机"
+    flow.doris.external("101", title, price=180000, text=detail)
+    flow.doris.external("102", title, price=190000, text=title)
+    flow.doris.external("103", title, price=200000, text="")
+    flow.doris.external("104", "苹果17 Pro 256G", text="不要混入其他机型")
+    record = flow.check("找苹果17 256G，成色好一点，零售用", selected=[1])
+    request, = flow.model_calls
+    system, user = request["messages"]
+    data = json.loads(user["content"])
+    assert "成色好一点，零售用" in data["request_text"] and "condition" not in data["filters"]
+    assert "成色仅影响排序" in system["content"] and "无需凑满" in system["content"]
+    damaged, duplicate, empty = data["candidates"]
+    assert damaged["description"] == detail and damaged["price"] == 1800
+    assert duplicate["title"] == title and "description" not in duplicate and "description" not in empty
+    assert "不要混入其他机型" not in user["content"]
+    for private in ("屏幕外碎", "零售用"):
+        assert private not in caplog.text and private not in json.dumps(record, ensure_ascii=False)
+    flow.assert_collection(record, ["102"])
 
 
 def test_per_model_fallback_does_not_exclude_more_expensive_models(flow):

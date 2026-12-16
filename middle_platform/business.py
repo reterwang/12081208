@@ -20,7 +20,7 @@ from .posting_compliance import (GroupPostingCompliance, INTAKE_REPLY_REVIEW, IS
                                  posting_verdict, valid_id, wecom_event_id)
 from .posting_publication import PostingPublication
 from .posting_roster import PostingRoster
-from .recognition import CatalogTradeRecognizer
+from .recognition import CatalogTradeRecognizer, complete_purchase_message
 from .sale_announcements import SaleAnnouncements, has_sale_link
 from .sale_configuration import SaleConfiguration
 from .store import TradeConflict, TradeStore, encode
@@ -46,6 +46,7 @@ SIMPLE_BUY_CONDITION = re.compile(
 )
 NATIVE_MAX_INTAKE_DELAY = 30
 ALLIANCE_MENTION_SECONDS = 5
+ALLIANCE_COMPLETE_PURCHASE_SECONDS = 1
 
 
 def stable_id(*parts: Any) -> str:
@@ -337,7 +338,8 @@ class TradeService:
                 if mentioned:
                     batch["assistant_mentioned"] = True
                 if batch.get("assistant_mentioned"):
-                    quiet_seconds = min(quiet_seconds, ALLIANCE_MENTION_SECONDS)
+                    fast = mentioned and len(batch["events"]) == 1 and complete_purchase_message(event["content"])
+                    quiet_seconds = min(quiet_seconds, ALLIANCE_COMPLETE_PURCHASE_SECONDS if fast else ALLIANCE_MENTION_SECONDS)
             batch["quiet_at"] = received_at + quiet_seconds
             batch = self.store.put("batch", batch["id"], batch)
             key = "batch:" + batch["id"]

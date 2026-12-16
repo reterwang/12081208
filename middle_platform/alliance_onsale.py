@@ -618,9 +618,13 @@ class AllianceOnsalePool:
             if len(predicates) > 1:
                 item["model_index"] = index
             candidates.append(item)
-        return {"source": SOURCE, "dataset_id": DATASET_ID, "available": meta["available"],
-                "complete": meta["complete"] and not missing, "observed_at": meta["observed_at"],
-                "total_rows": meta["total_rows"], "stats": stats, "candidates": candidates}
+        result = {"source": SOURCE, "dataset_id": DATASET_ID, "available": meta["available"],
+                  "complete": meta["complete"] and not missing, "observed_at": meta["observed_at"],
+                  "total_rows": meta["total_rows"], "stats": stats, "candidates": candidates}
+        if active_only:
+            result["listing_texts"] = {identifier: (row["title"], row["raw_text"])
+                                       for identifier, (row, _, _) in records.items()}
+        return result
 
     def revalidate(self, filters, item_ids, *, observed_at, model_indices=None):
         """Verify selected items against the same mirror generation and their assigned models."""

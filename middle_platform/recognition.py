@@ -167,6 +167,29 @@ def _mentioned_purchase_lookup(messages, lookup):
     return None
 
 
+def complete_purchase_message(content):
+    """Scheduling hint only: a standalone buy request with a model and a concrete detail."""
+    text = content.get("text", "")
+    posting = content.get("wecom_posting") or {}
+    mentions = content.get("mentions") or []
+    if (not text or len(text) > 256 or content.get("media") or not isinstance(mentions, list) or len(mentions) > 1
+            or not isinstance(posting, dict) or posting.get("quote_status", "none") != "none"):
+        return False
+    request = unicodedata.normalize("NFKC", text).strip().casefold()
+    request = MENTION_TOKEN.sub("", request, count=1).lstrip(" ,:\t").rstrip(" 。!?")
+    if (not re.match(r"(?:请|麻烦)?(?:我|给我|帮我)?想?(?:求购|求|找|收|买|需要|要|谁有|有没有|准单求)", request)
+            or re.search(r"[\r\n@]|://|出售|出货|不要|不收|不买|取消|等一下|稍后|待补", request)
+            or re.search(r"(?:[,、:;+/]|\.\.\.|或者?|还有|以及|要求|预算|颜色|容量|电池|成色|要|再补充)$", request)):
+        return False
+    model = PHONE.search(request) or APPLE_SHORT.search(request)
+    if not model:
+        return False
+    details = request[model.end():]
+    return bool(CAPACITY.search(details) or MEMORY_PAIR.search(details) or _colors(details)[0]
+                or re.search(r"(?:^|[\s,]|容量|内存)(?:32|64|128|256|512|1024|2048|4096)(?=$|的|[\s,。])", details)
+                or re.search(r"(?:电池|电效|🔋|预算|价格)\D{0,6}\d+|靓机|成色好|全原|原装", details))
+
+
 class ControlledRecognizer:
     def __init__(self, endpoint: JsonEndpoint, model: str, *, max_calls: int = 6, max_tokens: int = 8192,
                  media_resolver=None, vision_model: str = "", mode: str = "trade", allow_no_purchase: bool = False):
@@ -646,6 +669,10 @@ class CatalogPurchaseTradeRecognizer:
             return result("needs_review", reason="unsupported_conditions")
         if "model_options" in filters:
             _lift_common_conditions(filters)
+        if anchor is not None and len(texts) > 1:
+            identifiers = [message.get("message_id") for message in messages[anchor:end]]
+            if all(isinstance(identifier, str) and identifier for identifier in identifiers):
+                evidence["request_message_ids"] = identifiers
         intent = {"intent": "buy", "filters": filters}
         if "quantity" in raw_intent:
             intent["quantity"] = raw_intent["quantity"]

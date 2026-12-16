@@ -250,11 +250,14 @@ def test_direct_buy_cannot_drop_standalone_followup_conditions(catalog, extra):
 def test_direct_buy_only_exposes_its_own_request_and_followups_to_purchase_model(catalog):
     messages = [{"text": "之前那台是12+512，白色"}, {"text": f"求购{COLLECTOR}", "mentions": ["private-account"]},
                 {"text": "只要黑色"}, {"text": "256G"}, {"text": "求购苹果13 Pro", "mentions": ["other"]}, {"text": "512G"}]
+    for index, message in enumerate(messages):
+        message["message_id"] = f"private-{index}"
     intent = {"intent": "buy", "brand_source": "explicit", "catalog_model_id": "collector",
               "filters": {"brand": "华为", "model": COLLECTOR, "capacity": "256G", "color": "黑色"}}
     endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": COLLECTOR}), tool_call("finish", {"intents": [intent]}))
     result = recognize(catalog, endpoint, messages, {"account_id": "private-account"})
     assert result["intents"][0]["filters"] == intent["filters"]
+    assert result["purchase_intake"]["request_message_ids"] == ["private-1", "private-2", "private-3"]
     assert json.loads(endpoint.requests[0]["messages"][1]["content"])["messages"] == [
         {"text": message["text"]} for message in messages[1:4]]
 

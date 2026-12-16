@@ -9,6 +9,7 @@ from .wecom_group_rules import BEIJING
 
 
 SINGLE_LINK = re.compile(r"#小程序://侠客汇/[a-zA-Z0-9_-]+")
+LINK_NOT_FOUND = "未查到完全匹配的短链"
 BATCH_SIZE = 500
 
 
@@ -86,7 +87,7 @@ class DorisSaleReader:
         for link in links:
             entries = {(row.get("object_type"), _identifier(row.get("object_id"))) for row in rows[link]}
             if len(entries) != 1:
-                targets[link] = ("", "短链指向冲突" if entries else "未查到完全匹配的短链")
+                targets[link] = ("", "短链指向冲突" if entries else LINK_NOT_FOUND)
                 continue
             kind, identifier = entries.pop()
             if kind != "COMMODITY" or not identifier:

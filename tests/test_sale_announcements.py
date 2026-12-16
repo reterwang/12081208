@@ -324,6 +324,25 @@ def test_unrelated_pending_links_do_not_hold_up_a_verified_sale(sales):
     assert not sales.engine.reader.client.responses
 
 
+def test_repeatedly_missing_short_link_does_not_block_other_members_after_intake(sales):
+    original = sales.post("AbC9")
+    sales.engine.reader = reader([SINGLE], [PHONE], [], [])
+    sales.run()
+    unknown = sales.post("unknown", sender="seller-b")
+    order = {**ORDER, "order_pay_time": unknown["occurred_at"] + 5}
+    lookup = [[SINGLE], [PHONE], [], [order]]
+    sales.engine.reader = reader(*lookup)
+    sales.run()
+    assert sales.records()["91"]["status"] == "pending" and not sales.native.calls
+    sales.restart()
+    sales.engine.reader = reader(*lookup, *lookup)
+    run(sales, 1)
+    call, = sales.native.calls
+    assert call["quote"]["message_id"] == original["message_id"]
+    missing, = [post for post in sales.data()["posts"] if post["message_id"] == unknown["message_id"]]
+    assert missing["reason"] == "未查到完全匹配的短链" and not missing["verified"]
+
+
 def test_link_to_another_product_with_a_missing_index_only_delays_that_product(sales):
     original = sales.post("AbC9")
     sales.post("unindexed", sender="seller-b")

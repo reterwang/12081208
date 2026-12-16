@@ -10,7 +10,7 @@ from pathlib import Path
 from .group_product_posts import GroupProductPosts
 from .inbound import extract_source_links, is_wecom_recovery
 from .sale_copy import compose_sale, sale_sku
-from .sale_facts import SINGLE_LINK
+from .sale_facts import LINK_NOT_FOUND, SINGLE_LINK
 from .wecom_group_outbound import WeComGroupOutbound, outbound_key
 from .wecom_group_rules import BEIJING, _coordinates, _minutes, route_key
 
@@ -204,7 +204,7 @@ class SaleAnnouncements:
                     key = None
                 elif product:
                     key = ("product", product)
-                else:  # Legacy readers without a link lookup.
+                else:  # Repeated miss or a reader without a link lookup.
                     key = sender
                 unresolved[key].append((at, source))
         return unresolved
@@ -220,7 +220,7 @@ class SaleAnnouncements:
             for at, source in sources
         )
 
-    def _unresolved_sources(self, route, settings, posts, active, facts):
+    def _unresolved_sources(self, route, settings, posts, active, facts, previous):
         pending = self._unprocessed_posts(route, settings, posts)
         products = {post["short_link"]: post["commodity_id"] for post in posts if post["commodity_id"]}
         unknown = pending.keys() - products.keys()
@@ -235,6 +235,10 @@ class SaleAnnouncements:
             fact = facts.get(post["event_id"])
             if isinstance(fact, dict) and fact.get("commodity_id"):
                 products.setdefault(link, fact["commodity_id"])
+            elif post["reason"] == LINK_NOT_FOUND and previous[post["event_id"]]["reason"] == LINK_NOT_FOUND:
+                # After two successful lookups with no match, keep tracking this
+                # member's link without holding up every other member's sales.
+                products.setdefault(link, None)
             pending[link].append((post["sender_id"], post["occurred_at"], post["source_event_id"]))
         # Other members may share the same product using different short links.
         # Look up just the targets, outside the reservation transaction.
@@ -287,7 +291,7 @@ class SaleAnnouncements:
                 continue
             status = order.get("order_status")
             if unprocessed is None and type(status) is int and status in PAID:
-                unprocessed, products = self._unresolved_sources(route, settings, posts, active, facts)
+                unprocessed, products = self._unresolved_sources(route, settings, posts, active, facts, previous)
             record = self._evaluate(route, settings, by_product[product], order, prior, unprocessed or {})
             if record["status"] == "pending" and not record["eligible"]:
                 pending.add(product)

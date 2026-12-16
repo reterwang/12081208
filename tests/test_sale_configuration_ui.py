@@ -39,8 +39,8 @@ const calls = [];
 const ctx = {ui: {}, state: {}, session: {role: 'admin', operator: 'admin'}, escape: String, icon: () => '',
   formatTime: String, badge: String, render() {}, toast() {}, api: async (path, options) => {
     calls.push([path, options]);
-    if (path.endsWith('/preview')) return {number: 3, types: ['fast'], text: '发布商品后仅用8分钟就卖出了', quote: '单品原帖', ai: false,
-      multi: {text: 'iPhone 15 Pro 256G 发布商品后仅用8分钟就卖出了', types: ['fast'], quote: '多品原帖', ai: false}};
+    if (path.endsWith('/preview')) return {number: 3, types: ['fast'], text: '秒出', quote: '单品原帖', ai: false,
+      multi: {text: 'iPhone 15 Pro 256G 秒出', types: ['fast'], quote: '多品原帖', ai: false}};
     if (path.endsWith('/records')) return records;
     if (path.endsWith('/activation')) {
       group.enabled = options.body.enabled;
@@ -69,7 +69,7 @@ assert.match(render(), /通用配置 v4 · 本群配置 v2/);
 assert.match(render(), /本群覆盖/);
 assert.match(render(), /name="fast_minutes" type="number" value="10" required disabled min="1" max="10"/);
 const saleForm = () => render().split('<form class="admin-sale-form">')[1].split('</form>')[0];
-assert.match(saleForm(), /成交用时显示上限（1–10 分钟）/);
+assert.match(saleForm(), /“秒出”时间上限（1–10 分钟）/);
 assert.doesNotMatch(saleForm(), /引导求购|引导补货|AI|提示词|prompt|_enabled|_every|每 N 条/);
 await input('source_fast_minutes', 'override');
 await input('fast_minutes', '8');
@@ -80,8 +80,8 @@ assert.equal(options.method, 'POST');
 assert.deepEqual(options.body.values, {...values, fast_minutes: 8});
 assert.equal(options.body.expected_version, 2);
 assert.equal(options.body.expected_global_version, 4);
-assert.match(saleForm(), /单品原帖<\/blockquote><p>发布商品后仅用8分钟就卖出了<\/p>/);
-assert.match(saleForm(), /多品原帖<\/blockquote><p>iPhone 15 Pro 256G 发布商品后仅用8分钟就卖出了<\/p>/);
+assert.match(saleForm(), /单品原帖<\/blockquote><p>秒出<\/p>/);
+assert.match(saleForm(), /多品原帖<\/blockquote><p>iPhone 15 Pro 256G 秒出<\/p>/);
 assert.doesNotMatch(saleForm(), /AI|引导求购|引导补货|恭喜老板/);
 await action('admin-sale-save', form);
 assert.equal(calls.at(-1)[1].method, 'PUT');

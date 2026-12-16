@@ -118,8 +118,8 @@ def on_next_copy(monkeypatch, effect):
 
 
 @pytest.mark.parametrize("title, elapsed, text, kind", [
-    ("iPhone 15 Pro 256G", 480, "发布商品后仅用8分钟就卖出了", "fast"),
-    ("", 600, "发布商品后仅用10分钟就卖出了", "fast"),
+    ("iPhone 15 Pro 256G", 480, "秒出", "fast"),
+    ("", 600, "秒出", "fast"),
     ("iPhone 15 Pro 256G", 601, "已售", "normal"),
 ])
 def test_regular_cycle_preserves_case_original_and_payment_time(sales, title, elapsed, text, kind):
@@ -245,7 +245,7 @@ def test_each_order_requires_matching_seller_valid_record_and_paid_timestamp(sal
         "other", "invalid", "missing", "future", "10", "110", "111", "120", "220", "230", "240", "888"))
     action, = sales.data()["actions"]
     assert action["order_ids"] == ["20", "30", "40", "41", "50", "60", "90", "91"]
-    assert action["commodity_ids"] == ["item"] and action["text"] == "发布商品后仅用30秒就卖出了"
+    assert action["commodity_ids"] == ["item"] and action["text"] == "秒出"
     assert sum(r["confirmed"] for r in records.values()) == 8
 
 
@@ -357,7 +357,7 @@ def test_link_to_another_product_with_a_missing_index_only_delays_that_product(s
 
 
 @pytest.mark.parametrize("minutes, expected", [
-    (5, "iPhone 15 Pro 256G 发布商品后仅用5分钟就卖出了"), (4, "iPhone 15 Pro 256G 已售"),
+    (5, "iPhone 15 Pro 256G 秒出"), (4, "iPhone 15 Pro 256G 已售"),
 ])
 def test_repost_uses_quoted_slot_count_but_times_from_the_first_post(sales, minutes, expected):
     sales.configure(fast_minutes=minutes)
@@ -672,8 +672,8 @@ def test_merge_one_original_distinct_units_and_later_only_new_payments(sales):
     run(sales, post["occurred_at"] + 601 - sales.clock())
     first, = sales.data()["actions"]
     assert len(first["order_ids"]) == 3 and first["types"] == ["fast"]
-    assert first["text"] == ("iPhone 15 Pro 256G 发布商品后仅用8分钟就卖出了\n"
-                             "iPhone 15 Pro 512G 发布商品后仅用10分钟就卖出了\n"
+    assert first["text"] == ("iPhone 15 Pro 256G 秒出\n"
+                             "iPhone 15 Pro 512G 秒出\n"
                              "iPhone 14 Pro 256G 已售")
     assert sales.native.calls[0]["text"] == first["text"]
     assert sales.native.calls[0]["quote"]["text"] == post["content"]["text"]
@@ -739,7 +739,7 @@ def test_missing_spec_is_confirmed_but_skipped_before_group_selection(sales):
     run(sales, own["occurred_at"] + 60 - sales.clock())
     action, = sales.data()["actions"]
     assert action["order_ids"] == ["order-known"] and action["number"] == action["seller_count"] == 1
-    assert action["text"] == "iPhone 15 Pro 256G 发布商品后仅用1分钟就卖出了"
+    assert action["text"] == "iPhone 15 Pro 256G 秒出"
     assert sales.records()["order-missing"] == skipped
 
 
@@ -753,7 +753,7 @@ def test_missing_spec_cannot_win_a_slot_or_block_known_specs_in_the_same_post(sa
     run(sales, first["occurred_at"] + 480 - sales.clock())
     call, = sales.native.calls
     assert call["quote"]["message_id"] == first["message_id"]
-    assert call["text"] == "iPhone 15 Pro 256G 发布商品后仅用8分钟就卖出了"
+    assert call["text"] == "iPhone 15 Pro 256G 秒出"
     action, = sales.data()["actions"]
     assert action["order_ids"] == ["order-known"] and action["commodity_ids"] == ["known"]
     for order_id in ("order-unknown", "order-faster"):
@@ -990,7 +990,7 @@ def test_day_boundary_and_restart_reset_quotas_but_not_copy_sequence_or_order_id
     actions = sales.data()["actions"]
     assert [a["seller_count"] for a in actions] == [1, 2, 1]
     assert [a["number"] for a in actions] == [1, 2, 3]
-    assert actions[-1]["text"] == "发布商品后仅用30秒就卖出了" and len(sales.native.calls) == 3
+    assert actions[-1]["text"] == "秒出" and len(sales.native.calls) == 3
     assert sales.records()["order-first"]["status"] == "submitted"
 
 
@@ -1072,8 +1072,8 @@ def test_concurrent_cycles_keep_one_reservation_without_blocking_readback_during
     assert action["submitted_at"] == submitted_at == action["attempted_at"] + 310
     assert "群播报间隔" in sales.records()["order-competing"]["reason"]
     assert action["status"] == "submitted" and action["delivery"] == "unverified"
-    assert action["text"] == ("iPhone 15 Pro 256G 发布商品后仅用15秒就卖出了\n"
-                              "iPhone 16 Pro 512G 发布商品后仅用30秒就卖出了")
+    assert action["text"] == ("iPhone 15 Pro 256G 秒出\n"
+                              "iPhone 16 Pro 512G 秒出")
     assert calls == [(1, 11068, {"conversation_id": event["group_id"], "message_id": event["message_id"],
                                 "text": action["text"]})]
     assert not sales.native.calls
@@ -1102,7 +1102,8 @@ def test_interrupted_submission_survives_restart_and_a_changed_merge_set(sales):
     assert second["order_ids"] == ["order-three"] and second["status"] == "submitted" and second["number"] == 1
     assert calls == [11068] and len(sales.native.calls) == 1
     seconds = sales.records()["order-three"]["elapsed_seconds"]
-    assert sales.native.calls[0]["text"] == f"iPhone 15 Pro 256G 发布商品后仅用{seconds}秒就卖出了"
+    assert 0 < seconds <= 600
+    assert sales.native.calls[0]["text"] == "iPhone 15 Pro 256G 秒出"
 
 
 def test_previous_work_window_is_never_replayed_after_a_polling_gap(sales):

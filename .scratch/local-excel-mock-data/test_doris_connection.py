@@ -145,7 +145,7 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
     original = harness.event("sale-doris", text=text, sender="second-merchant")
     harness.recognizer.plans[text] = {"intents": [{"intent": "sell", "source_message_ids": [original["event_id"]],
         "source_links": [SINGLE["wx_link"]], "filters": {"model": "iPhone 15 Pro"}}]}
-    service.sale_announcements.reader.bridge.resolve = Mock(return_value={"doris_uid": "701"})
+    service.backend.supply_backend.bridge.resolve = Mock(return_value=None)
     order = {**ORDER, "order_pay_time": harness.clock() + 8}
     service.sale_announcements.reader.client.query = Mock(side_effect=[[SINGLE], [PHONE], [], [order]] * 2)
     harness.ingest(original)
@@ -163,11 +163,12 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
     assert service.run()["processed"] == 1
     result = service.sale_configuration.records({"route": harness.route})
     record, = result["records"]
-    assert record["confirmed"]
+    assert record["confirmed"] and record["seller_uid"] == "701"
+    assert not service.store.list("supply_bridge_pairing")
     if send_enabled and group_outbound:
         action, = result["actions"]
         assert action["status"] == "submitted"
-        assert action["text"] == "发帖后仅用8秒就卖出了" and action["ai"] is False
+        assert action["text"] == "发布商品后仅用8秒就卖出了" and action["ai"] is False
         assert quotes == [{"conversation_id": harness.route["group_id"], "message_id": original["message_id"],
                            "text": action["text"]}]
     else:
@@ -224,7 +225,6 @@ def test_multigroup_cycle_quotes_payment_without_another_inbound_message(tmp_pat
     order = {**ORDER, "order_pay_time": event["occurred_at"] + 480}
     resolved = ([SINGLE], [PHONE], [])
     lookup = reader(*resolved, [], *resolved, [order], *resolved, [order])
-    lookup.bridge.resolve.return_value = {"sender_id": "seller", "doris_uid": "701"}
     sales.engine.reader = lookup
     runner = excel_reply_backend.MultigroupSupplyRunner(None, sales.service, SimpleNamespace(lock=RLock()),
                                                        Mock(), sales.clock() - 1, workers=2)

@@ -17,9 +17,7 @@ ORDER = {"commodity_id": 123, "order_id": 91, "state": 1, "order_status": 20, "s
 
 
 def reader(*responses):
-    bridge = Mock()
-    bridge.resolve.return_value = {"doris_uid": "701", "sender_id": "sender"}
-    return DorisSaleReader(QueuedClient(responses), bridge)
+    return DorisSaleReader(QueuedClient(responses))
 
 
 def test_links_are_case_sensitive_and_queries_batched_per_commodity():
@@ -37,7 +35,6 @@ def test_links_are_case_sensitive_and_queries_batched_per_commodity():
     assert [row["order_pay_time"] for row in result["post"]["orders"]] == [paid, paid, paid, None]
     assert [args for _, args in lookup.client.queries] == [(LINK, alias), ("123",), ("123",), ("123",)]
     assert all("%s" in sql and LINK not in sql for sql, _ in lookup.client.queries)
-    lookup.bridge.resolve.assert_called_once_with("sender", "R:test")
 
 
 def test_same_description_does_not_join_other_orders_and_status_is_per_order():
@@ -91,7 +88,7 @@ def test_multiple_latest_rows_or_one_order_with_conflicting_commodity_ids_fail_c
 def test_require_a_complete_short_link_before_any_lookup(link):
     lookup = reader()
     assert "完整" in lookup([{**POST, "short_link": link}])["post"]["reason"]
-    assert not lookup.client.queries and not lookup.bridge.resolve.called
+    assert not lookup.client.queries
 
 
 @pytest.mark.parametrize("responses,reason", [
@@ -100,7 +97,7 @@ def test_require_a_complete_short_link_before_any_lookup(link):
     ([[SINGLE, {**SINGLE, "object_id": 124}]], "指向冲突"),
     ([[SINGLE], []], "商品索引缺失"),
     ([[SINGLE], [PHONE, {**PHONE, "seller_uid": 702}]], "商品索引冲突"),
-    ([[SINGLE], [{**PHONE, "seller_uid": 702}]], "卖家"),
+    ([[SINGLE], [{**PHONE, "seller_uid": None}]], "商品卖家缺失"),
     ([[SINGLE], [PHONE], [{"commodity_id": 123, "is_latest_by_commodity": 0, "commodity_state": 2}], [ORDER]], "状态"),
     ([[SINGLE], [PHONE], [], OSError("offline")], "订单查询异常"),
     ([[SINGLE], [PHONE], [], [ORDER, {**ORDER, "order_status": 190}]], "订单标识"),
@@ -110,12 +107,16 @@ def test_incomplete_or_conflicting_evidence_cannot_release_an_order(responses, r
     assert reason in fact["reason"] and fact["orders"] == []
 
 
-def test_identity_resolution_stops_wrong_sender_and_missing_merchant_before_lookup():
-    lookup = reader()
-    lookup.bridge.resolve.return_value = {"sender_id": "other", "doris_uid": 701}
-    result = lookup([POST, {**POST, "event_id": "other", "merchant_id": ""}])
-    assert "桥接" in result["post"]["reason"] and "身份" in result["other"]["reason"]
-    assert lookup.client.queries == []
+def test_product_seller_comes_from_link_even_when_a_different_merchant_shares_it():
+    bridge = Mock()
+    bridge.resolve.return_value = {"doris_uid": "999"}
+    client = QueuedClient([[SINGLE], [PHONE], [], [ORDER]])
+    lookup = DorisSaleReader(client, bridge)
+    result = lookup([POST, {"event_id": "shared", "short_link": LINK}])
+    bridge.resolve.assert_not_called()
+    assert result["post"] == result["shared"]
+    assert result["shared"]["seller_uid"] == "701"
+    assert result["shared"]["orders"][0]["order_id"] == "91"
 
 
 def test_sold_without_order_is_only_auxiliary_state():

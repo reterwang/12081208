@@ -175,7 +175,7 @@ def compose_sale(trade, route, settings, items, number):
         line = "已售"
         seconds = item.get("elapsed_seconds")
         if type(seconds) is int and 0 < seconds <= limit:
-            line = f"发帖后仅用{_duration(seconds)}就卖出了"
+            line = f"发布商品后仅用{_duration(seconds)}就卖出了"
             timed = True
         if multi:
             sku = sale_sku(item, trade)

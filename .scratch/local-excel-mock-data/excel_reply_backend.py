@@ -413,7 +413,7 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
     backend.supply_backend = DorisSupplyBackend(client, bridge, service.clock,
         catalog=getattr(service.recognizer, "catalog", None), whitelist=service.group_whitelist,
         shortlink=shortlink.get("client"))
-    service.sale_announcements.reader = DorisSaleReader(client, bridge)
+    service.sale_announcements.reader = DorisSaleReader(client)
     outbound = None
     if service.settings.send_enabled:
         import wecom_members

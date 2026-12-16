@@ -349,7 +349,7 @@ function renderSaleRecords(ctx, data) {
       const action = actions.get(record?.action_id);
       const status = action?.status || record?.status;
       const reason = action?.reason || record?.reason || post.reason;
-      const sellerCount = action?.status === "submitted" ? action.seller_count : record?.seller_count;
+      const sellerCount = action?.status === "submitted" ? action.seller_counts?.[post.seller_uid] ?? action.seller_count : record?.seller_count;
       const result = `<strong>${escape(ctx, statuses[status] || status || "待核实")}</strong><span class="admin-cell-meta">${escape(ctx, SALE_RECEIPTS[reason] || reason)}</span>
         ${record ? `<span class="admin-cell-meta">卖家当日播报 ${sellerCount == null ? "待核实" : `${count(sellerCount)} 条`}</span>` : ""}`;
       const message = action ? `<details><summary>${saleTypes(ctx, action.types)}<span class="admin-cell-meta">尝试 ${dateTime(action.attempted_at)}<br>提交 ${dateTime(action.submitted_at)}</span></summary>

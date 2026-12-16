@@ -12,6 +12,7 @@ from middle_platform.wecom_group_rules import BEIJING, route_key
 from tests.test_catalog_purchase_trade import ScriptedModel, catalog, tool_call
 from tests.test_doris_supply import QueuedClient, backend as supply_backend, commodity
 from tests.test_group_posting_compliance import PostingHarness, forbid_network
+from tests.test_sale_facts import ORDER, PHONE, SINGLE, reader
 from tests.test_workbench_wecom_group_rules import run
 
 
@@ -117,8 +118,8 @@ def on_next_copy(monkeypatch, effect):
 
 
 @pytest.mark.parametrize("title, elapsed, text, kind", [
-    ("iPhone 15 Pro 256G", 480, "发帖后仅用8分钟就卖出了", "fast"),
-    ("", 600, "发帖后仅用10分钟就卖出了", "fast"),
+    ("iPhone 15 Pro 256G", 480, "发布商品后仅用8分钟就卖出了", "fast"),
+    ("", 600, "发布商品后仅用10分钟就卖出了", "fast"),
     ("iPhone 15 Pro 256G", 601, "已售", "normal"),
 ])
 def test_regular_cycle_preserves_case_original_and_payment_time(sales, title, elapsed, text, kind):
@@ -244,7 +245,7 @@ def test_each_order_requires_matching_seller_valid_record_and_paid_timestamp(sal
         "other", "invalid", "missing", "future", "10", "110", "111", "120", "220", "230", "240", "888"))
     action, = sales.data()["actions"]
     assert action["order_ids"] == ["20", "30", "40", "41", "50", "60", "90", "91"]
-    assert action["commodity_ids"] == ["item"] and action["text"] == "发帖后仅用30秒就卖出了"
+    assert action["commodity_ids"] == ["item"] and action["text"] == "发布商品后仅用30秒就卖出了"
     assert sum(r["confirmed"] for r in records.values()) == 8
 
 
@@ -268,8 +269,76 @@ def test_first_post_starts_clock_latest_before_payment_is_quoted(sales):
     assert len(sales.data()["posts"]) == 4
 
 
+@pytest.mark.parametrize("shared_code, delayed", [("AbC9", False), ("other-link", False), ("other-link", True)])
+def test_link_shared_by_another_member_before_payment_is_quoted_once(sales, shared_code, delayed):
+    first = sales.post("AbC9")
+    sales.engine.reader = reader([SINGLE], [PHONE], [], [])
+    sales.run()
+    latest = sales.post(shared_code, sender="seller-b")
+    paid = latest["occurred_at"] + 5
+    alias = {**SINGLE, "wx_link": LINK + shared_code}
+    order = {**ORDER, "order_pay_time": paid}
+    # The newer post is waiting for recognition when the first order query completes.
+    alias_lookup = []
+    if shared_code != "AbC9":
+        alias_lookup.append([] if delayed else [alias])
+    # The platform may still be missing the link when the repost is archived.
+    before_sync = [[SINGLE], [PHONE], [], [order]] if delayed else []
+    sales.engine.reader = reader([SINGLE], [PHONE], [], [order], *alias_lookup, *before_sync,
+                                 [SINGLE, alias], [PHONE], [], [order], [alias], [PHONE], [], [order],
+                                 [SINGLE, alias], [PHONE], [], [order])
+    run(sales, 10)
+    discovery = sales.clock()
+    assert sales.records()["91"]["status"] == "pending" and not sales.data()["actions"] and not sales.native.calls
+    run(sales, 21)
+    if delayed:
+        assert sales.records()["91"]["status"] == "pending" and not sales.data()["actions"] and not sales.native.calls
+        run(sales, 1)
+    run(sales, 1)
+    call, = sales.native.calls
+    assert call["quote"]["message_id"] == latest["message_id"]
+    assert call["quote"]["sender_id"] == "seller-b"
+    assert call["quote"]["text"] == latest["content"]["text"]
+    record, = sales.data()["records"]
+    assert record["seller_uid"] == "701" and record["status"] == "submitted"
+    assert record["discovered_at"] == discovery
+    assert record["elapsed_seconds"] == paid - first["occurred_at"]
+    assert not sales.engine.reader.client.responses
+
+
+def test_unrelated_pending_links_do_not_hold_up_a_verified_sale(sales):
+    original = sales.post("AbC9")
+    sales.engine.reader = reader([SINGLE], [PHONE], [], [])
+    sales.run()
+    sales.post("another", "collection", "ambiguous")
+    order = {**ORDER, "order_pay_time": int(sales.clock()) + 5}
+    other = {**SINGLE, "wx_link": LINK + "another", "object_id": 124}
+    collection = {**SINGLE, "wx_link": LINK + "collection", "object_type": "COLLECTION"}
+    conflict = {**SINGLE, "wx_link": LINK + "ambiguous"}
+    sales.engine.reader = reader([SINGLE], [PHONE], [], [order],
+                                 [other, collection, conflict, {**conflict, "object_id": 125}],
+                                 [SINGLE], [PHONE], [], [order])
+    run(sales, 10)
+    call, = sales.native.calls
+    assert call["quote"]["message_id"] == original["message_id"]
+    assert not sales.engine.reader.client.responses
+
+
+def test_link_to_another_product_with_a_missing_index_only_delays_that_product(sales):
+    original = sales.post("AbC9")
+    sales.post("unindexed", sender="seller-b")
+    other = {**SINGLE, "wx_link": LINK + "unindexed", "object_id": 124}
+    order = {**ORDER, "order_pay_time": original["occurred_at"] + 5}
+    sales.engine.reader = reader([SINGLE, other], [PHONE], [], [order], [SINGLE], [PHONE], [], [order])
+    sales.run()
+    call, = sales.native.calls
+    assert call["quote"]["message_id"] == original["message_id"]
+    missing, = [post for post in sales.data()["posts"] if post["short_link"] == other["wx_link"]]
+    assert not missing["verified"] and missing["reason"] == "商品索引缺失"
+
+
 @pytest.mark.parametrize("minutes, expected", [
-    (5, "iPhone 15 Pro 256G 发帖后仅用5分钟就卖出了"), (4, "iPhone 15 Pro 256G 已售"),
+    (5, "iPhone 15 Pro 256G 发布商品后仅用5分钟就卖出了"), (4, "iPhone 15 Pro 256G 已售"),
 ])
 def test_repost_uses_quoted_slot_count_but_times_from_the_first_post(sales, minutes, expected):
     sales.configure(fast_minutes=minutes)
@@ -584,8 +653,8 @@ def test_merge_one_original_distinct_units_and_later_only_new_payments(sales):
     run(sales, post["occurred_at"] + 601 - sales.clock())
     first, = sales.data()["actions"]
     assert len(first["order_ids"]) == 3 and first["types"] == ["fast"]
-    assert first["text"] == ("iPhone 15 Pro 256G 发帖后仅用8分钟就卖出了\n"
-                             "iPhone 15 Pro 512G 发帖后仅用10分钟就卖出了\n"
+    assert first["text"] == ("iPhone 15 Pro 256G 发布商品后仅用8分钟就卖出了\n"
+                             "iPhone 15 Pro 512G 发布商品后仅用10分钟就卖出了\n"
                              "iPhone 14 Pro 256G 已售")
     assert sales.native.calls[0]["text"] == first["text"]
     assert sales.native.calls[0]["quote"]["text"] == post["content"]["text"]
@@ -616,6 +685,27 @@ def test_same_product_with_two_links_only_counts_one_unit(sales):
     assert len(action["text"].splitlines()) == 2
 
 
+def test_shared_post_counts_each_platform_seller_once_and_preserves_intervals(sales):
+    post = sales.post("one", "two", "three", sender="seller-c")
+    sales.post("later", sender="seller-b")
+    for code, seller in (("one", "101"), ("two", "202"), ("three", "202"), ("later", "202")):
+        sales.facts[LINK + code]["seller_uid"] = seller
+    sales.run()
+    for code in ("one", "two", "three"):
+        sales.pay(code)
+    run(sales)
+    action, = sales.data()["actions"]
+    assert action["seller_counts"] == {"101": 1, "202": 1}
+    assert action["message_id"] == post["message_id"] and len(action["order_ids"]) == 3
+    sales.restart()
+    sales.clock.advance(310)
+    sales.pay("later")
+    run(sales)
+    next_order = sales.records()["order-later"]
+    assert next_order["seller_count"] == 1 and next_order["reason"] == "未到同卖家播报间隔"
+    assert len(sales.native.calls) == 1
+
+
 def test_missing_spec_is_confirmed_but_skipped_before_group_selection(sales):
     own = sales.post("missing", "known", titles={"missing": ""})
     sales.run()
@@ -630,7 +720,7 @@ def test_missing_spec_is_confirmed_but_skipped_before_group_selection(sales):
     run(sales, own["occurred_at"] + 60 - sales.clock())
     action, = sales.data()["actions"]
     assert action["order_ids"] == ["order-known"] and action["number"] == action["seller_count"] == 1
-    assert action["text"] == "iPhone 15 Pro 256G 发帖后仅用1分钟就卖出了"
+    assert action["text"] == "iPhone 15 Pro 256G 发布商品后仅用1分钟就卖出了"
     assert sales.records()["order-missing"] == skipped
 
 
@@ -644,7 +734,7 @@ def test_missing_spec_cannot_win_a_slot_or_block_known_specs_in_the_same_post(sa
     run(sales, first["occurred_at"] + 480 - sales.clock())
     call, = sales.native.calls
     assert call["quote"]["message_id"] == first["message_id"]
-    assert call["text"] == "iPhone 15 Pro 256G 发帖后仅用8分钟就卖出了"
+    assert call["text"] == "iPhone 15 Pro 256G 发布商品后仅用8分钟就卖出了"
     action, = sales.data()["actions"]
     assert action["order_ids"] == ["order-known"] and action["commodity_ids"] == ["known"]
     for order_id in ("order-unknown", "order-faster"):
@@ -881,7 +971,7 @@ def test_day_boundary_and_restart_reset_quotas_but_not_copy_sequence_or_order_id
     actions = sales.data()["actions"]
     assert [a["seller_count"] for a in actions] == [1, 2, 1]
     assert [a["number"] for a in actions] == [1, 2, 3]
-    assert actions[-1]["text"] == "发帖后仅用30秒就卖出了" and len(sales.native.calls) == 3
+    assert actions[-1]["text"] == "发布商品后仅用30秒就卖出了" and len(sales.native.calls) == 3
     assert sales.records()["order-first"]["status"] == "submitted"
 
 
@@ -963,8 +1053,8 @@ def test_concurrent_cycles_keep_one_reservation_without_blocking_readback_during
     assert action["submitted_at"] == submitted_at == action["attempted_at"] + 310
     assert "群播报间隔" in sales.records()["order-competing"]["reason"]
     assert action["status"] == "submitted" and action["delivery"] == "unverified"
-    assert action["text"] == ("iPhone 15 Pro 256G 发帖后仅用15秒就卖出了\n"
-                              "iPhone 16 Pro 512G 发帖后仅用30秒就卖出了")
+    assert action["text"] == ("iPhone 15 Pro 256G 发布商品后仅用15秒就卖出了\n"
+                              "iPhone 16 Pro 512G 发布商品后仅用30秒就卖出了")
     assert calls == [(1, 11068, {"conversation_id": event["group_id"], "message_id": event["message_id"],
                                 "text": action["text"]})]
     assert not sales.native.calls
@@ -993,7 +1083,7 @@ def test_interrupted_submission_survives_restart_and_a_changed_merge_set(sales):
     assert second["order_ids"] == ["order-three"] and second["status"] == "submitted" and second["number"] == 1
     assert calls == [11068] and len(sales.native.calls) == 1
     seconds = sales.records()["order-three"]["elapsed_seconds"]
-    assert sales.native.calls[0]["text"] == f"iPhone 15 Pro 256G 发帖后仅用{seconds}秒就卖出了"
+    assert sales.native.calls[0]["text"] == f"iPhone 15 Pro 256G 发布商品后仅用{seconds}秒就卖出了"
 
 
 def test_previous_work_window_is_never_replayed_after_a_polling_gap(sales):

@@ -39,8 +39,8 @@ const calls = [];
 const ctx = {ui: {}, state: {}, session: {role: 'admin', operator: 'admin'}, escape: String, icon: () => '',
   formatTime: String, badge: String, render() {}, toast() {}, api: async (path, options) => {
     calls.push([path, options]);
-    if (path.endsWith('/preview')) return {number: 3, types: ['fast'], text: '发帖后仅用8分钟就卖出了', quote: '单品原帖', ai: false,
-      multi: {text: 'iPhone 15 Pro 256G 发帖后仅用8分钟就卖出了', types: ['fast'], quote: '多品原帖', ai: false}};
+    if (path.endsWith('/preview')) return {number: 3, types: ['fast'], text: '发布商品后仅用8分钟就卖出了', quote: '单品原帖', ai: false,
+      multi: {text: 'iPhone 15 Pro 256G 发布商品后仅用8分钟就卖出了', types: ['fast'], quote: '多品原帖', ai: false}};
     if (path.endsWith('/records')) return records;
     if (path.endsWith('/activation')) {
       group.enabled = options.body.enabled;
@@ -80,8 +80,8 @@ assert.equal(options.method, 'POST');
 assert.deepEqual(options.body.values, {...values, fast_minutes: 8});
 assert.equal(options.body.expected_version, 2);
 assert.equal(options.body.expected_global_version, 4);
-assert.match(saleForm(), /单品原帖<\/blockquote><p>发帖后仅用8分钟就卖出了<\/p>/);
-assert.match(saleForm(), /多品原帖<\/blockquote><p>iPhone 15 Pro 256G 发帖后仅用8分钟就卖出了<\/p>/);
+assert.match(saleForm(), /单品原帖<\/blockquote><p>发布商品后仅用8分钟就卖出了<\/p>/);
+assert.match(saleForm(), /多品原帖<\/blockquote><p>iPhone 15 Pro 256G 发布商品后仅用8分钟就卖出了<\/p>/);
 assert.doesNotMatch(saleForm(), /AI|引导求购|引导补货|恭喜老板/);
 await action('admin-sale-save', form);
 assert.equal(calls.at(-1)[1].method, 'PUT');
@@ -98,6 +98,8 @@ await action('admin-sale-records');
 assert.equal(calls.at(-1)[0], '/api/workbench/sale-announcements/records');
 assert.deepEqual(calls.at(-1)[1].body, {route});
 const page = render();
+records.actions[0].seller_counts = {'uid-1': 3, 'uid-2': 1};
+assert.match(render(), /卖家当日播报 3 条/);
 for (const text of ['每日主动求购', '2026-12-15 周二', '25.0%', '整条商品原帖', 'item-1', 'link-1', 'paid-1',
   '已提交', '回执 channel-1', '收件人可见待核实', '快速成交、引导求购', '恭喜老板', '卖家间隔', '限频跳过',
   '未关联单品短链', '已核实商户发言数', '已核实关联的商品去重', '本群已收录历史', '离线通道回执已核实',

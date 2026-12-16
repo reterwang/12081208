@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from collections import defaultdict
 from datetime import datetime
+from itertools import chain
 from pathlib import Path
 
 from .group_product_posts import GroupProductPosts
@@ -19,6 +20,7 @@ ORDER = "sale_announcement_order"
 ACTION = "sale_announcement_action"
 PAID = {20, 30, 40, 41, 50, 60, 90, 91}
 CLOSED = {190, 191, 200, 210}
+REJECTED_LINKS = {"短链未指向有效单品", "短链指向冲突", "商品卖家与发帖商户不符"}
 
 
 def _try_claim(file):
@@ -79,6 +81,8 @@ class SaleAnnouncements:
     def _actions(self, route):
         actions = self._rows(ACTION, route)
         for action in actions:
+            # Older quotes only recorded one seller. A shared post can cover multiple sellers.
+            action.setdefault("seller_counts", {action["seller_uid"]: action["seller_count"]})
             # The native journal is authoritative, including after a crash during handoff.
             receipt = self.store.get(WeComGroupOutbound.kind, action["action_id"])
             if not receipt:
@@ -93,9 +97,10 @@ class SaleAnnouncements:
                 action.update(status="not_sent", reason="企微引用提交前复核未通过")
             if action["status"] == "submitted":
                 action["submitted_at"] = receipt["updated_at"]
-                if _day(action["created_at"]) != _day(action["submitted_at"]):
-                    action["seller_count"] = 0
-                action["seller_count"] += 1
+                same_day = _day(action["created_at"]) == _day(action["submitted_at"])
+                action["seller_counts"] = {uid: count + 1 if same_day else 1
+                                           for uid, count in action["seller_counts"].items()}
+                action["seller_count"] = action["seller_counts"][action["seller_uid"]]
         return actions
 
     def snapshot(self, route):
@@ -149,7 +154,7 @@ class SaleAnnouncements:
         if fact.get("reason"):
             return fact["reason"]
         if not all(isinstance(fact.get(field), str) and fact[field].strip() for field in ("commodity_id", "seller_uid")):
-            return "待核实商品及商户身份"
+            return "待核实商品及平台卖家"
         if (type(fact.get("commodity_state")) is not int or not isinstance(fact.get("orders"), list)
                 or any(not isinstance(order, dict) or not isinstance(order.get("order_id"), str)
                        or not order["order_id"].strip() for order in fact["orders"])):
@@ -163,12 +168,13 @@ class SaleAnnouncements:
         # newly captured slots and batches together so a repost cannot fall
         # between the two snapshots and cause a quote against an older message.
         seen = {post["source_event_id"] for post in posts}
-        unresolved = defaultdict(list)
+        pending = defaultdict(list)
         activation = settings["activation_id"]
         with self.store.transaction():
             for post in self._rows(POST, route):
-                if post["activation_id"] == activation and post["source_event_id"] not in seen:
-                    unresolved[post["sender_id"]].append((post["occurred_at"], post["source_event_id"], None))
+                if (post["activation_id"] == activation and post["source_event_id"] not in seen
+                        and SINGLE_LINK.fullmatch(post["short_link"] or "")):
+                    pending[post["short_link"]].append((post["sender_id"], post["occurred_at"], post["source_event_id"]))
             for batch in self.store.list("batch"):
                 if batch["state"] not in {"waiting", "processing"} or batch.get("corrected_by"):
                     continue
@@ -180,31 +186,69 @@ class SaleAnnouncements:
                     posting = self.trade.group_product_posts._original(event, batch["id"], route)
                     if posting is None or posting.get("confirmed_duplicate_of_message_id"):
                         continue
-                    if has_sale_link(event):
-                        unresolved[event["sender_id"]].append((event["occurred_at"], event_id, None))
+                    for link in extract_source_links(event["content"].get("text", "")):
+                        if SINGLE_LINK.fullmatch(link):
+                            pending[link].append((event["sender_id"], event["occurred_at"], event_id))
+        return pending
+
+    @staticmethod
+    def _index_sources(pending, products):
+        unresolved = defaultdict(list)
+        for link, sources in pending.items():
+            product = products.get(link)
+            if product == "":  # Explicitly rejected by the link lookup.
+                continue
+            for sender, at, source in sources:
+                # Unsynced or newly arrived links may refer to any member's product.
+                if link not in products:
+                    key = None
+                elif product:
+                    key = ("product", product)
+                else:  # Legacy readers without a link lookup.
+                    key = sender
+                unresolved[key].append((at, source))
         return unresolved
 
     @staticmethod
     def _waiting_for_source(unprocessed, post, first, paid, tracking):
+        sources = chain(unprocessed.get(None, ()), unprocessed.get(post["sender_id"], ()),
+                        unprocessed.get(("product", post["commodity_id"]), ()))
         return any(
-            0 < paid - at <= tracking and (not product or product == post["commodity_id"])
+            0 < paid - at <= tracking
             and source not in (first["source_event_id"], post["source_event_id"])
             and (at <= first["occurred_at"] or at >= post["occurred_at"])
-            for at, source, product in unprocessed.get(post["sender_id"], ())
+            for at, source in sources
         )
 
     def _unresolved_sources(self, route, settings, posts, active, facts):
-        unresolved = self._unprocessed_posts(route, settings, posts)
-        # A link that has never resolved could be an earlier post or a repost
-        # of this product. An unrelated, rejected or already mapped link cannot.
+        pending = self._unprocessed_posts(route, settings, posts)
+        products = {post["short_link"]: post["commodity_id"] for post in posts if post["commodity_id"]}
+        unknown = pending.keys() - products.keys()
         for post in active:
-            if (post["commodity_id"] or not SINGLE_LINK.fullmatch(post["short_link"] or "")
-                    or post["reason"] in {"短链未指向有效单品", "短链指向冲突", "商品卖家与发帖商户不符"}):
+            link = post["short_link"]
+            if post["commodity_id"] or not SINGLE_LINK.fullmatch(link or ""):
+                continue
+            unknown.discard(link)  # Already queried in this pass.
+            if post["reason"] in REJECTED_LINKS:
+                products.setdefault(link, "")
                 continue
             fact = facts.get(post["event_id"])
-            product = fact.get("commodity_id") if isinstance(fact, dict) else None
-            unresolved[post["sender_id"]].append((post["occurred_at"], post["source_event_id"], product))
-        return unresolved
+            if isinstance(fact, dict) and fact.get("commodity_id"):
+                products.setdefault(link, fact["commodity_id"])
+            pending[link].append((post["sender_id"], post["occurred_at"], post["source_event_id"]))
+        # Other members may share the same product using different short links.
+        # Look up just the targets, outside the reservation transaction.
+        resolve = getattr(self.reader, "link_targets", None)
+        if unknown and resolve:
+            try:
+                targets = resolve(unknown)
+            except Exception:
+                targets = {}
+            products.update({link: target for link, (target, reason) in targets.items()
+                             if target or reason in REJECTED_LINKS})
+        else:
+            products.update(dict.fromkeys(unknown))
+        return self._index_sources(pending, products), products
 
     def _poll(self, route, settings, posts, active):
         checked = self.clock()
@@ -232,6 +276,7 @@ class SaleAnnouncements:
                 by_product[post["commodity_id"], post["seller_uid"]].append(post)
         records = []
         unprocessed = None
+        products = {}
         confirmed, pending = set(), set()
         previous_orders = {row["order_id"]: row for row in self._rows(ORDER, route)}
         for order_id, (product, order) in orders.items():
@@ -242,7 +287,7 @@ class SaleAnnouncements:
                 continue
             status = order.get("order_status")
             if unprocessed is None and type(status) is int and status in PAID:
-                unprocessed = self._unresolved_sources(route, settings, posts, active, facts)
+                unprocessed, products = self._unresolved_sources(route, settings, posts, active, facts)
             record = self._evaluate(route, settings, by_product[product], order, prior, unprocessed or {})
             if record["status"] == "pending" and not record["eligible"]:
                 pending.add(product)
@@ -277,7 +322,7 @@ class SaleAnnouncements:
             # A pre-payment message may arrive out of order while composing or
             # rechecking the payment. Check again atomically with reservation.
             if action and action["status"] == "unknown":
-                late = self._unprocessed_posts(route, settings, posts)
+                late = self._index_sources(self._unprocessed_posts(route, settings, posts), products)
                 tracking = settings["tracking_hours"] * 3600
                 for row in selected:
                     post = slots[row["event_id"]]
@@ -391,7 +436,7 @@ class SaleAnnouncements:
             if reason:
                 record.update(status="skipped", reason=reason)
             elif waiting:
-                record["reason"] = "支付前同一发帖人的商品帖或短链仍待核实"
+                record["reason"] = "支付前的商品原帖或短链仍待核实"
             elif not post.get("verified"):
                 record["reason"] = "支付前末次原帖待重新核实"
             elif post["slot_count"] > 1 and not sale_sku(post, self.trade):
@@ -456,8 +501,8 @@ class SaleAnnouncements:
             if not record["eligible"]:
                 continue
             seller = record["seller_uid"]
-            record["seller_count"] = sum(a["seller_uid"] == seller for a in today)
-            if group_reason or any(a["seller_uid"] == seller and now - a["submitted_at"] <
+            record["seller_count"] = sum(seller in a["seller_counts"] for a in today)
+            if group_reason or any(seller in a["seller_counts"] and now - a["submitted_at"] <
                                    settings["seller_interval_minutes"] * 60 for a in submitted):
                 record.update(rate_limited=True, status="rate_limited", reason=group_reason or "未到同卖家播报间隔")
             else:
@@ -486,7 +531,8 @@ class SaleAnnouncements:
                 "message_id": first["message_id"], "source_event_id": first["source_event_id"],
                 "order_ids": orders, "commodity_ids": list(products), "number": number,
                 "text": copy["text"], "types": copy["types"], "ai": copy.get("ai", False),
-                "seller_count": first["seller_count"], "status": "unknown", "submitted_at": None,
+                "seller_count": first["seller_count"], "seller_counts": {r["seller_uid"]: r["seller_count"] for r in selected},
+                "status": "unknown", "submitted_at": None,
                 "attempted_at": None, "receipt_id": None, "reason": "引用已预占，提交结果待核实", "delivery": "unverified"}
 
     def _check_payment(self, selected, slots):

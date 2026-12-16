@@ -102,6 +102,28 @@ def test_three_local_capacities_do_not_form_a_cartesian_product():
     assert result["intents"][0]["filters"] == {"model_options": [choice["filters"] for choice in choices]}
 
 
+def test_bare_budgets_belong_to_each_named_brand_and_cannot_be_swapped():
+    choices = [option("苹果13"), option("小米14", brand="小米")]
+    sentence = "找苹果13 2000 或 小米14 3000"
+    choices[0]["filters"]["price_max"] = 2000
+    choices[1]["filters"]["price_max"] = 3000
+    result = recognize(sentence, choices)
+    assert result["intents"][0]["filters"]["model_options"] == [item["filters"] for item in choices]
+    choices[0]["filters"]["price_max"] = 3000
+    choices[1]["filters"]["price_max"] = 2000
+    assert recognize(sentence, choices)["purchase_intake"]["reason"] == "unsupported_conditions"
+
+
+def test_shared_target_price_must_not_disappear_from_any_branch():
+    choices = [option("苹果13"), option("小米14", brand="小米")]
+    budget = {"price_min": 3800, "price_max": 4200, "price_prefer": 4000}
+    sentence = "找苹果13、小米14，都要4000左右"
+    result = recognize(sentence, choices, filters=budget)
+    assert result["intents"][0]["filters"] == {"model_options": [item["filters"] for item in choices], **budget}
+    choices[1]["filters"].update(budget)
+    assert recognize(sentence, choices)["purchase_intake"]["reason"] == "unsupported_conditions"
+
+
 def test_different_requirements_and_alternatives_per_handset():
     choices = [option("苹果13", capacity="128G", requirements={"original": True, "battery_min": 85}),
                option("小米14", brand="小米", options={"capacity": ["256G", "512G"]})]

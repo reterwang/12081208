@@ -9,7 +9,8 @@ from unittest.mock import Mock
 import pytest
 
 from middle_platform.alliance_onsale import AllianceOnsalePool
-from middle_platform.alliance_recall import REPLY_KIND, VERIFY_REPLY_TEXT, AllianceDemandRecall
+from middle_platform.alliance_recall import (LIVE_CHECK_MAX_AGE_SECONDS, REPLY_KIND, TRACE_KIND,
+                                             VERIFY_REPLY_TEXT, AllianceDemandRecall)
 from middle_platform.alliance_shortlink import AllianceShortlinkClient
 from middle_platform.alliance_specs import QILIN_GROUP_NAME
 from middle_platform.alliance_weiling import _receipt
@@ -125,28 +126,85 @@ def test_three_models_rank_in_parallel_with_one_45_item_collection(flow):
     expected = []
     for generation in (13, 14, 15):
         for index in range(24):
-            flow.doris.external(f"{generation}{index:02d}", f"苹果{generation} 256G", price=generation * 10000 + index)
+            flow.doris.external(f"{generation}{index:02d}", f"苹果{generation} 256G", price=generation * 10000 + index,
+                                text=f"苹果{generation} 框有轻微使用痕迹")
         expected.extend(f"{generation}{index:02d}" for index in reversed(range(15)))
     flow.doris.external("998", "苹果14 128G", price=1000)
     flow.doris.external("999", "苹果15 Pro 256G", price=1000)
     ready = Barrier(3)
+    request = "给我找苹果 13、14、15，内存256的机器，成色好一点"
 
     def rank(method, path, body):
         data = json.loads(body["messages"][-1]["content"])
+        assert body["model"] == "deepseek-flash" and body["thinking"] == {"type": "disabled"}
+        assert data["request_text"] == "@侠客联盟-AI小助手 " + request
         assert data["filters"]["capacity"] == "256G" and "model_options" not in data["filters"]
         assert len(data["candidates"]) == 20
         assert {candidate["specs"]["model"] for candidate in data["candidates"]} == {data["filters"]["model"]}
+        assert all(candidate["description"].split()[0] == candidate["title"].split()[0] for candidate in data["candidates"])
         ready.wait(timeout=8)
         return completion(json.dumps({"selected": list(reversed(range(15)))}))
 
     flow.recall.endpoint.request = Mock(side_effect=rank)
-    record = flow.check("给我找苹果 13、14、15，内存256的机器？", apple_models())
+    record = flow.check(request, apple_models())
     assert len(record["candidates"]) == 60
     assert [item["id"] for item in record["recommendation"]["selected"]] == expected
     assert record["text"].count("15 台") == 3 and "找到 45 台" in record["text"]
     assert flow.recall.check(flow.store.get("demand", record["demand_id"]), ROUTE) == record
     assert flow.recall.endpoint.request.call_count == 3
     flow.assert_collection(record, expected)
+
+
+def test_ranker_gets_condition_evidence_without_repeating_title_or_persisting_descriptions(flow, caplog):
+    caplog.set_level("INFO", logger="middle_platform.alliance_recall.recommendation")
+    detail = "机况说明" * 65 + "屏幕外碎，边框变形"
+    title = "苹果17 256G 靓机"
+    flow.doris.external("101", title, price=180000, text=detail)
+    flow.doris.external("102", title, price=190000, text=title)
+    flow.doris.external("103", title, price=200000, text="")
+    flow.doris.external("104", "苹果17 Pro 256G", text="不要混入其他机型")
+    record = flow.check("找苹果17 256G，成色好一点，零售用", selected=[1])
+    request, = flow.model_calls
+    system, user = request["messages"]
+    data = json.loads(user["content"])
+    assert "成色好一点，零售用" in data["request_text"] and "condition" not in data["filters"]
+    assert "成色仅影响排序" in system["content"] and "无需凑满" in system["content"]
+    damaged, duplicate, empty = data["candidates"]
+    assert damaged["description"] == detail and damaged["price"] == 1800
+    assert duplicate["title"] == title and "description" not in duplicate and "description" not in empty
+    assert "不要混入其他机型" not in user["content"]
+    for private in ("屏幕外碎", "零售用"):
+        assert private not in caplog.text and private not in json.dumps(record, ensure_ascii=False)
+    flow.assert_collection(record, ["102"])
+
+
+@pytest.mark.parametrize("budget,allowed,echo", [
+    ({"price_max": 4000}, ["101", "102", "103"], "4000元以内"),
+    ({"price_min": 4000.01, "price_max": 4200}, ["104", "105"], "4000.01～4200元"),
+    ({"price_min": 3800, "price_max": 4200, "price_prefer": 4000}, ["103", "104", "102", "105"],
+     "4000元左右（3800～4200元）"),
+])
+def test_only_verified_unit_price_range_reaches_model_and_collection(flow, budget, allowed, echo):
+    for index, price in enumerate([379999, 380000, 400000, 400001, 420000, 420001]):
+        flow.doris.external(str(index + 101), "苹果16 Pro 256G", price=price)
+    record = flow.check(filters={"brand": "苹果", "model": "16 Pro", "capacity": "256G", **budget},
+                        selected=list(range(len(allowed))))
+    assert [candidate["id"] for candidate in record["candidates"]] == allowed
+    prompt = json.loads(flow.model_calls[0]["messages"][1]["content"])
+    assert [item["price"] for item in prompt["candidates"]] == [item["price"] for item in record["candidates"]]
+    assert echo in record["text"]
+    flow.assert_collection(record, allowed)
+
+
+def test_target_price_sorts_before_sql_limit_even_when_model_is_down(flow):
+    for index in range(25):
+        flow.doris.external(str(index + 101), "苹果17 256G", price=380000 + index)
+    flow.doris.external("801", "苹果17 256G", price=400000)
+    flow.doris.external("802", "苹果17 256G", price=400001)
+    filters = {"brand": "苹果", "model": "17", "price_min": 3800, "price_max": 4200, "price_prefer": 4000}
+    record = flow.check(filters=filters, selected=IntegrationUnavailable("offline"))
+    assert len(record["candidates"]) == 20
+    flow.assert_collection(record, ["801", "802"] + [str(125 - index) for index in range(13)])
 
 
 def test_per_model_fallback_does_not_exclude_more_expensive_models(flow):
@@ -340,12 +398,69 @@ def test_live_change_to_any_selected_listing_blocks_whole_collection(flow, chang
     flow.doris.internal("402", "iPhone 17 256GB")
     record = flow.check(selected=[0, 1])
     assert [item["id"] for item in record["recommendation"]["selected"]] == ["401", "402"]
+    if MEMBER_TABLE in change or GROUP_TABLE in change:
+        flow.clock.advance(301)
     flow.doris.database.execute(change)
     flow.recall.send_due()
     reply = flow.store.get(REPLY_KIND, record["demand_id"])
     assert reply["status"] == "blocked" and reply["reason"] == "product_link_unavailable"
     assert not flow.actions
     flow.post.assert_not_called()
+
+
+@pytest.mark.parametrize("age,live_members", [(0, False), (300, False), (301, True), (None, True)])
+def test_first_send_reuses_only_recent_membership_and_times_each_step(flow, age, live_members):
+    flow.doris.external("411", "苹果17 256G")
+    flow.check()
+    if age is None:
+        with flow.pool._connect() as connection:
+            connection.execute("DELETE FROM meta WHERE key='membership_observed_at'")
+    else:
+        flow.clock.advance(age)
+    flow.doris.query = Mock(wraps=flow.doris.query)
+    transport = Mock(return_value={"code": 200})
+    flow.recall.outbound.channel = WeComExecChannel(
+        transport=transport, client_for=lambda route: 7, receipt_check=_receipt,
+        roster_reader=lambda route: {"route": route, "members": [
+            {"member_id": "buyer", "current": True, "verified": True}]},
+        merchant_for=lambda route, member: "buyer")
+    flow.recall = AllianceDemandRecall(flow.service, flow.pool, outbound=flow.recall.outbound)
+    assert flow.recall.send_due() == 1
+    assert transport.call_count == 2
+    queries = [call.args[0] for call in flow.doris.query.call_args_list]
+    assert len(queries) == 1 + int(live_members) and "UNION ALL" in queries[0]
+    assert any(MEMBER_TABLE in sql for sql in queries) == live_members
+    timings = flow.store.list(TRACE_KIND)[0]["timings"]
+    assert timings["member_snapshot_hit"] == int(not live_members)
+    assert {"product_sql_ms", "member_sql_ms", "collection_create_ms", "shortlink_ms", "quote_ms",
+            "mention_ms", "dispatch_check_ms"} <= timings.keys()
+    assert "final_check_ms" not in timings
+
+
+def test_long_extraction_does_not_renew_member_age(flow):
+    flow.doris.external("412", "苹果17 256G")
+    flow.doris.external("413", "无法确定机型")
+
+    def slow_extract(rows):
+        flow.clock.advance(301)
+        return {}, 0
+
+    flow.pool._extract_with_model = slow_extract
+    flow.check()
+    flow.doris.database.execute(f"UPDATE {MEMBER_TABLE} SET active_flag=0 WHERE uid='77'")
+    assert flow.recall.send_due() == 1 and not flow.actions
+    flow.post.assert_not_called()
+
+
+def test_failed_link_retry_requires_live_membership_even_with_recent_mirror(flow):
+    flow.doris.external("414", "苹果17 256G")
+    flow.check()
+    flow.post.side_effect = [{"collectionId": "812"}, IntegrationUnavailable("offline"), {"link": flow.link}]
+    assert flow.recall.send_due() == 1 and not flow.actions
+    flow.doris.database.execute(f"UPDATE {MEMBER_TABLE} SET active_flag=0 WHERE uid='77'")
+    flow.clock.advance(3)
+    assert flow.recall.send_due() == 1 and not flow.actions
+    assert flow.post.call_count == 2
 
 
 def test_link_retry_continues_saved_collection_without_creating_or_sending_twice(flow):
@@ -399,26 +514,24 @@ def test_change_after_link_before_first_quote_stops_both_commands(flow, change):
     record = flow.check()
     transport = Mock(return_value={"code": 200})
 
-    verify = flow.service.backend.verify_product_link
-
-    def check_items(*args, **kwargs):
-        if flow.post.call_count == 2:
-            if change == "delisted":
-                flow.doris.database.execute(f"UPDATE {EXTERNAL_VIEW} SET commodity_state=0")
-            elif change == "disabled":
-                flow.gate["sending"] = False
+    def check_client(route):
+        assert flow.post.call_count == 2
+        if change == "delisted":
+            flow.clock.advance(LIVE_CHECK_MAX_AGE_SECONDS)
+            flow.doris.database.execute(f"UPDATE {EXTERNAL_VIEW} SET commodity_state=0")
+        elif change == "disabled":
+            flow.gate["sending"] = False
+        else:
+            demand = flow.store.get("demand", record["demand_id"])
+            if change == "superseded":
+                demand["group_rule_source"] = flow.source_event(message_id="new")["event_id"]
             else:
-                demand = flow.store.get("demand", record["demand_id"])
-                if change == "superseded":
-                    demand["group_rule_source"] = flow.source_event(message_id="new")["event_id"]
-                else:
-                    demand["human_paused"] = True
-                flow.store.put("demand", record["demand_id"], demand)
-        return verify(*args, **kwargs)
+                demand["human_paused"] = True
+            flow.store.put("demand", record["demand_id"], demand)
+        return 7
 
-    flow.service.backend.verify_product_link = check_items
     flow.recall.outbound.channel = WeComExecChannel(
-        transport=transport, client_for=lambda route: 7, receipt_check=_receipt,
+        transport=transport, client_for=check_client, receipt_check=_receipt,
         roster_reader=lambda route: {"route": route, "members": [
             {"member_id": "buyer", "current": True, "verified": True}]},
         merchant_for=lambda route, member: "buyer")
@@ -427,6 +540,7 @@ def test_change_after_link_before_first_quote_stops_both_commands(flow, change):
     assert flow.recall.record(record["demand_id"])["collection"]["link"] == flow.link
     reply = flow.store.get(REPLY_KIND, record["demand_id"])
     assert reply["status"] == "blocked" and reply["steps"] == {"quote": "not_sent"}
+    assert ("final_check_ms" in flow.store.list(TRACE_KIND)[0]["timings"]) == (change == "delisted")
     transport.assert_not_called()
 
 

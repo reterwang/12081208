@@ -19,7 +19,7 @@ from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.doris_supply import DATASET_ID, DorisClient, DorisSupplyBackend
 from middle_platform.group_message_supplies import GroupMessageSupplies
 from middle_platform.inbound import is_wecom_recovery
-from middle_platform.recognition import CatalogTradeRecognizer
+from middle_platform.recognition import PURCHASE_LOGGER, CatalogTradeRecognizer
 from middle_platform.posting_compliance import valid_id
 from middle_platform.sale_facts import DorisSaleReader
 from sample_inventory import LocalSampleInventoryBackend
@@ -191,6 +191,9 @@ class MultigroupSupplyRunner:
         self._refresh_worker = None
         self._sale_wake = threading.Event()
         self._sale_worker = None
+        self._batch_wake = threading.Event()
+        self._batch_deadlines = {}
+        self._deadline_lock = threading.Lock()
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers,
                                                                thread_name_prefix="trade-batch")
         self._running = {}
@@ -321,7 +324,45 @@ class MultigroupSupplyRunner:
                     continue
                 batch = self.store.put("batch", batch_id, {**batch, "state": "processing"})
             self._running[key] = self._executor.submit(self._process_claimed, batch, key, action)
+            if self.alliance is not None:
+                self._running[key].add_done_callback(lambda future: self._batch_wake.set())
             submitted += 1
+
+    def notify_batch(self, receipt):
+        if (self.alliance is None or not isinstance(receipt, dict) or not receipt.get("batch_id")
+                or receipt.get("duplicate") or type(receipt.get("quiet_at")) not in (int, float)):
+            return
+        with self._deadline_lock:
+            self._batch_deadlines[receipt["batch_id"]] = receipt["quiet_at"]
+        self._batch_wake.set()
+
+    def poll(self, poll_seconds):
+        maintenance_at = self.service.clock() + poll_seconds
+        while not self.stop_event.is_set():
+            with self._deadline_lock:
+                next_due = min(self._batch_deadlines.values(), default=maintenance_at)
+            delay = max(0, min(maintenance_at, next_due) - self.service.clock())
+            self._batch_wake.wait(delay)
+            self._batch_wake.clear()
+            if self.stop_event.is_set():
+                return
+            now = self.service.clock()
+            with self._deadline_lock:
+                due = [key for key, deadline in self._batch_deadlines.items() if deadline <= now]
+                for key in due:
+                    del self._batch_deadlines[key]
+            try:
+                if now >= maintenance_at:
+                    maintenance_at = now + poll_seconds
+                    self.run()
+                elif self.alliance is not None:
+                    with self.manager.lock:
+                        if due or any(future.done() for future in self._running.values()):
+                            completed = self._dispatch_batches()
+                            for future in completed:
+                                future.result()
+            except Exception:
+                server.LOGGER.exception("Doris multigroup supply polling failed; no replay was attempted")
 
     def _maintain(self):
         self.service.group_product_posts.maintain()
@@ -333,10 +374,14 @@ class MultigroupSupplyRunner:
                     continue
             self.next_repair_at = self.service.clock() + self.repair_seconds
 
+    def _dispatch_batches(self):
+        completed = [self._running.pop(key) for key in list(self._running) if self._running[key].done()]
+        self._submit_batches()
+        return completed
+
     def run(self, _context=None):
         with self.manager.lock:
-            completed = [self._running.pop(key) for key in list(self._running) if self._running[key].done()]
-            self._submit_batches()
+            completed = self._dispatch_batches()
             if self.alliance is None:
                 completed.extend(self._running.values())
                 self._running.clear()
@@ -472,6 +517,8 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
     def doris_health(response):
         from flask import request
 
+        if start_worker and request.path == "/api/events" and response.status_code == 202 and response.is_json:
+            runner.notify_batch(response.get_json())
         if request.path == "/healthz" and response.status_code == 200 and response.is_json:
             response.set_data(application.json.dumps({**response.get_json(),
                 "local_doris_source": application.extensions["local_doris_source"],
@@ -483,14 +530,8 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
         runner.start_alliance_refresh_worker()
         runner.start_sale_worker(config["reply"]["poll_seconds"])
 
-        def poll():
-            while not stop.wait(config["reply"]["poll_seconds"]):
-                try:
-                    runner.run()
-                except Exception:
-                    server.LOGGER.exception("Doris multigroup supply polling failed; no replay was attempted")
-
-        worker = threading.Thread(target=poll, name="local-doris-supplies", daemon=True)
+        worker = threading.Thread(target=runner.poll, args=(config["reply"]["poll_seconds"],),
+                                  name="local-doris-supplies", daemon=True)
         application.extensions["local_sample_worker"] = worker
         worker.start()
     return application
@@ -588,12 +629,13 @@ def main(argv=None):
         validate_config(options.config, options.excel_config)
         print("Excel test source validated; no application, worker, or sender was started.")
         return
-    RECOMMENDATION_LOGGER.setLevel(logging.INFO)
-    RECOMMENDATION_LOGGER.propagate = False
-    if not RECOMMENDATION_LOGGER.handlers:
-        handler = logging.StreamHandler()
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-        RECOMMENDATION_LOGGER.addHandler(handler)
+    for logger in (RECOMMENDATION_LOGGER, PURCHASE_LOGGER):
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        if not logger.handlers:
+            handler = logging.StreamHandler()
+            handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            logger.addHandler(handler)
     create_app(options.config, excel_config=options.excel_config).run(
         host=options.host, port=options.port, debug=False, use_reloader=False)
 

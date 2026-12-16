@@ -32,6 +32,7 @@ SOURCE = "alliance_onsale"
 DATASET_ID = "alliance-onsale-v1"
 SCHEMA_VERSION = "2"
 DEFAULT_REFRESH_SECONDS = 300
+MEMBERSHIP_MAX_AGE_SECONDS = 300
 MAX_POOL_ROWS = 20000
 MAX_LISTING_CHARS = 8192
 SUMMARY_CHARS = 240
@@ -245,6 +246,7 @@ class AllianceOnsalePool:
                    and -1 <= self.clock() - observed <= max(2 * self.refresh_seconds, 60))
         available = current and not failed
         return {"observed_at": observed, "refreshed_at": refreshed, "schema_version": meta.get("schema_version"),
+                "membership_observed_at": _timestamp(meta.get("membership_observed_at")),
                 "complete": available and meta.get("complete") == "1", "available": available,
                 "pending_refresh": not current and not failed, "total_rows": int(meta.get("total_rows", 0)),
                 "model_extracted": int(meta.get("model_extracted", 0)),
@@ -405,6 +407,7 @@ class AllianceOnsalePool:
         """Re-export Doris rows into the local cache; degrade rather than erase."""
         try:
             rows, complete = self._fetch()
+            membership_observed_at = float(self.clock())
             membership = seller_membership(self.client, sorted({row["seller_uid"] for row in rows if row["seller_uid"]}))
         except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError) as error:
             with self._connect() as connection:
@@ -482,6 +485,7 @@ class AllianceOnsalePool:
             count = sum(1 for row, _, source in extracted_rows if source == "model" and row["state"] is not None)
             visible = sum(row["state"] is not None for row in rows)
             for key, value in (("schema_version", SCHEMA_VERSION), ("observed_at", str(now)),
+                               ("membership_observed_at", str(membership_observed_at)),
                                ("complete", "1" if complete else "0"),
                                ("available", "1"), ("total_rows", str(visible)),
                                ("model_extracted", str(count)), ("refreshed_at", str(now)),
@@ -514,6 +518,7 @@ class AllianceOnsalePool:
         """SQLite's NULL result means at least one requirement lacks evidence and none contradict it."""
         filters = dict(branch)
         clauses, parameters, matched = [], [], {}
+        target = filters.pop("price_prefer", None)
         if identity:
             clauses.append("spec_brand = ? AND spec_model = ?")
             parameters.extend(identity)
@@ -546,7 +551,7 @@ class AllianceOnsalePool:
             matched[field] = True
         if not clauses:
             raise IntegrationUnavailable("alliance recall needs structured purchase conditions")
-        return " AND ".join(clauses), parameters, condition, matched
+        return " AND ".join(clauses), parameters, condition, matched, target
 
     def _snapshot(self, connection, *, active_only=True):
         connection.execute("BEGIN")
@@ -587,17 +592,19 @@ class AllianceOnsalePool:
                 base = [meta["observed_at"]]
                 if active_only:
                     base.append(QILIN_GROUP_NAME)
-                for index, (predicate, values, conditions, matched) in enumerate(predicates):
+                for index, (predicate, values, conditions, matched, target) in enumerate(predicates):
                     preference = "0"
                     if conditions:
                         choices = ",".join("?" for _ in conditions)
                         preference = f"CASE WHEN spec_condition IN ({choices}) THEN 1 ELSE 0 END"
+                    distance = "ABS(price_fen - ?)" if target is not None else "0"
+                    targets = [int(Decimal(str(target)) * 100)] if target is not None else []
                     where = f"WHERE {scope} AND ({eligibility} AND ({predicate}))"
                     parameters = [*base, *values]
                     rows = connection.execute(
-                        f"SELECT *, {preference} AS preferred FROM items {where} "
-                        "ORDER BY preferred DESC, price_fen, commodity_id LIMIT ?",
-                        [*conditions, *parameters, limit])
+                        f"SELECT *, {preference} AS preferred, {distance} AS price_distance FROM items {where} "
+                        "ORDER BY price_distance, preferred DESC, price_fen, commodity_id LIMIT ?",
+                        [*conditions, *targets, *parameters, limit])
                     for row in rows:
                         records[row["commodity_id"]] = (row, matched, index)
                     unknown = {row[0] for table in ("items", "conflicts") for row in connection.execute(
@@ -610,7 +617,7 @@ class AllianceOnsalePool:
         ordered = records.values()
         if len(predicates) > 1:
             stats["model_complete"] = model_complete
-            ordered = sorted(ordered, key=lambda entry: (-entry[0]["preferred"], entry[0]["price_fen"],
+            ordered = sorted(ordered, key=lambda entry: (entry[0]["price_distance"], -entry[0]["preferred"], entry[0]["price_fen"],
                                                         entry[0]["commodity_id"]))
         candidates = []
         for row, matched, index in ordered:
@@ -618,9 +625,34 @@ class AllianceOnsalePool:
             if len(predicates) > 1:
                 item["model_index"] = index
             candidates.append(item)
-        return {"source": SOURCE, "dataset_id": DATASET_ID, "available": meta["available"],
-                "complete": meta["complete"] and not missing, "observed_at": meta["observed_at"],
-                "total_rows": meta["total_rows"], "stats": stats, "candidates": candidates}
+        result = {"source": SOURCE, "dataset_id": DATASET_ID, "available": meta["available"],
+                  "complete": meta["complete"] and not missing, "observed_at": meta["observed_at"],
+                  "total_rows": meta["total_rows"], "stats": stats, "candidates": candidates}
+        if active_only:
+            result["listing_texts"] = {identifier: (row["title"], row["raw_text"])
+                                       for identifier, (row, _, _) in records.items()}
+        return result
+
+    def member_snapshot(self, sellers, *, observed_at):
+        """Read membership only from the published generation used for this selection."""
+        try:
+            with self._connect() as connection:
+                meta = self._snapshot(connection)
+                if meta["observed_at"] != observed_at:
+                    raise IntegrationUnavailable("alliance mirror changed")
+                sampled = meta["membership_observed_at"]
+                if sampled is None or not 0 <= self.clock() - sampled <= MEMBERSHIP_MAX_AGE_SECONDS:
+                    return None
+                placeholders = ",".join("?" for _ in sellers)
+                rows = connection.execute(
+                    f"SELECT commodity_id, seller_uid AS uid, seller_group_id AS group_id, "
+                    f"seller_group_name AS group_name FROM items WHERE commodity_id IN ({placeholders}) "
+                    f"AND refreshed_at = ? AND {ACTIVE_ITEM}", [*sellers, observed_at, QILIN_GROUP_NAME]).fetchall()
+                if {row["commodity_id"]: row["uid"] for row in rows} != sellers:
+                    raise IntegrationUnavailable("alliance listing membership changed")
+                return [dict(row) for row in rows]
+        except (sqlite3.Error, ValueError, OverflowError) as error:
+            raise IntegrationUnavailable("alliance on-sale mirror is unavailable") from error
 
     def revalidate(self, filters, item_ids, *, observed_at, model_indices=None):
         """Verify selected items against the same mirror generation and their assigned models."""
@@ -638,7 +670,7 @@ class AllianceOnsalePool:
                 if self._snapshot(connection)["observed_at"] != observed_at:
                     return False
                 verified = set()
-                for index, (predicate, values, _conditions, _matched) in enumerate(predicates):
+                for index, (predicate, values, _conditions, _matched, _target) in enumerate(predicates):
                     identifiers = item_ids if model_indices is None else [
                         item for item, model_index in zip(item_ids, model_indices) if model_index == index]
                     if not identifiers:

@@ -22,6 +22,7 @@ const intake = {status: 'recognized', model: 'offline', intent: {intent: 'buy', 
     model_name: `${17 + index}Pro`, catalog_model_id: `phone-${index}`}))},
   lookups: [{query: '17Pro', match_type: 'alias', total: 1, truncated: false, brand_policy: 'unbranded_pro_apple'}]};
 const demand = {id: 'either', state: 'active', group_id: 'R:test', merchant_id: 'buyer', filters: {model_options: models,
+  price_min: 3800, price_max: 4200, price_prefer: 4000,
   capacity: '256G', battery_min: 70, original: true, location: '国行', options: {color: ['白色', '金色'], condition: ['靓', '小靓']}}, quantity: 1, condition_version: 1, _version: 2, updated_at: 100, match_status: 'checked',
   match_condition_version: 1, source_batches: [{batch_id: 'original', events: [], purchase_intake: intake}]};
 const batch = {id: 'pending', state: 'blocked', group_id: 'R:test', events: [], updated_at: 100,
@@ -56,6 +57,7 @@ await click({action: 'matter', kind: 'demand', id: 'either'});
 assert.match(drawer.innerHTML, /iPhone 17 Pro.*iPhone 18 Pro/s);
 assert.match(drawer.innerHTML, /数字 \+ Pro／Pro Max，按苹果规则查表/);
 assert.match(drawer.innerHTML, /电池下限/);
+assert.match(drawer.innerHTML, /目标单价.*4000/s);
 assert.match(drawer.innerHTML, /70%/);
 assert.match(drawer.innerHTML, /白色 \/ 金色/);
 await click({action: 'correct'});
@@ -82,6 +84,13 @@ assert.equal(saved.filters.battery_min, 86);
 assert.equal(saved.filters.original, true);
 assert.deepEqual(saved.filters.options, {color: ['白色', '金色'], condition: ['靓', '小靓']});
 assert.equal(saved.filters.location, '国行');
+assert.equal(saved.filters.price_prefer, 4000);
+await click({action: 'matter', kind: 'demand', id: 'either'});
+await click({action: 'correct'});
+values.price_max = '3900';
+await handlers.submit({target: form, preventDefault() {}});
+assert.equal(saved.filters.price_max, 3900);
+assert.equal(saved.filters.price_prefer, undefined);
 
 const apple = {brand: '苹果', model: 'iPhone 13', capacity: '128G', color: '黑色', price_max: 1800};
 const xiaomi = {brand: '小米', model: '14', capacity: '256G', color: '白色'};
@@ -119,6 +128,14 @@ savedPath = '/api/matters/batch/pending/decisions';
 values = {model_options: '苹果 | iPhone 13\n小米 | 14', quantity: '1', intent: 'buy', reason: '确认原文'};
 await handlers.submit({target: form, preventDefault() {}});
 assert.deepEqual(saved.recognition.intents[0].filters, {location: '国行', model_options: variants});
+
+const samsung = {brand: '三星', model: 'Galaxy S24'};
+demand.filters = samsung;
+intake.intent = {intent: 'buy', filters: samsung, catalog_model_id: 's24', model_name: 'S24',
+  model_confirmation: {kind: 'model_choice', source_text: 'S24', reason: '按标准版查'}};
+intake.lookups = [{query: 'S24', match_type: 'partial', total: 2, truncated: false}];
+await click({action: 'matter', kind: 'demand', id: 'either'});
+assert.match(drawer.innerHTML, /原文片段：S24.*核对方式：同系列机型推断.*核对依据：按标准版查/s);
 """
     result = run(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
                  cwd=Path(__file__).resolve().parents[1], timeout=15)

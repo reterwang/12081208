@@ -569,6 +569,25 @@ def test_reply_echoes_normalized_brand_model_memory_color(tmp_path):
     assert record["text"] == "已按 苹果 15 Pro 256G 白色，为您找到 1 台，点合集看全部："
 
 
+@pytest.mark.parametrize("found", [True, False])
+def test_inferred_model_echoes_canonical_name_and_remention_instructions_once(tmp_path, found):
+    harness = Harness(tmp_path, candidates=[candidate()] if found else [], recommendation=[completion(RECOMMENDED)])
+    event = harness.source_event(text="找Flod8U 256 4000")
+    batch = harness.batch(event)
+    harness.store.put("batch", batch["id"], {**batch, "recognition": {"purchase_intake": {"model_inferred": True}}})
+    filters = {"brand": "三星", "model": "三星 Galaxy Z Fold8 Ultra", "capacity": "256G", "price_max": 4000}
+    demand = harness.demand(event["event_id"], filters=filters, extra={"last_batch_id": batch["id"]})
+    record = harness.recall.check(demand, ROUTE)
+    assert record["text"].startswith("已按 三星 Galaxy Z Fold8 Ultra 256G 4000元以内，")
+    assert record["text"].count("重新 @小助手") == 1
+    assert harness.recall.send_due() == 1 and harness.recall.send_due() == 0
+    action, = harness.recall.outbound.channel.calls
+    if found:
+        assert action["text"].endswith("点合集看全部：" + harness.link)
+    else:
+        assert "暂时没找到符合的" in action["text"] and harness.link not in action["text"]
+
+
 def test_reply_count_matches_selected_products(tmp_path):
     recommended = json.dumps({"selected": [1, 0], "text": "两款推荐", "reason": "按贴合度排序"},
                               ensure_ascii=False)
@@ -809,10 +828,26 @@ def test_check_prefers_assistant_mentioning_message_in_multi_event_batch(tmp_pat
     record = harness.recall.check(demand, ROUTE)
     assert record["source_event_id"] == second["event_id"]
     assert record["assistant_mentioned"] is True
+    request, = harness.model_calls
+    assert json.loads(request["messages"][1]["content"])["request_text"] == second["content"]["text"]
     assert harness.recall.send_due() == 1
     action = harness.service.group_replies.outbound.channel.calls[-1]
     assert "iPhone 17 Pro" in action["quote"]["text"]
     assert "我想要一顿毒打" not in action["quote"]["text"]
+
+
+def test_ranking_only_includes_recognized_followups_of_the_same_buyer(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    original = harness.source_event(text="求购 iPhone 15 Pro 256G")
+    detail = harness.source_event(message_id="supplement", text="成色好一点", at_assistant=False)
+    unrelated = harness.source_event(message_id="chat", text="闲聊内容", at_assistant=False)
+    stranger = harness.source_event(sender="other", message_id="different", text="另一位的要求", at_assistant=False)
+    intake = {"status": "recognized", "request_message_ids": [event["event_id"] for event in (original, detail, stranger)]}
+    harness.store.put("batch", "batch-1", {"events": [original, detail, unrelated, stranger], "state": "processed",
+                                          "recognition": {"purchase_intake": intake}})
+    harness.recall.check(harness.demand(original["event_id"], extra={"last_batch_id": "batch-1"}), ROUTE)
+    request, = harness.model_calls
+    assert json.loads(request["messages"][1]["content"])["request_text"] == original["content"]["text"] + "\n成色好一点"
 
 
 def test_check_prefers_stored_intent_source_message_ids(tmp_path):

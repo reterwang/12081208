@@ -16,6 +16,7 @@ MAX_RESULT_BYTES = 65536
 MAX_CANDIDATES = 20
 TRADE_BRAND_PROMPT = """本贸易群的品牌规则：明确品牌优先，小米、OPPO、vivo等品牌不能被国行或简称覆盖。未写品牌的数字加Pro/Pro Max/P/PM/Plus/Air默认苹果，例如17Pro、18promax、14pm、15plus、17air；国行加纯数字苹果代际也按苹果查，例如国行13、国行11-128。国行仍作为地域原词保留，品牌是业务规则推断，不是原文明示。lookup可用brand=苹果，也可省略由工具应用规则；query仍取原文机型片段，不把容量、电池、数量当代际。单独Pro/Pro Max、无国行的普通数字、X100 Pro、Note系列不适用。逐个查询并核对目录编号；17air只在目录有该代际的iPhone Air时映射，不能补造型号。工具返回brand_policy时仍写brand_source=catalog，保留原词与目录编号。"""
 APPLE_SHORTHAND = r"\d{1,2}(?:pro(?:max)?|pm|p|plus|air)"
+FOLD_ALIAS = re.compile(r"(?:三星|samsung)?(?:galaxyz|z)?f(?:ol|lo)d8(u(?:ltra)?)?")
 
 
 def _standalone_model(query, source):
@@ -28,6 +29,35 @@ def _standalone_model(query, source):
         if re.search(r"(?<![a-z0-9])" + APPLE_SHORTHAND + "$", normalize_name(prefix)):
             return True
     return False
+
+
+def purchase_catalog_lookup(lookup, arguments, source_texts):
+    query = normalize_name(arguments["query"])
+    fold = FOLD_ALIAS.fullmatch(query)
+    if not fold:
+        return trade_catalog_lookup(lookup, arguments, source_texts)
+    supplied = normalize_name(arguments.get("brand", ""))
+    if supplied and supplied not in {"三星", "samsung"}:
+        raise ValueError("Fold8 shorthand conflicts with the requested brand")
+    if not any(re.search(r"f(?:ol|lo)d\s*8(?!\d)", unicodedata.normalize("NFKC", text).casefold())
+               for text in source_texts):
+        raise ValueError("Fold8 shorthand must preserve the generation")
+    for text in source_texts:
+        for found in re.finditer(re.escape(query), normalize_name(text)):
+            prefix = found.string[:found.start()]
+            if re.search(r"(?:小米|苹果|红米|华为|荣耀|vivo|oppo|xiaomi|huawei|honor|oneplus|一加|realme|真我|魅族|redmi|iqoo|iphone|apple)(?:mix|magic|find|x|z)?$", prefix):
+                raise ValueError("Fold8 shorthand conflicts with the original brand")
+    target = "Galaxy Z Fold8" + (" Ultra" if fold[1] else "")
+    value = lookup(**{**arguments, "query": target, "brand": "三星"})
+    if (value.get("match_type") not in {"exact", "alias"} or value.get("total") != 1
+            or value.get("truncated") is not False or len(value.get("candidates", [])) != 1
+            or value["candidates"][0]["brand"] != "三星"
+            or normalize_name(target) not in model_aliases(value["candidates"][0])):
+        return {**value, "query": arguments["query"], "match_type": "none", "total": 0,
+                "truncated": False, "candidates": []}
+    if query in {normalize_name(target), "三星" + normalize_name(target)}:
+        return {**value, "query": arguments["query"]}
+    return {**value, "query": arguments["query"], "match_type": "alias", "brand_policy": "samsung_fold8"}
 
 
 def trade_catalog_lookup(lookup, arguments, source_texts):

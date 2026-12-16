@@ -59,6 +59,7 @@ SELLER_INTENT_SCHEMA = {
     "dependentRequired": {"attributes": ["attribute_evidence"], "attribute_evidence": ["attributes"]},
     "additionalProperties": False,
 }
+SELLER_INTENT_SCHEMA["properties"]["model_confirmation"]["properties"]["kind"]["enum"].remove("model_choice")
 SELLER_RESULT_SCHEMA = {"type": "object", "properties": {
     "intents": {"type": "array", "maxItems": 20, "items": SELLER_INTENT_SCHEMA},
     "needs_review": {"type": "boolean"}, "reason": {"type": "string", "maxLength": 1000},

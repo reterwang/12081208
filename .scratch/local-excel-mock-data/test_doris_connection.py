@@ -43,12 +43,17 @@ def test_runtime_logs_successful_recommendations_once_with_warning_only_parent(m
     parent_handler.setLevel(logging.WARNING)
     logger.parent.addHandler(parent_handler)
     monkeypatch.setattr(excel_reply_backend, "RECOMMENDATION_LOGGER", logger)
+    purchase = logging.Logger("offline.purchase")
+    purchase.parent = logger.parent
+    monkeypatch.setattr(excel_reply_backend, "PURCHASE_LOGGER", purchase)
     monkeypatch.setattr(excel_reply_backend, "create_app", Mock())
     excel_reply_backend.main([])
     excel_reply_backend.main([])
     logger.info("alliance_recommendation success")
     logger.warning("alliance_recommendation failure")
+    purchase.info("purchase_recognition success")
     stderr = capsys.readouterr().err
+    assert stderr.count("purchase_recognition success") == 1
     assert stderr.count("alliance_recommendation success") == 1
     assert stderr.count("alliance_recommendation failure") == 1
 

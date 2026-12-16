@@ -3,6 +3,7 @@
 from copy import deepcopy
 import hashlib
 import re
+import time
 
 from .inbound import is_wecom_recovery
 from .posting_compliance import valid_id, wecom_event_id
@@ -81,7 +82,7 @@ class WeComExecChannel:
                             "current": True, "verified": True, "mentionable": True})
         return {"route": dict(route), "members": members}
 
-    def submit(self, action, *, save_steps=None, verify=None):
+    def submit(self, action, *, save_steps=None, verify=None, timings=None):
         route, operation = action["route"], action["operation"]
         receipt_id = "wecom:" + action["action_key"]
         commands = []
@@ -110,6 +111,7 @@ class WeComExecChannel:
                 steps[step] = "unknown"
                 if save_steps:
                     save_steps(dict(steps))
+                started = time.monotonic()
                 try:
                     response = self.transport(client, command, data)
                     if self.receipt_check is not None:
@@ -122,6 +124,9 @@ class WeComExecChannel:
                     reason = "response_invalid"
                 except Exception:
                     reason = "transport_error"
+                finally:
+                    if timings is not None:
+                        timings[step + "_ms"] = round((time.monotonic() - started) * 1000)
             if save_steps:
                 save_steps(dict(steps))
             if steps[step] != "submitted":
@@ -255,7 +260,7 @@ class WeComGroupOutbound:
         purchase = identity.get("purchase_event_id", event_id)
         return purchase == event_id or self._approved_source(route, purchase) is not None
 
-    def attempt(self, key, identity, prepare, *, verify=None, retry_not_sent=False):
+    def attempt(self, key, identity, prepare, *, verify=None, retry_not_sent=False, timings=None):
         """Reserve durably; prepare and submit under the same ingest transaction lock.
 
         ``retry_not_sent`` re-opens a reservation whose preflight failed before any
@@ -277,7 +282,7 @@ class WeComGroupOutbound:
                                                 "reason": "attempt_not_reconciled",
                                                 "reserved_at": self.clock()}, expected_version=0)
         if isinstance(self.channel, WeComExecChannel):
-            return self._attempt_live(key, identity, prepare, verify)
+            return self._attempt_live(key, identity, prepare, verify, timings)
         if identity.get("track_call_boundary") is True:
             with self.store.transaction():
                 entry = self.store.get(self.kind, key)
@@ -304,7 +309,7 @@ class WeComGroupOutbound:
                 entry["reason"] = "offline_receipt_unverified"
             return self.store.put(self.kind, key, entry)
 
-    def _attempt_live(self, key, identity, prepare, verify):
+    def _attempt_live(self, key, identity, prepare, verify, timings):
         entry = self.store.get(self.kind, key)
         action, reason = self._prepare_action(key, identity, prepare)
         if action is None:
@@ -316,7 +321,7 @@ class WeComGroupOutbound:
             entry["steps"] = steps
             self.store.put(self.kind, key, entry)
 
-        receipt = self.channel.submit(action, save_steps=save_steps, verify=verify)
+        receipt = self.channel.submit(action, save_steps=save_steps, verify=verify, timings=timings)
         status = receipt["status"]
         return self.store.put(self.kind, key, {**entry, "status": status,
                                                "reason": receipt.get("reason", "weiling_" + status),

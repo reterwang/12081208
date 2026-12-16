@@ -64,8 +64,8 @@ def test_group_override_restore_and_concurrent_global_and_group_versions(case):
     local["modes"]["fast_minutes"] = "override"
     local["values"]["fast_minutes"] = 8
     preview = case.client.post(PATH + "/preview", headers=case.csrf, json=local).json
-    assert preview["text"] == "发帖后仅用8分钟就卖出了" and preview["types"] == ["fast"]
-    assert preview["multi"]["types"] == ["fast"] and preview["multi"]["text"] == "iPhone 15 Pro 256G 发帖后仅用8分钟就卖出了"
+    assert preview["text"] == "发布商品后仅用8分钟就卖出了" and preview["types"] == ["fast"]
+    assert preview["multi"]["types"] == ["fast"] and preview["multi"]["text"] == "iPhone 15 Pro 256G 发布商品后仅用8分钟就卖出了"
     saved = case.client.put(PATH, headers=case.csrf, json=local).json
     assert case.client.put(PATH, headers=case.csrf, json=local).status_code == 409
     entries = {row["route"]["group_id"]: row for row in saved["routes"]}
@@ -215,8 +215,8 @@ def test_connected_workbench_reads_writes_and_enforces_local_authority(connected
     change["values"]["daily_limit"] = 10
     activation = {"route": route, "enabled": True, "expected_version": 0}
     preview = operator.post(path + "/preview", headers=read_headers, json=change).json
-    assert preview["text"] == "发帖后仅用8分钟就卖出了"
-    assert preview["multi"]["text"] == "iPhone 15 Pro 256G 发帖后仅用8分钟就卖出了"
+    assert preview["text"] == "发布商品后仅用8分钟就卖出了"
+    assert preview["multi"]["text"] == "iPhone 15 Pro 256G 发布商品后仅用8分钟就卖出了"
     assert operator.put(path, headers=read_headers, json=change).status_code == 403
     assert operator.put(path + "/activation", headers=read_headers, json=activation).status_code == 403
     assert admin.put(path, json=change).status_code == 403

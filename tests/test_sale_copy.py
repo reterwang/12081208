@@ -104,12 +104,12 @@ def test_ineligible_sources_cannot_prove_active_purchase(group, source):
 
 @pytest.mark.parametrize("slots, prefix", [(1, ""), (3, "iPhone 15 Pro 256G ")])
 @pytest.mark.parametrize("seconds, minutes, text, kind", [
-    (30, 10, "发帖后仅用30秒就卖出了", "fast"),
-    (481, 10, "发帖后仅用8分钟1秒就卖出了", "fast"),
-    (600, 10, "发帖后仅用10分钟就卖出了", "fast"),
+    (30, 10, "发布商品后仅用30秒就卖出了", "fast"),
+    (481, 10, "发布商品后仅用8分钟1秒就卖出了", "fast"),
+    (600, 10, "发布商品后仅用10分钟就卖出了", "fast"),
     (601, 10, "已售", "normal"),
     (601, 15, "已售", "normal"),
-    (300, 5, "发帖后仅用5分钟就卖出了", "fast"),
+    (300, 5, "发布商品后仅用5分钟就卖出了", "fast"),
     (301, 5, "已售", "normal"),
     (None, 10, "已售", "normal"),
     (0, 10, "已售", "normal"),
@@ -160,5 +160,5 @@ def test_same_model_units_keep_independent_durations_even_with_matching_purchase
              {**PHONE, "commodity_id": 124, "slot_count": 2, "slot_index": 2, "elapsed_seconds": 33}]
     for number in (3, 4):
         result = compose_sale(group.service, group.route, DEFAULTS, items, number)
-        assert result == {"text": "iPhone 15 Pro 256G 已售\niPhone 15 Pro 256G 发帖后仅用33秒就卖出了",
+        assert result == {"text": "iPhone 15 Pro 256G 已售\niPhone 15 Pro 256G 发布商品后仅用33秒就卖出了",
                           "types": ["fast"], "ai": False}

@@ -9,6 +9,7 @@ from .wecom_group_rules import BEIJING
 
 
 SINGLE_LINK = re.compile(r"#小程序://侠客汇/[a-zA-Z0-9_-]+")
+LINK_NOT_FOUND = "未查到完全匹配的短链"
 BATCH_SIZE = 500
 
 
@@ -55,9 +56,9 @@ def _order(row):
 class DorisSaleReader:
     """Resolve each full link, then query each distinct commodity once per pass."""
 
-    def __init__(self, client, bridge):
+    def __init__(self, client, bridge=None):
+        # Older replay scripts still pass a bridge. Only the product identifies the seller.
         self.client = client
-        self.bridge = bridge
 
     def _read(self, fields, table, key, values):
         values = list(dict.fromkeys(values))
@@ -79,18 +80,24 @@ class DorisSaleReader:
                     grouped[identity].append(row)
         return grouped
 
-    def _seller(self, sender, group):
-        try:
-            paired = self.bridge.resolve(sender, group)
-            if not paired or paired.get("sender_id", sender) != sender:
-                return ""
-            return _identifier(paired.get("doris_uid"))
-        except Exception:
-            return ""
+    def link_targets(self, links):
+        """Resolve original links in one batch, including reposts still awaiting intake."""
+        rows = self._read("object_type, object_id", "hero_user_wx_short_link", "wx_link", links)
+        targets = {}
+        for link in links:
+            entries = {(row.get("object_type"), _identifier(row.get("object_id"))) for row in rows[link]}
+            if len(entries) != 1:
+                targets[link] = ("", "短链指向冲突" if entries else LINK_NOT_FOUND)
+                continue
+            kind, identifier = entries.pop()
+            if kind != "COMMODITY" or not identifier:
+                targets[link] = ("", "短链未指向有效单品")
+            else:
+                targets[link] = (identifier, "")
+        return targets
 
     def __call__(self, posts):
         results = {}
-        sellers = {}
         by_link = defaultdict(list)
         for post in posts:
             fact = {"commodity_id": "", "seller_uid": "", "commodity_title": "", "commodity_state": None,
@@ -100,32 +107,21 @@ class DorisSaleReader:
             if not isinstance(link, str) or not SINGLE_LINK.fullmatch(link):
                 fact["reason"] = "缺少完整侠客汇单品短链"
                 continue
-            identity = (post.get("sender_id"), post.get("group_id"))
-            if not all(_identifier(key) for key in (*identity, post.get("merchant_id"))):
-                fact["reason"] = "发帖商户身份缺失"
-                continue
-            if identity not in sellers:
-                sellers[identity] = self._seller(*identity)
-            if not sellers[identity]:
-                fact["reason"] = "发帖商户桥接未核实"
-                continue
-            fact["seller_uid"] = sellers[identity]
             by_link[link].append(fact)
         stage = "短链"
         try:
-            links = self._read("object_type, object_id", "hero_user_wx_short_link", "wx_link", by_link)
+            targets = self.link_targets(by_link)
             by_id = defaultdict(list)
             for link, facts in by_link.items():
-                entries = {(row.get("object_type"), _identifier(row.get("object_id"))) for row in links[link]}
-                if len(entries) != 1:
+                identifier, reason = targets[link]
+                if reason:
                     for fact in facts:
-                        fact["reason"] = "短链指向冲突" if entries else "未查到完全匹配的短链"
+                        fact["reason"] = reason
                     continue
-                kind, identifier = entries.pop()
-                if kind != "COMMODITY" or not identifier:
-                    for fact in facts:
-                        fact["reason"] = "短链未指向有效单品"
-                    continue
+                # Even if the index is still syncing, the target narrows which
+                # orders could be affected by this post. It cannot prove a sale.
+                for fact in facts:
+                    fact["commodity_id"] = identifier
                 by_id[identifier].extend(facts)
             stage = "商品索引"
             products = self._read("seller_uid, commodity_title", INTERNAL_INDEX, "commodity_id", by_id)
@@ -138,10 +134,10 @@ class DorisSaleReader:
                         fact["reason"] = "商品索引冲突" if entries else "商品索引缺失"
                         continue
                     seller, title = next(iter(entries))
-                    if seller != fact["seller_uid"]:
-                        fact["reason"] = "商品卖家与发帖商户不符"
+                    if not seller:
+                        fact["reason"] = "商品卖家缺失"
                         continue
-                    fact.update(commodity_id=identifier, commodity_title=title or "")
+                    fact.update(seller_uid=seller, commodity_title=title or "")
                     verified[identifier].append(fact)
             stage = "商品状态"
             states = self._read("commodity_state, is_latest_by_commodity", STATE_TABLE, "commodity_id", verified)

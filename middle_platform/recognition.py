@@ -10,9 +10,9 @@ from copy import deepcopy
 from typing import Callable
 
 from .alliance_recall import ASSISTANT_MENTION_NAMES, MENTION_TOKEN, _mentioned_assistant, has_mention
-from .alliance_specs import (CAPACITY, CHANNEL, COLOR_PATTERN, LOCATION, MEMORY_LABEL, MEMORY_PAIR, NON_MODEL_SUFFIX,
-                             STORAGE, _colors, normalized_choice, without_gifts)
-from .contracts import IntegrationUnavailable, JsonEndpoint, validate_filters, validate_snapshot
+from .alliance_specs import (APPLE_SHORT, BRAND_PATTERN, CAPACITY, CHANNEL, COLOR_PATTERN, LOCATION, MEMORY_LABEL,
+                             MEMORY_PAIR, NON_MODEL_SUFFIX, PHONE, STORAGE, _colors, normalized_choice, without_gifts)
+from .contracts import IntegrationUnavailable, JsonEndpoint, filter_branches, validate_filters, validate_snapshot
 from .inbound import extract_source_links
 from .phone_catalog import model_aliases, normalize_name, trade_catalog_lookup
 from .purchase import (PURCHASE_PROMPT, PURCHASE_RESULT_SCHEMA, PurchaseValidationError, explicit_brand_in_text,
@@ -321,14 +321,19 @@ class ControlledRecognizer:
         raise IntegrationUnavailable("trade recognition exhausted its tool-call budget")
 
 
-def _preserves_purchase_conditions(request, filters):
+_SHARED = re.compile(r"(?:全部|统一|所有|均|都)(?:是|需?要|需|为)?")
+_LABEL_BEFORE_SHARED = re.compile(
+    rf"(预算|价格|价位|单价|报价|电池(?:健康(?:度)?)?|保修|质保|运行内存|运存|容量|内存)\s*({_SHARED.pattern})")
+
+
+def _stated_specs(request, filters):
     """Check the direct request only; never synthesize filters from batch text."""
     source = without_gifts(unicodedata.normalize("NFKC", request).casefold())
     bare = r"(?:32|64|128|256|512|1024|2048|4096)"
     spec = rf"(?:{COLOR_PATTERN.pattern}|{STORAGE}|{MEMORY_PAIR.pattern}|{bare}(?![\d.]|{NON_MODEL_SUFFIX}))"
     if (re.search(rf"(?:不要|不收|不考虑|不接受|排除|不是|非|除了?)\s*{spec}", source)
             or re.search(rf"{spec}\s*(?:不要|不收|不考虑|除外)(?=$|[\s,。;!?、])", source)):
-        return False
+        return None
     capacities = set(CAPACITY.findall(MEMORY_LABEL.sub(" ", MEMORY_PAIR.sub(" ", source))))
     memory = set(MEMORY_LABEL.findall(source))
     for ram, size in MEMORY_PAIR.findall(source):
@@ -337,13 +342,14 @@ def _preserves_purchase_conditions(request, filters):
     aliases = tuple(alias for model in filters.get("model_options", [filters]) if model.get("brand") and model.get("model")
                     for alias in model_aliases(model))
     number = (rf"(?<![\d.]){bare}(?!{NON_MODEL_SUFFIX}|\s*(?:版|毫安|mah|瓦|w|次))"
-              rf"(?=(?:的(?:就行|就可以)?)?(?:$|[\s,;!?。]|{COLOR_PATTERN.pattern}))")
+              rf"(?=的(?:机器|手机|机子)|(?:的(?:就行|就可以)?)?(?:$|[\s,;!?。、/或]|{COLOR_PATTERN.pattern}))")
     for match in re.finditer(number, source):
         before = source[max(0, match.start() - 200):match.start()].rstrip(" ,:")
-        prefix = normalize_name(before).removesuffix("要")
-        if prefix.endswith(("预算", "价格", "价位", "报价", "电池", "电池容量", "数量", "版本", "系统", "运存", "运行内存", "¥")):
+        prefix = re.sub(r"(?:需?要|为|是)$", "", normalize_name(before))
+        if prefix.endswith(("预算", "价格", "价位", "单价", "报价", "电池", "电池容量", "数量", "版本", "系统", "运存", "运行内存", "¥")):
             continue
         if (prefix.endswith(aliases) or prefix.endswith(("容量", "内存")) or before.endswith("只要")
+                or re.search(rf"{_SHARED.pattern}$", prefix)
                 or re.search(rf"(?:{LOCATION.pattern})$", prefix)
                 or (re.search(rf"(?:{COLOR_PATTERN.pattern})$", prefix) and _colors(before)[0])
                 or COLOR_PATTERN.match(source, match.end())
@@ -363,19 +369,25 @@ def _preserves_purchase_conditions(request, filters):
         link = r"\s*(?:的\s*)?(?:需?要\s*)?"
         pairs = re.findall(rf"{storage}{link}{color}|{color}{link}{storage}", color_source)
         if len({normalized_choice("capacity", first or last) for first, last in pairs}) > 1:
-            return False
+            return None
     unrestricted = {before or after for before, after in re.findall(
         r"(颜色|容量|运存)\s*(?:不限|不挑|随意|都行)|(?:不限|不挑)\s*(颜色|容量|运存)", source)}
-    for field, values, label in (("color", colors, "颜色"), ("capacity", capacities, "容量"),
-                                 ("memory", memory, "运存")):
-        proposed = [filters[field]] if field in filters else filters.get("options", {}).get(field, [])
-        if label in unrestricted:
-            if proposed:
-                return False
-            continue
-        if {normalized_choice(field, value) for value in values} != {normalized_choice(field, value) for value in proposed}:
-            return False
-    return True
+    return {field: {normalized_choice(field, value) for value in values}
+            for field, values, label in (("color", colors, "颜色"), ("capacity", capacities, "容量"),
+                                         ("memory", memory, "运存")) if values and label not in unrestricted}
+
+
+def _proposed_specs(filters):
+    result = {}
+    for field in ("color", "capacity", "memory"):
+        values = [filters[field]] if field in filters else filters.get("options", {}).get(field, [])
+        if values:
+            result[field] = {normalized_choice(field, value) for value in values}
+    return result
+
+
+def _preserves_purchase_conditions(request, filters):
+    return _stated_specs(request, filters) == _proposed_specs(filters)
 
 
 _LIMIT = re.compile(
@@ -388,20 +400,20 @@ _LIMIT = re.compile(
 _ORIGINAL_REQUEST = re.compile(r"(?:非|不是)?(?:全原装?|原机(?!型)|原装(?!屏|电池|配件|充电|壳))")
 
 
-def _preserves_purchase_limits(request, filters):
+def _stated_limits(request):
     """Reject unsupported constraints, missing evidence and model-invented limits before recall."""
     source = without_gifts(unicodedata.normalize("NFKC", request).casefold())
+    limits = {}
     for field, pattern in (("location", LOCATION), ("purchase_channel", CHANNEL), ("original", _ORIGINAL_REQUEST)):
         stated = set()
         for match in pattern.finditer(source):
             if (re.search(r"(?:不要|不收|不考虑|不接受|排除|无需|不要求|不是|非|除了?)\s*$", source[:match.start()])
                     or re.match(r"\s*(?:不要|不收|除外)", source[match.end():])):
-                return False
+                return None
             value = match[0] if field != "original" else not match[0].startswith(("非", "不是"))
             stated.add(value)
-        if stated != ({filters[field]} if field in filters else set()):
-            return False
-    limits = set()
+        if stated:
+            limits[field] = stated
     for match in _LIMIT.finditer(source):
         unit = match["unit"]
         lower = match["minimum"] or match["above"]
@@ -416,15 +428,134 @@ def _preserves_purchase_limits(request, filters):
         else:
             continue
         if lower and upper:
-            return False
+            return None
         if match["upper"]:
-            limits.add((field + "_min", float(match["amount"])))
-            limits.add((field + "_max", float(match["upper"])))
+            limits.setdefault(field + "_min", set()).add(float(match["amount"]))
+            limits.setdefault(field + "_max", set()).add(float(match["upper"]))
         else:
             suffix = "_min" if lower or not upper and field != "price" else "_max"
-            limits.add((field + suffix, float(match["amount"])))
-    return limits == {(key, filters[key]) for key in ("price_min", "price_max", "battery_min", "battery_max",
-                                                      "warranty_days_min") if key in filters}
+            limits.setdefault(field + suffix, set()).add(float(match["amount"]))
+    return limits
+
+
+def _proposed_limits(filters):
+    return {key: {filters[key]} for key in ("price_min", "price_max", "battery_min", "battery_max", "warranty_days_min",
+                                           "location", "purchase_channel", "original") if key in filters}
+
+
+def _preserves_purchase_limits(request, filters):
+    return _stated_limits(request) == _proposed_limits(filters)
+
+
+def _model_anchors(source, intent):
+    """Locate each verified model once without using numbers in prices, quantities or specifications."""
+    choices = intent.get("model_options", [intent])
+    anchors = []
+    remaining = source
+    for index, option in sorted(enumerate(choices), key=lambda pair: len(normalize_name(pair[1]["filters"]["model"])),
+                                reverse=True):
+        word = normalize_name(option.get("model_name", ""))
+        names = {alias for alias in model_aliases(option["filters"]) if alias.endswith(word)}
+        if word:
+            names.add(word)
+        for name in sorted(names, key=len, reverse=True):
+            pattern = r"[\s_\-·.()\[\]]*".join(map(re.escape, name))
+            if name.isdecimal():
+                pattern = rf"(?<![\d.]){pattern}(?![\d.+]|{NON_MODEL_SUFFIX})"
+            match = re.search(pattern, remaining)
+            if match:
+                prefix = re.search(rf"({BRAND_PATTERN})\s*$", source[:match.start()])
+                if prefix and normalized_choice("brand", prefix[1]) != normalized_choice("brand", option["filters"]["brand"]):
+                    return []
+                anchors.append((match.start(), index))
+                remaining = remaining[:match.start()] + "\0" * len(match[0]) + remaining[match.end():]
+                break
+        else:
+            return [(0, 0)] if len(choices) == 1 else []
+    if PHONE.search(remaining) or APPLE_SHORT.search(remaining):
+        return []
+    connector = r"(?:[、/和与及]|以及|还有(?:一台)?|或[者是]?)"
+    if re.search(rf"(?:\0\s*,?|{connector})\s*[12]\d(?![\d.a-z]|\s*[+g]|{NON_MODEL_SUFFIX})", remaining):
+        return []
+    return sorted(anchors)
+
+
+def _stated_constraints(text, filters):
+    specs = _stated_specs(text, filters)
+    limits = _stated_limits(text)
+    return None if specs is None or limits is None else {**specs, **limits}
+
+
+def _preserves_request(request, intent, filters):
+    source = unicodedata.normalize("NFKC", request).casefold()
+    source = _LABEL_BEFORE_SHARED.sub(r"\2\1", source)
+    anchors = _model_anchors(source, intent)
+    if not anchors:
+        return False
+    if len(anchors) == 1:
+        return _preserves_purchase_conditions(source, filters) and _preserves_purchase_limits(source, filters)
+    branches = filter_branches(filters)
+    first = source[:anchors[0][0]]
+    prefix = _stated_constraints(first, filters)
+    last = source[anchors[-1][0]:]
+    common = _SHARED.search(last)
+    suffix = _stated_constraints(last[common.start():], filters) if common else {}
+    if prefix is None or suffix is None:
+        return False
+    shared = prefix.copy() if _SHARED.search(first) else {}
+    if any(field in shared and shared[field] != values for field, values in suffix.items()):
+        return False
+    shared.update(suffix)
+    facts = []
+    required = []
+    for position, (start, index) in enumerate(anchors):
+        end = anchors[position + 1][0] if position + 1 < len(anchors) else len(source)
+        part = source[start if position else 0:end]
+        branch = branches[index]
+        if position and source[start].isdecimal() and branch["brand"] != branches[anchors[position - 1][1]]["brand"]:
+            return False
+        stated = _stated_constraints(part, branch)
+        if stated is None:
+            return False
+        facts.append(stated)
+        required.append({**_proposed_specs(branch), **_proposed_limits(branch)})
+    for field in set().union(*facts, *required):
+        stated = [fields.get(field) for fields in facts]
+        proposed = [fields.get(field) for fields in required]
+        if field in shared and any(value != shared[field] for value in proposed):
+            return False
+        if all(value == proposed[0] for value in proposed):
+            if (not stated[-1] and field not in prefix) or any(value and value != proposed[0] for value in stated):
+                return False
+        elif stated != proposed or not any(facts[:-1]):
+            return False
+    return True
+
+
+def _lift_common_conditions(filters):
+    models = filters["model_options"]
+    for field in models[0].keys() - {"brand", "model", "options"}:
+        value = models[0][field]
+        if all(model.get(field) == value for model in models):
+            filters[field] = value
+            for model in models:
+                del model[field]
+    for field, values in list(models[0].get("options", {}).items()):
+        if all(model.get("options", {}).get(field) == values for model in models):
+            filters.setdefault("options", {})[field] = values
+            for model in models:
+                del model["options"][field]
+                if not model["options"]:
+                    del model["options"]
+
+
+def _purchase_filters(item):
+    filters = {**item.get("filters", {}), **item.get("requirements", {})}
+    if item.get("options"):
+        filters["options"] = item["options"]
+    if "memory" in item:
+        filters["memory"] = item["memory"]
+    return filters
 
 
 class CatalogPurchaseTradeRecognizer:
@@ -486,40 +617,35 @@ class CatalogPurchaseTradeRecognizer:
                 return result("needs_review", reason="purchase_intent_unresolved")
             return result("no_draft")
         raw_intent = evidence["intent"] = purchase["intents"][0]
-        requirements = raw_intent.get("requirements", {})
-        supported = {"original", "location", "purchase_channel", "battery_min", "battery_max", "warranty_days_min"}
-        if raw_intent.get("needs_review") or set(requirements) - supported:
+        if raw_intent.get("needs_review"):
             return result("needs_review", reason="unsupported_conditions")
-        filters = dict(raw_intent.get("filters", {}))
-        filters.update(requirements)
-        if raw_intent.get("options"):
-            filters["options"] = raw_intent["options"]
+        filters = _purchase_filters(raw_intent)
         if "model_options" in raw_intent:
             choices = []
             for option in raw_intent["model_options"]:
                 identity = option.get("catalog_model_id")
-                selected_filters = option.get("filters", {})
+                selected_filters = _purchase_filters(option)
                 if (not identity or not selected_filters.get("brand") or not selected_filters.get("model")
                         or any(candidate["model_id"] != identity for candidate in option.get("model_candidates", []))):
                     return result("needs_review", reason="model_option_unresolved")
                 if "version" in option and not self._has_version(selected_filters["model"], option["version"]):
                     return result("needs_review", reason="version_not_in_model")
-                choices.append(dict(selected_filters))
+                choices.append(selected_filters)
             filters["model_options"] = choices
         selected = raw_intent.get("catalog_model_id")
         if "model_options" not in raw_intent and (not selected or not filters.get("brand") or not filters.get("model")
                 or any(candidate["model_id"] != selected for candidate in raw_intent.get("model_candidates", []))):
             return result("needs_review", reason="model_unresolved")
-        if "memory" in raw_intent:
-            filters["memory"] = raw_intent["memory"]
         try:
             filters = validate_filters(filters)
         except (ValueError, OverflowError):
             return result("needs_review", reason="unsupported_conditions")
         if "version" in raw_intent and not self._has_version(filters["model"], raw_intent["version"]):
             return result("needs_review", reason="version_not_in_model")
-        if request and not (_preserves_purchase_conditions(request, filters) and _preserves_purchase_limits(request, filters)):
+        if request and not _preserves_request(request, raw_intent, filters):
             return result("needs_review", reason="unsupported_conditions")
+        if "model_options" in filters:
+            _lift_common_conditions(filters)
         intent = {"intent": "buy", "filters": filters}
         if "quantity" in raw_intent:
             intent["quantity"] = raw_intent["quantity"]

@@ -1,8 +1,10 @@
 """Offline unit coverage for demand-side alliance recall and recommendation."""
 
 import json
+import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
 import pytest
@@ -69,7 +71,7 @@ def completion(content):
 class Harness:
     def __init__(self, tmp_path, *, sending=True, send_enabled=True, work=("00:00", "24:00"),
                  candidates=None, observed_at=100.0, complete=True, pool_fail=False,
-                 recommendation=None, model="deepseek-v4-flash", link="#小程序://侠客汇/TEST",
+                 recommendation=None, model="deepseek-flash", link="#小程序://侠客汇/TEST",
                  live=False):
         self.clock = Clock()
         self.store = TradeStore(str(tmp_path / "trade.sqlite3"), ROUTE["scope"], clock=self.clock)
@@ -156,6 +158,23 @@ def test_check_matches_and_stores_recommendation(tmp_path):
     assert record["text"] == "已按 15 Pro 256G，为您找到 1 台，点合集看全部："
     again = harness.recall.check(demand, ROUTE)
     assert again["checked_at"] == record["checked_at"] and len(harness.model_calls) == 1
+
+
+@pytest.mark.parametrize("model,limit", [("deepseek-flash", 4096), ("other-model", 1024)])
+def test_recommendation_options_are_specific_to_deepseek_flash(tmp_path, caplog, model, limit):
+    caplog.set_level(logging.INFO, logger="middle_platform.alliance_recall.recommendation")
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)], model=model)
+    record = harness.recall.check(harness.demand(harness.source_event()["event_id"]), ROUTE)
+    request, = harness.model_calls
+    diagnostic, = recommendation_logs(caplog)
+    assert request["model"] == record["recommendation"]["model"] == model
+    assert harness.recall.status()["recommendation_model"] == model
+    assert request["max_tokens"] == diagnostic["max_tokens"] == limit
+    if model == "deepseek-flash":
+        assert request["thinking"] == {"type": "disabled"}
+        assert diagnostic["thinking"] == "disabled"
+    else:
+        assert "thinking" not in request and diagnostic["thinking"] is None
 
 
 def test_check_empty_when_pool_complete_and_no_candidates(tmp_path):
@@ -258,6 +277,133 @@ def test_model_failure_falls_back_to_top_candidates(tmp_path):
     assert record["state"] == "matched"
     assert record["recommendation"]["selected"][0]["id"] == "2001"
     assert record["text"] == "已按 15 Pro 256G，为您找到 1 台，点合集看全部："
+
+
+def recommendation_logs(caplog):
+    return [json.loads(entry.getMessage().removeprefix("alliance_recommendation "))
+            for entry in caplog.records if entry.getMessage().startswith("alliance_recommendation ")]
+
+
+def test_recommendation_logs_truncation_once_without_content(tmp_path, caplog):
+    response = completion("")
+    response["choices"][0].update(finish_reason="length", message={"content": "", "reasoning_content": "PRIVATE"})
+    response["usage"] = {"prompt_tokens": 1234, "completion_tokens": 1024, "total_tokens": 2258,
+                         "completion_tokens_details": {"reasoning_tokens": 1024, "extra": "PRIVATE"},
+                         "unknown": "PRIVATE"}
+    harness = Harness(tmp_path, candidates=[candidate(title="PRIVATE")], recommendation=[response])
+    demand = harness.demand(harness.source_event(text="PRIVATE")["event_id"])
+    record = harness.recall.check(demand, ROUTE)
+    assert record["recommendation"]["status"] == "invalid_response"
+    assert record["recommendation"]["selected"][0]["id"] == "2001"
+    harness.recall.check(demand, ROUTE)
+    assert harness.recall.send_due() == 1
+    diagnostic, = recommendation_logs(caplog)
+    assert diagnostic["request_ref"] == record["request_token"][:16]
+    assert diagnostic["finish_reason"] == "length" and diagnostic["failure_branch"] == "finish_reason"
+    assert diagnostic["content_type"] == "string" and diagnostic["content_length"] == 0
+    assert diagnostic["usage"] == {"prompt_tokens": 1234, "completion_tokens": 1024, "total_tokens": 2258,
+                                   "reasoning_tokens": 1024}
+    assert diagnostic["max_tokens"] == harness.model_calls[0]["max_tokens"]
+    assert all(token not in caplog.text for token in ("PRIVATE", ROUTE["group_id"], record["request_token"]))
+
+
+@pytest.mark.parametrize("response,branch", [
+    ({"error": {"message": "PRIVATE"}}, "provider_error"),
+    ({"choices": []}, "invalid_choices"),
+    ({"choices": [{}]}, "invalid_message"),
+    ({"choices": [{"message": {}}]}, "missing_content"),
+    (completion(None), "invalid_content_type"),
+    (completion(" "), "empty_content"),
+    (completion("PRIVATE {"), "invalid_json"),
+    (completion('{"selected": PRIVATE}'), "invalid_json"),
+    (completion('{}'), "missing_selected"),
+    (completion('{"selected":"PRIVATE"}'), "invalid_selected_type"),
+    (completion('{"selected":[true]}'), "invalid_index_type"),
+    (completion('{"selected":[1]}'), "index_out_of_range"),
+    (completion('{"selected":[0,0]}'), "duplicate_index"),
+    (completion(json.dumps({"selected": list(range(16))})), "too_many_selected"),
+    (completion('{"selected":[0],"reason":null}'), "invalid_reason_type"),
+    (completion(json.dumps({"selected": [0], "reason": "PRIVATE" * 30})), "reason_too_long"),
+    (completion('{"selected":[0],"text":null}'), "invalid_text_type"),
+    (completion(json.dumps({"selected": [0], "text": "PRIVATE" * 50})), "text_too_long"),
+    (completion(json.dumps({"selected": [0], "text": "PRIVATE\0"})), "unprintable_text"),
+])
+def test_recommendation_reports_specific_validation_branch(tmp_path, caplog, response, branch):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[response])
+    record = harness.recall.check(harness.demand(harness.source_event()["event_id"]), ROUTE)
+    diagnostic, = recommendation_logs(caplog)
+    assert diagnostic["failure_branch"] == branch
+    assert diagnostic["status"] == record["recommendation"]["status"] == "invalid_response"
+    assert "PRIVATE" not in caplog.text
+
+
+@pytest.mark.parametrize("selected,status", [([0], "recommended"), ([], "declined")])
+def test_valid_recommendation_diagnostics_exclude_output_and_unknown_usage(tmp_path, caplog, selected, status):
+    caplog.set_level(logging.INFO, logger="middle_platform.alliance_recall.recommendation")
+    content = json.dumps({"selected": selected, "reason": "PRIVATE中文"}, ensure_ascii=False)
+    response = completion(content)
+    response["choices"][0]["finish_reason"] = "stop"
+    response["usage"] = {"prompt_tokens": True, "completion_tokens": -1, "total_tokens": "PRIVATE",
+                         "completion_tokens_details": "PRIVATE"}
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[response])
+    record = harness.recall.check(harness.demand(harness.source_event()["event_id"]), ROUTE)
+    diagnostic, = recommendation_logs(caplog)
+    assert diagnostic["status"] == record["recommendation"]["status"] == status
+    assert diagnostic["failure_branch"] is None and diagnostic["finish_reason"] == "stop"
+    assert diagnostic["content_type"] == "string" and diagnostic["content_length"] == len(content)
+    assert diagnostic["usage"] == {} and "PRIVATE" not in caplog.text
+
+
+def test_recommendation_does_not_log_unknown_finish_reason_or_transport_errors(tmp_path, caplog):
+    response = completion([{"text": "PRIVATE"}])
+    response["choices"][0]["finish_reason"] = "PRIVATE\nstop"
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[response])
+    demand = harness.demand(harness.source_event()["event_id"])
+    harness.recall.check(demand, ROUTE)
+    harness.recall.endpoint.request = Mock(side_effect=OSError("PRIVATE"))
+    harness.recall.check(demand, ROUTE, force=True)
+    invalid, unavailable = recommendation_logs(caplog)
+    assert invalid["finish_reason"] == "other" and invalid["content_type"] == "array"
+    assert unavailable["status"] == "unavailable" and unavailable["failure_branch"] == "request_failed"
+    assert unavailable["content_type"] == "missing" and unavailable["usage"] == {}
+    assert "PRIVATE" not in caplog.text
+
+
+@pytest.mark.parametrize("selected,status", [([], "declined"), ([1], "recommended")])
+def test_diagnostics_preserve_existing_wrapped_json_selection(tmp_path, caplog, selected, status):
+    caplog.set_level(logging.INFO, logger="middle_platform.alliance_recall.recommendation")
+    content = [json.dumps({"selected": selected})]
+    harness = Harness(tmp_path, candidates=[candidate(), candidate("2002")], recommendation=[completion(content)])
+    record = harness.recall.check(harness.demand(harness.source_event()["event_id"]), ROUTE)
+    assert record["recommendation"]["status"] == status
+    assert [item["id"] for item in record["recommendation"]["selected"]] == (["2002"] if selected else [])
+    diagnostic, = recommendation_logs(caplog)
+    assert diagnostic["content_type"] == "array" and diagnostic["content_length"] == 1
+
+
+def test_concurrent_recommendation_logs_correlate_with_saved_requests(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="middle_platform.alliance_recall.recommendation")
+    harness = Harness(tmp_path, candidates=[candidate()])
+    barrier = threading.Barrier(2)
+
+    def request(method, path, body):
+        capacity = json.loads(body["messages"][1]["content"])["filters"]["capacity"]
+        barrier.wait(timeout=5)
+        if capacity == "256G":
+            return {"choices": [{"finish_reason": "length", "message": {"content": ""}}]}
+        return completion(RECOMMENDED)
+
+    harness.recall.endpoint.request = request
+    demands = [harness.demand(harness.source_event(message_id=capacity)["event_id"], demand_id=capacity,
+                              filters={"model": "iPhone 15 Pro", "capacity": capacity})
+               for capacity in ("256G", "512G")]
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(harness.recall.check, demand, ROUTE) for demand in demands]
+        records = [future.result(timeout=10) for future in futures]
+    diagnostics = recommendation_logs(caplog)
+    assert len(diagnostics) == 2
+    assert {item["request_ref"]: item["status"] for item in diagnostics} == {
+        records[0]["request_token"][:16]: "invalid_response", records[1]["request_token"][:16]: "recommended"}
 
 
 def test_refresh_active_skips_paused_and_unrouted_demands(tmp_path):

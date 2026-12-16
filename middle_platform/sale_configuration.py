@@ -33,7 +33,7 @@ def _validate(values):
     for key, value in values.items():
         if key == "fast_minutes" and "prompt" not in values:
             if type(value) is not int or not 1 <= value <= 10:
-                raise ValueError("成交用时显示上限须为 1 至 10 分钟的整数")
+                raise ValueError("“秒出”时间上限须为 1 至 10 分钟的整数")
         elif key == "prompt":
             if (not isinstance(value, str) or not value.strip() or len(value) > 2000
                     or any(not c.isprintable() and c not in "\n\r\t" for c in value)):

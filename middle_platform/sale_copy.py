@@ -158,11 +158,6 @@ def sale_sku(item, trade):
     return f"{model} {size}".strip() if model else ""
 
 
-def _duration(seconds):
-    minutes, seconds = divmod(seconds, 60)
-    return (f"{minutes}分钟" if minutes else "") + (f"{seconds}秒" if seconds else "")
-
-
 def compose_sale(trade, route, settings, items, number):
     """The original post determines the format even when only one of several items sold."""
     if not items:
@@ -170,17 +165,17 @@ def compose_sale(trade, route, settings, items, number):
     multi = len(items) > 1 or items[0].get("slot_count", 1) > 1
     limit = min(10, settings.get("fast_minutes", 10)) * 60
     lines = []
-    timed = False
+    has_fast_sale = False
     for item in items:
         line = "已售"
         seconds = item.get("elapsed_seconds")
         if type(seconds) is int and 0 < seconds <= limit:
-            line = f"发布商品后仅用{_duration(seconds)}就卖出了"
-            timed = True
+            line = "秒出"
+            has_fast_sale = True
         if multi:
             sku = sale_sku(item, trade)
             if not sku:
                 raise ValueError("多品帖缺少可核实的商品规格")
             line = f"{sku} {line}"
         lines.append(line)
-    return {"text": "\n".join(lines), "types": ["fast" if timed else "normal"], "ai": False}
+    return {"text": "\n".join(lines), "types": ["fast" if has_fast_sale else "normal"], "ai": False}

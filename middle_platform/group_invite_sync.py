@@ -18,6 +18,7 @@ from integrations.group_invite_sync.sync_group_members import (  # noqa: E402
     probe_weling_client,
     validate_weling_base_url,
 )
+from integrations.group_invite_sync.tag_contacts import SIGNUP_ADVISORS
 
 
 SYNC_APP_TOKEN = "CynNbLb2aaxk25sDCOAcDR5bncd"
@@ -34,6 +35,20 @@ DEFAULT_VALUES = {
 }
 CONFIG_FIELDS = frozenset(DEFAULT_VALUES)
 MAX_ACCOUNTS = 16
+
+SIGNUP_TAGS = (
+    "侠客联盟小程序-识图扫码用户",
+    "侠客汇APP跳转资源顾问入口【指引去小程序】",
+    "侠客联盟小程序-发商品底部试图扫码用户",
+)
+SIGNUP_TABLE = "https://zhuanspirit.feishu.cn/base/NCnib1SUpaLwcJs1lgUczDFantc?table=tblQ0joggKtBALZz"
+
+
+def default_tag_schedule():
+    return {"version": 0, "enabled": False, "interval_minutes": 30, "next_run_at": None,
+            "last_run": None, "last_success_at": None,
+            "request": {"target": SIGNUP_TABLE, "tags": list(SIGNUP_TAGS), "accounts": dict(SIGNUP_ADVISORS)}}
+
 
 INVITE_DEFAULT_VALUES = {
     "enabled": False,
@@ -73,8 +88,11 @@ def _clean_account(account) -> dict:
     if binding and (not binding.isdigit() or len(binding) > 32):
         raise ValueError(f"账号 {name} 的绑定 user_id 须为纯数字")
     enabled = bool(account.get("enabled", True))
+    timeout = account.get("weiling_timeout_seconds", 5)
+    if type(timeout) is not int or not 1 <= timeout <= 30:
+        raise ValueError("WeLing 请求超时须为 1-30 秒的整数")
     return {"name": name, "base_url": base_url, "client_id": client_id,
-            "binding_user_id": binding, "enabled": enabled}
+            "binding_user_id": binding, "enabled": enabled, "weiling_timeout_seconds": timeout}
 
 
 def validate_values(payload, *, keep_cookie: str = "") -> dict:
@@ -109,8 +127,8 @@ def test_account(account: dict, *, probe_max_clients: int = 16,
     cleaned = _clean_account(account)
     try:
         client_id, info = probe_weling_client(cleaned["base_url"], cleaned["binding_user_id"],
-                                              cleaned["client_id"], max_clients=probe_max_clients,
-                                              timeout=probe_timeout)
+                                                  cleaned["client_id"], max_clients=probe_max_clients,
+                                                  timeout=cleaned["weiling_timeout_seconds"])
     except Exception as exc:  # 网络/校验错误统一转为结果，不向界面抛出
         return {"ok": False, "error": str(exc), "client_id": None,
                 "user_id": "", "username": ""}
@@ -150,6 +168,27 @@ def execute_sync(values: dict) -> tuple[dict, list[str]]:
 
     stats = sync_group_members.run_sync(config, reporter=report)
     return stats, lines
+
+
+def tag_sync_request(payload, values):
+    from integrations.group_invite_sync import tag_contacts, sync_group_members
+
+    tags = payload.get("tags")
+    if (not isinstance(tags, list) or not 1 <= len(tags) <= 50
+            or any(not isinstance(item, str) or not 1 <= len(item.strip()) <= 200 for item in tags)):
+        raise ValueError("请提供 1 至 50 个微伴企业标签名或标签 ID")
+    if not values.get("weibang_cookie"):
+        raise ValueError("请先在群邀请同步中保存微伴接入配置，无需开启定时同步")
+    target = payload.get("target", "")
+    if target != "" or payload.get("action") != "preview":
+        target, _, table_id = tag_contacts.table_coordinates(target)
+        if table_id in (SYNC_TABLE_ID, SYNC_GROUP_CONFIG_TABLE_ID, SYNC_ROSTER_TABLE_ID,
+                        sync_group_members.USER_CONFIG["feishu_account_swap_table_id"]):
+            raise ValueError("请使用独立的客户名单数据表，避免影响群邀请相关记录")
+    selections = payload.get("accounts")
+    tag_contacts.select_accounts(selections, values["accounts"])
+    return {"tags": list(dict.fromkeys(item.strip() for item in tags)), "target": target,
+            "accounts": {key: value.strip() for key, value in selections.items()}}
 
 
 def validate_invite_values(payload) -> dict:

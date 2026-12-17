@@ -463,6 +463,14 @@ function applyGroupInviteSync(store, snapshot) {
   }
   store.version = snapshot.version;
   store.snapshot = snapshot;
+  const schedule = snapshot.tag_schedule;
+  const previous = schedule?.enabled ? schedule : snapshot.tag_sync || schedule;
+  if (!store.tagDirty || schedule?.enabled) {
+    const request = previous?.request;
+    store.tagDraft = {tags: list(request?.tags).join("\n"), target: request?.target || "",
+      accounts: {...request?.accounts}, interval_minutes: previous?.interval_minutes ?? 30};
+    store.tagDirty = false;
+  }
   store.draft = {
     enabled: snapshot.values?.enabled === true,
     interval_minutes: snapshot.values?.interval_minutes ?? 30,
@@ -473,6 +481,7 @@ function applyGroupInviteSync(store, snapshot) {
       client_id: account.client_id ?? "",
       binding_user_id: account.binding_user_id || "",
       enabled: account.enabled !== false,
+      timeout_seconds: account.weiling_timeout_seconds ?? 5,
     })),
     reason: "",
   };
@@ -979,6 +988,122 @@ async function useWecomRules(ctx, action, element) {
   }
 }
 
+function renderTagContacts(ctx) {
+  if (!admin(ctx) || mobile() || !environment(ctx).connected || environment(ctx).synthetic) return "";
+  const store = groupInviteSyncState(ctx);
+  const draft = store.tagDraft;
+  const snapshot = store.snapshot;
+  const schedule = snapshot?.tag_schedule;
+  const active = schedule?.enabled === true;
+  const job = snapshot?.tag_sync || schedule?.last_run;
+  const stats = job?.stats;
+  const busy = Boolean(store.tagBusy || schedule?.running || job?.running || store.busy);
+  const accounts = list(snapshot?.values?.accounts).filter(account => account.enabled && account.binding_user_id);
+  const unavailable = Object.keys(draft?.accounts || {}).filter(binding => !accounts.some(account => account.binding_user_id === binding));
+  const options = {draft: "tag-contacts", disabled: busy || active};
+  const ready = snapshot?.cookie_set && Object.keys(draft?.accounts || {}).length && !store.dirty && !store.conflicted;
+  const canWrite = ready && job?.ok && job.action === "preview" && job.version === store.version && !store.tagDirty && Boolean(draft?.target.trim());
+  const summary = stats ? `<div class="admin-history" role="status">
+    <strong>${job.action === "preview" ? "预览完成，尚未写入" : "已写入并核对"} · ${stats.rows} 行</strong>
+    <p>${escape(ctx, Object.entries(stats.tags).map(([label, count]) => `${label} ${count} 人`).join(" · "))}</p>
+    <p>微零昵称已匹配 ${stats.matched} · 冲突 ${stats.conflict} · 待匹配 ${stats.unmatched}</p>
+    ${stats.signup_matched !== undefined ? `<p>端内昵称关联 ${stats.signup_matched} · 疑似已报名 ${stats.signup_reported} · 疑似未报名 ${stats.signup_not_reported} · 重名待核实 ${stats.signup_conflict} · 未匹配 ${stats.signup_unmatched}${stats.signup_needs_review ? ` · 待核实 ${stats.signup_needs_review}` : ""}</p>` : ""}
+    <p>微伴提供 wm ID ${stats.weiban_wm ?? 0} · 关联后仍缺 wm ID ${stats.missing_wm ?? 0}</p>
+    ${stats.unavailable_accounts?.length ? notice(ctx, `以下账号的好友列表暂不可用，已保留报名信息，后续同步会再次核对。${stats.unavailable_accounts.map(binding => draft.accounts[binding] || binding).join("、")}`, "warning") : ""}
+    ${stats.signup_conflict ? notice(ctx, "重名未自动关联端内 UID，请在飞书核对。", "warning") : ""}
+    ${stats.signup_needs_review ? notice(ctx, `${stats.signup_needs_review} 条缺少可用昵称或端内为默认占位，已标为待核实。`, "warning") : ""}
+    ${stats.signup_unmatched ? notice(ctx, "未匹配到端内用户不等于未报名；请在端内报名表核对。", "warning") : ""}
+    ${stats.missing_wm ? notice(ctx, "缺少 wm ID 的报名记录仍保留，external_userid 留空。", "warning") : ""}
+    ${stats.created === undefined ? notice(ctx, "本次仅核对名单。填入飞书链接并重新预览后可写入。") : `<p>新增 ${stats.created} · 更新 ${stats.updated} · 无变化 ${stats.unchanged}</p>`}
+    ${stats.new_fields?.length ? notice(ctx, `${job.action === "preview" ? "确认后将补充" : "已补充"}字段 ${stats.new_fields.join("、")}`) : ""}
+    ${stats.unmapped ? notice(ctx, `${stats.unmapped} 条未对应到所选企微账号。请核对微伴跟进员工，写入时这些客户的微信 ID 将留空。`, "warning") : ""}
+    ${stats.missing_id ? notice(ctx, `${stats.missing_id} 条缺少微伴客户 ID，按标签分开保留，改名后可能新增。`, "warning") : ""}
+  </div>` : "";
+  return `<section class="card admin-policy-card" aria-labelledby="tag-contacts-title">
+    <div class="admin-card-heading"><div><h2 id="tag-contacts-title">二群、三群报名名单（微伴标签名单）</h2>
+      <p class="muted">任一标签命中即入表，按客户累计报名来源。先按微信昵称核对微零好友，再关联小程序登录 UID 和报名状态；重名不自动选取。只同步名单，不打标、不拉群。</p></div>
+      ${button(ctx, snapshot ? "刷新状态" : "读取账号", "admin-tag-contacts-read", {disabled: store.tagBusy || store.busy || store.dirty, disabledReason: "请先保存账号配置"})}</div>
+    ${store.tagError ? notice(ctx, store.tagError, "warning") : ""}
+    ${!ready ? notice(ctx, "沿用「群邀请同步」已保存的微伴接入和已启用的绑定账号。无需开启群邀请同步。") : ""}
+    ${schedule ? `<div class="admin-automation-toggle"><div><strong>${active ? `每 ${schedule.interval_minutes} 分钟自动更新` : "定时同步未开启"}</strong>
+      <p class="muted">最近成功 ${time(ctx, schedule.last_success_at)} · 下次同步 ${time(ctx, schedule.next_run_at)}</p></div>
+      ${active ? button(ctx, "暂停定时同步", "admin-tag-contacts-pause", {disabled: store.busy || store.tagBusy, disabledReason: "正在处理请求"}) : ""}</div>` : ""}
+    ${draft ? `<form data-admin-form="tag-contacts">
+      <div class="admin-field-grid">
+        <label class="field admin-field"><span>微伴企业标签</span><textarea name="tags" rows="4" required maxlength="10200" data-action="admin-input" data-draft="tag-contacts" placeholder="每行一个标签名或标签 ID"${options.disabled ? " disabled" : ""}>${escape(ctx, draft.tags)}</textarea></label>
+        ${field(ctx, "飞书报名表链接", "target", draft.target, {...options, type: "url", maxlength: 2048, hint: "复制带 table 参数的专用数据表链接。留空可先核对名单。"})}
+        ${field(ctx, "自动更新间隔", "interval_minutes", draft.interval_minutes, {...options, type: "number", min: 5, max: 1440, step: 1, required: true, unit: "分钟", hint: "工作台后端运行时生效，重启后自动恢复。"})}
+      </div>
+      <h3>核对客户的企微账号</h3>
+      <p class="admin-help">按微伴跟进员工限定账号。无跟进员工信息时，仅在勾选的账号中查找。账号信息有误时请先核对绑定。</p>
+      ${unavailable.length ? notice(ctx, "以下账号尚未在同步配置中启用。可先同步微伴报名名单，账号接入后再补好友信息。", "warning") : ""}
+      ${unavailable.map(binding => `<label class="admin-checkbox"><input type="checkbox" checked name="choose" data-action="admin-input" data-draft="tag-contacts" value="${escape(ctx, binding)}"${options.disabled ? " disabled" : ""}>${escape(ctx, draft.accounts[binding])} · ${escape(ctx, binding)}</label>`).join("")}
+      <div class="admin-field-grid">${accounts.map(account => {
+        const binding = account.binding_user_id;
+        const checked = Object.hasOwn(draft.accounts, binding);
+        return `<div><label class="admin-checkbox"><input type="checkbox" name="choose" data-action="admin-input" data-draft="tag-contacts" value="${escape(ctx, binding)}"${checked ? " checked" : ""}${options.disabled ? " disabled" : ""}>${escape(ctx, account.name)} · ${escape(ctx, binding)}</label>
+          ${checked ? field(ctx, "微伴跟进员工（选填）", `staff_${binding}`, draft.accounts[binding], {...options, maxlength: 100}) : ""}</div>`;
+      }).join("")}</div>
+      ${job?.running || schedule?.running ? notice(ctx, job?.action === "preview" ? "正在核对名单，请稍候。" : "正在同步名单。暂停定时后本轮仍会完成。") : ""}
+      ${job?.error ? notice(ctx, job.error, "warning") : ""}
+      ${store.tagDirty && stats ? notice(ctx, "同步范围已调整，请重新预览。") : summary}
+      <footer class="admin-card-footer"><span class="muted">${active ? "暂停后可修改配置，已报名客户会保留。" : "仅更新名单列，保留手工列和历史报名记录。"}</span><div class="actions">
+        ${active ? button(ctx, "立即同步一次", "admin-tag-contacts-run", {disabled: busy || !ready, disabledReason: "请检查已保存账号，或等待当前同步完成"}) : `
+          ${button(ctx, "预览名单", "admin-tag-contacts-preview", {disabled: busy || !ready, disabledReason: "请先读取已保存的微伴和企微账号配置"})}
+          ${button(ctx, "仅写入本次", "admin-tag-contacts-write", {disabled: busy || !canWrite, disabledReason: "请先填写飞书链接并预览名单"})}
+          ${button(ctx, "写入飞书并开启定时", "admin-tag-contacts-enable", {className: "primary", disabled: busy || !canWrite, disabledReason: "请先填写飞书链接并预览名单"})}`}
+      </div></footer>
+    </form>` : ""}
+  </section>`;
+}
+
+async function useTagContacts(ctx, action, element) {
+  const store = groupInviteSyncState(ctx);
+  if (!admin(ctx) || mobile() || store.busy || store.tagBusy) return;
+  const draft = store.tagDraft;
+  const command = action.slice("admin-tag-contacts-".length);
+  const schedule = store.snapshot?.tag_schedule;
+  const submit = ["preview", "write", "enable"].includes(command);
+  const write = command === "write" || command === "enable";
+  if (command !== "pause" && store.dirty) return;
+  if (submit && (!draft || !element.closest("form")?.reportValidity() || (write && (store.tagDirty || !draft.target.trim())))) return;
+  store.tagBusy = true;
+  store.tagError = "";
+  ctx.render();
+  try {
+    if (command === "read") {
+      applyGroupInviteSync(store, await ctx.api(GROUP_INVITE_SYNC_PATH));
+    } else {
+      const body = {action: command, expected_version: store.version, schedule_version: schedule?.version};
+      if (submit) Object.assign(body, {target: draft.target.trim(), interval_minutes: Number(draft.interval_minutes),
+        tags: draft.tags.split(/[\n,，]+/).map(tag => tag.trim()).filter(Boolean), accounts: draft.accounts});
+      if (write) body.preview_id = store.snapshot.tag_sync?.id;
+      const response = await ctx.api(`${GROUP_INVITE_SYNC_PATH}/tag-contacts`, {method: "POST", body});
+      if (command === "pause") {
+        store.snapshot.tag_schedule = (await ctx.api(GROUP_INVITE_SYNC_PATH)).tag_schedule;
+        ctx.toast("已暂停报名名单定时同步");
+        return;
+      }
+      store.snapshot.tag_sync = response;
+      store.tagDirty = false;
+    }
+    ctx.render();
+    for (let attempt = 0; attempt < 60 && (store.snapshot.tag_sync?.running || store.snapshot.tag_schedule?.running); attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      if (groupInviteSyncState(ctx) !== store) return;
+      const result = await ctx.api(GROUP_INVITE_SYNC_PATH);
+      store.snapshot.tag_sync = result.tag_sync;
+      store.snapshot.tag_schedule = result.tag_schedule;
+      if (result.version !== store.version) store.conflicted = true;
+    }
+  } catch (error) {
+    store.tagError = error.message || "未能核对名单同步状态，请刷新后确认。";
+  } finally {
+    store.tagBusy = false;
+    ctx.render();
+  }
+}
+
 function renderGroupInviteSync(ctx) {
   if (!["admin", "operator"].includes(ctx.session?.role)) return "";
   const store = groupInviteSyncState(ctx);
@@ -1005,12 +1130,13 @@ function renderGroupInviteSync(ctx) {
     const testError = store.testErrors?.[index];
     return `<article class="admin-group-invite-account">
       <div class="admin-card-heading"><div><h3>账号 ${index + 1}</h3><p class="muted">多台电脑各自登录企微时，分别添加一个账号；按顺序写入，先写入的 user_id 优先。</p></div>
-        <label class="admin-toggle-label"><input class="admin-toggle" name="account_${index}_enabled" type="checkbox" data-action="admin-input" data-draft="group-invite-sync"${account.enabled ? " checked" : ""}${disabled ? " disabled" : ""}><span>${account.enabled ? "启用" : "停用"}</span></label></div>
+    <label class="admin-toggle-label"><input class="admin-toggle" name="account_${index}_enabled" type="checkbox" data-action="admin-input" data-draft="group-invite-sync"${account.enabled ? " checked" : ""}${disabled ? " disabled" : ""}><span>${account.enabled ? "启用" : "停用"}</span></label></div>
       <div class="admin-field-grid">
         ${field(ctx, GROUP_INVITE_SYNC_ACCOUNT_FIELDS.name, `account_${index}_name`, account.name, {required: true, maxlength: 100, disabled, draft: "group-invite-sync"})}
         ${field(ctx, GROUP_INVITE_SYNC_ACCOUNT_FIELDS.base_url, `account_${index}_base_url`, account.base_url, {required: true, maxlength: 500, disabled, draft: "group-invite-sync"})}
         ${field(ctx, GROUP_INVITE_SYNC_ACCOUNT_FIELDS.client_id, `account_${index}_client_id`, account.client_id, {type: "number", required: true, min: 1, max: 9999, disabled, draft: "group-invite-sync"})}
         ${field(ctx, GROUP_INVITE_SYNC_ACCOUNT_FIELDS.binding_user_id, `account_${index}_binding_user_id`, account.binding_user_id, {maxlength: 32, disabled, draft: "group-invite-sync", hint: "填了之后每次按 11035 探测当前 client_id，漂移自动找回；留空只用上面 client_id。"})}
+        ${field(ctx, "单账号请求超时（秒）", `account_${index}_timeout_seconds`, account.timeout_seconds ?? 5, {type: "number", required: true, min: 1, max: 30, step: 1, disabled, draft: "group-invite-sync", hint: "上游暂不可用时缩短等待时间。"})}
       </div>
       <div class="admin-row-actions">${editable ? button(ctx, "移除账号", "admin-group-invite-sync-remove-account", {className: "ghost admin-warning-text", disabled: busy, data: {index}}) : ""}${button(ctx, "测试连接", "admin-group-invite-sync-test", {disabled: busy, disabledReason: "正在处理请求", data: {index}})}
         ${testResult ? `${testResult.ok ? ctx.badge(`探测成功 · client ${testResult.client_id} · ${testResult.user_id}${testResult.username ? ` · ${testResult.username}` : ""}`, "brand") : ctx.badge(testResult.error, "warning")}` : testError ? ctx.badge(testError, "warning") : ""}</div>
@@ -1042,7 +1168,7 @@ function renderGroupInviteSync(ctx) {
       <p class="admin-help">群与标签映射在飞书「自动拉人群配置」表维护；程序对每个启用行按标签拉微伴客户，再按群名称自动识别 conversation_id。</p>
       <footer class="admin-card-footer"><span class="muted">${nextRun}</span><div class="actions">${button(ctx, "立即执行一次", "admin-group-invite-sync-run", {className: "secondary admin-desktop-write", disabled: busy || conflict || !snapshot || !draft.enabled, disabledReason: busy ? "正在处理请求" : "请先保存并启用配置"})}${editable ? button(ctx, "保存配置", "admin-group-invite-sync-save", {className: "primary admin-desktop-write", disabled: busy || conflict, disabledReason: busy ? "正在处理请求" : conflict ? "请载入最新版本" : "正在处理请求"}) : ""}</footer>
     </form>${runBlock}` : ""}
-  </section>`;
+  </section>${renderTagContacts(ctx)}`;
 }
 
 async function useGroupInviteSync(ctx, action, element) {
@@ -1084,6 +1210,7 @@ async function useGroupInviteSync(ctx, action, element) {
           client_id: Number(account.client_id),
           binding_user_id: String(account.binding_user_id || "").trim(),
           enabled: account.enabled !== false,
+          weiling_timeout_seconds: Number(account.timeout_seconds ?? 5),
         },
       });
     } catch (error) {
@@ -1127,6 +1254,7 @@ async function useGroupInviteSync(ctx, action, element) {
           client_id: Number(account.client_id),
           binding_user_id: String(account.binding_user_id || "").trim(),
           enabled: account.enabled !== false,
+          weiling_timeout_seconds: Number(account.timeout_seconds ?? 5),
         })),
         expected_version: store.version,
         reason: "管理员在自动化策略页调整群邀请同步配置",
@@ -2542,6 +2670,24 @@ async function exportRun(ctx) {
 
 function updateDraft(ctx, element) {
   const value = element.type === "checkbox" ? element.checked : element.value;
+  if (element.dataset.draft === "tag-contacts") {
+    const store = groupInviteSyncState(ctx);
+    const draft = store.tagDraft;
+    if (!draft || store.tagBusy || store.snapshot?.tag_schedule?.enabled || !admin(ctx) || mobile()) return;
+    if (element.name === "choose") {
+      if (value) draft.accounts[element.value] ??= "";
+      else delete draft.accounts[element.value];
+    } else if (element.name.startsWith("staff_")) {
+      draft.accounts[element.name.slice(6)] = value;
+    } else if (["target", "tags", "interval_minutes"].includes(element.name)) {
+      draft[element.name] = value;
+    }
+    store.tagDirty = true;
+    const buttons = element.closest("form")?.querySelectorAll('[data-action="admin-tag-contacts-write"],[data-action="admin-tag-contacts-enable"]');
+    buttons?.forEach(button => { button.disabled = true; });
+    if (element.type === "checkbox") ctx.render();
+    return;
+  }
   if (element.dataset.draft === "sale") return saleInput(ctx, element, value);
   if (element.dataset.draft === "reply-configuration") {
     const store = replyConfigurationState(ctx);
@@ -2709,7 +2855,7 @@ function updateDraft(ctx, element) {
       const parts = element.name.split("_");
       const index = Number(parts[1]);
       const field = parts.slice(2).join("_");
-      if (!Number.isInteger(index) || !Object.hasOwn(GROUP_INVITE_SYNC_ACCOUNT_FIELDS, field) || !draft.accounts[index]) return;
+      if (!Number.isInteger(index) || !(Object.hasOwn(GROUP_INVITE_SYNC_ACCOUNT_FIELDS, field) || field === "timeout_seconds") || !draft.accounts[index]) return;
       draft.accounts[index][field] = value;
     } else if (Object.hasOwn(draft, element.name)) {
       draft[element.name] = value;
@@ -2798,6 +2944,10 @@ export async function handleAdminAction(action, element, ctx) {
   }
   if (action.startsWith("admin-group-invite-sync-")) {
     await useGroupInviteSync(ctx, action, element);
+    return true;
+  }
+  if (action.startsWith("admin-tag-contacts-")) {
+    await useTagContacts(ctx, action, element);
     return true;
   }
   if (action.startsWith("admin-group-invite-")) {

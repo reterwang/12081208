@@ -1,6 +1,7 @@
 """Offline acceptance of the workbench bridge against the original middle platform."""
 import copy
 import socket
+import time
 import urllib.request
 
 import pytest
@@ -130,6 +131,51 @@ class BridgeHarness:
 @pytest.fixture
 def bridge(tmp_path):
     return BridgeHarness(tmp_path)
+
+
+def test_tag_contacts_bridge_forwards_admin_and_stays_separate_from_group_invites(bridge, monkeypatch):
+    from integrations.group_invite_sync import tag_contacts
+
+    bridge.login()
+    manager = bridge.application.extensions["workbench_bridge"]
+    admin = {"role": "admin", "id": "local"}
+    account = {"name": "合成企微", "client_id": 3, "enabled": True, "binding_user_id": "123",
+               "base_url": "http://127.0.0.1:8060/api/client/ExecCommand"}
+    response = bridge.client.put(PREFIX + "/group-invite-sync/settings", headers=bridge.csrf, json={
+        "enabled": False, "_operator": admin, "expected_version": 1, "reason": "离线核对",
+        "weibang_cookie": "offline", "accounts": [account]})
+    assert response.status_code == 200
+    monkeypatch.setattr(tag_contacts, "execute", lambda *_: ({"rows": 2}, "preview"))
+    payload = {"tags": ["测试"], "accounts": {"123": ""}, "action": "preview", "expected_version": 2,
+               "target": "https://demo.feishu.cn/base/BB?table=tblAA", "_operator": admin}
+    path = "/group-invite-sync/tag-contacts"
+    assert bridge.post(path, {**payload, "_operator": {**admin, "role": "operator"}}).status_code == 403
+    response = bridge.post(path, payload)
+    assert response.status_code == 200, response.text
+    manager._tag_sync_thread.join(timeout=3)
+    snapshot = bridge.client.get(PREFIX + "/group-invite-sync?operator_role=admin&operator_id=local").json
+    assert snapshot["tag_sync"]["stats"] == {"rows": 2}
+    assert snapshot["tag_sync"]["id"] == response.json["id"]
+    assert not snapshot["last_run"] and not snapshot["next_run_at"]
+    manager.close()
+
+
+def test_signup_timer_restores_after_connected_backend_restart(tmp_path):
+    manager = BridgeHarness(tmp_path).application.extensions["workbench_bridge"]
+    schedule = manager._tag_schedule_config()
+    schedule.update(enabled=True, version=1, operator="local", next_run_at=time.time() + 1800)
+    manager.management.put("tag_contacts", "schedule", schedule)
+    manager.close()
+    restored = BridgeHarness(tmp_path).application.extensions["workbench_bridge"]
+    try:
+        assert restored._tag_timer.is_alive()
+        assert restored._tag_timer.args == (1,)
+        assert 0 < restored._tag_timer.interval <= 1800
+        assert restored._tag_schedule_config()["next_run_at"] == schedule["next_run_at"]
+    finally:
+        restored.close()
+    restored._tag_timer.join(timeout=3)
+    assert not restored._tag_timer.is_alive()
 
 
 def test_bridge_reuses_source_data_and_worker_without_creating_a_simulation(bridge):

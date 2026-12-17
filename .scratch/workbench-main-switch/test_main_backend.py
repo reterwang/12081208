@@ -109,6 +109,22 @@ def test_check_reads_only_metadata_and_preserves_both_databases(deployment, monk
         assert rows(deployment["directory"] / name) == content
 
 
+def test_doris_signup_reader_is_wired_without_connecting(deployment, monkeypatch):
+    import pymysql
+
+    deployment["config"]["doris"] = {
+        "enabled": True, "host": "127.0.0.1", "port": 9030,
+        "user": "offline", "password": "offline", "database": "offline",
+    }
+    deployment["config"]["supply_bridge"] = {"aes_key": "a" * 32}
+    write_json(Path(deployment["file"]), deployment["config"])
+    monkeypatch.setattr(pymysql, "connect", lambda *args, **kwargs: pytest.fail("unexpected Doris connection"))
+    application = app_for(deployment)
+    manager = application.extensions["workbench_bridge"]
+    assert callable(manager.tag_signup_reader)
+    assert manager.tag_signup_reader.client.config["host"] == "127.0.0.1"
+
+
 def test_local_patrol_override_is_exact_and_validates_without_app_or_database_changes(deployment, monkeypatch):
     patrol = {"enabled": True, "reminders_enabled": True, "route": deployment["route"]}
     deployment["config"]["local_patrol"] = patrol

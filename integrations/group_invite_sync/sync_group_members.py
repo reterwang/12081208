@@ -30,6 +30,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -94,7 +95,7 @@ TEXT_FIELDS = ("微信昵称", "WeLing 微信昵称", "备注名", "群昵称", 
                "微信 user_id", "acctid", "私聊会话ID", "来源群ID", "来源群名称",
                "企业标签", "冲突说明", "拉人失败原因", "目标群", "user_id来源账号")
 SELECT_FIELDS = ("匹配状态", "拉人状态", "邀请人类型", "在群状态", "对账状态", "状态")
-MULTI_SELECT_FIELDS = ("数据来源",)
+MULTI_SELECT_FIELDS = ("数据来源", "报名来源")
 NUMBER_FIELDS = ("WeLing client_id", "缺席轮数")
 DATETIME_FIELDS = ("最近同步时间", "拉人时间", "入群时间", "首次发现时间",
                    "最近在群时间", "离开群时间", "生效时间")
@@ -224,22 +225,27 @@ class WeibangClient:
         return http_json(url, method="POST", payload=body or {}, headers=self._headers(),
                          timeout=self.timeout)
 
-    def tag_ids(self, tags: Iterable[str]) -> list[str]:
-        wanted = {str(tag).strip() for tag in tags if str(tag).strip()}
-        if not wanted:
-            return []
+    def tag_catalog(self) -> list[tuple[str, str]]:
         data = self._get("/external_user_tag/list")
-        found: list[str] = []
+        if data.get("success") is False:
+            raise HttpError("微伴标签目录读取失败", code=data.get("status_code"))
+        found = []
         for group in data.get("tag_group_list") or []:
             for tag in group.get("tag_list") or []:
                 ext_id = str(tag.get("ext_id") or "").strip()
                 name = str(tag.get("name") or "").strip()
-                if name in wanted or ext_id in wanted:
-                    found.append(ext_id)
+                if ext_id:
+                    found.append((ext_id, name))
         return found
 
+    def tag_ids(self, tags: Iterable[str]) -> list[str]:
+        wanted = {str(tag).strip() for tag in tags if str(tag).strip()}
+        if not wanted:
+            return []
+        return [ext_id for ext_id, name in self.tag_catalog() if name in wanted or ext_id in wanted]
+
     def tag_customers(self, tag_ids: Iterable[str], union_type: str,
-                      member_limit: int = 0) -> list[dict]:
+                      member_limit: int = 0, *, strict: bool = False) -> list[dict]:
         ids = [str(item) for item in tag_ids if str(item).strip()]
         if not ids:
             return []
@@ -252,16 +258,34 @@ class WeibangClient:
                 "source": "customer_management", "to_hide": "true",
                 "hide_list": '["phone_number"]'}, body={"tag_list": ids})
             if not data.get("success"):
-                raise HttpError(f"标签客户接口失败: {data}")
+                raise HttpError("微伴标签客户接口失败", code=data.get("status_code"))
             batch = data.get("external_user_list") or []
+            if strict and not isinstance(data.get("external_user_list"), list):
+                raise HttpError("微伴未返回标签客户列表")
             customers.extend(batch)
-            total = int(data.get("total_count") or 0)
+            total = int(data["total_count"]) if data.get("total_count") is not None else None
             if member_limit and len(customers) >= member_limit:
                 customers = customers[:member_limit]
                 break
-            if not batch or len(customers) >= total:
+            if not strict:
+                if not batch or len(customers) >= (total or 0):
+                    break
+                offset += len(batch)
+                continue
+            more = data.get("has_next", data.get("has_more"))
+            if more is not None and type(more) is not bool:
+                raise HttpError("微伴标签客户分页标识无效")
+            if total is not None and len(customers) >= total:
+                if len(customers) != total or more is True:
+                    raise HttpError("微伴标签客户总数与分页结果不符")
                 break
-            offset += len(batch)
+            if total is None and (more is False or more is None and len(batch) < self.page_size):
+                break
+            next_offset = int(data.get("next_offset", offset + len(batch)))
+            if (not batch or more is False or next_offset <= offset
+                    or total is None and offset and batch == customers[-2 * len(batch):-len(batch)]):
+                raise HttpError("微伴标签客户分页不完整")
+            offset = next_offset
         return customers
 
 
@@ -290,7 +314,7 @@ class WeLingClient:
         result = self.exec_command(11035, {}, client_id)
         return result.get("data") if isinstance(result.get("data"), dict) else {}
 
-    def external_contacts(self, client_id: int) -> list[dict]:
+    def external_contacts(self, client_id: int, *, strict: bool = False) -> list[dict]:
         contacts: list[dict] = []
         page_num = 1
         while True:
@@ -299,8 +323,20 @@ class WeLingClient:
             data = result.get("data") if isinstance(result.get("data"), dict) else {}
             batch = [contact for contact in data.get("user_list") or []
                      if isinstance(contact, dict)]
+            if strict and (not isinstance(data.get("user_list"), list)
+                           or len(batch) != len(data["user_list"])
+                           or not batch and (page_num > 1 or data.get("has_more"))
+                           or page_num > 1 and batch == contacts[-len(batch):]):
+                raise HttpError("微零外部联系人分页不完整")
             contacts.extend(batch)
             has_more = data.get("has_more")
+            if strict:
+                if has_more is not None and type(has_more) is not bool:
+                    raise HttpError("微零外部联系人分页标识无效")
+                if has_more is None and data.get("total_page") is None and len(batch) >= self.page_size:
+                    raise HttpError("微零外部联系人缺少分页标识")
+                if has_more is False and int(data.get("total_page") or 0) > page_num:
+                    raise HttpError("微零外部联系人分页标识冲突")
             if not batch or has_more is False:
                 break
             if has_more is True:
@@ -309,10 +345,14 @@ class WeLingClient:
             try:
                 total_page = max(page_num, int(data.get("total_page") or page_num))
             except (TypeError, ValueError):
+                if strict:
+                    raise HttpError("微零外部联系人页数无效") from None
                 total_page = page_num
             if page_num >= total_page:
                 break
             page_num += 1
+        if strict and data.get("total") is not None and len(contacts) != int(data["total"]):
+            raise HttpError("微零外部联系人总数与分页结果不符")
         return contacts
 
     def room_list(self, client_id: int, *, max_pages: int = 200) -> list[dict]:
@@ -402,7 +442,8 @@ def validate_weling_base_url(value: Any) -> str:
 
 
 def probe_weling_client(base_url: str, binding_user_id: Any, fallback_client_id: Any, *,
-                        max_clients: int = 16, timeout: int = 5) -> tuple[int | None, dict]:
+                        max_clients: int = 16, timeout: int = 5,
+                        stop_on_transport_error: bool = False) -> tuple[int | None, dict]:
     """按绑定 user_id 经 11035 探测当前 client_id，client_id 漂移时自动找回。
 
     优先尝试配置的 client_id（兜底值），再按顺序探测 1..max_clients。
@@ -422,7 +463,9 @@ def probe_weling_client(base_url: str, binding_user_id: Any, fallback_client_id:
     for client_id in candidates:
         try:
             info = client.self_info(client_id)
-        except HttpError:
+        except HttpError as exc:
+            if stop_on_transport_error and exc.status == 503:
+                raise
             continue
         user_id = str(info.get("user_id") or "").strip()
         if not user_id:
@@ -622,10 +665,10 @@ class FeishuCliBackend:
         if not self.app_token or not self.table_id:
             raise ValueError("飞书多维表格未配置（FEISHU_APP_TOKEN / FEISHU_TABLE_ID）")
 
-    def _run(self, command: str, payload: dict | None = None,
+    def _run(self, command: str, payload: dict | list | None = None,
              extra: list[str] | None = None) -> dict:
-        args = [self.cli, "base", command, "--base-token", self.app_token,
-                "--table-id", self.table_id, "--as", self.identity,
+        target = [] if command == "+url-resolve" else ["--base-token", self.app_token, "--table-id", self.table_id]
+        args = [self.cli, "base", command, *target, "--as", self.identity,
                 *list(extra or []), "--format", "json"]
         use_shell = False
         if os.name == "nt":
@@ -641,12 +684,12 @@ class FeishuCliBackend:
                     break
         temp_file: Path | None = None
         if payload is not None:
-            temp_file = Path(self.work_dir) / f".tmp_sync_{os.getpid()}_{int(time.time() * 1000)}.json"
+            temp_file = Path(self.work_dir) / f".tmp_sync_{uuid.uuid4().hex}.json"
             temp_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            args.extend(["--json", "@" + os.path.relpath(str(temp_file), start=os.getcwd())])
+            args.extend(["--json", "@" + temp_file.name])
         try:
             invocation = subprocess.list2cmdline(args) if use_shell else args
-            result = subprocess.run(invocation, capture_output=True, text=True, shell=use_shell,
+            result = subprocess.run(invocation, capture_output=True, text=True, shell=use_shell, cwd=self.work_dir,
                                     encoding="utf-8", errors="replace", timeout=self.timeout)
             if result.returncode != 0:
                 raise HttpError(f"lark-cli {command} 失败: {(result.stderr or '').strip()[:300]}")
@@ -658,19 +701,24 @@ class FeishuCliBackend:
             if temp_file is not None:
                 temp_file.unlink(missing_ok=True)
 
-    def all_records(self) -> tuple[list[dict], dict[str, str]]:
+    def all_records(self, *, fields: Iterable[str] = ()) -> tuple[list[dict], dict[str, str]]:
         records: list[dict] = []
         offset = 0
+        fields = tuple(fields)
+        projection = [argument for name in fields for argument in ("--field-id", name)]
         while True:
-            output = self._run("+record-list", extra=["--offset", str(offset), "--limit", "200"])
+            output = self._run("+record-list", extra=["--offset", str(offset), "--limit", "200", *projection])
             data = output.get("data") or {}
             names = data.get("fields") or []
             matrix = data.get("data") or []
             record_ids = data.get("record_id_list") or []
+            if projection and (not isinstance(data.get("data"), list) or len(record_ids) != len(matrix)
+                               or data.get("has_more") and not matrix or matrix and not set(fields).issubset(names)):
+                raise HttpError("飞书名单记录读取不完整")
             for index, row in enumerate(matrix):
-                fields = {name: value for name, value in zip(names, row) if value is not None}
+                cells = {name: value for name, value in zip(names, row) if value is not None}
                 records.append({"record_id": str(record_ids[index]) if index < len(record_ids) else "",
-                                "fields": fields})
+                                "fields": cells})
             if not data.get("has_more") or not matrix:
                 break
             offset += len(matrix)

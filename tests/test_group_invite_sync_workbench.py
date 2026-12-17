@@ -51,11 +51,146 @@ class GroupInviteSyncWorkbenchTests(unittest.TestCase):
         self.assertEqual(snapshot["version"], 2)
         self.assertIs(snapshot["values"]["enabled"], False)
         self.assertEqual(snapshot["values"]["accounts"][0]["name"], "本机汪威")
+        self.assertEqual(snapshot["values"]["accounts"][0]["weiling_timeout_seconds"], 5)
         self.assertTrue(snapshot["cookie_set"])
         self.assertEqual(snapshot["values"]["weibang_cookie"], "")
         self.assertTrue(snapshot["cookie_masked"])
         self.assertEqual(len(snapshot["history"]), 1)
         self.assertNotIn("cookie=abc", json.dumps(snapshot["history"], ensure_ascii=False))
+
+    def test_tag_contacts_requires_same_preview_and_never_enables_invites(self):
+        from integrations.group_invite_sync import tag_contacts
+
+        self.save()
+        payload = {"action": "preview", "tags": ["合成标签"], "accounts": {ACCOUNT["binding_user_id"]: ""},
+                   "target": "https://demo.feishu.cn/base/BB?table=tblAA", "expected_version": 2}
+        with self.assertRaises(ValueError):
+            self.runtime.run_tag_sync(payload, ADMIN)
+        self.runtime.synthetic = False
+        with self.assertRaises(PermissionError):
+            self.runtime.run_tag_sync(payload, OPERATOR)
+        with self.assertRaises(TradeConflict):
+            self.runtime.run_tag_sync({**payload, "action": "write"}, ADMIN)
+        with patch.object(tag_contacts, "execute", return_value=({"rows": 3}, "revision")) as execute:
+            job = self.runtime.run_tag_sync(payload, ADMIN)
+            self.runtime._tag_sync_thread.join(timeout=3)
+            preview = self.runtime.group_invite_sync_snapshot(ADMIN)["tag_sync"]
+            self.assertTrue(preview["ok"])
+            self.assertFalse(preview["running"])
+            self.assertIsNone(self.runtime.group_invite_sync_snapshot(OPERATOR)["tag_sync"])
+            self.assertIsNone(execute.call_args.args[2])
+            self.assertNotIn("cookie=abc", json.dumps(preview))
+            write = {**payload, "action": "write", "preview_id": job["id"]}
+            with self.assertRaises(TradeConflict):
+                self.runtime.run_tag_sync({**write, "tags": ["另一标签"]}, ADMIN)
+            with self.assertRaises(TradeConflict):
+                self.runtime.run_tag_sync(write, {**ADMIN, "id": "second"})
+            with self.assertRaises(TradeConflict):
+                self.runtime.run_tag_sync({**write, "expected_version": 1}, ADMIN)
+            self.runtime.run_tag_sync(write, ADMIN)
+            self.runtime._tag_sync_thread.join(timeout=3)
+            self.assertEqual(execute.call_args.args[2], "revision")
+            with self.assertRaises(TradeConflict):
+                self.runtime.run_tag_sync(write, ADMIN)
+        self.assertFalse(self.runtime.group_invite_sync_snapshot(ADMIN)["values"]["enabled"])
+        self.assertFalse(self.runtime.group_invite_snapshot(ADMIN)["values"]["enabled"])
+
+    def test_tag_contacts_passes_configured_doris_reader(self):
+        from integrations.group_invite_sync import tag_contacts
+
+        self.save()
+        self.runtime.synthetic = False
+        reader = lambda: {"logins": [], "applications": []}
+        self.runtime.tag_signup_reader = reader
+        payload = {"action": "preview", "tags": ["合成标签"], "accounts": {ACCOUNT["binding_user_id"]: ""},
+                   "target": "https://demo.feishu.cn/base/BB?table=tblAA", "expected_version": 2}
+        with patch.object(tag_contacts, "execute", return_value=({"rows": 0}, None)) as execute:
+            self.runtime.run_tag_sync(payload, ADMIN)
+            self.runtime._tag_sync_thread.join(timeout=3)
+        self.assertIs(execute.call_args.kwargs["signup_reader"], reader)
+
+    def start_signup_schedule(self):
+        self.save()
+        self.runtime.synthetic = False
+        payload = {"action": "preview", "tags": ["合成标签"], "accounts": {ACCOUNT["binding_user_id"]: ""},
+                   "target": "https://demo.feishu.cn/base/BB?table=tblAA", "expected_version": 2, "schedule_version": 0}
+        with self.assertRaises(ValueError):
+            self.runtime.run_tag_sync({**payload, "interval_minutes": 4}, ADMIN)
+        preview = self.runtime.run_tag_sync(payload, ADMIN)
+        self.runtime._tag_sync_thread.join(timeout=3)
+        enable = {**payload, "action": "enable", "preview_id": preview["id"]}
+        with self.assertRaises(TradeConflict):
+            self.runtime.run_tag_sync({**enable, "interval_minutes": 60}, ADMIN)
+        self.runtime.run_tag_sync(enable, ADMIN)
+        self.runtime._tag_sync_thread.join(timeout=3)
+        return self.runtime.group_invite_sync_snapshot(ADMIN)["tag_schedule"]
+
+    def test_signup_schedule_retries_and_remains_independent_of_invites(self):
+        from integrations.group_invite_sync import tag_contacts
+
+        with patch.object(tag_contacts, "execute", side_effect=[({"rows": 2}, "reviewed"), ({"rows": 2}, None),
+                                                              tag_contacts.SyncError("微伴暂不可用"), ({"rows": 3}, None)]) as execute:
+            schedule = self.start_signup_schedule()
+            self.assertIsNone(self.runtime.group_invite_sync_snapshot(OPERATOR)["tag_schedule"])
+            self.assertEqual(execute.call_args.args[2], "reviewed")
+            self.assertTrue(schedule["enabled"])
+            self.assertEqual(schedule["version"], 1)
+            self.assertEqual(schedule["next_run_at"], schedule["last_success_at"] + 1800)
+            self.assertTrue(self.runtime._tag_timer.is_alive())
+            self.runtime._run_due_tag_sync(0)
+            self.assertEqual(execute.call_count, 2)
+            schedule["next_run_at"] = time.time() - 1
+            self.runtime.management.put("tag_contacts", "schedule", schedule)
+            self.runtime._run_due_tag_sync(1)
+            self.runtime._tag_sync_thread.join(timeout=3)
+            failed = self.runtime._tag_schedule_config()
+            self.assertEqual(execute.call_args.kwargs, {"scheduled": True})
+            self.assertEqual(failed["last_run"]["error"], "微伴暂不可用")
+            self.assertEqual(failed["last_success_at"], schedule["last_success_at"])
+            self.assertEqual(failed["next_run_at"], failed["last_run"]["finished_at"] + 1800)
+            self.runtime.run_tag_sync({"action": "run", "expected_version": 2, "schedule_version": 1}, ADMIN)
+            self.runtime._tag_sync_thread.join(timeout=3)
+            self.assertEqual(self.runtime._tag_schedule_config()["last_run"]["stats"], {"rows": 3})
+            with self.assertRaises(TradeConflict):
+                self.runtime.run_tag_sync({"action": "pause", "schedule_version": 0}, ADMIN)
+            self.runtime.run_tag_sync({"action": "pause", "schedule_version": 1}, ADMIN)
+            self.runtime._run_due_tag_sync(1)
+            self.assertEqual(execute.call_count, 4)
+            self.assertFalse(self.runtime._tag_schedule_config()["enabled"])
+            self.assertIsNone(self.runtime._tag_schedule_config()["next_run_at"])
+            self.assertFalse(self.runtime.group_invite_sync_snapshot(ADMIN)["values"]["enabled"])
+            self.assertFalse(self.runtime.group_invite_snapshot(ADMIN)["values"]["enabled"])
+
+    def test_signup_schedule_first_write_failure_never_arms_timer(self):
+        from integrations.group_invite_sync import tag_contacts
+
+        with patch.object(tag_contacts, "execute", side_effect=[({}, "reviewed"), tag_contacts.SyncError("飞书回读失败")]):
+            schedule = self.start_signup_schedule()
+        self.assertFalse(schedule["enabled"])
+        self.assertIsNone(schedule["next_run_at"])
+        self.assertIsNone(getattr(self.runtime, "_tag_timer", None))
+        self.assertEqual(self.runtime.group_invite_sync_snapshot(ADMIN)["tag_sync"]["error"], "飞书回读失败")
+
+    def test_signup_pause_during_running_job_does_not_restart_timer(self):
+        from integrations.group_invite_sync import tag_contacts
+
+        unblock = threading.Event()
+        with patch.object(tag_contacts, "execute", return_value=({}, "reviewed")) as execute:
+            self.start_signup_schedule()
+            execute.side_effect = lambda *args, **kwargs: ({"rows": 1}, None) if unblock.wait(3) else None
+            run = {"action": "run", "schedule_version": 1, "expected_version": 2}
+            self.runtime.run_tag_sync(run, ADMIN)
+            try:
+                with self.assertRaises(TradeConflict):
+                    self.runtime.run_tag_sync(run, ADMIN)
+                self.runtime.run_tag_sync({"action": "pause", "schedule_version": 1}, ADMIN)
+            finally:
+                unblock.set()
+            self.runtime._tag_sync_thread.join(timeout=3)
+            paused = self.runtime._tag_schedule_config()
+            self.assertFalse(paused["enabled"])
+            self.assertIsNone(paused["next_run_at"])
+            self.assertEqual(paused["last_run"]["stats"], {"rows": 1})
 
     def test_save_empty_cookie_keeps_previous(self):
         self.save()
@@ -393,6 +528,15 @@ class GroupInviteSyncRemoteProxyTests(unittest.TestCase):
         self.assertEqual((method, path), ("POST", "/group-invite-sync/run"))
         self.assertEqual(sent["_operator"]["role"], "admin")
 
+    def test_tag_sync_proxies_only_admin(self):
+        with self.assertRaises(PermissionError):
+            self.runtime.run_tag_sync({}, OPERATOR)
+        self.runtime.run_tag_sync({"action": "preview"}, ADMIN)
+        method, path, sent = self.calls[0]
+        self.assertEqual((method, path), ("POST", "/group-invite-sync/tag-contacts"))
+        self.assertEqual(sent["_operator"]["role"], "admin")
+        self.assertEqual(sent["action"], "preview")
+
     def test_invite_snapshot_proxies_get_with_operator_query(self):
         result = self.runtime.group_invite_snapshot(OPERATOR)
         self.assertTrue(result["ok"])
@@ -466,6 +610,16 @@ class GroupInviteSyncConnectedApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual([name for name, _operator in self.stub.calls], ["save", "run"])
 
+    def test_tag_contacts_validates_operator_csrf_and_identity(self):
+        path = "/api/workbench/group-invite-sync/tag-contacts"
+        self.assertEqual(self.client.post(path, json={}, headers=self.login("operator")).status_code, 403)
+        headers = self.login()
+        self.assertEqual(self.client.post(path, json={}).status_code, 403)
+        self.assertEqual(self.client.post(path, json={"_operator": ADMIN}, headers=headers).status_code, 400)
+        response = self.client.post(path, json={"action": "preview"}, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.stub.calls, [("preview", {"id": "admin", "name": "admin", "role": "admin"})])
+
     def test_operator_still_gated_from_admin_actions(self):
         headers = self.login("operator")
         response = self.client.put("/api/workbench/group-invite-sync/settings", json={
@@ -502,6 +656,10 @@ class _ConnectedRuntimeStub:
     def __init__(self):
         self.lock = threading.RLock()
         self.calls = []
+
+    def run_tag_sync(self, payload, operator):
+        self.calls.append((payload["action"], operator))
+        return {"running": True}
 
     def group_invite_sync_snapshot(self, operator):
         self.calls.append(("snapshot", operator))

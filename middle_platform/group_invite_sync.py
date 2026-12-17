@@ -18,7 +18,7 @@ from integrations.group_invite_sync.sync_group_members import (  # noqa: E402
     probe_weling_client,
     validate_weling_base_url,
 )
-from integrations.group_invite_sync.tag_contacts import SIGNUP_ADVISORS
+from integrations.group_invite_sync.tag_contacts import SIGNUP_ADVISOR_IDS
 
 
 SYNC_APP_TOKEN = "CynNbLb2aaxk25sDCOAcDR5bncd"
@@ -47,7 +47,7 @@ SIGNUP_TABLE = "https://zhuanspirit.feishu.cn/base/NCnib1SUpaLwcJs1lgUczDFantc?t
 def default_tag_schedule():
     return {"version": 0, "enabled": False, "interval_minutes": 30, "next_run_at": None,
             "last_run": None, "last_success_at": None,
-            "request": {"target": SIGNUP_TABLE, "tags": list(SIGNUP_TAGS), "accounts": dict(SIGNUP_ADVISORS)}}
+            "request": {"target": SIGNUP_TABLE, "tags": list(SIGNUP_TAGS), "accounts": dict.fromkeys(SIGNUP_ADVISOR_IDS, "")}}
 
 
 INVITE_DEFAULT_VALUES = {
@@ -188,7 +188,7 @@ def tag_sync_request(payload, values):
     selections = payload.get("accounts")
     tag_contacts.select_accounts(selections, values["accounts"])
     return {"tags": list(dict.fromkeys(item.strip() for item in tags)), "target": target,
-            "accounts": {key: value.strip() for key, value in selections.items()}}
+            "accounts": dict.fromkeys(selections, "")}
 
 
 def validate_invite_values(payload) -> dict:

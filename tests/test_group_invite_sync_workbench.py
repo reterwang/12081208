@@ -109,6 +109,36 @@ class GroupInviteSyncWorkbenchTests(unittest.TestCase):
             self.runtime._tag_sync_thread.join(timeout=3)
         self.assertIs(execute.call_args.kwargs["signup_reader"], reader)
 
+    def test_tag_advisor_ids_persist_only_after_success_and_are_scoped_by_table(self):
+        from integrations.group_invite_sync import tag_contacts
+
+        self.save()
+        self.runtime.synthetic = False
+        binding = ACCOUNT["binding_user_id"]
+        payload = {"action": "preview", "tags": ["合成标签"], "accounts": {binding: "旧名称"},
+                   "target": "https://demo.feishu.cn/base/BB?table=tblAA", "expected_version": 2}
+        seen = []
+
+        def execute(values, request, revision, *, advisor_links):
+            seen.append(dict(advisor_links))
+            advisor_links["wb-7"] = binding
+            if revision and len(seen) == 2:
+                raise tag_contacts.SyncError("飞书回读失败")
+            return {"rows": 1}, None if revision else "reviewed"
+
+        with patch.object(tag_contacts, "execute", side_effect=execute):
+            for _ in range(2):
+                preview = self.runtime.run_tag_sync(payload, ADMIN)
+                self.runtime._tag_sync_thread.join(timeout=3)
+                self.assertIsNone(self.runtime.management.get("tag_advisors", "tblAA"))
+                self.runtime.run_tag_sync({**payload, "action": "write", "preview_id": preview["id"]}, ADMIN)
+                self.runtime._tag_sync_thread.join(timeout=3)
+            self.assertEqual(self.runtime.management.get("tag_advisors", "tblAA")["links"], {"wb-7": binding})
+            for table_id in ("tblAA", "tblBB"):
+                self.runtime.run_tag_sync({**payload, "target": f"https://demo.feishu.cn/base/BB?table={table_id}"}, ADMIN)
+                self.runtime._tag_sync_thread.join(timeout=3)
+            self.assertEqual(seen, [{}, {}, {}, {}, {"wb-7": binding}, {}])
+
     def start_signup_schedule(self):
         self.save()
         self.runtime.synthetic = False
@@ -144,7 +174,7 @@ class GroupInviteSyncWorkbenchTests(unittest.TestCase):
             self.runtime._run_due_tag_sync(1)
             self.runtime._tag_sync_thread.join(timeout=3)
             failed = self.runtime._tag_schedule_config()
-            self.assertEqual(execute.call_args.kwargs, {"scheduled": True})
+            self.assertEqual(execute.call_args.kwargs, {"scheduled": True, "advisor_links": {}})
             self.assertEqual(failed["last_run"]["error"], "微伴暂不可用")
             self.assertEqual(failed["last_success_at"], schedule["last_success_at"])
             self.assertEqual(failed["next_run_at"], failed["last_run"]["finished_at"] + 1800)

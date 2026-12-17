@@ -468,7 +468,8 @@ function applyGroupInviteSync(store, snapshot) {
   if (!store.tagDirty || schedule?.enabled) {
     const request = previous?.request;
     store.tagDraft = {tags: list(request?.tags).join("\n"), target: request?.target || "",
-      accounts: {...request?.accounts}, interval_minutes: previous?.interval_minutes ?? 30};
+      accounts: Object.fromEntries(Object.keys(request?.accounts || {}).map(binding => [binding, ""])),
+      interval_minutes: previous?.interval_minutes ?? 30};
     store.tagDirty = false;
   }
   store.draft = {
@@ -999,6 +1000,10 @@ function renderTagContacts(ctx) {
   const stats = job?.stats;
   const busy = Boolean(store.tagBusy || schedule?.running || job?.running || store.busy);
   const accounts = list(snapshot?.values?.accounts).filter(account => account.enabled && account.binding_user_id);
+  const accountLabel = binding => {
+    const account = list(snapshot?.values?.accounts).find(item => item.binding_user_id === binding);
+    return account?.name ? `${account.name} · ${binding}` : binding;
+  };
   const unavailable = Object.keys(draft?.accounts || {}).filter(binding => !accounts.some(account => account.binding_user_id === binding));
   const options = {draft: "tag-contacts", disabled: busy || active};
   const ready = snapshot?.cookie_set && Object.keys(draft?.accounts || {}).length && !store.dirty && !store.conflicted;
@@ -1006,22 +1011,23 @@ function renderTagContacts(ctx) {
   const summary = stats ? `<div class="admin-history" role="status">
     <strong>${job.action === "preview" ? "预览完成，尚未写入" : "已写入并核对"} · ${stats.rows} 行</strong>
     <p>${escape(ctx, Object.entries(stats.tags).map(([label, count]) => `${label} ${count} 人`).join(" · "))}</p>
-    <p>微零昵称已匹配 ${stats.matched} · 冲突 ${stats.conflict} · 待匹配 ${stats.unmatched}</p>
-    ${stats.signup_matched !== undefined ? `<p>端内昵称关联 ${stats.signup_matched} · 疑似已报名 ${stats.signup_reported} · 疑似未报名 ${stats.signup_not_reported} · 重名待核实 ${stats.signup_conflict} · 未匹配 ${stats.signup_unmatched}${stats.signup_needs_review ? ` · 待核实 ${stats.signup_needs_review}` : ""}</p>` : ""}
+    ${stats.new_advisor_links ? `<p>${job.action === "preview" ? "拟新增" : "已新增"}顾问 ID 关联 ${stats.new_advisor_links} 个</p>` : ""}
+    <p>微零好友已匹配 ${stats.matched} · 冲突 ${stats.conflict} · 待匹配 ${stats.unmatched}</p>
+    ${stats.signup_matched !== undefined ? `<p>端内 UID 关联 ${stats.signup_matched} · 疑似已报名 ${stats.signup_reported} · 疑似未报名 ${stats.signup_not_reported} · 重名待核实 ${stats.signup_conflict} · 未匹配 ${stats.signup_unmatched}${stats.signup_needs_review ? ` · 待核实 ${stats.signup_needs_review}` : ""}</p>` : ""}
     <p>微伴提供 wm ID ${stats.weiban_wm ?? 0} · 关联后仍缺 wm ID ${stats.missing_wm ?? 0}</p>
-    ${stats.unavailable_accounts?.length ? notice(ctx, `以下账号的好友列表暂不可用，已保留报名信息，后续同步会再次核对。${stats.unavailable_accounts.map(binding => draft.accounts[binding] || binding).join("、")}`, "warning") : ""}
+    ${stats.unavailable_accounts?.length ? notice(ctx, `以下账号的好友列表暂不可用，已保留报名信息，后续同步会再次核对。${stats.unavailable_accounts.map(accountLabel).join("、")}`, "warning") : ""}
     ${stats.signup_conflict ? notice(ctx, "重名未自动关联端内 UID，请在飞书核对。", "warning") : ""}
-    ${stats.signup_needs_review ? notice(ctx, `${stats.signup_needs_review} 条缺少可用昵称或端内为默认占位，已标为待核实。`, "warning") : ""}
+    ${stats.signup_needs_review ? notice(ctx, `${stats.signup_needs_review} 条昵称或已关联 UID 暂无法核对，已标为待核实。`, "warning") : ""}
     ${stats.signup_unmatched ? notice(ctx, "未匹配到端内用户不等于未报名；请在端内报名表核对。", "warning") : ""}
     ${stats.missing_wm ? notice(ctx, "缺少 wm ID 的报名记录仍保留，external_userid 留空。", "warning") : ""}
     ${stats.created === undefined ? notice(ctx, "本次仅核对名单。填入飞书链接并重新预览后可写入。") : `<p>新增 ${stats.created} · 更新 ${stats.updated} · 无变化 ${stats.unchanged}</p>`}
     ${stats.new_fields?.length ? notice(ctx, `${job.action === "preview" ? "确认后将补充" : "已补充"}字段 ${stats.new_fields.join("、")}`) : ""}
-    ${stats.unmapped ? notice(ctx, `${stats.unmapped} 条未对应到所选企微账号。请核对微伴跟进员工，写入时这些客户的微信 ID 将留空。`, "warning") : ""}
+    ${stats.unmapped ? notice(ctx, `${stats.unmapped} 条跟进员工未能对应到所选账号，不跨账号按昵称补绑。已关联的 ID 会保留。`, "warning") : ""}
     ${stats.missing_id ? notice(ctx, `${stats.missing_id} 条缺少微伴客户 ID，按标签分开保留，改名后可能新增。`, "warning") : ""}
   </div>` : "";
   return `<section class="card admin-policy-card" aria-labelledby="tag-contacts-title">
     <div class="admin-card-heading"><div><h2 id="tag-contacts-title">二群、三群报名名单（微伴标签名单）</h2>
-      <p class="muted">任一标签命中即入表，按客户累计报名来源。先按微信昵称核对微零好友，再关联小程序登录 UID 和报名状态；重名不自动选取。只同步名单，不打标、不拉群。</p></div>
+      <p class="muted">任一标签命中即入表，按客户累计报名来源。首次按唯一微信昵称关联好友和小程序登录用户，之后按已关联的 ID 核对，改名不换绑。只同步名单，不打标、不拉群。</p></div>
       ${button(ctx, snapshot ? "刷新状态" : "读取账号", "admin-tag-contacts-read", {disabled: store.tagBusy || store.busy || store.dirty, disabledReason: "请先保存账号配置"})}</div>
     ${store.tagError ? notice(ctx, store.tagError, "warning") : ""}
     ${!ready ? notice(ctx, "沿用「群邀请同步」已保存的微伴接入和已启用的绑定账号。无需开启群邀请同步。") : ""}
@@ -1035,14 +1041,13 @@ function renderTagContacts(ctx) {
         ${field(ctx, "自动更新间隔", "interval_minutes", draft.interval_minutes, {...options, type: "number", min: 5, max: 1440, step: 1, required: true, unit: "分钟", hint: "工作台后端运行时生效，重启后自动恢复。"})}
       </div>
       <h3>核对客户的企微账号</h3>
-      <p class="admin-help">按微伴跟进员工限定账号。无跟进员工信息时，仅在勾选的账号中查找。账号信息有误时请先核对绑定。</p>
+      <p class="admin-help">按绑定 ID 核验并读取每个勾选账号的好友。顾问首次用微伴员工名和微零登录昵称唯一匹配，写入成功后固定两边的 ID。工作台账号名只用于展示。</p>
       ${unavailable.length ? notice(ctx, "以下账号尚未在同步配置中启用。可先同步微伴报名名单，账号接入后再补好友信息。", "warning") : ""}
-      ${unavailable.map(binding => `<label class="admin-checkbox"><input type="checkbox" checked name="choose" data-action="admin-input" data-draft="tag-contacts" value="${escape(ctx, binding)}"${options.disabled ? " disabled" : ""}>${escape(ctx, draft.accounts[binding])} · ${escape(ctx, binding)}</label>`).join("")}
+      ${unavailable.map(binding => `<label class="admin-checkbox"><input type="checkbox" checked name="choose" data-action="admin-input" data-draft="tag-contacts" value="${escape(ctx, binding)}"${options.disabled ? " disabled" : ""}>${escape(ctx, accountLabel(binding))}</label>`).join("")}
       <div class="admin-field-grid">${accounts.map(account => {
         const binding = account.binding_user_id;
         const checked = Object.hasOwn(draft.accounts, binding);
-        return `<div><label class="admin-checkbox"><input type="checkbox" name="choose" data-action="admin-input" data-draft="tag-contacts" value="${escape(ctx, binding)}"${checked ? " checked" : ""}${options.disabled ? " disabled" : ""}>${escape(ctx, account.name)} · ${escape(ctx, binding)}</label>
-          ${checked ? field(ctx, "微伴跟进员工（选填）", `staff_${binding}`, draft.accounts[binding], {...options, maxlength: 100}) : ""}</div>`;
+        return `<label class="admin-checkbox"><input type="checkbox" name="choose" data-action="admin-input" data-draft="tag-contacts" value="${escape(ctx, binding)}"${checked ? " checked" : ""}${options.disabled ? " disabled" : ""}>${escape(ctx, accountLabel(binding))}</label>`;
       }).join("")}</div>
       ${job?.running || schedule?.running ? notice(ctx, job?.action === "preview" ? "正在核对名单，请稍候。" : "正在同步名单。暂停定时后本轮仍会完成。") : ""}
       ${job?.error ? notice(ctx, job.error, "warning") : ""}
@@ -2677,8 +2682,6 @@ function updateDraft(ctx, element) {
     if (element.name === "choose") {
       if (value) draft.accounts[element.value] ??= "";
       else delete draft.accounts[element.value];
-    } else if (element.name.startsWith("staff_")) {
-      draft.accounts[element.name.slice(6)] = value;
     } else if (["target", "tags", "interval_minutes"].includes(element.name)) {
       draft[element.name] = value;
     }

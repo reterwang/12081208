@@ -680,7 +680,12 @@ class WorkbenchRuntime:
         from integrations.group_invite_sync import tag_contacts
 
         try:
-            options = {}
+            target = job["request"]["target"]
+            table_id = tag_contacts.table_coordinates(target)[2] if target else None
+            saved = self.management.get("tag_advisors", table_id) if table_id else None
+            previous = saved["links"] if saved else {}
+            links = dict(previous)
+            options = {"advisor_links": links}
             signup_reader = getattr(self, "tag_signup_reader", None)
             if signup_reader is not None:
                 options["signup_reader"] = signup_reader
@@ -688,7 +693,12 @@ class WorkbenchRuntime:
                 stats, preview = tag_contacts.execute(values, job["request"], scheduled=True, **options)
             else:
                 stats, preview = tag_contacts.execute(values, job["request"], revision, **options)
+            if job["action"] != "preview" and links != previous:
+                self.management.put("tag_advisors", table_id, {"links": links},
+                                    expected_version=saved["_version"] if saved else 0)
             result = {"stats": stats, "revision": preview, "ok": True}
+        except TradeConflict:
+            result = {"ok": False, "error": "顾问 ID 关联已变化，飞书可能已写入，请重新预览核对"}
         except tag_contacts.SyncError as exc:
             result = {"ok": False, "error": str(exc)}
         except Exception:

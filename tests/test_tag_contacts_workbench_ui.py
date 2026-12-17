@@ -15,7 +15,7 @@ const ctx = {ui: {}, state: {synthetic: false}, session: {role: 'admin', mode: '
     assert.equal(path, '/api/workbench/group-invite-sync/tag-contacts');
     calls.push(structuredClone(options.body));
     return {action: options.body.action, version: 3, running: false, ok: true, id: 'job-id',
-            stats: {tags: {'标签一': 1, '标签二': 1}, rows: 1, matched: 1, conflict: 0, unmatched: 0,
+            stats: {tags: {'标签一': 1, '标签二': 1}, rows: 1, matched: 1, conflict: 0, unmatched: 0, new_advisor_links: 1,
                     signup_matched: 1, signup_reported: 1, signup_not_reported: 0, signup_conflict: 0,
                     signup_unmatched: 0, signup_needs_review: 0, created: 1, updated: 0, unchanged: 0}};
   }};
@@ -29,13 +29,15 @@ assert.match(render(), /账号一/);
 await input('tags', '标签一\n标签二');
 await input('target', 'https://demo.feishu.cn/base/Demo?table=tblDemo');
 await input('choose', '101', {type: 'checkbox', checked: true});
-await input('staff_101', '员工一');
+assert.doesNotMatch(render(), /staff_101|微伴跟进员工（选填）/);
+assert.match(render(), /工作台账号名只用于展示/);
 await action('admin-tag-contacts-preview', form);
 assert.equal(calls[0].expected_version, 3);
 assert.deepEqual(calls[0].tags, ['标签一','标签二']);
-assert.deepEqual(calls[0].accounts, {'101': '员工一'});
+assert.deepEqual(calls[0].accounts, {'101': ''});
 assert.match(render(), /预览完成，尚未写入/);
-assert.match(render(), /端内昵称关联 1 · 疑似已报名 1/);
+assert.match(render(), /拟新增顾问 ID 关联 1 个/);
+assert.match(render(), /端内 UID 关联 1 · 疑似已报名 1/);
 await input('tags', '标签一');
 await action('admin-tag-contacts-write', form);
 assert.equal(calls.length, 1);
@@ -70,7 +72,8 @@ assert.match(render(), /报名来源甲\n报名来源乙\n报名来源丙/);
 assert.match(render(), /可先同步微伴报名名单/);
 assert.doesNotMatch(render(), /data-action="admin-tag-contacts-preview" disabled/);
 await action('admin-tag-contacts-preview', form);
-assert.deepEqual(calls[3].accounts, request.accounts);
+assert.deepEqual(calls[3].accounts, {'101':'', '102':''});
+assert.doesNotMatch(render(), /顾问甲|顾问乙/);
 assert.equal(calls[3].interval_minutes, 30);
 assert.match(render(), /好友列表暂不可用/);
 assert.match(render(), /重名未自动关联端内 UID/);

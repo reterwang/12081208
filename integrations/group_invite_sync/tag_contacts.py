@@ -37,12 +37,7 @@ OPTIONAL_FIELDS = (
 )
 ENTRY_TIME = "首次入表时间"
 FRIEND_FIELDS = ("微信 user_id", "来源企微账号", "WeLing 微信昵称", "企微账号ID", "私聊会话ID", "acctid")
-SIGNUP_ADVISORS = {
-    "1688854726912521": "侠客联盟·资源顾问-小麦",
-    "1688854726912077": "侠客联盟·资源顾问-大麦",
-    "1688855052829309": "侠客联盟-资源顾问-洁萍",
-    "1688854341820944": "侠客联盟-资源顾问-小茹",
-}
+SIGNUP_ADVISOR_IDS = ("1688854726912521", "1688854726912077", "1688855052829309", "1688854341820944")
 AUDIT_STATUS = {0: "未审", 1: "通过", 2: "驳回"}
 VALIDITY_STATUS = {1: "有效", 2: "已失效", 3: "待核实"}
 DEFAULT_NICKNAME_RE = re.compile(r"^用户_\d+$")
@@ -75,31 +70,58 @@ def select_accounts(selections, configured):
     accounts = [account for account in configured if account.get("enabled") and account.get("binding_user_id")
                 and account["binding_user_id"] in selections]
     available = {account["binding_user_id"]: account for account in accounts}
-    if len(available) != len(accounts) or selections.keys() - available.keys() - SIGNUP_ADVISORS.keys():
+    if len(available) != len(accounts) or selections.keys() - available.keys() - set(SIGNUP_ADVISOR_IDS):
         raise SyncError("所选企微账号已停用、未绑定或重复，请核对账号配置")
     if any(not isinstance(value, str) or len(value) > 100 for value in selections.values()):
-        raise SyncError("请填写有效的微伴跟进员工标识")
-    staff = [value.strip() for value in selections.values() if value.strip()]
-    if staff and (len(staff) != len(selections) or len(set(staff)) != len(staff)):
-        raise SyncError("请为每个所选账号分别填写不同的跟进员工标识，或全部留空")
-    aliases = {key: key for key in selections}
-    names = {binding: label.strip() or available.get(binding, {}).get("name") or SIGNUP_ADVISORS[binding]
-             for binding, label in selections.items()}
-    counts = Counter(names.values())
-    for binding, name in names.items():
-        if counts[name] == 1 and aliases.setdefault(name, binding) != binding:
-            raise SyncError("跟进员工标识与其他账号的绑定 ID 冲突")
-    return accounts, aliases
+        raise SyncError("所选企微账号配置无效")
+    return accounts
 
 
 def _staff_details(relation):
     staff = relation.get("staff") or {}
     if not isinstance(staff, dict):
         staff = {}
-    keys = (relation.get("staff_id"), relation.get("staff_userid"), relation.get("staff_name"), relation.get("staff_user_id"),
-            staff.get("id"), staff.get("ext_id"), staff.get("userid"), staff.get("user_id"), staff.get("name"))
-    identifiers = {sync.first_text(value) for value in keys if sync.first_text(value)}
-    return identifiers, sync.first_text(relation.get("staff_name"), staff.get("name"))
+    identifiers = (relation.get("staff_id"), staff.get("id"), relation.get("staff_userid"),
+                   relation.get("staff_user_id"), staff.get("userid"), staff.get("user_id"), staff.get("ext_id"))
+    staff_ids = [text for value in identifiers if (text := sync.first_text(value))]
+    return staff_ids, sync.first_text(relation.get("staff_name"), staff.get("name"))
+
+
+def _advisor_name(value):
+    return re.sub(r"[·•‐–—]", "-", sync.normalize_nickname(value))
+
+
+def advisor_bindings(customers, profiles, selected, unavailable, saved):
+    names = defaultdict(set)
+    for binding, profile in profiles.items():
+        for name in profile:
+            names[name].add(binding)
+    candidates = defaultdict(set)
+    for entry in customers.values():
+        for owner, name in entry["owners"]:
+            if owner not in saved and name:
+                candidates[owner].update(names.get(_advisor_name(name), ()))
+
+    links = dict(saved)
+    if not unavailable:
+        claims = Counter(saved.values())
+        for bindings in candidates.values():
+            claims.update(bindings)
+        for owner, bindings in candidates.items():
+            if len(bindings) == 1:
+                binding = next(iter(bindings))
+                if claims[binding] == 1:
+                    links[owner] = binding
+
+    for entry in customers.values():
+        owners = {owner for owner, _ in entry["owners"] if owner in links or owner in candidates}
+        if not owners:
+            entry["bindings"] = selected
+        elif owners <= links.keys():
+            entry["bindings"] = {links[owner] for owner in owners} & selected
+        else:
+            entry["bindings"] = set()
+    return links
 
 
 def _external_id(record):
@@ -145,19 +167,23 @@ def read_customers(client, tags):
             relation = customer.get("staff_relation") or {}
             relations = relation if isinstance(relation, list) else [relation]
             relations = [item for item in relations if isinstance(item, dict)]
-            owners, staff_names = set(), set()
+            owners, staff_names, identifiers = set(), set(), set()
             for item in [customer, *relations]:
-                identifiers, staff_name = _staff_details(item)
-                owners.update(identifiers)
+                staff_ids, staff_name = _staff_details(item)
+                if staff_ids:
+                    owners.add((staff_ids[0], staff_name))
+                    identifiers.update(staff_ids)
                 if staff_name:
                     staff_names.add(staff_name)
+            if len(relations) == 1 and len(owners) == 1 and len(staff_names) == 1:
+                owners = {(owner, next(iter(staff_names))) for owner, _ in owners}
             remark = sync.first_text(*(item.get("remark") for item in relations))
             customer_id = _customer_id(customer)
             external = external_by_id.get(customer_id, "")
             if external or customer_id:
                 key = "external:" + external if external else "customer:" + customer_id
             else:
-                signature = digest([tag_id, nickname, remark, sorted(owners)])
+                signature = digest([tag_id, nickname, remark, sorted(identifiers | staff_names)])
                 occurrences[signature] += 1
                 key = f"unverified:{signature}:{occurrences[signature]}"
             entry = customers.setdefault(key, {"同步键": key, "微伴客户ID": customer_id, "external_userid": external,
@@ -171,13 +197,12 @@ def read_customers(client, tags):
     return customers, counts
 
 
-def contact_index(accounts, relevant):
+def contact_index(accounts, selected):
     index = defaultdict(list)
-    unavailable = set(relevant)
+    profiles = {}
+    unavailable = set(selected)
     for account in accounts:
         binding = account["binding_user_id"]
-        if binding not in relevant:
-            continue
         try:
             client_id, info = sync.probe_weling_client(account["base_url"], binding, account["client_id"],
                                                        stop_on_transport_error=True)
@@ -186,65 +211,113 @@ def contact_index(accounts, relevant):
             client = sync.WeLingClient(account["base_url"])
             client.timeout = account.get("weiling_timeout_seconds", 5)
             contacts = client.external_contacts(client_id, strict=True)
-            if sync.first_text(client.self_info(client_id).get("user_id")) != binding:
+            verified = client.self_info(client_id)
+            if sync.first_text(verified.get("user_id")) != binding:
                 continue
         except (sync.HttpError, ValueError, TypeError, OSError, TimeoutError, socket.timeout):
             continue
         unavailable.remove(binding)
+        profiles[binding] = {_advisor_name(info.get(field)) for field in ("username", "nickname", "name")
+                             if info.get(field) and info.get(field) == verified.get(field)} - {""}
         for contact in contacts:
             nickname = sync.first_text(contact.get("username"), contact.get("realname"),
                                        contact.get("nickname"), contact.get("name"))
             user_id = sync.first_text(contact.get("user_id"))
-            if sync.normalize_nickname(nickname):
-                index[binding, sync.normalize_nickname(nickname)].append({
-                    "微信 user_id": user_id, "来源企微账号": account["name"], "企微账号ID": binding,
-                    "WeLing 微信昵称": nickname, "私聊会话ID": sync.first_text(contact.get("conversation_id")),
-                    "acctid": sync.first_text(contact.get("acctid")), "external_userid": _external_id(contact),
-                })
-    return index, unavailable
+            external = _external_id(contact)
+            hit = {"微信 user_id": user_id, "来源企微账号": account["name"], "企微账号ID": binding,
+                   "WeLing 微信昵称": nickname, "私聊会话ID": sync.first_text(contact.get("conversation_id")),
+                   "acctid": sync.first_text(contact.get("acctid")), "external_userid": external}
+            for field, value in (("name", sync.normalize_nickname(nickname)), ("user", user_id), ("wm", external)):
+                if value:
+                    index[field, value].append(hit)
+    return index, profiles, unavailable
 
 
-def match_customers(customers, contacts, unavailable):
-    scopes = {}
-    owners = Counter()
-    for key, entry in customers.items():
-        nickname = sync.normalize_nickname(entry["微信昵称"])
-        scopes[key] = [(binding, nickname) for binding in sorted(entry["bindings"])]
-        owners.update(scopes[key])
+def _identity_conflicts(rows, existing, field):
+    previous = defaultdict(set)
+    current = defaultdict(set)
+    for key, record in existing.items():
+        if value := record["fields"].get(field):
+            previous[value].add(key)
+    for row in rows:
+        if value := row[field]:
+            current[value].add(row["同步键"])
+    return {key for value, keys in current.items() for key in keys if (previous.get(value) or keys) != {key}}
 
+
+def _match_friend(row, entry, contacts, unavailable, name_counts):
+    external = row["external_userid"]
+    bound = row["微信 user_id"]
+    if external and entry["external_userid"] and external != entry["external_userid"]:
+        return "冲突", "与历史记录的 wm 外部联系人 ID 不一致"
+    wm_hits = contacts.get(("wm", external), [])
+    if bound:
+        if any(hit["微信 user_id"] != bound for hit in wm_hits):
+            return "冲突", "wm 外部联系人 ID 与已关联的微信 user_id 不一致"
+        candidates = contacts.get(("user", bound), [])
+        if not candidates or unavailable.intersection(row["企微账号ID"].splitlines()):
+            return "待匹配", "本轮未能核对已关联的微信 user_id，保留上次好友信息"
+    elif wm_hits:
+        candidates = wm_hits
+    else:
+        nickname = sync.normalize_nickname(row["微信昵称"])
+        bindings = entry["bindings"]
+        if not bindings:
+            return "待匹配", "微伴员工 ID 未能唯一关联到所选微零账号"
+        if not nickname:
+            return "待匹配", "微伴未返回微信昵称"
+        if entry["renamed"] or any(name_counts[binding, nickname] > 1 for binding in bindings):
+            return "冲突", "微伴客户同名或同一客户昵称不一致"
+        if unavailable.intersection(bindings):
+            return "待匹配", "微零账号或好友列表暂不可用，待下次同步核对"
+        namesakes = contacts.get(("name", nickname), [])
+        candidates = [hit for hit in namesakes if hit["企微账号ID"] in bindings]
+        if namesakes and not candidates:
+            return "冲突", "仅在其他顾问账号下找到同名好友，不跨账号关联"
+
+    ids = {hit["微信 user_id"] for hit in candidates}
+    if len(ids) > 1:
+        return "冲突", "所选账号存在多个候选微信 user_id"
+    if not ids or "" in ids:
+        return "待匹配", "未找到具有 user_id 的同名好友"
+    hits = contacts["user", ids.pop()]
+    externals = {hit["external_userid"] for hit in [row, *hits]} - {""}
+    if len(externals) > 1:
+        return "冲突", "联系人的 wm 外部联系人 ID 不一致"
+    by_account = {hit["企微账号ID"]: hit for hit in hits}
+    ordered = [by_account[binding] for binding in sorted(by_account)]
+    row.update(ordered[0])
+    row["external_userid"] = next(iter(externals), "")
+    for field in ("来源企微账号", "企微账号ID", "私聊会话ID"):
+        row[field] = "\n".join(hit[field] for hit in ordered) if any(hit[field] for hit in ordered) else ""
+    return "已匹配", ""
+
+
+def match_customers(customers, contacts, unavailable, existing):
+    name_counts = Counter((binding, sync.normalize_nickname(entry["微信昵称"]))
+                          for entry in customers.values() for binding in entry["bindings"])
     rows = []
     for key, entry in customers.items():
+        previous = existing.get(key, {}).get("fields", {})
         row = {name: "" for name in REQUIRED_FIELDS + OPTIONAL_FIELDS}
         row.update({name: entry[name] for name in ("同步键", "微伴客户ID", "微信昵称", "备注名", "external_userid")})
-        row["报名来源"] = sorted(entry["tags"])
+        row["报名来源"] = sorted(entry["tags"].union(previous.get("报名来源", [])))
         row["微伴跟进员工"] = "\n".join(sorted(entry["staff_names"]))
-        scope = scopes[key]
-        candidates = [hit for pair in scope for hit in contacts.get(pair, [])]
-        ids = {hit["微信 user_id"] for hit in candidates}
-        externals = {hit["external_userid"] for hit in [row, *candidates]} - {""}
-        if not scope:
-            status, reason = "待匹配", "微伴跟进员工未对应到所选账号"
-        elif not sync.normalize_nickname(entry["微信昵称"]):
-            status, reason = "待匹配", "微伴未返回微信昵称"
-        elif entry["renamed"] or any(owners[pair] > 1 for pair in scope):
-            status, reason = "冲突", "微伴客户同名或同一客户昵称不一致"
-        elif len(ids) > 1:
-            status, reason = "冲突", "所选账号存在多个同名客户 ID"
-        elif len(externals) > 1:
-            status, reason = "冲突", "同名联系人的 wm 外部联系人 ID 不一致"
-        elif unavailable.intersection(entry["bindings"]):
-            status, reason = "待匹配", "微零账号或好友列表暂不可用，待下次同步核对"
-        elif not ids or "" in ids:
-            status, reason = "待匹配", "未找到具有 user_id 的同名好友"
-        else:
-            status, reason = "已匹配", ""
-            candidates = list({hit["企微账号ID"]: hit for hit in candidates}.values())
-            row.update(candidates[0])
-            row["external_userid"] = next(iter(externals), "")
-            for field in ("来源企微账号", "企微账号ID", "私聊会话ID"):
-                row[field] = "\n".join(hit[field] for hit in candidates).strip()
-        row.update({"匹配结果": status, "匹配说明": reason})
+        row["external_userid"] = _external_id(previous) or entry["external_userid"]
+        if row["微伴客户ID"] == entry["external_userid"] and previous.get("微伴客户ID"):
+            row["微伴客户ID"] = previous["微伴客户ID"]
+        if previous.get("微信 user_id"):
+            row.update({field: previous.get(field, "") for field in FRIEND_FIELDS})
+        row["匹配结果"], row["匹配说明"] = _match_friend(row, entry, contacts, unavailable, name_counts)
         rows.append(row)
+    conflicts = _identity_conflicts(rows, existing, "微信 user_id") | _identity_conflicts(rows, existing, "external_userid")
+    for row in rows:
+        key = row["同步键"]
+        if key in conflicts:
+            previous = existing.get(key, {}).get("fields", {})
+            row.update({field: previous.get(field, "") for field in FRIEND_FIELDS})
+            row["external_userid"] = _external_id(previous) or customers[key]["external_userid"]
+            row.update({"匹配结果": "冲突", "匹配说明": "同一好友 ID 对应多个微伴客户，不自动改绑"})
     return rows
 
 
@@ -305,6 +378,7 @@ def _application_order(application):
 
 def signup_index(payload):
     logins = {}
+    by_uid = defaultdict(set)
     placeholders = set()
     for record in payload["logins"]:
         if not isinstance(record, dict):
@@ -312,7 +386,10 @@ def signup_index(payload):
         uid = _uid_text(record.get("uid"))
         nickname = sync.first_text(record.get("nickname"))
         normalized = sync.normalize_nickname(nickname)
-        if not uid or not normalized:
+        if not uid:
+            continue
+        by_uid[uid].add(nickname)
+        if not normalized:
             continue
         if DEFAULT_NICKNAME_RE.fullmatch(normalized):
             placeholders.add(normalized)
@@ -332,19 +409,36 @@ def signup_index(payload):
     return {
         "logins": {name: {uid: sorted(nicknames) for uid, nicknames in uids.items()}
                    for name, uids in logins.items()},
+        "by_uid": by_uid,
         "applications": dict(applications),
         "placeholders": placeholders,
     }
 
 
-def enrich_signup(rows, customers, directory):
+def enrich_signup(rows, customers, directory, existing):
     weiban_names = Counter(sync.normalize_nickname(entry["微信昵称"]) for entry in customers.values())
     for row in rows:
-        row.update(dict.fromkeys(SIGNUP_FIELDS, ""))
+        key = row["同步键"]
+        previous = existing.get(key, {}).get("fields", {})
+        bound = previous.get("侠客汇 UID")
         normalized = sync.normalize_nickname(row["微信昵称"])
+        if bound:
+            if bound not in directory["by_uid"]:
+                row.update({field: previous.get(field, "") for field in SIGNUP_FIELDS})
+                row.update({"是否报名": "待核实", "端内匹配状态": "待核实",
+                            "端内匹配说明": "登录表本轮未返回已关联 UID，保留原关联"})
+                continue
+            row["侠客汇 UID"] = bound
+            names = directory["logins"].get(normalized, {}).get(bound) or directory["by_uid"][bound]
+            row["小程序昵称"] = row["微信昵称"] if row["微信昵称"] in names else min(filter(bool, names), default="")
+            continue
         if not normalized:
             row.update({"是否报名": "待核实", "端内匹配状态": "待核实",
                         "端内匹配说明": "微伴未返回可用微信昵称"})
+            continue
+        if customers[key]["renamed"]:
+            row.update({"是否报名": "待核实", "端内匹配状态": "待核实",
+                        "端内匹配说明": "同一微伴客户昵称不一致，不自动关联端内 UID"})
             continue
         if weiban_names[normalized] > 1:
             row.update({"是否报名": "待核实", "端内匹配状态": "重名待核实",
@@ -366,13 +460,27 @@ def enrich_signup(rows, customers, directory):
         uid, nicknames = next(iter(candidates.items()))
         matched_nickname = row["微信昵称"] if row["微信昵称"] in nicknames else nicknames[0]
         row.update({"侠客汇 UID": uid, "小程序昵称": matched_nickname})
+
+    conflicts = _identity_conflicts(rows, existing, "侠客汇 UID")
+    for row in rows:
+        key = row["同步键"]
+        if key in conflicts:
+            previous = existing.get(key, {}).get("fields", {})
+            row.update({"侠客汇 UID": previous.get("侠客汇 UID", ""), "小程序昵称": previous.get("小程序昵称", ""),
+                        "是否报名": "待核实", "端内匹配状态": "重名待核实",
+                        "端内匹配说明": "同一端内 UID 对应多个微伴客户，不自动改绑"})
+            continue
+        uid = row["侠客汇 UID"]
+        if not uid or row["是否报名"] == "待核实":
+            continue
+        reason = ("昵称精确匹配到端内登录 UID" if sync.normalize_nickname(row["微信昵称"]) == sync.normalize_nickname(row["小程序昵称"])
+                  else "按已关联的端内登录 UID 核对")
         applications = directory["applications"].get(uid, [])
         if not applications:
             row.update({"是否报名": "否", "端内匹配状态": "疑似未报名",
-                        "端内匹配说明": "昵称精确匹配到端内登录 UID，但该 UID 没有报名申请记录"})
+                        "端内匹配说明": reason + "，但该 UID 没有报名申请记录"})
             continue
         latest = applications[0]
-        reason = "昵称精确匹配到端内登录 UID"
         if len(applications) > 1:
             reason += f"；该 UID 共 {len(applications)} 条申请记录，展示最新一条"
         row.update({
@@ -456,39 +564,24 @@ def read_table(table, fields):
     return index
 
 
-def merge_history(rows, existing, customers, unavailable):
+def merge_history(customers, existing):
     by_id = defaultdict(set)
     for key, record in existing.items():
         for field in ("微伴客户ID", "external_userid"):
             value = record["fields"].get(field)
             if value:
                 by_id[field, value].add(key)
-    used = set()
-    for row in rows:
-        entry = customers[row["同步键"]]
-        keys = {row["同步键"]} if row["同步键"] in existing else set()
+    merged = {}
+    for key, entry in customers.items():
+        keys = {key} if key in existing else set()
         for field in ("微伴客户ID", "external_userid"):
             if entry[field]:
                 keys.update(by_id[field, entry[field]])
-        if not keys:
-            continue
-        if len(keys) != 1 or keys & used:
+        if len(keys) > 1 or merged.keys() & keys:
             raise SyncError("微伴客户标识与飞书记录无法一一对应，请核对同步键和外部联系人 ID")
-        used.update(keys)
-        row["同步键"] = keys.pop()
-        previous = existing[row["同步键"]]["fields"]
-        row["报名来源"] = sorted(set(row["报名来源"]).union(previous.get("报名来源", [])))
-        previous_wm = _external_id(previous)
-        if previous_wm and row["external_userid"] and previous_wm != row["external_userid"]:
-            row.update({"匹配结果": "冲突", "匹配说明": "与历史记录的 wm 外部联系人 ID 不一致",
-                        "external_userid": previous_wm})
-            row.update(dict.fromkeys(FRIEND_FIELDS, ""))
-        elif row["匹配结果"] != "冲突":
-            row["external_userid"] = row["external_userid"] or previous_wm
-            if (unavailable.intersection(entry["bindings"]) and previous.get("微信 user_id")
-                    and previous.get("企微账号ID") and set(previous["企微账号ID"].splitlines()) <= entry["bindings"]):
-                row.update({field: previous.get(field) or "" for field in FRIEND_FIELDS})
-                row["匹配说明"] = "微零暂不可用，保留上次匹配的好友信息，待重新核对"
+        entry["同步键"] = next(iter(keys), key)
+        merged[entry["同步键"]] = entry
+    return merged
 
 
 def changes(rows, fields, existing):
@@ -506,7 +599,7 @@ def changes(rows, fields, existing):
     return creates, updates
 
 
-def execute(values, request, expected_digest=None, *, scheduled=False, signup_reader=None):
+def execute(values, request, expected_digest=None, *, scheduled=False, signup_reader=None, advisor_links=None):
     stage = "读取飞书名单表"
     try:
         table = open_table(request["target"]) if request["target"] else None
@@ -519,25 +612,18 @@ def execute(values, request, expected_digest=None, *, scheduled=False, signup_re
         stage = "拉取微伴标签客户"
         client = sync.WeibangClient(values["weibang_cookie"])
         customers, counts = read_customers(client, request["tags"])
+        stage = "核对飞书已有记录"
+        existing = read_table(table, fields) if table else {}
+        customers = merge_history(customers, existing)
         stage = "读取微零外部联系人"
-        accounts, staff = select_accounts(request["accounts"], values["accounts"])
-        relevant = set()
-        for entry in customers.values():
-            bindings = {staff[owner] for owner in entry["owners"] if owner in staff}
-            if not entry["owners"]:
-                bindings = set(request["accounts"])
-            entry["bindings"] = bindings
-            relevant.update(bindings)
-        contacts, unavailable = contact_index(accounts, relevant)
-        matched = match_customers(customers, contacts, unavailable)
-        rows = sorted(matched, key=lambda row: row["同步键"])
-        if table:
-            stage = "核对飞书已有记录"
-            existing = read_table(table, fields)
-            merge_history(rows, existing, customers, unavailable)
+        accounts = select_accounts(request["accounts"], values["accounts"])
+        selected = set(request["accounts"])
+        contacts, profiles, unavailable = contact_index(accounts, selected)
+        links = advisor_bindings(customers, profiles, selected, unavailable, advisor_links or {})
+        rows = match_customers(customers, contacts, unavailable, existing)
         stage = "读取端内报名与登录数据"
         directory = signup_index(load_signup_data(signup_reader))
-        enrich_signup(rows, customers, directory)
+        enrich_signup(rows, customers, directory, existing)
         rows.sort(key=lambda row: row["同步键"])
         states = Counter(row["匹配结果"] for row in rows)
         stats = {"tags": counts, "rows": len(rows), "matched": states["已匹配"], "conflict": states["冲突"],
@@ -547,6 +633,8 @@ def execute(values, request, expected_digest=None, *, scheduled=False, signup_re
                  "missing_wm": sum(not item["external_userid"] for item in rows), **signup_stats(rows)}
         if unavailable:
             stats["unavailable_accounts"] = sorted(unavailable)
+        if links:
+            stats["new_advisor_links"] = len(links) - len(advisor_links or {})
         if not table:
             return stats, None
         creates, updates = changes(rows, selected_fields, existing)
@@ -554,7 +642,7 @@ def execute(values, request, expected_digest=None, *, scheduled=False, signup_re
         if missing:
             stats["new_fields"] = missing
         if not scheduled:
-            revision = digest([request, table.app_token, fields, missing, rows, creates, updates])
+            revision = digest([request, table.app_token, fields, missing, links, rows, creates, updates])
             if expected_digest is None:
                 return stats, revision
             if revision != expected_digest:
@@ -580,6 +668,8 @@ def execute(values, request, expected_digest=None, *, scheduled=False, signup_re
                     break
             else:
                 raise SyncError("飞书回读与预览不一致，部分记录可能已写入，请重新预览")
+        if advisor_links is not None:
+            advisor_links.update(links)
         return stats, None
     except SyncError:
         raise

@@ -45,6 +45,7 @@ def offline(monkeypatch):
     def customers(client, path, params, body):
         assert path == "/external_user/list/v2"
         assert params["tags_union_type"] == "or" and len(body["tag_list"]) == 1
+        assert set(body) == {"tag_list"} and not any("staff" in name for name in params)
         batch = data["customers"][body["tag_list"][0]]
         offset = params["offset"]
         return {"success": True, "external_user_list": batch[offset:offset + 1], "total_count": len(batch)}
@@ -52,7 +53,7 @@ def offline(monkeypatch):
     def weiling(client, command, payload, client_id):
         data["commands"].append((client_id, command))
         if command == 11035:
-            return {"data": {"user_id": str(100 + client_id)}}
+            return {"data": {"user_id": str(100 + client_id), "username": data.get("advisors", {}).get(client_id, "")}}
         assert command == 11037
         friends = data["friends"][client_id]
         page = payload["page_num"]
@@ -103,7 +104,7 @@ def offline(monkeypatch):
     return data
 
 
-def test_preview_write_verify_rerun_and_clear_stale_identity(offline):
+def test_preview_write_verify_rerun_and_preserve_bound_id(offline):
     request = tag_sync_request(REQUEST, CONFIG)
     preview, revision = tags.execute(CONFIG, request)
     assert preview == {"tags": {"标签甲": 3, "标签乙": 2}, "rows": 4, "matched": 1, "conflict": 2,
@@ -127,14 +128,14 @@ def test_preview_write_verify_rerun_and_clear_stale_identity(offline):
     assert tags.execute(CONFIG, request)[0]["unchanged"] == 4
     offline["friends"][2].append({"username": "顾客 A", "user_id": "204"})
     preview, revision = tags.execute(CONFIG, request)
-    assert preview["updated"] == 1 and preview["conflict"] == 3
+    assert preview["updated"] == 0 and preview["conflict"] == 2
     tags.execute(CONFIG, request, revision)
-    assert row["匹配结果"] == "冲突" and row["微信 user_id"] is None and row["私聊会话ID"] is None
+    assert row["匹配结果"] == "已匹配" and row["微信 user_id"] == "201" and row["私聊会话ID"] == "S:1"
     assert row["人工记录"] == "保留"
-    assert offline["writes"] == ["+record-batch-create", "+record-batch-update"]
+    assert offline["writes"] == ["+record-batch-create"]
 
 
-def test_owner_limits_same_nickname_candidates_and_preserves_others(offline):
+def test_legacy_staff_labels_do_not_select_between_namesakes(offline):
     offline["customers"]["tagA"] = [
         {"id": "1", "name": "同名", "staff_relation": {"staff_id": "a"}},
         {"id": "2", "name": "同名", "staff_relation": [{"staff": {"name": "乙"}}]},
@@ -142,10 +143,164 @@ def test_owner_limits_same_nickname_candidates_and_preserves_others(offline):
     offline["friends"] = {1: [{"username": "同名", "user_id": "201"}],
                           2: [{"username": "同名", "user_id": "202"}, {"username": "顾客", "user_id": "203"}]}
     request = tag_sync_request({**REQUEST, "tags": ["tagA"], "accounts": {"101": "a", "102": "乙"}}, CONFIG)
+    assert request["accounts"] == {"101": "", "102": ""}
     preview, revision = tags.execute(CONFIG, request)
-    assert preview["matched"] == 2 and preview["unmatched"] == 1
+    assert preview["matched"] == 1 and preview["conflict"] == 2
     tags.execute(CONFIG, request, revision)
-    assert [row.get("微信 user_id") for row in offline["records"]] == ["201", "202", None]
+    assert [row.get("微信 user_id") for row in offline["records"]] == [None, None, "203"]
+
+
+def test_advisor_ids_bridge_once_from_verified_profile_not_configured_name(offline):
+    customer = {"name": "顾客 A", "ext_id": "wmA", "staff_relation": {
+        "staff_id": "wb-7", "staff_name": "侠客联盟·资源顾问-小茹"}}
+    offline["customers"] = {"tagA": [customer], "tagB": []}
+    offline["advisors"] = {1: "侠客联盟-资源顾问-小茹", 2: "大麦"}
+    request = {**REQUEST, "accounts": {"101": "旧员工名", "102": "侠客联盟·资源顾问-小茹"}}
+    links = {}
+    preview, revision = tags.execute(CONFIG, request, advisor_links=links)
+    assert preview["matched"] == 1 and preview["new_advisor_links"] == 1 and not links
+    assert {client for client, command in offline["commands"] if command == 11037} == {1, 2}
+    tags.execute(CONFIG, request, revision, advisor_links=links)
+    assert links == {"wb-7": "101"}
+    row, = offline["records"]
+    assert row["微伴跟进员工"] == "侠客联盟·资源顾问-小茹" and row["企微账号ID"] == "101"
+    offline["advisors"] = {1: "已改名", 2: "侠客联盟·资源顾问-小茹"}
+    customer["staff_relation"]["staff_name"] = "大麦"
+    offline["friends"][1].append({"username": "顾客三", "user_id": "298"})
+    offline["friends"][2] = [{"username": "新顾客", "user_id": "299"}]
+    offline["customers"]["tagA"].extend([{**customer, "name": "新顾客", "ext_id": "wmB"},
+                                         {**customer, "name": "顾客三", "ext_id": "wmC"}])
+    stats, _ = tags.execute(CONFIG, request, scheduled=True, advisor_links=links)
+    assert links == {"wb-7": "101"} and stats["conflict"] == 1 and stats["matched"] == 2
+    assert not offline["records"][1].get("微信 user_id")
+    assert offline["records"][2]["微信 user_id"] == "298"
+
+
+def test_new_advisor_link_must_be_one_to_one_and_selected(offline):
+    first = {"name": "顾客 A", "ext_id": "wmA", "staff": {"id": 47, "name": "顾问·一"}}
+    offline["customers"] = {"tagA": [first], "tagB": []}
+    offline["advisors"] = {1: "顾问-一", 2: "顾问·一"}
+    links = {}
+    stats, _ = tags.execute(CONFIG, REQUEST, scheduled=True, advisor_links=links)
+    assert not links and stats["unmapped"] == 1 and not stats["matched"]
+    offline["advisors"][2] = "顾问二"
+    offline["customers"]["tagB"] = [{"name": "顾客 B", "ext_id": "wmB", "staff": {"id": 48, "name": "顾问·一"}}]
+    stats, _ = tags.execute(CONFIG, REQUEST, scheduled=True, advisor_links=links)
+    assert not links and stats["unmapped"] == 2
+    offline["customers"]["tagB"].clear()
+    links["47"] = "102"
+    stats, _ = tags.execute(CONFIG, {**REQUEST, "accounts": {"101": ""}}, scheduled=True, advisor_links=links)
+    assert stats["unmapped"] == 1 and not stats["matched"] and links == {"47": "102"}
+
+
+def test_advisor_mapping_changes_invalidate_preview_and_failed_write_does_not_bind(offline, monkeypatch):
+    offline["customers"] = {"tagA": [{"id": "1", "name": "无好友", "staff": {"id": 7, "name": "顾问"}}], "tagB": []}
+    offline["advisors"] = {1: "顾问", 2: "其他"}
+    links = {}
+    _, revision = tags.execute(CONFIG, REQUEST, advisor_links=links)
+    offline["advisors"] = {2: "顾问", 1: "其他"}
+    with pytest.raises(tags.SyncError, match="已变化"):
+        tags.execute(CONFIG, REQUEST, revision, advisor_links=links)
+    assert not links and not offline["writes"]
+    monkeypatch.setattr(sync.FeishuCliBackend, "batch_create", lambda *_: [])
+    monkeypatch.setattr(tags.time, "sleep", lambda *_: None)
+    with pytest.raises(tags.SyncError, match="回读与预览不一致"):
+        tags.execute(CONFIG, REQUEST, scheduled=True, advisor_links=links)
+    assert not links
+
+
+def test_previously_linked_advisor_works_when_another_advisor_is_offline(offline, monkeypatch):
+    offline["customers"] = {"tagA": [{"id": "1", "name": "顾客 A", "staff_relation": {"staff_id": "wb-7"}},
+                                     {"id": "2", "name": "顾客 B", "staff_relation": {"staff_id": "wb-8"}}], "tagB": []}
+    offline["friends"][1].append({"username": "顾客 B", "user_id": "250"})
+    original = sync.WeLingClient.external_contacts
+
+    def contacts(client, client_id, **kwargs):
+        if client_id == 2:
+            raise sync.HttpError("offline")
+        return original(client, client_id, **kwargs)
+
+    monkeypatch.setattr(sync.WeLingClient, "external_contacts", contacts)
+    links = {"wb-7": "101", "wb-8": "102"}
+    stats, _ = tags.execute(CONFIG, REQUEST, scheduled=True, advisor_links=links)
+    assert stats["matched"] == 1 and stats["unmatched"] == 1 and stats["unavailable_accounts"] == ["102"]
+    first, second = offline["records"]
+    assert first["企微账号ID"] == "101" and first["微信 user_id"] == "201"
+    assert not second.get("微信 user_id") and "暂不可用" in second["匹配说明"]
+
+
+def test_same_friend_or_signup_uid_under_different_nicknames_is_not_bound_twice(offline):
+    offline["customers"] = {"tagA": [{"name": "顾客 A", "id": "a"}, {"name": "顾客 B", "id": "b"}], "tagB": []}
+    offline["friends"][2] = [{"username": "顾客 B", "user_id": "201"}]
+    offline["signup"]["logins"].append({"uid": "1001", "nickname": "顾客 B"})
+    stats, _ = tags.execute(CONFIG, REQUEST, scheduled=True)
+    assert stats["conflict"] == stats["signup_conflict"] == 2
+    assert all(not row.get("微信 user_id") and not row.get("侠客汇 UID") for row in offline["records"])
+    assert tags.execute(CONFIG, REQUEST, scheduled=True)[0]["unchanged"] == 2
+
+
+def test_advisors_disambiguate_new_namesakes_without_inventing_a_signup_uid(offline):
+    offline["customers"] = {"tagA": [{"id": "a", "name": "顾客 A", "staff": {"id": "102", "name": "顾问一"}},
+                                     {"id": "b", "name": "顾客 A", "staff": {"id": "101", "name": "顾问二"}}], "tagB": []}
+    offline["advisors"] = {1: "顾问一", 2: "顾问二"}
+    offline["friends"][2] = [{"username": "顾客 A", "user_id": "202"}]
+    links = {}
+    stats, _ = tags.execute(CONFIG, REQUEST, scheduled=True, advisor_links=links)
+    assert links == {"102": "101", "101": "102"}
+    assert stats["matched"] == stats["signup_conflict"] == 2
+    assert [row["微信 user_id"] for row in offline["records"]] == ["201", "202"]
+    assert all(not row.get("侠客汇 UID") for row in offline["records"])
+
+
+def test_historical_contact_and_signup_ids_survive_renames_and_reused_nicknames(offline):
+    customer = {"name": "顾客 A", "ext_id": "wmA", "id": "330"}
+    offline["customers"] = {"tagA": [customer], "tagB": []}
+    tags.execute(CONFIG, REQUEST, scheduled=True)
+    customer["name"] = "新的微伴名"
+    offline["friends"] = {1: [{"username": "新的微伴名", "user_id": "999"}],
+                          2: [{"username": "好友改名", "user_id": "201", "conversation_id": "S:2"}]}
+    offline["signup"]["logins"] = [{"uid": "1001", "nickname": "小程序改名"}, {"uid": "999", "nickname": customer["name"]}]
+    offline["signup"]["applications"][0]["store_name"] = "更新后的店铺"
+    preview, revision = tags.execute(CONFIG, REQUEST)
+    assert preview["updated"] == 1 and preview["matched"] == 1
+    tags.execute(CONFIG, REQUEST, revision)
+    row, = offline["records"]
+    assert row["微信 user_id"] == "201" and row["WeLing 微信昵称"] == "好友改名"
+    assert row["企微账号ID"] == "102" and row["私聊会话ID"] == "S:2"
+    assert row["侠客汇 UID"] == "1001" and row["小程序昵称"] == "小程序改名"
+    assert row["店铺名称"] == "更新后的店铺"
+    offline["friends"][2].clear()
+    offline["signup"]["logins"].pop(0)
+    for _ in range(2):
+        tags.execute(CONFIG, REQUEST, scheduled=True)
+        assert row["微信 user_id"] == "201" and row["匹配结果"] != "已匹配"
+        assert row["侠客汇 UID"] == "1001" and row["是否报名"] == "待核实"
+        assert row["店铺名称"] == "更新后的店铺"
+    offline["friends"][2] = [{"user_id": "201"}]
+    tags.execute(CONFIG, REQUEST, scheduled=True)
+    assert row["微信 user_id"] == "201" and row["匹配结果"] == "已匹配"
+
+
+def test_wm_takes_precedence_over_same_name_and_expands_by_friend_id(offline):
+    offline["customers"] = {"tagA": [{"name": "顾客 A", "ext_id": "wmA"}], "tagB": []}
+    offline["friends"][1][0].update(username="另一个昵称", external_userid="wmA")
+    offline["friends"][2] = [{"username": "顾客 A", "user_id": "999"},
+                             {"username": "不同的名字", "user_id": "201", "conversation_id": "S:2"}]
+    tags.execute(CONFIG, REQUEST, scheduled=True)
+    row, = offline["records"]
+    assert row["微信 user_id"] == "201" and row["企微账号ID"] == "101\n102"
+    assert row["私聊会话ID"] == "S:1\nS:2"
+
+
+def test_previously_bound_friend_cannot_be_claimed_by_a_new_customer(offline):
+    offline["customers"] = {"tagA": [{"name": "顾客 A", "ext_id": "wmA"}], "tagB": []}
+    tags.execute(CONFIG, REQUEST, scheduled=True)
+    offline["customers"]["tagA"] = [{"name": "顾客 A", "ext_id": "wmB"}]
+    tags.execute(CONFIG, REQUEST, scheduled=True)
+    original, other = offline["records"]
+    assert original["微信 user_id"] == "201" and original["侠客汇 UID"] == "1001"
+    assert other["匹配结果"] == "冲突" and not other.get("微信 user_id")
+    assert other["是否报名"] == "待核实" and not other.get("侠客汇 UID")
 
 
 def test_missing_customer_ids_keep_both_same_name_records_and_check_blank_names(offline):
@@ -184,7 +339,7 @@ def test_no_silent_skip_for_unresolved_tag_or_unavailable_owners(offline, monkey
 @pytest.mark.parametrize("override", [{"tags": []}, {"target": "https://example.feishu.cn/wiki/test"},
                                       {"target": f"https://example.feishu.cn/base/abc?table={SYNC_TABLE_ID}"},
                                       {"accounts": {}}, {"accounts": {"109": ""}},
-                                      {"accounts": {"101": "one", "102": ""}}])
+                                      {"accounts": {"101": 123}}])
 def test_require_explicit_target_and_authorized_account_selection(override):
     with pytest.raises(ValueError):
         tag_sync_request({**REQUEST, **override}, CONFIG)
@@ -244,15 +399,14 @@ def test_blank_table_creates_only_previewed_columns_on_confirmation(offline):
     assert tags.execute(CONFIG, REQUEST)[0]["unchanged"] == 4
 
 
-def test_only_relevant_owner_queried_and_same_id_in_two_accounts(offline):
+def test_all_selected_accounts_queried_and_same_id_in_two_accounts(offline):
     offline["customers"] = {"tagA": [{"name": "顾客 A", "id": "aa", "staff_relation": {"staff_id": "a"}}],
                             "tagB": []}
     request = {**REQUEST, "accounts": {"101": "a", "102": "b"}}
     stats, _ = tags.execute(CONFIG, request)
     assert stats["matched"] == 1
-    assert all(account_id == 1 for account_id, command in offline["commands"])
-    assert tags.execute(CONFIG, REQUEST)[0]["unmapped"] == 1
-    offline["customers"]["tagA"][0].pop("staff_relation")
+    assert {account_id for account_id, command in offline["commands"]} == {1, 2}
+    assert tags.execute(CONFIG, REQUEST)[0]["unmapped"] == 0
     offline["friends"][2] = [{"username": "顾客 A", "user_id": "201", "conversation_id": "S:2"}]
     stats, revision = tags.execute(CONFIG, REQUEST)
     assert stats["matched"] == 1
@@ -261,14 +415,17 @@ def test_only_relevant_owner_queried_and_same_id_in_two_accounts(offline):
     assert offline["records"][0]["私聊会话ID"] == "S:1\nS:2"
 
 
-def test_auto_resolve_only_owner_account_and_never_fallback_to_another_owner(offline):
+def test_staff_names_and_numeric_staff_ids_cannot_choose_an_account(offline):
     offline["customers"] = {"tagA": [{"name": "顾客 A", "id": "aa", "staff_relation": {"staff_name": "企微乙"}}],
                             "tagB": []}
     stats, _ = tags.execute(CONFIG, REQUEST)
-    assert stats["unmatched"] == 1 and not stats["unmapped"]
-    assert offline["commands"] == [(2, 11035), (2, 11037), (2, 11035)]
-    offline["customers"]["tagA"][0]["staff_relation"] = {"staff_id": "101"}
+    assert stats["matched"] == 1 and not stats["unmapped"]
+    assert {client for client, command in offline["commands"]} == {1, 2}
+    offline["customers"]["tagA"][0]["staff_relation"] = {"staff_id": "102"}
     assert tags.execute(CONFIG, REQUEST)[0]["matched"] == 1
+    offline["commands"].clear()
+    assert tags.execute(CONFIG, {**REQUEST, "accounts": {"102": ""}})[0]["matched"] == 0
+    assert offline["commands"] == [(2, 11035), (2, 11037), (2, 11035)]
 
 
 def test_unverified_feishu_write_is_not_a_success(offline, monkeypatch):
@@ -286,8 +443,8 @@ def test_signup_defaults_and_preview_four_accounts_without_a_table(offline, monk
     assert defaults["interval_minutes"] == 30 and defaults["enabled"] is False
     assert request["tags"] == ["侠客联盟小程序-识图扫码用户", "侠客汇APP跳转资源顾问入口【指引去小程序】",
                                "侠客联盟小程序-发商品底部试图扫码用户"]
-    assert request["accounts"] == {"1688854726912521": "侠客联盟·资源顾问-小麦", "1688854726912077": "侠客联盟·资源顾问-大麦",
-                                   "1688855052829309": "侠客联盟-资源顾问-洁萍", "1688854341820944": "侠客联盟-资源顾问-小茹"}
+    assert request["accounts"] == {"1688854726912521": "", "1688854726912077": "",
+                                   "1688855052829309": "", "1688854341820944": ""}
     bindings = list(request["accounts"])
     accounts = [{**ACCOUNT, "binding_user_id": binding, "client_id": index, "name": f"账号{index}"}
                 for index, binding in enumerate(bindings, start=1)]
@@ -295,7 +452,7 @@ def test_signup_defaults_and_preview_four_accounts_without_a_table(offline, monk
     monkeypatch.setattr(sync.WeLingClient, "self_info", lambda client, index: {"user_id": bindings[index - 1]})
     monkeypatch.setattr(sync.WeibangClient, "tag_catalog", lambda client: list(zip(["tagA", "tagB", "tagC"], request["tags"])))
     monkeypatch.setattr(tags, "open_table", lambda *_: pytest.fail("no table was selected"))
-    offline["customers"] = {"tagA": [{"name": "同名", "ext_id": "wmOne", "staff_relation": {"staff_name": request["accounts"][bindings[0]]}}],
+    offline["customers"] = {"tagA": [{"name": "同名", "ext_id": "wmOne", "staff_relation": {"staff_name": "账号1"}}],
                             "tagB": [{"name": "同名", "external_user_id": "wmTwo", "staff_relation": {"staff_id": bindings[1]}}],
                             "tagC": [{"name": "唯一昵称", "id": "internal"}]}
     offline["friends"] = {1: [{"username": "同名", "user_id": "1"}], 2: [{"username": "同名", "user_id": "2"}],
@@ -303,7 +460,7 @@ def test_signup_defaults_and_preview_four_accounts_without_a_table(offline, monk
     validated = tag_sync_request({**request, "action": "preview"}, values)
     stats, revision = tags.execute(values, validated)
     assert revision is None and "created" not in stats
-    assert stats["matched"] == 3 and stats["weiban_wm"] == 2 and not stats["missing_wm"]
+    assert stats["matched"] == 1 and stats["conflict"] == 2 and stats["weiban_wm"] == 2 and not stats["missing_wm"]
     assert offline["commands"] == [(index, 11037) for index in range(1, 5)]
     with pytest.raises(ValueError, match="链接"):
         tag_sync_request({**request, "action": "enable"}, values)
@@ -324,7 +481,7 @@ def test_real_external_id_is_separate_and_source_tags_accumulate(offline):
     assert tags.execute(CONFIG, REQUEST, scheduled=True)[0]["unchanged"] == 1
     offline["friends"][1][0]["external_userid"] = "wmOther"
     tags.execute(CONFIG, REQUEST, scheduled=True)
-    assert row["external_userid"] == "wm001" and row["匹配结果"] == "冲突" and not row["微信 user_id"]
+    assert row["external_userid"] == "wm001" and row["匹配结果"] == "冲突" and row["微信 user_id"] == "201"
     offline["customers"]["tagB"].clear()
     assert tags.execute(CONFIG, REQUEST, scheduled=True)[0]["rows"] == 0
     assert len(offline["records"]) == 1 and len(row["报名来源"]) == 2
@@ -340,7 +497,7 @@ def test_nickname_match_can_supplement_wm_but_never_uses_acctid_or_customer_id(o
     assert len(offline["records"]) == 4 and row["external_userid"] == "wmContact"
     offline["friends"][2] = [{"username": "顾客 A", "user_id": "202", "external_id": "wmDifferent"}]
     tags.execute(CONFIG, REQUEST, scheduled=True)
-    assert not row["external_userid"] and not row["微信 user_id"] and row["匹配结果"] == "冲突"
+    assert row["external_userid"] == "wmContact" and row["微信 user_id"] == "201" and row["匹配结果"] == "已匹配"
 
 
 def test_scheduled_sync_never_recreates_missing_columns(offline):
@@ -352,15 +509,16 @@ def test_scheduled_sync_never_recreates_missing_columns(offline):
 
 def test_missing_advisor_does_not_claim_another_advisors_friend(offline):
     missing = "1688854341820944"
-    request = tag_sync_request({**REQUEST, "accounts": {"101": "企微甲", missing: tags.SIGNUP_ADVISORS[missing]}}, CONFIG)
+    name = "侠客联盟-资源顾问-小茹"
+    request = tag_sync_request({**REQUEST, "accounts": {"101": "企微甲", missing: name}}, CONFIG)
     offline["customers"] = {"tagA": [
-        {"id": "1", "name": "顾客 A", "staff": {"id": 7, "name": tags.SIGNUP_ADVISORS[missing]}},
+        {"id": "1", "name": "顾客 A", "staff": {"id": 7, "name": name}},
         {"id": "2", "name": "重名"}, {"id": "3", "name": "同事", "staff": {"name": "企微甲"}}], "tagB": []}
     offline["friends"][1].append({"username": "同事", "user_id": "203"})
     stats, _ = tags.execute(CONFIG, request, scheduled=True)
-    assert stats["unavailable_accounts"] == [missing] and stats["matched"] == 1
-    assert [row.get("微信 user_id") for row in offline["records"]] == [None, None, "203"]
-    assert offline["records"][0]["微伴跟进员工"] == tags.SIGNUP_ADVISORS[missing]
+    assert stats["unavailable_accounts"] == [missing] and not stats["matched"]
+    assert [row.get("微信 user_id") for row in offline["records"]] == [None, None, None]
+    assert offline["records"][0]["微伴跟进员工"] == name
     assert all(client_id == 1 for client_id, _ in offline["commands"])
 
 
@@ -399,7 +557,7 @@ def test_customer_id_recovers_original_record_when_wm_arrives(offline):
     assert row["报名来源"] == ["标签乙", "标签甲"]
     customer["ext_id"] = "wmOther"
     assert tags.execute(CONFIG, REQUEST, scheduled=True)[0]["conflict"] == 1
-    assert row["external_userid"] == "wmVerified" and not row["微信 user_id"]
+    assert row["external_userid"] == "wmVerified" and row["微信 user_id"] == "201"
 
 
 def test_same_customer_with_partial_wm_across_tags_uses_one_record(offline):
@@ -409,6 +567,11 @@ def test_same_customer_with_partial_wm_across_tags_uses_one_record(offline):
     assert stats["matched"] == stats["created"] == stats["rows"] == 1
     row, = offline["records"]
     assert row["external_userid"] == "wmVerified" and row["报名来源"] == ["标签乙", "标签甲"]
+    offline["customers"]["tagA"].clear()
+    offline["customers"]["tagB"][0].pop("id")
+    assert tags.execute(CONFIG, REQUEST, scheduled=True)[0]["unchanged"] == 1
+    assert row["微伴客户ID"] == "88"
+    offline["customers"]["tagA"] = [customer]
     offline["customers"]["tagB"].clear()
     assert tags.execute(CONFIG, REQUEST, scheduled=True)[0]["unchanged"] == 1
     assert row["external_userid"] == "wmVerified"

@@ -46,6 +46,7 @@ USER_CONFIG = {
     "ui_only": False,
     "wecom_ingress": False,
     "phone_catalog_file": "",
+    "tablet_catalog_file": "",
     "purchase_model_url": "",
     "purchase_model_name": "",
     "purchase_poll_seconds": 2.0,
@@ -293,6 +294,8 @@ def validate_options(arguments):
         JsonEndpoint(arguments.purchase_model_url, "")
         if not arguments.phone_catalog_file or not Path(arguments.phone_catalog_file).is_file():
             raise ValueError("求购试识别须显式指定可读的机型目录文件")
+    if arguments.tablet_catalog_file and not Path(arguments.tablet_catalog_file).is_file():
+        raise ValueError("平板目录文件不可读")
     directory = Path(arguments.data_dir).resolve()
     if not arguments.resume and directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
         raise ValueError("验收数据目录必须不存在或为空")
@@ -525,7 +528,9 @@ def build_apps(arguments, directory, private):
         if "reply_admin" not in credentials or credentials["ui"] != ui_password:
             raise ValueError("文案配置凭据与启动预检不一致")
         users[arguments.reply_admin_id] = {"password": credentials["reply_admin"], "role": "reply_admin"}
-    purchase_catalog = PhoneCatalog.from_file(arguments.phone_catalog_file) if arguments.recognize_purchases else None
+    purchase_catalog = (PhoneCatalog.from_file(arguments.phone_catalog_file,
+                                               tablet_path=arguments.tablet_catalog_file)
+                        if arguments.recognize_purchases else None)
     inventory, inventory_fingerprint = prepare_directory(arguments, directory, private, create=True)
     settings = Settings(scope=arguments.scope, data_dir=str(directory), batch_seconds=30,
                         send_enabled=False, reply_planning_enabled=inventory is None, feishu_enabled=False,
@@ -684,6 +689,7 @@ def main(argv=None):
     parser.add_argument("--purchase-model-url", default=USER_CONFIG["purchase_model_url"], help="已获准使用的 HTTPS 模型地址")
     parser.add_argument("--purchase-model-name", default=USER_CONFIG["purchase_model_name"], help="已获准使用的模型名")
     parser.add_argument("--phone-catalog-file", default=USER_CONFIG["phone_catalog_file"], help="已获准使用的机型目录 JSON")
+    parser.add_argument("--tablet-catalog-file", default=USER_CONFIG["tablet_catalog_file"], help="可选的已获准平板目录 JSON")
     parser.add_argument("--purchase-poll-seconds", type=float, default=USER_CONFIG["purchase_poll_seconds"], help="试识别 Worker 轮询秒数")
     argv = sys.argv[1:] if argv is None else argv
     arguments = parser.parse_args(argv)

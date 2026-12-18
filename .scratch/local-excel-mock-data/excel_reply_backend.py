@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 
 import local_reply_backend
-from main_backend import doris_settings
+from main_backend import _absolute, doris_settings
 from middle_platform import server
 from middle_platform.alliance_shortlink import AllianceShortlinkClient
 from middle_platform.alliance_weiling import alliance_outbound
@@ -24,6 +24,7 @@ from middle_platform.posting_compliance import valid_id
 from middle_platform.sale_facts import DorisSaleReader
 from sample_inventory import LocalSampleInventoryBackend
 from middle_platform.supply_bridge import SupplyBridge
+from middle_platform.pricing_text import PricingText
 from excel_inventory import (EXCEL_SOURCE, ExcelInventory, ExcelMessageSupplies, ExcelPostingProductLinks,
                              ExcelSupplyRules, USER_CONFIG as EXCEL_CONFIG)
 
@@ -428,10 +429,12 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
     backend.group_whitelist = service.group_whitelist
     import pymysql
 
+    key_file = service.settings.purchase_internal_parse_key_file
+    pricing = PricingText(key_file) if alliance["enabled"] and key_file else None
     if recognizer is None:
         purchase = service.recognizer
         service.recognizer = CatalogTradeRecognizer(purchase.endpoint, purchase.model, purchase.catalog,
-            max_calls=purchase.max_calls, max_tokens=purchase.max_tokens)
+            max_calls=purchase.max_calls, max_tokens=purchase.max_tokens, pricing=pricing)
 
     def dict_connect(**keywords):
         return pymysql.connect(**keywords, cursorclass=pymysql.cursors.DictCursor)
@@ -471,7 +474,8 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
     if alliance["enabled"]:
         recognition_model = getattr(service.recognizer, "model", "") or ""
         pool = AllianceOnsalePool(alliance["db_file"], client, service.clock,
-            catalog=getattr(service.recognizer, "catalog", None),
+            catalog=getattr(service.recognizer, "catalog", None), pricing=pricing,
+            sku_enabled=service.settings.alliance_sku_enabled, pricing_budget=service.settings.alliance_pricing_budget,
             endpoint=getattr(service.recognizer, "endpoint", None),
             model=recognition_model,
             refresh_seconds=alliance["refresh_seconds"])

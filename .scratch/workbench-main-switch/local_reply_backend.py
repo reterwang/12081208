@@ -66,6 +66,8 @@ def validate_config(filename):
     if not settings.model_url.startswith("https://") or not settings.model_name or not settings.model_key_file:
         raise ValueError("the previously authorized recognition model must remain configured")
     main_backend._absolute(settings.phone_catalog_file)
+    if settings.tablet_catalog_file:
+        main_backend._absolute(settings.tablet_catalog_file)
     references = {Path(value).resolve() for value in (settings.api_key_file, settings.internal_key_file,
                   settings.operator_key_file, settings.model_key_file) if value}
     if key in references:
@@ -266,7 +268,7 @@ def create_app(filename, *, members_reader=None, recognizer=None, start_worker=T
     service.recognizer = recognizer or CatalogPurchaseTradeRecognizer(
         JsonEndpoint(service.settings.model_url, service.settings.model_key_file,
                      timeout=service.settings.request_timeout_seconds), service.settings.model_name,
-        PhoneCatalog.from_file(service.settings.phone_catalog_file),
+        PhoneCatalog.from_file(service.settings.phone_catalog_file, tablet_path=service.settings.tablet_catalog_file),
         max_calls=service.settings.model_max_calls, max_tokens=service.settings.model_max_tokens)
     if patrol := config["local_patrol"]:
         service.settings = replace(service.settings, posting_compliance_enabled=True,

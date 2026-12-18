@@ -23,6 +23,8 @@ BUNDLED_CATALOG = WORKSPACE / "middle_platform/data/phone_catalog.json"
 REQUIRED_HEADERS = (
     "品牌ID", "品牌名称", "系列ID", "系列名称", "型号ID", "型号名称", "属性名称", "属性值名称",
 )
+CATEGORY_HEADER = "一级类目ID"
+CATEGORY_NAMES = {"101": "phone", "119": "tablet"}
 
 
 def _text(value) -> str:
@@ -47,13 +49,16 @@ def import_catalog(input_path: Path, sheet_name: str) -> tuple[dict, dict]:
         if sheet_name not in workbook.sheetnames:
             raise ValueError(f"sheet {sheet_name!r} is not present")
         worksheet = workbook[sheet_name]
+        worksheet.reset_dimensions()
         rows = worksheet.iter_rows(values_only=True)
         headers = [_text(value) for value in next(rows, ())]
         missing = set(REQUIRED_HEADERS) - set(headers)
         if missing:
             raise ValueError(f"missing workbook columns: {sorted(missing)}")
         positions = {name: headers.index(name) for name in REQUIRED_HEADERS}
+        category_position = headers.index(CATEGORY_HEADER) if CATEGORY_HEADER in headers else None
         records_by_id = {}
+        model_categories = {}
         attribute_rows = Counter()
         row_count = 0
         blank_attribute_rows = 0
@@ -62,15 +67,25 @@ def import_catalog(input_path: Path, sheet_name: str) -> tuple[dict, dict]:
                 continue
             values = {name: _text(row[position]) if position < len(row) else ""
                       for name, position in positions.items()}
+            category_id = _text(row[category_position]) if category_position is not None and category_position < len(row) else ""
+            category = CATEGORY_NAMES.get(category_id) if category_id else ""
+            if category_id and not category:
+                raise ValueError(f"unknown category id {category_id!r} at source row {row_number}")
+            model_identity_key = (values["品牌ID"], values["型号ID"], values["型号名称"])
+            previous_category = model_categories.setdefault(model_identity_key, category)
+            if previous_category != category:
+                raise ValueError(f"conflicting category for model at source row {row_number}")
             if not all(values[name] for name in ("品牌ID", "品牌名称", "型号ID", "型号名称")):
                 raise ValueError(f"missing phone identity at source row {row_number}")
             row_count += 1
-            key = (values["品牌ID"], values["型号ID"])
+            key = (category, values["品牌ID"], values["型号ID"])
             identity = {
                 "brand_id": values["品牌ID"], "brand": values["品牌名称"],
                 "series_id": values["系列ID"], "series": values["系列名称"],
                 "model_id": values["型号ID"], "model": values["型号名称"],
             }
+            if category_id:
+                identity = {"category": category, "category_id": category_id, **identity}
             record = records_by_id.setdefault(key, {**identity, "attributes": {}, "source_rows": []})
             if any(record[field] != value for field, value in identity.items()):
                 raise ValueError(f"conflicting phone identity at source row {row_number}")
@@ -91,6 +106,7 @@ def import_catalog(input_path: Path, sheet_name: str) -> tuple[dict, dict]:
                   "sheet": sheet_name, "row_count": row_count}
         payload = {"schema_version": 1, "source": source, "records": records}
         brands = Counter(record["brand"] for record in records)
+        category_models = Counter(record.get("category", "phone") for record in records)
         attribute_models = Counter(attribute for record in records for attribute in record["attributes"])
         examples = {}
         for record in records:
@@ -105,6 +121,7 @@ def import_catalog(input_path: Path, sheet_name: str) -> tuple[dict, dict]:
             "source": source, "model_count": len(records), "brand_count": len(brands),
             "brand_model_counts": dict(brands), "attribute_row_counts": dict(attribute_rows),
             "attribute_model_counts": dict(attribute_models), "blank_attribute_rows": blank_attribute_rows,
+            "category_model_counts": dict(category_models),
             "examples": examples,
             "limitations": [
                 "Coverage and uniqueness apply only to this supplied catalog.",
@@ -155,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
         output_path.write_text(catalog_text, encoding="utf-8", newline="")
         summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="")
     print(json.dumps({"model_count": summary["model_count"], "brand_count": summary["brand_count"],
+                      "category_model_counts": summary.get("category_model_counts", {}),
                       "source_rows": summary["source"]["row_count"], "dry_run": args.dry_run,
                       "catalog_file": str(output_path), "catalog_sha256": summary["catalog_sha256"]}, ensure_ascii=False))
     return 0

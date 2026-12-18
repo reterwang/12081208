@@ -25,6 +25,7 @@ USER_CONFIG = {
     "media_max_bytes": 3 * 1024 * 1024,
     "media_max_pixels": 16000000,
     "request_timeout_seconds": 20,
+    "alliance_pricing_budget": 0,
     "sandbox_model_max_requests": 600,
 }
 
@@ -77,6 +78,10 @@ class Settings:
     model_key_file: str = ""
     model_name: str = ""
     phone_catalog_file: str = ""
+    tablet_catalog_file: str = ""
+    purchase_internal_parse_key_file: str = ""
+    alliance_sku_enabled: bool = False
+    alliance_pricing_budget: int = USER_CONFIG["alliance_pricing_budget"]
     vision_model_name: str = ""
     media_dir: str = ""
     media_max_images: int = USER_CONFIG["media_max_images"]
@@ -101,6 +106,12 @@ class Settings:
     sandbox_source_url: str = ""
 
     def __post_init__(self):
+        if self.purchase_internal_parse_key_file and not Path(self.purchase_internal_parse_key_file).is_absolute():
+            raise ValueError("purchase parsing requires an absolute secret file path")
+        if type(self.alliance_pricing_budget) is not int or not 0 <= self.alliance_pricing_budget <= 100:
+            raise ValueError("alliance pricing budget must be between 0 and 100")
+        if self.alliance_pricing_budget and not self.purchase_internal_parse_key_file:
+            raise ValueError("alliance pricing requires purchase parsing configuration")
         if type(self.publication_links_required) is not bool:
             raise ValueError("publication_links_required must be a boolean")
         if type(self.reply_planning_enabled) is not bool:
@@ -159,7 +170,7 @@ class Settings:
         """Explicit deployment environment overrides editable defaults."""
         environment = os.environ if environment is None else environment
         values = {}
-        integer_fields = {"followup_daily_limit", "followup_start_hour", "followup_end_hour", "unanswered_limit",
+        integer_fields = {"followup_daily_limit", "followup_start_hour", "followup_end_hour", "unanswered_limit", "alliance_pricing_budget",
                           "model_max_calls", "model_max_tokens", "request_timeout_seconds", "media_max_images", "media_max_bytes", "media_max_pixels", "sandbox_model_max_requests"}
         for field in cls.__dataclass_fields__:
             variable = {"autoloop_url": "AUTOLOOP_URL", "autoloop_source_key_file": "AUTOLOOP_SOURCE_KEY_FILE",
@@ -167,7 +178,7 @@ class Settings:
             if variable not in environment:
                 continue
             value = environment[variable]
-            if field in {"send_enabled", "reply_planning_enabled", "background_enabled", "feishu_enabled", "sandbox_enabled",
+            if field in {"send_enabled", "reply_planning_enabled", "background_enabled", "feishu_enabled", "sandbox_enabled", "alliance_sku_enabled",
                          "publication_links_required", "posting_compliance_enabled", "posting_reminders_enabled",
                          "wecom_test_quote_enabled"}:
                 if value.lower() not in {"true", "false", "1", "0"}:
@@ -200,6 +211,9 @@ class Settings:
             "sending_enabled": self.send_enabled,
             "reply_planning_enabled": self.reply_planning_enabled,
             "publication_links_required": self.publication_links_required,
+            "purchase_internal_parsing_configured": bool(self.purchase_internal_parse_key_file),
+            "alliance_sku_enabled": self.alliance_sku_enabled,
+            "alliance_pricing_budget": self.alliance_pricing_budget,
             "batch_seconds": self.batch_seconds,
             "aggregate_seconds": self.aggregate_seconds,
         }

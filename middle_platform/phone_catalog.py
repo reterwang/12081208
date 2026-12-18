@@ -9,6 +9,8 @@ import re
 import unicodedata
 from pathlib import Path
 
+from .tablet_specs import TABLET_MARKER, tablet_model_name, tablet_scope
+
 
 DEFAULT_CATALOG_PATH = Path(__file__).resolve().parent / "data" / "phone_catalog.json"
 MAX_QUERY_LENGTH = 200
@@ -17,6 +19,12 @@ MAX_CANDIDATES = 20
 TRADE_BRAND_PROMPT = """本贸易群的品牌规则：明确品牌优先，小米、OPPO、vivo等品牌不能被国行或简称覆盖。未写品牌的数字加Pro/Pro Max/P/PM/Plus/Air默认苹果，例如17Pro、18promax、14pm、15plus、17air；国行加纯数字苹果代际也按苹果查，例如国行13、国行11-128。国行仍作为地域原词保留，品牌是业务规则推断，不是原文明示。lookup可用brand=苹果，也可省略由工具应用规则；query仍取原文机型片段，不把容量、电池、数量当代际。单独Pro/Pro Max、无国行的普通数字、X100 Pro、Note系列不适用。逐个查询并核对目录编号；17air只在目录有该代际的iPhone Air时映射，不能补造型号。工具返回brand_policy时仍写brand_source=catalog，保留原词与目录编号。"""
 APPLE_SHORTHAND = r"\d{1,2}(?:pro(?:max)?|pm|p|plus|air)"
 FOLD_ALIAS = re.compile(r"(?:三星|samsung)?(?:galaxyz|z)?f(?:ol|lo)d8(u(?:ltra)?)?")
+PURCHASE_ALIASES = {
+    "huawei_fold": ("华为", re.compile(r"(?:华为|huawei)x([56])(典藏版)?"), r"华为 Mate X\1\2"),
+    "huawei_master": ("华为", re.compile(r"(?:华为|huawei)?mate(\d{2})非凡大师"), r"华为 Mate \1 RS 非凡大师"),
+    "huawei_xt": ("华为", re.compile(r"(?:华为|huawei)?matext2"), "华为 Mate XT 2 非凡大师"),
+    "apple_max_typo": ("苹果", re.compile(r"(?:苹果|iphone|apple)?(1\d)proamx"), r"iPhone \1 Pro Max"),
+}
 
 
 def _standalone_model(query, source):
@@ -31,12 +39,54 @@ def _standalone_model(query, source):
     return False
 
 
+def _purchase_alias(query, source_texts):
+    texts = [normalize_name(text) for text in source_texts]
+    if re.fullmatch(r"x[56](?:典藏版)?", query):
+        sources = {brand + query for brand in ("华为", "huawei") for text in texts if brand + query in text}
+        if len(sources) != 1:
+            return None
+        query = sources.pop()
+    for policy, (brand, pattern, replacement) in PURCHASE_ALIASES.items():
+        match = pattern.fullmatch(query)
+        if not match:
+            continue
+        token = r"[\s_\-·.()\[\]]*".join(map(re.escape, query))
+        if not any(re.search(r"(?<![a-z0-9])" + token + r"(?![a-z0-9+]|\s*(?:典藏|鸿蒙|青春版|旗舰版|至尊版|非凡大师))",
+                             unicodedata.normalize("NFKC", text).casefold()) for text in source_texts):
+            return None
+        conflicting = (r"小米|红米|荣耀|vivo|oppo|xiaomi|honor|oneplus|一加|realme|真我|魅族|redmi|iqoo|三星|samsung|"
+                       + (r"华为|huawei" if brand == "苹果" else r"苹果|apple|iphone"))
+        if any(query in text and re.search(conflicting, text) for text in texts):
+            return None
+        return brand, match.expand(replacement), policy
+    return None
+
+
+def _unique_purchase_alias(lookup, arguments, brand, target, policy):
+    value = lookup(**{**arguments, "query": target, "brand": brand})
+    if (value.get("match_type") not in {"exact", "alias"} or value.get("total") != 1
+            or value.get("truncated") is not False or len(value.get("candidates", [])) != 1
+            or value["candidates"][0]["brand"] != brand
+            or normalize_name(target) not in model_aliases({**value["candidates"][0], "attributes": {}})):
+        return {**value, "query": arguments["query"], "match_type": "none", "total": 0,
+                "truncated": False, "candidates": []}
+    if normalize_name(arguments["query"]) in {normalize_name(target), brand + normalize_name(target)}:
+        return {**value, "query": arguments["query"]}
+    return {**value, "query": arguments["query"], "match_type": "alias", "brand_policy": policy}
+
+
 def purchase_catalog_lookup(lookup, arguments, source_texts):
     query = normalize_name(arguments["query"])
+    supplied = normalize_name(arguments.get("brand", ""))
+    alias = _purchase_alias(query, source_texts)
+    if alias:
+        brand, target, policy = alias
+        if supplied and supplied not in _brand_names(brand) | ({"huawei"} if brand == "华为" else set()):
+            raise ValueError("purchase alias conflicts with the requested brand")
+        return _unique_purchase_alias(lookup, arguments, brand, target, policy)
     fold = FOLD_ALIAS.fullmatch(query)
     if not fold:
         return trade_catalog_lookup(lookup, arguments, source_texts)
-    supplied = normalize_name(arguments.get("brand", ""))
     if supplied and supplied not in {"三星", "samsung"}:
         raise ValueError("Fold8 shorthand conflicts with the requested brand")
     if not any(re.search(r"f(?:ol|lo)d\s*8(?!\d)", unicodedata.normalize("NFKC", text).casefold())
@@ -48,16 +98,7 @@ def purchase_catalog_lookup(lookup, arguments, source_texts):
             if re.search(r"(?:小米|苹果|红米|华为|荣耀|vivo|oppo|xiaomi|huawei|honor|oneplus|一加|realme|真我|魅族|redmi|iqoo|iphone|apple)(?:mix|magic|find|x|z)?$", prefix):
                 raise ValueError("Fold8 shorthand conflicts with the original brand")
     target = "Galaxy Z Fold8" + (" Ultra" if fold[1] else "")
-    value = lookup(**{**arguments, "query": target, "brand": "三星"})
-    if (value.get("match_type") not in {"exact", "alias"} or value.get("total") != 1
-            or value.get("truncated") is not False or len(value.get("candidates", [])) != 1
-            or value["candidates"][0]["brand"] != "三星"
-            or normalize_name(target) not in model_aliases(value["candidates"][0])):
-        return {**value, "query": arguments["query"], "match_type": "none", "total": 0,
-                "truncated": False, "candidates": []}
-    if query in {normalize_name(target), "三星" + normalize_name(target)}:
-        return {**value, "query": arguments["query"]}
-    return {**value, "query": arguments["query"], "match_type": "alias", "brand_policy": "samsung_fold8"}
+    return _unique_purchase_alias(lookup, arguments, "三星", target, "samsung_fold8")
 
 
 def trade_catalog_lookup(lookup, arguments, source_texts):
@@ -153,6 +194,17 @@ def model_aliases(record: dict) -> set[str]:
             aliases.add(generation[1] + "air")
     for model_code in record.get("attributes", {}).get("小型号", []):
         aliases.add(normalize_name(model_code))
+    if record.get("category") == "tablet":
+        name = tablet_model_name(record["model"])
+        names = {name, name.replace("平板", "pad")}
+        for name in names:
+            aliases.add(normalize_name(name))
+            for brand_name in _brand_names(record["brand"]):
+                normalized = normalize_name(name)
+                if normalized.startswith(brand_name) and len(normalized) > len(brand_name):
+                    aliases.add(normalized[len(brand_name):])
+                else:
+                    aliases.add(brand_name + normalized)
     return {alias for alias in aliases if alias}
 
 
@@ -167,12 +219,20 @@ class PhoneCatalog:
         self._exact: dict[str, set[int]] = {}
         self._aliases: dict[str, set[int]] = {}
         self._brands: dict[str, set[int]] = {}
+        self._categories: dict[str, set[int]] = {"phone": set(), "tablet": set()}
+        self._tablet_scopes = {}
         for index, record in enumerate(self.records):
             for field in ("brand_id", "brand", "model_id", "model", "series_id", "series"):
                 if not isinstance(record.get(field), str):
                     raise ValueError(f"phone catalog record {index} requires string {field}")
             if not isinstance(record.get("attributes"), dict):
                 raise ValueError(f"phone catalog record {index} requires attributes")
+            category = record.get("category", "phone")
+            if category not in self._categories:
+                raise ValueError(f"phone catalog record {index} has an invalid category")
+            self._categories[category].add(index)
+            if category == "tablet":
+                self._tablet_scopes[index] = tablet_scope(record["model"]) or {}
             self._exact.setdefault(normalize_name(record["model"]), set()).add(index)
             for alias in model_aliases(record):
                 self._aliases.setdefault(alias, set()).add(index)
@@ -182,23 +242,56 @@ class PhoneCatalog:
                 self._brands.setdefault("iqoo", set()).add(index)
 
     @classmethod
-    def from_file(cls, path: str | Path = DEFAULT_CATALOG_PATH) -> "PhoneCatalog":
+    def from_file(cls, path: str | Path = DEFAULT_CATALOG_PATH, *, tablet_path: str | Path = "") -> "PhoneCatalog":
         content = Path(path).read_bytes()
         payload = json.loads(content.decode("utf-8-sig"))
         if not isinstance(payload, dict):
             raise ValueError("phone catalog must be a JSON object")
+        if tablet_path:
+            tablet_content = Path(tablet_path).read_bytes()
+            tablets = json.loads(tablet_content.decode("utf-8-sig"))
+            if not isinstance(tablets, dict) or not isinstance(tablets.get("records"), list):
+                raise ValueError("tablet catalog must contain a records array")
+            records = []
+            for record in tablets["records"]:
+                if (not isinstance(record, dict) or record.get("category") != "tablet"
+                        or str(record.get("category_id")) != "119"):
+                    raise ValueError("tablet catalog must contain only tablet records")
+                records.append(record)
+            base = cls(payload, hashlib.sha256(content).hexdigest())
+            payload = {"records": [*base.records, *records],
+                       "source": {"catalogs": [base.source, tablets.get("source", {})]}}
+            content += b"\0" + tablet_content
         return cls(payload, hashlib.sha256(content).hexdigest())
 
-    def lookup(self, query: str, brand: str = "", limit: int = 8) -> dict:
+    def lookup(self, query: str, brand: str = "", limit: int = 8, *, category: str = "") -> dict:
         if not isinstance(query, str) or not isinstance(brand, str):
             raise ValueError("query and brand must be strings")
         if len(query) > MAX_QUERY_LENGTH or len(brand) > 100:
             raise ValueError("phone catalog query or brand is too long")
         if isinstance(limit, bool) or not isinstance(limit, int):
             raise ValueError("limit must be an integer")
+        if category not in ("", "phone", "tablet"):
+            raise ValueError("invalid catalog category")
         result_limit = min(MAX_CANDIDATES, max(1, limit))
-        normalized = normalize_name(query)
-        allowed = self._brands.get(normalize_name(brand), set()) if brand.strip() else None
+        scope = tablet_scope(query) if TABLET_MARKER.search(query) else None
+        category = category or ("tablet" if scope is not None else "phone")
+        allowed = set(self._categories[category])
+        if brand.strip():
+            allowed &= self._brands.get(normalize_name(brand), set())
+        search = query
+        if category == "tablet" and scope is not None:
+            if not scope:
+                allowed.clear()
+            else:
+                if scope.get("brand"):
+                    allowed &= self._brands.get(normalize_name(scope["brand"]), set())
+                for field in ("year", "screen_size", "network"):
+                    if field in scope:
+                        allowed = {index for index in allowed
+                                   if self._tablet_scopes[index].get(field) == scope[field]}
+                search = scope.get("model", "")
+        normalized = normalize_name(search)
         matches: set[int] = set()
         match_type = "none"
         if normalized and (allowed is None or allowed):
@@ -220,6 +313,11 @@ class PhoneCatalog:
                 matches = self._fuzzy_matches(normalized, allowed)
                 if matches:
                     match_type = "fuzzy"
+        if category == "tablet" and scope and scope.get("model"):
+            matches = {index for index in matches
+                       if self._tablet_scopes[index].get("model") == scope["model"]}
+            if not matches:
+                match_type = "none"
         ranked = sorted(matches, key=lambda index: (
             len(normalize_name(self.records[index]["model"])),
             self.records[index]["brand"], self.records[index]["model"],

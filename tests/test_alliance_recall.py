@@ -57,6 +57,8 @@ def endpoint(answers):
     def request(method, path, body):
         calls.append(body)
         if not answers:
+            if any("purchase_intake" in message.get("content", "") for message in body.get("messages", [])):
+                return {"choices": []}
             raise AssertionError("unexpected extra recommendation call")
         return answers.pop(0)
 
@@ -207,7 +209,18 @@ def test_check_clarify_reply_when_conditions_unstructured(tmp_path):
     assert record["state"] == "clarify"
     assert record["text"] == CLARIFY_REPLY_TEXT
     assert record["candidates"] == [] and record["recommendation"] is None
-    assert len(harness.model_calls) == 0
+    assert len(harness.model_calls) == 1
+
+
+def test_dynamic_clarify_reply_uses_current_request(tmp_path):
+    reply = "这条里品牌还不明确，麻烦重新 @小助手 把品牌、机型和预算完整说清。"
+    harness = Harness(tmp_path, candidates=[], recommendation=[completion(json.dumps({"reply": reply}, ensure_ascii=False))])
+    event = harness.source_event(text="找Mate XT2 512G")
+    demand = harness.demand(event["event_id"], filters={}, extra={"clarify_requested": True})
+    record = harness.recall.check(demand, ROUTE)
+    assert record["text"] == reply
+    assert "苹果16" not in record["text"] and "iPad Pro" not in record["text"]
+    assert "找Mate XT2 512G" in harness.model_calls[0]["messages"][1]["content"]
 
 
 def test_check_guide_reply_when_not_a_purchase(tmp_path):
@@ -218,7 +231,25 @@ def test_check_guide_reply_when_not_a_purchase(tmp_path):
     assert record["state"] == "guide"
     assert record["text"] == GUIDE_REPLY_TEXT
     assert record["candidates"] == [] and record["recommendation"] is None
-    assert len(harness.model_calls) == 0
+    assert len(harness.model_calls) == 1
+
+
+@pytest.mark.parametrize("flag,question", [
+    ("guide_reply", "折叠小花亮丽"), ("clarify_requested", "找XT2 512白色普通版 全套"),
+    ("clarify_requested", "找13 128 白色 靓机 1450以内"),
+    ("clarify_requested", "找Mate80非凡大师白色 电95以上全套"),
+    ("clarify_requested", "找14pm 2500-2600-2700 金色白色2900+"),
+    ("guide_reply", "[引用] 找XT2 ------ 谢谢"), ("guide_reply", "出售 XT2 手机"),
+    ("clarify_requested", "找Mate XT2"), ("system_unavailable", "找13 白色"),
+])
+def test_mention_hints_only_explain_the_current_request(tmp_path, flag, question):
+    harness = Harness(tmp_path, candidates=[])
+    event = harness.source_event(text=question)
+    demand = harness.demand(event["event_id"], extra={flag: True})
+    record = harness.recall.check(demand, ROUTE)
+    assert "苹果16" not in record["text"] and "iPad Pro" not in record["text"]
+    assert not record["candidates"]
+    assert len(harness.model_calls) == (0 if flag == "system_unavailable" or "引用" in question else 1)
 
 
 def test_send_due_sends_clarify_reply_without_collection(tmp_path):
@@ -634,7 +665,7 @@ def test_send_due_sends_no_match_reply(tmp_path):
     plan = harness.store.get(REPLY_KIND, "demand-1")
     assert plan["status"] == "submitted"
     action = harness.service.group_replies.outbound.channel.calls[-1]
-    assert action["text"] == "已按 15 Pro 256G，暂时没找到符合的"
+    assert action["text"] == "已按 15 Pro 256G，暂时没找到符合的如要调整条件，麻烦重新 @小助手 发完整求购。"
     assert harness.service.backend.product_link.call_count == 0
     assert harness.recall.send_due() == 0
 
@@ -1087,7 +1118,8 @@ def test_blocked_batch_allows_only_its_bounded_feedback(tmp_path, mode):
     assert due(harness, "batch-1") == [demand["id"]]
     harness.recall.check(demand, ROUTE)
     assert harness.recall.send_due() == 1
-    assert not due(harness) and not harness.model_calls
+    assert not due(harness)
+    assert len(harness.model_calls) == (0 if mode == "system_unavailable" else 1)
     harness.service.backend.product_link.assert_not_called()
     assert len(harness.recall.outbound.channel.calls) == 1
 

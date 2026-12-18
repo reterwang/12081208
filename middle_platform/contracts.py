@@ -161,12 +161,13 @@ class Messenger:
         })
 
 
-FILTER_KEYS = frozenset({"brand", "model", "memory", "capacity", "condition", "color", "price_min", "price_max", "price_prefer",
+DEVICE_FIELDS = frozenset({"category", "model_id", "year", "screen_size", "network", "platform"})
+FILTER_KEYS = DEVICE_FIELDS | frozenset({"brand", "model", "memory", "capacity", "condition", "color", "price_min", "price_max", "price_prefer",
                          "model_options", "options", "battery_min", "battery_max", "original", "location", "purchase_channel", "warranty_days_min"})
 SPEC_FILTER_FIELDS = {"price_min": "price", "price_max": "price", "battery_min": "battery_health",
                       "battery_max": "battery_health", "warranty_days_min": "warranty_days"}
 PRODUCT_CONDITION_FIELDS = frozenset({"battery_health", "original", "location", "purchase_channel", "warranty_days"})
-STRUCTURED_CONDITION_KEYS = frozenset({"model_options", "options", "battery_min", "battery_max", "original", "location", "purchase_channel", "warranty_days_min"})
+STRUCTURED_CONDITION_KEYS = DEVICE_FIELDS | frozenset({"model_options", "options", "battery_min", "battery_max", "original", "location", "purchase_channel", "warranty_days_min"})
 MODEL_ALIASES = {"15pro": "15 Pro", "iphone15pro": "15 Pro", "16pro": "16 Pro", "iphone16pro": "16 Pro"}
 BRAND_ALIASES = {"apple": "苹果", "iphone": "苹果", "huawei": "华为"}
 GIGABYTE_SPEC = re.compile(r"([0-9]+)\s*([gt])b?", re.IGNORECASE)
@@ -210,6 +211,16 @@ def validate_filters(filters: dict, *, text_limit: int = 120) -> dict:
     """Explicit requirements must be representable and finite, never silently removed."""
     if not isinstance(filters, dict) or set(filters) - FILTER_KEYS:
         raise ValueError("unsupported explicit demand conditions")
+    if DEVICE_FIELDS & filters.keys():
+        if "model_options" in filters or ("model_id" in filters and not {"brand", "model"} <= filters.keys()):
+            raise ValueError("device identity must belong to one model")
+        if filters.get("category", "phone") != "tablet" and (DEVICE_FIELDS - {"model_id"}) & filters.keys():
+            raise ValueError("tablet conditions require a tablet request")
+        for field, pattern in (("model_id", r"[1-9][0-9]{0,18}"), ("year", r"20[12]\d"),
+                               ("screen_size", r"(?:[7-9]|1[0-8])(?:\.\d{1,2})?"),
+                               ("network", "wifi|cellular"), ("platform", "android")):
+            if field in filters and (not isinstance(filters[field], str) or not re.fullmatch(pattern, filters[field])):
+                raise ValueError("invalid device specification")
     if "model_options" in filters:
         models = filters["model_options"]
         if (not isinstance(models, list) or not 2 <= len(models) <= 10 or set(filters) & {"brand", "model"}

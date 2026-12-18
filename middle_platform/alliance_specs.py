@@ -7,10 +7,12 @@ import unicodedata
 
 from .contracts import normalize_filters
 from .phone_catalog import normalize_name
+from .tablet_specs import ACCESSORIES, TABLET_MARKER, tablet_capacity_text, tablet_scope
 
 
 QILIN_GROUP_NAME = "侠客联盟麒麟贸易群"
 SPEC_TYPES = {
+    "category": "TEXT", "model_id": "TEXT", "year": "TEXT", "screen_size": "TEXT", "network": "TEXT", "platform": "TEXT",
     "brand": "TEXT", "model": "TEXT", "memory": "TEXT", "capacity": "TEXT", "color": "TEXT",
     "condition": "TEXT", "battery_health": "INTEGER", "original": "INTEGER", "location": "TEXT",
     "purchase_channel": "TEXT", "warranty_days": "INTEGER",
@@ -30,7 +32,7 @@ MODEL_END = rf"(?![a-z0-9+]|{NON_MODEL_SUFFIX}|\s*(?:{VERSION}|(?:标准|探索|
 PHONE = re.compile(
     rf"(?<![a-z0-9])(?P<brand>{BRAND_PATTERN})\s*(?:iphone\s*)?"
     rf"(?P<model>(?:(?:galaxy|mate|nova|pura|find|magic|note|reno|mix|fold|flip|iqoo)\s*)?"
-    rf"[a-z]{{0,2}}\s*\d{{1,4}}(?:\s*(?:{VERSION}))?(?:\s*[45]g)?)"
+    rf"[a-z]{{0,2}}\s*\d{{1,4}}(?:\s*(?:rs\s*非凡大师|非凡大师|rs|{VERSION}))?(?:\s*[45]g)?)"
     rf"{MODEL_END}"
 )
 APPLE_SHORT = re.compile(rf"(?<![a-z0-9.])\d{{1,2}}\s*(?:pro\s*max|pro|pm|p|plus|air){MODEL_END}")
@@ -39,19 +41,20 @@ CASE = r"手机壳|保护壳|手机套|保护套|钢化膜"
 OTHER_PRODUCTS = re.compile(rf"ipad|平板|airpods|watch|{CASE}|模型机", re.I)
 STORAGE = r"(?:32|64|128|256|512|1024|2048|4096)\s*gb?|[124]\s*tb?"
 CAPACITY = re.compile(rf"(?<!\d)({STORAGE})(?![a-z0-9])")
+MEMORY_JOIN = r"(?:\+\+(?=\s*(?:32|64|128|256|512|1024|2048|4096)(?!\d))|\+|➕\ufe0f?)"
 EXCLUDED_STORAGE = re.compile(
-    r"(?:非|不是|并非|不含|(?:可|支持)?扩(?:容|展)?(?:到|至)?)\s*[:：]?\s*(?:\d{1,2}\s*g?\s*\+\s*)?"
+    rf"(?:非|不是|并非|不含|(?:可|支持)?扩(?:容|展)?(?:到|至)?)\s*[:：]?\s*(?:\d{{1,2}}\s*g?\s*{MEMORY_JOIN}\s*)?"
     rf"({STORAGE}|32|64|128|256|512|1024|2048|4096)(?![a-z0-9])"
 )
 BARE_CAPACITY = re.compile(
     rf"^(?:国行\s*)?(?:{BRAND_PATTERN})?\s*(?:iphone\s*)?\d{{1,2}}(?:\s*(?:{VERSION}))?"
     r"[\s/-]+(32|64|128|256|512|1024|2048)(?=$|\s|[黑白银金灰蓝紫红绿粉青米橙黄])"
 )
-MEMORY_PAIR = re.compile(r"(?<!\d)(\d{1,2})\s*(?:gb?)?\s*\+\s*(\d{2,4})(?:\s*gb?)?(?![a-z0-9])")
+MEMORY_PAIR = re.compile(rf"(?<!\d)(\d{{1,2}})\s*(?:gb?)?\s*{MEMORY_JOIN}\s*(\d{{2,4}})(?:\s*gb?)?(?![a-z0-9]|\s*(?:元|块|毫安))")
 MEMORY_LABEL = re.compile(r"(?:运行内存|运存|ram)\s*[:：]?\s*(\d{1,2})(?:\s*gb?)?(?![a-z0-9])")
 BATTERY = re.compile(r"(?<!充)(?:电池(?:健康(?:度)?)?|电|电效|🔋)\s*[:：]?\s*(\d{1,3})(?![\d./]|\s*mah)")
 WARRANTY = re.compile(r"(?:保修|质保|在保)(?:剩余|剩|还有)?\s*[:：]?\s*(\d{1,4})\s*天")
-ORIGINAL = re.compile(r"(?:(?:非|不是|不)\s*)?(?:全原装?|原装|原机(?!型))|换屏|换电池|换电芯")
+ORIGINAL = re.compile(r"(?:(?:非|不是|不)\s*)?(?:全原装?|纯原装?(?!装|色)|原装|原机(?!型))|换屏|换电池|换电芯")
 LOCATION = re.compile(r"国行|港版|美版|日版|韩版|欧版|台版|澳版|加版|国际版")
 CHANNEL = re.compile(r"无卡贴|非卡贴|卡贴|官方渠道|官网|京东|天猫|直营店")
 COLORS = {
@@ -69,7 +72,7 @@ ACCESSORY = r"充电线|数据线|充电器|充电头|耳机|充电宝"
 PART_OR_ACCESSORY = rf"(?:{ACCESSORY}|{CASE}|配件|充电|包装|盒子?|屏幕?|电池|电芯|主板|摄像头|边框|后盖|机?壳)"
 UNCERTAIN_ORIGINAL = r"是否|疑似|可能|不保(?:证)?|不确定|不清楚|不知道|不详|未知|待确认|待验"
 ORIGINAL_PREFIX = re.compile(
-    rf"(?:赠品|赠|送|带|含|配|{UNCERTAIN_ORIGINAL}|{PART_OR_ACCESSORY}\s*(?:都|均|全部)?)\s*(?:是|为|:)?\s*$")
+    rf"(?:赠品|赠|送|带|含|配|不要求|不要|无需|{UNCERTAIN_ORIGINAL}|{PART_OR_ACCESSORY}\s*(?:都|均|全部)?)\s*(?:是|为|:)?\s*$")
 ORIGINAL_SUFFIX = re.compile(
     rf"\s*(?:的\s*)?(?:\?|吗|与否|{UNCERTAIN_ORIGINAL}|"
     rf"(?:(?:{COLOR_PATTERN.pattern}|手机|全套|快充|无线|\d+\s*w)\s*)?{PART_OR_ACCESSORY})")
@@ -88,7 +91,8 @@ def without_gifts(text):
 
 
 def other_product(title, text):
-    return bool(OTHER_PRODUCTS.search(without_gifts(title.strip() or text)))
+    source = without_gifts(title.strip() or text)
+    return bool(OTHER_PRODUCTS.search(source) or TABLET_MARKER.search(source) or ACCESSORIES.search(source))
 
 
 def _unique(values):
@@ -124,6 +128,13 @@ def model_identity(brand, model):
         name = "iqoo" + name
     if not maker and APPLE_SHORT.fullmatch(name):
         maker = "苹果"
+    if maker == "华为":
+        if name in {"x5", "x6"}:
+            name = "mate" + name
+        if master := re.fullmatch(r"mate([6-9]0)(?:rs|非凡大师)", name):
+            name = f"mate{master[1]}rs非凡大师"
+        if name == "matext2":
+            name = "matext2非凡大师"
     if maker == "苹果":
         name = name.removeprefix("iphone")
         if name in {"air", "17air"}:
@@ -193,8 +204,44 @@ def _original(text):
             continue
         if ORIGINAL_SUFFIX.match(text, match.end()) and not NEXT_HANDSET_FIELD.match(text, match.end()):
             continue
-        values.add(match[0] in {"全原", "全原装", "原装", "原机"})
+        values.add(match[0] in {"全原", "全原装", "纯原", "纯原装", "原装", "原机"})
     return _unique(values)
+
+
+def _device_specs(title, source, extracted, identity, stated_brands):
+    standard = extracted.get("standard") or {}
+    category = standard.get("category")
+    primary = without_gifts(title) or source
+    scope = tablet_scope(source)
+    fields = {"category": "other", "model_id": None, "year": None, "screen_size": None,
+              "network": None, "platform": None, "brand": None, "model": None}
+    if category == "other" or ACCESSORIES.search(primary) or re.search(r"airpods|watch|模型机|手机套", primary):
+        return fields
+    if scope is not None or category == "tablet":
+        if scope == {} or category == "phone":
+            fields["category"] = None
+            return fields
+        fields.update(scope or {"category": "tablet"})
+        if standard.get("model") or standard.get("network"):
+            details = " ".join(standard.get(key, "") for key in ("brand", "model", "network"))
+            extra = tablet_scope(details if TABLET_MARKER.search(details) else "平板 " + details)
+            if extra:
+                for key, value in extra.items():
+                    if fields[key] is None:
+                        fields[key] = value
+                    elif value != fields[key]:
+                        fields["category"] = None
+                        return fields
+        if fields["brand"] in {"小米", "红米", "荣耀", "联想", "vivo", "oppo", "一加", "三星", "台电"}:
+            fields["platform"] = "android"
+        elif fields["brand"] == "苹果":
+            fields["platform"] = "ipados"
+    else:
+        fields.update(category="phone", brand=identity[0] if identity else _unique(stated_brands),
+                      model=identity[1] if identity else None)
+    if fields["model"] and fields["brand"] and standard.get("model_id"):
+        fields["model_id"] = standard["model_id"]
+    return fields
 
 
 def structured_specs(title, text, extracted, *, verified=True):
@@ -203,6 +250,9 @@ def structured_specs(title, text, extracted, *, verified=True):
     original_text = title + " " + unicodedata.normalize("NFKC", text).casefold()
     excluded = {normalized_choice("capacity", value) for value in EXCLUDED_STORAGE.findall(original_text)}
     source = EXCLUDED_STORAGE.sub(" ", without_gifts(original_text))
+    standard = extracted.get("standard") or {}
+    if TABLET_MARKER.search(source) or standard.get("category") == "tablet":
+        source = tablet_capacity_text(source)
     stated_brands = {_brand(value) for value in re.findall(BRAND_PATTERN, source)}
     if isinstance(extracted.get("brand"), str) and extracted["brand"].strip():
         stated_brands.add(_brand(extracted["brand"]))
@@ -211,6 +261,8 @@ def structured_specs(title, text, extracted, *, verified=True):
     pairs = MEMORY_PAIR.findall(source)
     memory = {f"{int(size)}G" for size in MEMORY_LABEL.findall(source)}
     memory.update(f"{int(size)}G" for size, _capacity in pairs)
+    if standard.get("memory"):
+        memory.add(standard["memory"])
     capacities = {normalize_filters({"capacity": value})["capacity"] for value in CAPACITY.findall(source)}
     capacities.update(f"{int(size)}G" for _memory, size in pairs)
     if identity and (bare := BARE_CAPACITY.match(model_title)):
@@ -234,7 +286,7 @@ def structured_specs(title, text, extracted, *, verified=True):
     capacities.difference_update(excluded)
     battery = _unique(int(value) for value in BATTERY.findall(source))
     specs = {
-        "brand": identity[0] if identity else _unique(stated_brands), "model": identity[1] if identity else None,
+        **_device_specs(title, source, extracted, identity, stated_brands),
         "capacity": _unique(capacities), "memory": _unique(memory), "color": _unique(colors),
         "condition": extracted.get("condition") if isinstance(extracted.get("condition"), str) else None,
         "original": _original(source),

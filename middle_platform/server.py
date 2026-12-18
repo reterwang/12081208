@@ -140,7 +140,7 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
             if not settings.phone_catalog_file:
                 raise IntegrationUnavailable("purchase recognition requires a configured phone catalog")
             try:
-                catalog = PhoneCatalog.from_file(settings.phone_catalog_file)
+                catalog = PhoneCatalog.from_file(settings.phone_catalog_file, tablet_path=settings.tablet_catalog_file)
             except (OSError, ValueError, TypeError, AttributeError):
                 raise IntegrationUnavailable("the configured phone catalog could not be loaded") from None
             application.extensions["phone_catalog"] = catalog

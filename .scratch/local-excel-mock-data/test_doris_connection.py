@@ -36,6 +36,23 @@ def members_reader(route):
     return {"route": route, "members": []}
 
 
+def test_pricing_evidence_is_shared_only_by_doris_purchases_and_onsale_mirror(deployment, monkeypatch, tmp_path):
+    harness = ReplyHarness(deployment, monkeypatch)
+    configure_doris(deployment, alliance_onsale={"enabled": True, "refresh_seconds": 600,
+                                               "db_file": str(tmp_path / "alliance.sqlite3")})
+    original_file = Path(deployment["config"]["original_settings_file"])
+    original = json.loads(original_file.read_text(encoding="utf-8"))
+    original["environment"].update(TRADE_PURCHASE_INTERNAL_PARSE_KEY_FILE=str(tmp_path / "offline.key"),
+                                   TRADE_ALLIANCE_SKU_ENABLED="true", TRADE_ALLIANCE_PRICING_BUDGET="5")
+    write_json(original_file, original)
+    application = excel_reply_backend.create_app(deployment["file"], members_reader=harness.read_members, start_worker=False)
+    service = application.extensions["trade_service"]
+    pool = service.alliance_recall.pool
+    assert service.recognizer.pricing is pool.pricing
+    assert pool.pricing.key_file == str(tmp_path / "offline.key")
+    assert pool.sku_enabled and pool.pricing_budget == 5
+
+
 def test_runtime_logs_successful_recommendations_once_with_warning_only_parent(monkeypatch, capsys):
     logger = logging.Logger("offline.recommendation")
     logger.parent = logging.Logger("offline")

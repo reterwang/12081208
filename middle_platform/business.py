@@ -1186,11 +1186,12 @@ class TradeService:
 
     @staticmethod
     def _summary(demand: dict, result: dict, *, reply_group_id: str = "") -> str:
-        labels = {"brand": "品牌", "model": "机型", "memory": "运行内存", "capacity": "容量", "condition": "成色", "color": "颜色", "price_min": "最低价", "price_max": "最高价",
+        labels = {"category": "品类", "platform": "系统", "year": "年份", "screen_size": "屏幕英寸", "network": "网络版本",
+                  "brand": "品牌", "model": "机型", "memory": "运行内存", "capacity": "容量", "condition": "成色", "color": "颜色", "price_min": "最低价", "price_max": "最高价",
                   "price_prefer": "目标价", "battery_min": "电池至少", "battery_max": "电池至多", "original": "原机要求", "location": "地区", "purchase_channel": "渠道", "warranty_days_min": "保修至少天数"}
         conditions = "、".join("机型任选" + " / ".join(option["model"] for option in value) if key == "model_options"
                               else "、".join(f"{labels[field]}任选{' / '.join(choices)}" for field, choices in value.items()) if key == "options"
-                              else f"{labels[key]}{value}" for key, value in demand["filters"].items())
+                              else f"{labels[key]}{value}" for key, value in demand["filters"].items() if key != "model_id")
         if demand.get("quantity") is not None:
             remaining = max(0, demand["quantity"] - demand.get("completed_quantity", 0))
             conditions += f"、还需{remaining}台"

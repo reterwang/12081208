@@ -654,7 +654,7 @@ def test_send_due_sends_no_match_reply(tmp_path):
     plan = harness.store.get(REPLY_KIND, "demand-1")
     assert plan["status"] == "submitted"
     action = harness.service.group_replies.outbound.channel.calls[-1]
-    assert action["text"] == "已按 15 Pro 256G，暂时没找到符合的"
+    assert action["text"] == "已按 15 Pro 256G，暂时没找到符合的如要调整条件，麻烦重新 @小助手 发完整求购。"
     assert harness.service.backend.product_link.call_count == 0
     assert harness.recall.send_due() == 0
 

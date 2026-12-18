@@ -21,9 +21,11 @@ from .contracts import (IntegrationUnavailable, JsonEndpoint, PurchaseInterpreta
                         filter_branches, validate_filters, validate_snapshot)
 from .inbound import extract_source_links
 from .phone_catalog import PURCHASE_ALIASES, model_aliases, normalize_name, purchase_catalog_lookup, trade_catalog_lookup
+from .pricing_text import RequestEvidence
 from .purchase import (PURCHASE_PROMPT, PURCHASE_RESULT_SCHEMA, PurchaseValidationError, explicit_brand_in_text,
-                       validate_catalog_evidence)
+                       validate_catalog_evidence, validate_purchase)
 from .seller import SELLER_PROMPT, SELLER_RESULT_SCHEMA, seller_result, validate_seller_evidence
+from .tablet_specs import TABLET_FIELDS, tablet_budget_text, tablet_capacity_text, tablet_scope
 
 
 INTENTS = frozenset({"buy", "revise", "cancel", "complete", "sell", "sold", "customer_service", "chat", "clarify"})
@@ -108,7 +110,11 @@ GROUP_PURCHASE_PROMPT = PURCHASE_PROMPT + """
 规格、机况、颜色、电池数字和💰报价本身不代表求购：“国行 双卡 14pm 512g 紫黑 全原 小花靓 🔋73/75 💰3180/5”是卖货帖，finish空intents交给卖货识别，不得转成buy。价格/多台对应关系不明也应留给卖货待核。“准单求”“求台”“补仓”“长期不限量收”才是对应原文中的求购语义；只说长期收以下机型却没列机型，要保留求购待核。
 卖货、单纯问价、闲聊、引用或转述他人的需求、否定或撤销、补充旧事项、多个独立求购或无法确定是否为新求购，都不要生成求购。此时直接 finish {"intents":[]}，无需查目录；这条例外优先于前文要求恰好一项和先查目录的规则。
 同一批次只合并明显在说同一项新求购的条件，不能把无关消息里的参数拼入。同一采购接受两个或更多机型任选不属于多个独立求购，必须用一项buy的model_options保留所有可接受机型。准单求台14pro 14promax、求50台16pro/16pm、求100台苹果11 12 13 14 15均为并列任选，共享数量和后续条件，不能因为没有“或”字返回空。明确表达求购但机型查不清、条件不能表示时仍提交buy并保留model_name、候选或needs_review及reason，不可当非求购静默返回空。消息来源由后端绑定，只提交工具定义的字段。识别结果由后端复核，不会直接登记、查货盘或发送消息。"""
-GROUP_PURCHASE_TOOLS = [PURCHASE_TOOLS[0], _tool(
+GROUP_PURCHASE_PROMPT += """
+群求购同时支持手机和平板。lookup_phone_models 是统一的只读识别工具，会优先核对公司机型和容量；接口空结果、不可用或候选不符时回退本地对应品类目录。已有预查可直接使用；复杂求购按需以原文的各机型片段分别调用。provider=local_catalog 表示本地目录候选，候选不是库存，不按返回顺序猜选。capacity 是存储、memory 是运存，只采纳原文有依据的值，成色不从接口推断。
+平板采用范围查询：预查或工具返回的 tablet_scope 是原文明示条件，优先于手机规则。把它原样放入 filters，再补原文明示的容量、颜色、预算等。不要从标准名添加年份、尺寸、网络或机型限定；不要求目录命中。年份字符串如2022，screen_size 用英寸数字字符串如11或12.5，network 为 wifi 或 cellular。iPad 表示苹果，MatePad 表示华为，用 explicit；只有安卓平板则用 unresolved 和 platform=android，不添加品牌。平板不填 version，机型后缀已在 model 中。只有能核对到工具提供的同款机型时才可附 catalog_model_id；无结果仍应按 tablet_scope 查货，不用猜机型。"""
+GROUP_PURCHASE_TOOLS = [_tool("lookup_phone_models", "按原文机型片段查公司识别候选及本地纠错证据，支持手机和平板，不查询库存。",
+                              PURCHASE_TOOLS[0]["function"]["parameters"]["properties"], ["query"]), _tool(
     "finish", "明确的一项新求购须先查目录；否则提交空 intents。不执行任何业务。",
     {"intents": {**PURCHASE_RESULT_SCHEMA["properties"]["intents"], "minItems": 0}}, ["intents"])]
 SELLER_TOOLS = [PURCHASE_TOOLS[0], _tool(
@@ -230,6 +236,45 @@ def _lookup_evidence(lookup):
             tuple(item.get("model_id") for item in lookup["candidates"]))
 
 
+def _validate_group_finish(arguments, lookups, source_text, evidence):
+    scope = evidence.tablet if evidence else tablet_scope(source_text)
+    if scope is None:
+        value = validate_catalog_evidence(arguments, lookups, source_text)
+        item = value["intents"][0]
+        if any(TABLET_FIELDS & part.get("filters", {}).keys() for part in (item, *item.get("model_options", []))):
+            raise ValueError("tablet filters need explicit tablet evidence")
+        return value
+    item = validate_purchase(arguments)["intents"][0]
+    lookup_scopes = [lookup.get("tablet_scope") for lookup in lookups]
+    if scope and any(value is None and any(candidate.get("category") == "tablet"
+                                          for candidate in lookup.get("candidates", []))
+                     for value, lookup in zip(lookup_scopes, lookups)):
+        lookup_scopes = [value or scope for value in lookup_scopes]
+    if not scope or not any(value == scope for value in lookup_scopes):
+        raise ValueError("需要明确的平板求购原文和品类证据")
+    if item.get("needs_review"):
+        return arguments
+    if set(item) & {"model_options", "model_confirmation", "model_candidates", "version"}:
+        raise ValueError("平板限定只取原文 tablet_scope，无法表达的组合标记 needs_review")
+    filters = item.setdefault("filters", {})
+    selected = item.get("catalog_model_id")
+    if selected:
+        match = next((candidate for lookup in lookups for candidate in lookup["candidates"]
+                      if candidate["model_id"] == selected and candidate.get("category") == "tablet"), None)
+        match_scope = tablet_scope(match["model"]) if match else None
+        if (not match or not match_scope or filters.get("model") != scope.get("model")
+                or match_scope.get("model") != scope.get("model")
+                or scope.get("brand") and match.get("brand") != scope["brand"]):
+            raise ValueError("平板机型编号必须来自本次同款候选")
+        filters["model"] = scope["model"]
+    if any(filters[field] != scope.get(field) for field in (TABLET_FIELDS | {"brand", "model"}) & filters.keys()):
+        raise ValueError("不得改变原文明示的平板范围，按 tablet_scope 提交")
+    filters.update(scope)
+    if "brand" in scope:
+        item["brand_source"] = "explicit"
+    return arguments
+
+
 def _accepts_timeout(request):
     try:
         parameters = inspect.signature(request).parameters.values()
@@ -270,12 +315,14 @@ class ControlledRecognizer:
         self.last_stop_reason = None
         self.deadline_seconds = deadline_seconds
 
-    def recognize_purchase(self, messages, catalog, context):
+    def recognize_purchase(self, messages, catalog, context, *, request="", pricing=None, multi_model=False):
         if self.mode != "purchase" or catalog is None:
             raise IntegrationUnavailable("purchase recognition requires a configured phone catalog")
-        return self.recognize(messages, context, {"lookup_phone_models": catalog.lookup})
+        return self.recognize(messages, context, {"lookup_phone_models": catalog.lookup},
+                              purchase_request=request, pricing=pricing, multi_model=multi_model)
 
-    def recognize(self, messages: list[dict], context: dict, tools: dict[str, Callable] | None = None) -> dict:
+    def recognize(self, messages: list[dict], context: dict, tools: dict[str, Callable] | None = None, *,
+                  purchase_request="", pricing=None, multi_model=False) -> dict:
         """All tool calls share a fixed read scope and a finite model-call budget."""
         self.last_response_metadata = []
         self.last_catalog_lookups = []
@@ -307,8 +354,18 @@ class ControlledRecognizer:
             {"role": "user", "content": content},
         ]
         permitted = tools or {}
+        deadline = None if self.deadline_seconds is None else time.monotonic() + self.deadline_seconds
+        evidence = None
         if self.allow_no_purchase and not has_images:
-            lookups = _mentioned_purchase_lookups(messages, permitted.get("lookup_phone_models"))
+            evidence_request = purchase_request
+            if not evidence_request and len(messages) == 1 and tablet_scope(messages[0].get("text", "")) is not None:
+                evidence_request = messages[0].get("text", "")
+            if evidence_request:
+                tablet_request = tablet_scope(evidence_request) is not None
+                catalog_lookup = permitted.get("lookup_phone_models") if pricing or tablet_request else None
+                evidence = RequestEvidence(evidence_request, pricing, deadline, catalog_lookup)
+            company = evidence.lookup() if evidence and not multi_model else None
+            lookups = [company] if company else _mentioned_purchase_lookups(messages, permitted.get("lookup_phone_models"))
             if lookups:
                 self.last_catalog_lookups.extend(lookups)
                 calls = [{"id": f"catalog_precheck_{index}", "type": "function", "function": {
@@ -319,7 +376,6 @@ class ControlledRecognizer:
                                      "content": json.dumps({"result": lookup}, ensure_ascii=False)}
                                     for call, lookup in zip(calls, lookups))
         group_purchase = self.mode == "purchase" and self.allow_no_purchase
-        deadline = None if self.deadline_seconds is None else time.monotonic() + self.deadline_seconds
         bounded_transport = isinstance(self.endpoint, JsonEndpoint) and _accepts_timeout(self.endpoint.request)
         seen = set()
         previous_failure = None
@@ -412,9 +468,10 @@ class ControlledRecognizer:
                         if self.mode == "purchase":
                             if self.allow_no_purchase and arguments == {"intents": []}:
                                 return arguments
-                            return validate_catalog_evidence(
-                                arguments, received_lookups,
-                                "\n".join(str(message.get("text", "")) for message in messages))
+                            original = "\n".join(str(message.get("text", "")) for message in messages)
+                            if group_purchase:
+                                return _validate_group_finish(arguments, received_lookups, original, evidence)
+                            return validate_catalog_evidence(arguments, received_lookups, original)
                         return validate_intents(arguments)
                     if catalog_only:
                         if name != "lookup_phone_models" or not {"query"} <= set(arguments) <= {"query", "brand", "limit"}:
@@ -429,7 +486,11 @@ class ControlledRecognizer:
                         if not normalize_name(query) or not any(normalize_name(query) in text for text in source_texts):
                             raise ValueError("catalog query must occur in the original message")
                         lookup = purchase_catalog_lookup if group_purchase else trade_catalog_lookup
-                        value = lookup(permitted[name], arguments, [str(item.get("text", "")) for item in messages])
+                        if type(arguments.get("limit", 8)) is not int or not 1 <= arguments.get("limit", 8) <= 20:
+                            raise ValueError("invalid catalog result limit")
+                        value = evidence.lookup(query, brand, arguments.get("limit", 8)) if evidence else None
+                        if not value:
+                            value = lookup(permitted[name], arguments, [str(item.get("text", "")) for item in messages])
                         if not isinstance(value, dict) or not isinstance(value.get("candidates"), list):
                             raise IntegrationUnavailable("invalid phone catalog response")
                         if value not in self.last_catalog_lookups:
@@ -815,6 +876,8 @@ def _lift_common_conditions(filters):
 
 def _purchase_filters(item):
     filters = {**item.get("filters", {}), **item.get("requirements", {})}
+    if item.get("model_id"):
+        filters["model_id"] = item["model_id"]
     if item.get("options"):
         filters["options"] = item["options"]
     if "memory" in item:
@@ -832,6 +895,13 @@ def _multiple_models(request):
                 or re.search(rf"(?:{BRAND_PATTERN}).{{0,60}}(?:、|或|和|以及|/).{{0,10}}(?:{BRAND_PATTERN})", text))
 
 
+def _direct_request(message):
+    posting = message.get("wecom_posting", {})
+    mentions = message.get("mentions", [])
+    return (isinstance(posting, dict) and posting.get("quote_status", "none") == "none"
+            and isinstance(mentions, list) and len(mentions) <= 1 and len(MENTION_TOKEN.findall(message["text"])) <= 1)
+
+
 def _unresolved_identity(item):
     selected = item.get("catalog_model_id")
     if not selected or not item.get("filters", {}).get("brand") or not item["filters"].get("model"):
@@ -843,10 +913,11 @@ def _unresolved_identity(item):
 class CatalogPurchaseTradeRecognizer:
     """Adapt validated text-only catalog evidence to a strict trade buy intent."""
 
-    def __init__(self, endpoint: JsonEndpoint, model: str, catalog, *, max_calls: int, max_tokens: int):
+    def __init__(self, endpoint: JsonEndpoint, model: str, catalog, *, max_calls: int, max_tokens: int, pricing=None):
         if catalog is None:
             raise IntegrationUnavailable("purchase recognition requires a configured phone catalog")
         self.endpoint, self.model, self.catalog = endpoint, model, catalog
+        self.pricing = pricing
         self.max_calls, self.max_tokens = max_calls, max_tokens
 
     @staticmethod
@@ -867,7 +938,7 @@ class CatalogPurchaseTradeRecognizer:
         def result(status, *, intents=None, **details):
             if recognizer is not None:
                 evidence["lookups"] = [{field: lookup[field] for field in (
-                    "query", "match_type", "total", "truncated", "brand_policy") if field in lookup}
+                    "query", "match_type", "total", "truncated", "brand_policy", "provider") if field in lookup}
                     for lookup in recognizer.last_catalog_lookups]
                 rounds = evidence["diagnostics"] = recognizer.last_response_metadata
                 if rounds:
@@ -899,7 +970,9 @@ class CatalogPurchaseTradeRecognizer:
             recognizer = ControlledRecognizer(self.endpoint, self.model, mode="purchase", allow_no_purchase=True,
                                               max_calls=call_budget, max_tokens=self.max_tokens,
                                               deadline_seconds=deadline_seconds)
-            purchase = recognizer.recognize_purchase(texts, self.catalog, {})
+            direct = anchor is not None and len(texts) == 1 and _direct_request(messages[anchor])
+            purchase = recognizer.recognize_purchase(texts, self.catalog, {}, request=request if direct else "",
+                                                     pricing=self.pricing, multi_model=multi_model)
         except PurchaseInterpretationStopped:
             return result("needs_review", reason="recognition_unclear",
                           stop_reason=recognizer.last_stop_reason or "recognition_unclear")
@@ -915,6 +988,13 @@ class CatalogPurchaseTradeRecognizer:
         if raw_intent.get("needs_review"):
             return result("needs_review", reason="unsupported_conditions")
         filters = _purchase_filters(raw_intent)
+        tablet = filters.get("category") == "tablet"
+        if request and tablet_scope(request) is not None and not tablet:
+            return result("needs_review", reason="unsupported_conditions")
+        company_ids = {candidate["model_id"] for lookup in recognizer.last_catalog_lookups
+                       if lookup.get("provider") in {"internal_api", "local_catalog"}
+                       for candidate in lookup["candidates"]
+                       if re.fullmatch(r"[1-9][0-9]{0,18}", str(candidate.get("model_id", "")))}
         if "model_options" in raw_intent:
             choices = []
             for option in raw_intent["model_options"]:
@@ -923,17 +1003,27 @@ class CatalogPurchaseTradeRecognizer:
                     return result("needs_review", reason="model_option_unresolved")
                 if "version" in option and not self._has_version(selected_filters["model"], option["version"]):
                     return result("needs_review", reason="version_not_in_model")
+                if option.get("catalog_model_id") in company_ids:
+                    selected_filters["model_id"] = option["catalog_model_id"]
                 choices.append(selected_filters)
             filters["model_options"] = choices
-        if "model_options" not in raw_intent and _unresolved_identity(raw_intent):
+        if not tablet and "model_options" not in raw_intent and _unresolved_identity(raw_intent):
             return result("needs_review", reason="model_unresolved")
+        if raw_intent.get("catalog_model_id") in company_ids and (not tablet or re.search(r"\d", filters["model"])):
+            filters["model_id"] = raw_intent["catalog_model_id"]
         try:
-            filters = validate_filters(_complete_spoken_budget(request, filters))
+            filters = validate_filters(_complete_spoken_budget(tablet_budget_text(unicodedata.normalize("NFKC", request).casefold())
+                                                               if tablet else request, filters))
         except (ValueError, OverflowError):
             return result("needs_review", reason="unsupported_conditions")
         if "version" in raw_intent and not self._has_version(filters["model"], raw_intent["version"]):
             return result("needs_review", reason="version_not_in_model")
-        if request and not _preserves_request(request, raw_intent, filters):
+        if tablet:
+            normalized_request = unicodedata.normalize("NFKC", request).casefold()
+            if (not _preserves_purchase_conditions(tablet_capacity_text(normalized_request), filters)
+                    or not _preserves_purchase_limits(tablet_budget_text(normalized_request), filters)):
+                return result("needs_review", reason="unsupported_conditions")
+        elif request and not _preserves_request(request, raw_intent, filters):
             return result("needs_review", reason="unsupported_conditions")
         if "model_options" in filters:
             _lift_common_conditions(filters)

@@ -41,6 +41,8 @@ TEXT = {"type": "string", "minLength": 1, "maxLength": 200, "pattern": r"\S"}
 STRING_LIST = {"type": "array", "items": TEXT, "minItems": 1, "maxItems": 20, "uniqueItems": True}
 PURCHASE_FILTER_SCHEMA = {"type": "object", "properties": {
     **{key: TEXT for key in ("brand", "model", "capacity", "color", "condition")},
+    "category": {"const": "tablet"}, "network": {"enum": ["wifi", "cellular"]}, "platform": {"const": "android"},
+    "year": {"type": "string", "pattern": "^20[12][0-9]$"}, "screen_size": TEXT,
     "price_min": {"type": "number", "minimum": 0},
     "price_max": {"type": "number", "minimum": 0},
     "price_prefer": {"type": "number", "minimum": 0},

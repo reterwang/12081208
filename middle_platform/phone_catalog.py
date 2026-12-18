@@ -9,6 +9,8 @@ import re
 import unicodedata
 from pathlib import Path
 
+from .tablet_specs import TABLET_MARKER, tablet_model_name, tablet_scope
+
 
 DEFAULT_CATALOG_PATH = Path(__file__).resolve().parent / "data" / "phone_catalog.json"
 MAX_QUERY_LENGTH = 200
@@ -192,6 +194,17 @@ def model_aliases(record: dict) -> set[str]:
             aliases.add(generation[1] + "air")
     for model_code in record.get("attributes", {}).get("小型号", []):
         aliases.add(normalize_name(model_code))
+    if record.get("category") == "tablet":
+        name = tablet_model_name(record["model"])
+        names = {name, name.replace("平板", "pad")}
+        for name in names:
+            aliases.add(normalize_name(name))
+            for brand_name in _brand_names(record["brand"]):
+                normalized = normalize_name(name)
+                if normalized.startswith(brand_name) and len(normalized) > len(brand_name):
+                    aliases.add(normalized[len(brand_name):])
+                else:
+                    aliases.add(brand_name + normalized)
     return {alias for alias in aliases if alias}
 
 
@@ -206,12 +219,20 @@ class PhoneCatalog:
         self._exact: dict[str, set[int]] = {}
         self._aliases: dict[str, set[int]] = {}
         self._brands: dict[str, set[int]] = {}
+        self._categories: dict[str, set[int]] = {"phone": set(), "tablet": set()}
+        self._tablet_scopes = {}
         for index, record in enumerate(self.records):
             for field in ("brand_id", "brand", "model_id", "model", "series_id", "series"):
                 if not isinstance(record.get(field), str):
                     raise ValueError(f"phone catalog record {index} requires string {field}")
             if not isinstance(record.get("attributes"), dict):
                 raise ValueError(f"phone catalog record {index} requires attributes")
+            category = record.get("category", "phone")
+            if category not in self._categories:
+                raise ValueError(f"phone catalog record {index} has an invalid category")
+            self._categories[category].add(index)
+            if category == "tablet":
+                self._tablet_scopes[index] = tablet_scope(record["model"]) or {}
             self._exact.setdefault(normalize_name(record["model"]), set()).add(index)
             for alias in model_aliases(record):
                 self._aliases.setdefault(alias, set()).add(index)
@@ -221,23 +242,56 @@ class PhoneCatalog:
                 self._brands.setdefault("iqoo", set()).add(index)
 
     @classmethod
-    def from_file(cls, path: str | Path = DEFAULT_CATALOG_PATH) -> "PhoneCatalog":
+    def from_file(cls, path: str | Path = DEFAULT_CATALOG_PATH, *, tablet_path: str | Path = "") -> "PhoneCatalog":
         content = Path(path).read_bytes()
         payload = json.loads(content.decode("utf-8-sig"))
         if not isinstance(payload, dict):
             raise ValueError("phone catalog must be a JSON object")
+        if tablet_path:
+            tablet_content = Path(tablet_path).read_bytes()
+            tablets = json.loads(tablet_content.decode("utf-8-sig"))
+            if not isinstance(tablets, dict) or not isinstance(tablets.get("records"), list):
+                raise ValueError("tablet catalog must contain a records array")
+            records = []
+            for record in tablets["records"]:
+                if (not isinstance(record, dict) or record.get("category") != "tablet"
+                        or str(record.get("category_id")) != "119"):
+                    raise ValueError("tablet catalog must contain only tablet records")
+                records.append(record)
+            base = cls(payload, hashlib.sha256(content).hexdigest())
+            payload = {"records": [*base.records, *records],
+                       "source": {"catalogs": [base.source, tablets.get("source", {})]}}
+            content += b"\0" + tablet_content
         return cls(payload, hashlib.sha256(content).hexdigest())
 
-    def lookup(self, query: str, brand: str = "", limit: int = 8) -> dict:
+    def lookup(self, query: str, brand: str = "", limit: int = 8, *, category: str = "") -> dict:
         if not isinstance(query, str) or not isinstance(brand, str):
             raise ValueError("query and brand must be strings")
         if len(query) > MAX_QUERY_LENGTH or len(brand) > 100:
             raise ValueError("phone catalog query or brand is too long")
         if isinstance(limit, bool) or not isinstance(limit, int):
             raise ValueError("limit must be an integer")
+        if category not in ("", "phone", "tablet"):
+            raise ValueError("invalid catalog category")
         result_limit = min(MAX_CANDIDATES, max(1, limit))
-        normalized = normalize_name(query)
-        allowed = self._brands.get(normalize_name(brand), set()) if brand.strip() else None
+        scope = tablet_scope(query) if TABLET_MARKER.search(query) else None
+        category = category or ("tablet" if scope is not None else "phone")
+        allowed = set(self._categories[category])
+        if brand.strip():
+            allowed &= self._brands.get(normalize_name(brand), set())
+        search = query
+        if category == "tablet" and scope is not None:
+            if not scope:
+                allowed.clear()
+            else:
+                if scope.get("brand"):
+                    allowed &= self._brands.get(normalize_name(scope["brand"]), set())
+                for field in ("year", "screen_size", "network"):
+                    if field in scope:
+                        allowed = {index for index in allowed
+                                   if self._tablet_scopes[index].get(field) == scope[field]}
+                search = scope.get("model", "")
+        normalized = normalize_name(search)
         matches: set[int] = set()
         match_type = "none"
         if normalized and (allowed is None or allowed):
@@ -259,6 +313,11 @@ class PhoneCatalog:
                 matches = self._fuzzy_matches(normalized, allowed)
                 if matches:
                     match_type = "fuzzy"
+        if category == "tablet" and scope and scope.get("model"):
+            matches = {index for index in matches
+                       if self._tablet_scopes[index].get("model") == scope["model"]}
+            if not matches:
+                match_type = "none"
         ranked = sorted(matches, key=lambda index: (
             len(normalize_name(self.records[index]["model"])),
             self.records[index]["brand"], self.records[index]["model"],

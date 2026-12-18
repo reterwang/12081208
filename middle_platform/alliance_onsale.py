@@ -17,20 +17,24 @@ import json
 import math
 import re
 import sqlite3
+import time
 from contextlib import closing, contextmanager
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
 
+from .alliance_sku import load_listing_specs
 from .alliance_specs import (QILIN_GROUP_NAME, SPEC_TYPES, model_identity, normalized_choice,
                              numeric_model_in_title, other_product, structured_specs, without_gifts)
 from .contracts import IntegrationUnavailable, SPEC_FILTER_FIELDS, filter_branches
 from .doris_supply import (EXTERNAL_VIEW, INTERNAL_INDEX, OWN_UID_TABLE, STATE_TABLE,
                            clean_listing_text as _clean_text, listing_digest, seller_membership)
+from .pricing_text import matched_candidate, storage_pair
+from .tablet_specs import ACCESSORIES, TABLET_MARKER, tablet_scope
 
 
 SOURCE = "alliance_onsale"
 DATASET_ID = "alliance-onsale-v1"
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 DEFAULT_REFRESH_SECONDS = 300
 MEMBERSHIP_MAX_AGE_SECONDS = 300
 MAX_POOL_ROWS = 20000
@@ -75,7 +79,7 @@ COLOR_TOKENS = ("深空黑", "深空灰", "曜石黑", "星光色", "沙漠色",
 CONDITION_TOKENS = ("全新未拆", "未拆封", "充新", "99新", "95新", "9成新", "8成新", "靓机",
                     "小花靓", "小靓", "靓", "小花", "大花", "全原", "原机", "换电芯", "换电池")
 
-MODEL_EXTRACT_PROMPT = """你是二手手机在架商品的结构化抽取器。输入给出若干商品条目（title 与 text），只从原文抽取，绝不猜测或补造。
+MODEL_EXTRACT_PROMPT = """你是二手手机和平板在架商品的结构化抽取器。输入给出若干商品条目（title 与 text），只从原文抽取，绝不猜测或补造。
 - index 必须与输入条目索引一致；model 保留原文机型写法（如“iPhone 15 Pro 256G”的 model 为“iPhone 15 Pro”），不要改写或补版本；
 - capacity 从 128/256/512/1T 等容量词抽取为标准写法（如 256G）；原文没有容量就省略；
 - brand 只在原文机型可确定品牌时输出；color 与 condition 只在原文出现对应词时输出；
@@ -110,7 +114,7 @@ def extract_commodity(title, text, catalog=None):
     capacity = CAPACITY_RE.search(haystack)
     if capacity:
         result["capacity"] = str(int(capacity.group(1))) + "G"
-    if catalog is not None:
+    if catalog is not None and not TABLET_MARKER.search(haystack):
         try:
             lookup = catalog.lookup(title or text, limit=8)
         except Exception:
@@ -161,13 +165,17 @@ class AllianceOnsalePool:
     """Export, extract and query the on-sale pool with bounded external calls."""
 
     def __init__(self, db_path, client, clock, *, catalog=None, endpoint=None, model="",
-                 refresh_seconds=DEFAULT_REFRESH_SECONDS, max_rows=MAX_POOL_ROWS, model_budget=250):
+                 refresh_seconds=DEFAULT_REFRESH_SECONDS, max_rows=MAX_POOL_ROWS, model_budget=250,
+                 pricing=None, sku_enabled=False, pricing_budget=0):
         if type(refresh_seconds) is not int or not 120 <= refresh_seconds <= 86400:
             raise ValueError("alliance pool refresh interval must be between 120 and 86400 seconds")
         if type(max_rows) is not int or not 1000 <= max_rows <= 50000:
             raise ValueError("alliance pool size must be between 1000 and 50000 rows")
         if type(model_budget) is not int or not 0 <= model_budget <= 2000:
             raise ValueError("alliance model extraction budget must be between 0 and 2000 rows")
+        if type(pricing_budget) is not int or not 0 <= pricing_budget <= 100 or type(sku_enabled) is not bool:
+            raise ValueError("invalid alliance specification options")
+        self.pricing, self.sku_enabled, self.pricing_budget = pricing, sku_enabled, pricing_budget
         self.db_path = Path(db_path)
         self.client = client
         self.clock = clock
@@ -206,7 +214,13 @@ class AllianceOnsalePool:
         if "onsale_state" not in existing:
             connection.execute("UPDATE items SET onsale_state=?", (LEGACY_STATE,))
         connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        connection.execute("CREATE TABLE IF NOT EXISTS pricing_cache (commodity_id TEXT PRIMARY KEY, "
+                           "seller_uid TEXT NOT NULL, digest TEXT NOT NULL, evidence TEXT NOT NULL, checked REAL NOT NULL)")
         connection.execute(f"CREATE TABLE IF NOT EXISTS conflicts AS SELECT {ITEM_FIELDS} FROM items WHERE 0")
+        conflict_columns = {row["name"] for row in connection.execute("PRAGMA table_info(conflicts)")}
+        for name, declaration in ITEM_EXTRA_COLUMNS:
+            if name not in conflict_columns:
+                connection.execute(f"ALTER TABLE conflicts ADD COLUMN {name} {declaration}")
         if any(name not in existing for name, _kind in ITEM_EXTRA_COLUMNS):
             connection.execute("DELETE FROM meta WHERE key='schema_version'")
         if not existing.issuperset(SPEC_COLUMNS) or "other_product" not in existing:
@@ -403,12 +417,69 @@ class AllianceOnsalePool:
                 continue
         return extracted, calls
 
+    def _listing_evidence(self, rows, membership):
+        if not self.sku_enabled and not (self.pricing and self.pricing_budget):
+            return {}
+        eligible = []
+        for row in rows:
+            member = membership.get(row["seller_uid"]) or {}
+            if (row["state"] == 1 and row["price_fen"] > 0 and not row.get("conflict")
+                    and member.get("group_name") == QILIN_GROUP_NAME and member.get("group_state") == 1
+                    and member.get("active_flag") == 1 and not member.get("left_time")):
+                eligible.append(row)
+        fields = load_listing_specs(self.client, eligible) if self.sku_enabled else {}
+        for item in fields.values():
+            item.update(storage_pair(item.pop("capacity", None)))
+        if not self.pricing or not self.pricing_budget:
+            return fields
+        now = float(self.clock())
+        with self._connect() as connection:
+            cache = {item["commodity_id"]: item for item in connection.execute("SELECT * FROM pricing_cache")}
+        writes = []
+        deadline = time.monotonic() + 15
+        remaining = self.pricing_budget
+        for row in eligible:
+            identifier = row["id"]
+            existing = fields.get(identifier, {})
+            if existing.get("category") == "other" or all(existing.get(key) for key in ("brand", "model", "capacity")):
+                continue
+            title = without_gifts(row["title"] or row["text"]).strip()
+            if not title or ACCESSORIES.search(title) or re.search(r"watch|airpods|手机套", title, re.I):
+                continue
+            digest = listing_digest(row["title"], row["text"])
+            cached = cache.get(identifier)
+            if cached and cached["digest"] == digest and cached["seller_uid"] == row["seller_uid"]:
+                try:
+                    candidate = json.loads(cached["evidence"])
+                except (TypeError, ValueError):
+                    candidate = None
+            elif remaining and time.monotonic() < deadline:
+                remaining -= 1
+                candidates = self.pricing.parse(title)
+                if not candidates and row["text"]:
+                    candidates = self.pricing.parse(_clean_text(row["text"], SUMMARY_CHARS))
+                if candidates is None:
+                    remaining = 0
+                    continue
+                _, candidate = matched_candidate(title, candidates, tablet=tablet_scope(title))
+                writes.append((identifier, row["seller_uid"], digest, json.dumps(candidate, ensure_ascii=False), now))
+            else:
+                continue
+            if not candidate or any(existing[key] != candidate[key] for key in existing.keys() & candidate.keys()):
+                continue
+            fields[identifier] = {**candidate, **existing}
+        with self._connect() as connection:
+            connection.executemany("INSERT OR REPLACE INTO pricing_cache VALUES (?,?,?,?,?)", writes)
+            connection.execute("DELETE FROM pricing_cache WHERE checked < ?", (now - 30 * 86400,))
+        return fields
+
     def refresh(self):
         """Re-export Doris rows into the local cache; degrade rather than erase."""
         try:
             rows, complete = self._fetch()
             membership_observed_at = float(self.clock())
             membership = seller_membership(self.client, sorted({row["seller_uid"] for row in rows if row["seller_uid"]}))
+            listing_specs = self._listing_evidence(rows, membership)
         except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError) as error:
             with self._connect() as connection:
                 connection.execute("INSERT INTO meta(key, value) VALUES('available', '0') "
@@ -424,23 +495,31 @@ class AllianceOnsalePool:
         stored = {}
         with self._connect() as connection:
             for stored_row in connection.execute(
-                    "SELECT commodity_id, title, raw_text, extracted, extraction_source FROM items"):
+                    "SELECT commodity_id, seller_uid, title, raw_text, extracted, extraction_source FROM items"):
                 stored[stored_row["commodity_id"]] = dict(stored_row)
         backlog = []
         for row in rows:
             previous_row = stored.get(row["id"])
-            if (previous_row and previous_row["title"] == row["title"]
+            standard = listing_specs.get(row["id"], {})
+            if (previous_row and previous_row["seller_uid"] == row["seller_uid"] and previous_row["title"] == row["title"]
                     and previous_row["raw_text"] == row["text"]
                     and previous_row["extraction_source"] == "model"):
                 try:
                     previous_record = json.loads(previous_row["extracted"])
                 except (TypeError, ValueError, json.JSONDecodeError):
                     previous_record = {}
-                if isinstance(previous_record, dict) and previous_record.get("model"):
+                if (isinstance(previous_record, dict) and previous_record.get("model")
+                        and previous_record.get("standard", {}) == standard):
                     extracted_rows.append((row, previous_record, "model"))
                     continue
             record = extract_commodity(row["title"], row["text"], self.catalog)
             source = "deterministic"
+            tablet = tablet_scope(row["title"] or row["text"])
+            if tablet == {}:
+                record["standard"] = {**record.get("standard", {}), "category": "other"}
+                source = "upstream"
+            if tablet and not record["model"]:
+                record.update({key: tablet[key] for key in ("brand", "model") if key in tablet})
             if not record["model"]:
                 if row["state"] is not None:
                     backlog.append(row)
@@ -462,7 +541,7 @@ class AllianceOnsalePool:
         for row, record, source in extracted_rows:
             member = membership.get(row["seller_uid"]) or {}
             category = other_product(row["title"], row["text"])
-            specs = structured_specs(row["title"], row["text"], record, verified=source == "deterministic")
+            specs = structured_specs(row["title"], row["text"], record, verified=source in ("deterministic", "upstream", "internal_api"))
             destination = conflicts if row.get("conflict") else prepared
             destination.append((row["id"], row["seller_uid"], row["price_fen"], row["title"], row["text"],
                              json.dumps(record, ensure_ascii=False), source, row["source"],
@@ -505,8 +584,8 @@ class AllianceOnsalePool:
         predicates = []
         for branch in branches:
             identity = None
-            category = 0
-            if "model" in branch:
+            category = branch.get("category", "phone")
+            if "model" in branch and category == "phone":
                 identity = model_identity(branch.get("brand", ""), branch["model"])
                 if not identity or identity in identities:
                     raise IntegrationUnavailable("alliance recall requires distinct unambiguous models and brands")
@@ -520,6 +599,8 @@ class AllianceOnsalePool:
         filters = dict(branch)
         clauses, parameters, matched = [], [], {}
         target = filters.pop("price_prefer", None)
+        filters.pop("category", None)
+        model_id = filters.pop("model_id", None)
         if identity:
             clauses.append("spec_brand = ? AND spec_model = ?")
             parameters.extend(identity)
@@ -550,9 +631,12 @@ class AllianceOnsalePool:
             clauses.append(f"spec_{field} IN ({','.join('?' for _ in values)})")
             parameters.extend(normalized_choice(field, value) for value in values)
             matched[field] = True
-        if not clauses:
+        if model_id:
+            clauses.append("(spec_model_id IS NULL OR spec_model_id = ?)")
+            parameters.append(model_id)
+        if not clauses and category != "tablet":
             raise IntegrationUnavailable("alliance recall needs structured purchase conditions")
-        clauses.append("other_product = ?")
+        clauses.append("spec_category = ?")
         parameters.append(category)
         return " AND ".join(clauses), parameters, condition, matched, target
 

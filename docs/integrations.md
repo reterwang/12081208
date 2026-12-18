@@ -131,7 +131,7 @@
 
 管理员自动登录只在私有部署中显式打开，并限制回环和同源页面导航；普通工作台默认认证不变。SCRM 网页免登录只读，测试自动引用通过独立机器凭据调用专用接口。只处理本次启动后新入站，仍核对原生消息、工作窗口、白名单、同次启用、暂停和一次提交；历史、不明或失败结果不补发。所需路径、绑定、群和凭据不写入仓库，运行工具默认预检或计划，不会按仓库默认值命中某个真实实例。
 
-`middle_platform/data/phone_catalog.json` 是用于离线回归的小型合成机型目录。连接真实来源时通过 `TRADE_PHONE_CATALOG_FILE` 指向独立的获准目录。`deploy/build_phone_catalog.py` 提供本地转换，默认输出位于 Git 忽略的 `runtime/catalog/`，保留源表和生成目录在本地。
+`middle_platform/data/phone_catalog.json` 是用于离线回归的小型合成机型目录。连接真实来源时通过 `TRADE_PHONE_CATALOG_FILE` 指向独立的获准目录；平板可额外通过 `TRADE_TABLET_CATALOG_FILE` 指向由同一导入器生成的 `119` 类目目录。求购识别先使用 `parsePricingText`，接口无匹配或不可用时才按品类回退本地目录；目录只证明机型身份，不代表库存，成色不写入确定性条件。`deploy/build_phone_catalog.py` 提供本地转换，默认输出位于 Git 忽略的 `runtime/catalog/`，保留源表和生成目录在本地。
 
 模型及其密钥文件由运行环境显式指定；连接真实模型前须确认消息可发送至该模型。独立沙箱还要求 `TRADE_SANDBOX_MODEL_ALLOWED_URL` 与 `TRADE_MODEL_URL` 完全匹配，且仅允许 HTTPS。
 

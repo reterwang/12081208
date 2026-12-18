@@ -224,6 +224,90 @@ def test_tablet_export_keeps_all_rows_despite_incorrect_worksheet_dimensions(tmp
     assert payload["records"][0]["attributes"]["容量"] == ["128G", "256G"]
 
 
+def test_category_ids_are_preserved_and_same_model_id_is_scoped_by_category(tmp_path):
+    import openpyxl
+
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "0"
+    sheet.append(["一级类目ID", *build_phone_catalog.REQUIRED_HEADERS])
+    sheet.append([101, "brand", "苹果", "series", "iPhone", "device", "iPhone", "容量", "256G"])
+    sheet.append([119, "brand", "苹果", "series", "iPad", "device", "iPad", "容量", "256G"])
+    source = tmp_path / "categorized.xlsx"
+    book.save(source)
+
+    payload, summary = build_phone_catalog.import_catalog(source, "0")
+
+    assert summary["model_count"] == 2
+    assert {record["category"] for record in payload["records"]} == {"phone", "tablet"}
+    assert {record["category_id"] for record in payload["records"]} == {"101", "119"}
+
+
+@pytest.mark.parametrize("category_id", [100, "unknown"])
+def test_unknown_category_id_is_rejected(tmp_path, category_id):
+    import openpyxl
+
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "0"
+    sheet.append(["一级类目ID", *build_phone_catalog.REQUIRED_HEADERS])
+    sheet.append([category_id, "brand", "品牌", "series", "系列", "model", "型号", "", ""])
+    source = tmp_path / "unknown-category.xlsx"
+    book.save(source)
+
+    with pytest.raises(ValueError, match="unknown category id"):
+        build_phone_catalog.import_catalog(source, "0")
+
+
+def test_same_model_with_conflicting_category_is_rejected(tmp_path):
+    import openpyxl
+
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "0"
+    sheet.append(["一级类目ID", *build_phone_catalog.REQUIRED_HEADERS])
+    for category_id in (101, 119):
+        sheet.append([category_id, "brand", "品牌", "series", "系列", "model", "型号", "", ""])
+    source = tmp_path / "conflicting-category.xlsx"
+    book.save(source)
+
+    with pytest.raises(ValueError, match="conflicting category"):
+        build_phone_catalog.import_catalog(source, "0")
+
+
+def test_tablet_catalog_loader_requires_explicit_tablet_category(tmp_path):
+    from middle_platform.phone_catalog import PhoneCatalog
+
+    base = tmp_path / "phone.json"
+    tablet = tmp_path / "tablet.json"
+    base.write_text(json.dumps({"records": []}), encoding="utf-8")
+    tablet.write_text(json.dumps({"records": [{
+        "brand_id": "1", "brand": "小米", "series_id": "s", "series": "平板",
+        "model_id": "2", "model": "小米 平板6", "attributes": {},
+    }]}), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="only tablet records"):
+        PhoneCatalog.from_file(base, tablet_path=tablet)
+
+
+def test_tablet_catalog_does_not_treat_unknown_network_as_a_match():
+    from middle_platform.phone_catalog import PhoneCatalog
+
+    catalog = PhoneCatalog({"records": [
+        {"category": "tablet", "category_id": "119", "brand_id": "mi", "brand": "小米",
+         "series_id": "pad", "series": "平板", "model_id": "unknown", "model": "小米 平板6",
+         "attributes": {}},
+        {"category": "tablet", "category_id": "119", "brand_id": "mi", "brand": "小米",
+         "series_id": "pad", "series": "平板", "model_id": "wifi", "model": "小米 平板6 Wi-Fi",
+         "attributes": {}},
+    ]}, "offline")
+
+    result = catalog.lookup("找小米平板6 Wi-Fi", category="tablet")
+
+    assert result["total"] == 1
+    assert result["candidates"][0]["model_id"] == "wifi"
+
+
 def test_import_refuses_source_workbook_or_colliding_output_paths(tmp_path):
     source_path = tmp_path / "source.xlsx"
     shared_output_path = tmp_path / "catalog.json"

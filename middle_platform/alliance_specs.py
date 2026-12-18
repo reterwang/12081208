@@ -7,10 +7,12 @@ import unicodedata
 
 from .contracts import normalize_filters
 from .phone_catalog import normalize_name
+from .tablet_specs import ACCESSORIES, TABLET_MARKER, tablet_capacity_text, tablet_scope
 
 
 QILIN_GROUP_NAME = "侠客联盟麒麟贸易群"
 SPEC_TYPES = {
+    "category": "TEXT", "model_id": "TEXT", "year": "TEXT", "screen_size": "TEXT", "network": "TEXT", "platform": "TEXT",
     "brand": "TEXT", "model": "TEXT", "memory": "TEXT", "capacity": "TEXT", "color": "TEXT",
     "condition": "TEXT", "battery_health": "INTEGER", "original": "INTEGER", "location": "TEXT",
     "purchase_channel": "TEXT", "warranty_days": "INTEGER",
@@ -89,7 +91,8 @@ def without_gifts(text):
 
 
 def other_product(title, text):
-    return bool(OTHER_PRODUCTS.search(without_gifts(title.strip() or text)))
+    source = without_gifts(title.strip() or text)
+    return bool(OTHER_PRODUCTS.search(source) or TABLET_MARKER.search(source) or ACCESSORIES.search(source))
 
 
 def _unique(values):
@@ -205,12 +208,51 @@ def _original(text):
     return _unique(values)
 
 
+def _device_specs(title, source, extracted, identity, stated_brands):
+    standard = extracted.get("standard") or {}
+    category = standard.get("category")
+    primary = without_gifts(title) or source
+    scope = tablet_scope(source)
+    fields = {"category": "other", "model_id": None, "year": None, "screen_size": None,
+              "network": None, "platform": None, "brand": None, "model": None}
+    if category == "other" or ACCESSORIES.search(primary) or re.search(r"airpods|watch|模型机|手机套", primary):
+        return fields
+    if scope is not None or category == "tablet":
+        if scope == {} or category == "phone":
+            fields["category"] = None
+            return fields
+        fields.update(scope or {"category": "tablet"})
+        if standard.get("model") or standard.get("network"):
+            details = " ".join(standard.get(key, "") for key in ("brand", "model", "network"))
+            extra = tablet_scope(details if TABLET_MARKER.search(details) else "平板 " + details)
+            if extra:
+                for key, value in extra.items():
+                    if fields[key] is None:
+                        fields[key] = value
+                    elif value != fields[key]:
+                        fields["category"] = None
+                        return fields
+        if fields["brand"] in {"小米", "红米", "荣耀", "联想", "vivo", "oppo", "一加", "三星", "台电"}:
+            fields["platform"] = "android"
+        elif fields["brand"] == "苹果":
+            fields["platform"] = "ipados"
+    else:
+        fields.update(category="phone", brand=identity[0] if identity else _unique(stated_brands),
+                      model=identity[1] if identity else None)
+    if fields["model"] and fields["brand"] and standard.get("model_id"):
+        fields["model_id"] = standard["model_id"]
+    return fields
+
+
 def structured_specs(title, text, extracted, *, verified=True):
     """Merge reliable fields and independent listing evidence; never accept a disagreement."""
     title = unicodedata.normalize("NFKC", title).casefold().strip()
     original_text = title + " " + unicodedata.normalize("NFKC", text).casefold()
     excluded = {normalized_choice("capacity", value) for value in EXCLUDED_STORAGE.findall(original_text)}
     source = EXCLUDED_STORAGE.sub(" ", without_gifts(original_text))
+    standard = extracted.get("standard") or {}
+    if TABLET_MARKER.search(source) or standard.get("category") == "tablet":
+        source = tablet_capacity_text(source)
     stated_brands = {_brand(value) for value in re.findall(BRAND_PATTERN, source)}
     if isinstance(extracted.get("brand"), str) and extracted["brand"].strip():
         stated_brands.add(_brand(extracted["brand"]))
@@ -219,6 +261,8 @@ def structured_specs(title, text, extracted, *, verified=True):
     pairs = MEMORY_PAIR.findall(source)
     memory = {f"{int(size)}G" for size in MEMORY_LABEL.findall(source)}
     memory.update(f"{int(size)}G" for size, _capacity in pairs)
+    if standard.get("memory"):
+        memory.add(standard["memory"])
     capacities = {normalize_filters({"capacity": value})["capacity"] for value in CAPACITY.findall(source)}
     capacities.update(f"{int(size)}G" for _memory, size in pairs)
     if identity and (bare := BARE_CAPACITY.match(model_title)):
@@ -242,7 +286,7 @@ def structured_specs(title, text, extracted, *, verified=True):
     capacities.difference_update(excluded)
     battery = _unique(int(value) for value in BATTERY.findall(source))
     specs = {
-        "brand": identity[0] if identity else _unique(stated_brands), "model": identity[1] if identity else None,
+        **_device_specs(title, source, extracted, identity, stated_brands),
         "capacity": _unique(capacities), "memory": _unique(memory), "color": _unique(colors),
         "condition": extracted.get("condition") if isinstance(extracted.get("condition"), str) else None,
         "original": _original(source),

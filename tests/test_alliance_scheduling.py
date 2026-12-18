@@ -33,6 +33,8 @@ def alliance(tmp_path):
     "找苹果14 Pro电池70以上", "我要一台17 PRO，256G，颜色不限。", "想收一台小米14 12+256",
     "求购苹果14pro紫色256G", "帮我找华为 Mate 60 Pro 512G",
     "找一台16pro 4000", "找一台Fold8U 256", "求购三星Flod8U 4千",
+    "找一些苹果13大花机", "帮我找苹果14 256小花以上", "找一些 15pm 花机", "找一台4000出头的华为X6",
+    "帮我找4000左右的17air", "找华为MateX6 12➕512G 纯原", "帮我找Mate80非凡大师白色靓机",
 ])
 def test_complete_direct_purchase_becomes_runnable_after_one_second(alliance, request_text):
     event = alliance.event("@侠客联盟-AI小助手\u2005" + request_text, sender=BUYER)

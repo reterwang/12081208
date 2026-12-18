@@ -17,6 +17,12 @@ MAX_CANDIDATES = 20
 TRADE_BRAND_PROMPT = """本贸易群的品牌规则：明确品牌优先，小米、OPPO、vivo等品牌不能被国行或简称覆盖。未写品牌的数字加Pro/Pro Max/P/PM/Plus/Air默认苹果，例如17Pro、18promax、14pm、15plus、17air；国行加纯数字苹果代际也按苹果查，例如国行13、国行11-128。国行仍作为地域原词保留，品牌是业务规则推断，不是原文明示。lookup可用brand=苹果，也可省略由工具应用规则；query仍取原文机型片段，不把容量、电池、数量当代际。单独Pro/Pro Max、无国行的普通数字、X100 Pro、Note系列不适用。逐个查询并核对目录编号；17air只在目录有该代际的iPhone Air时映射，不能补造型号。工具返回brand_policy时仍写brand_source=catalog，保留原词与目录编号。"""
 APPLE_SHORTHAND = r"\d{1,2}(?:pro(?:max)?|pm|p|plus|air)"
 FOLD_ALIAS = re.compile(r"(?:三星|samsung)?(?:galaxyz|z)?f(?:ol|lo)d8(u(?:ltra)?)?")
+PURCHASE_ALIASES = {
+    "huawei_fold": ("华为", re.compile(r"(?:华为|huawei)x([56])(典藏版)?"), r"华为 Mate X\1\2"),
+    "huawei_master": ("华为", re.compile(r"(?:华为|huawei)?mate(\d{2})非凡大师"), r"华为 Mate \1 RS 非凡大师"),
+    "huawei_xt": ("华为", re.compile(r"(?:华为|huawei)?matext2"), "华为 Mate XT 2 非凡大师"),
+    "apple_max_typo": ("苹果", re.compile(r"(?:苹果|iphone|apple)?(1\d)proamx"), r"iPhone \1 Pro Max"),
+}
 
 
 def _standalone_model(query, source):
@@ -31,12 +37,54 @@ def _standalone_model(query, source):
     return False
 
 
+def _purchase_alias(query, source_texts):
+    texts = [normalize_name(text) for text in source_texts]
+    if re.fullmatch(r"x[56](?:典藏版)?", query):
+        sources = {brand + query for brand in ("华为", "huawei") for text in texts if brand + query in text}
+        if len(sources) != 1:
+            return None
+        query = sources.pop()
+    for policy, (brand, pattern, replacement) in PURCHASE_ALIASES.items():
+        match = pattern.fullmatch(query)
+        if not match:
+            continue
+        token = r"[\s_\-·.()\[\]]*".join(map(re.escape, query))
+        if not any(re.search(r"(?<![a-z0-9])" + token + r"(?![a-z0-9+]|\s*(?:典藏|鸿蒙|青春版|旗舰版|至尊版|非凡大师))",
+                             unicodedata.normalize("NFKC", text).casefold()) for text in source_texts):
+            return None
+        conflicting = (r"小米|红米|荣耀|vivo|oppo|xiaomi|honor|oneplus|一加|realme|真我|魅族|redmi|iqoo|三星|samsung|"
+                       + (r"华为|huawei" if brand == "苹果" else r"苹果|apple|iphone"))
+        if any(query in text and re.search(conflicting, text) for text in texts):
+            return None
+        return brand, match.expand(replacement), policy
+    return None
+
+
+def _unique_purchase_alias(lookup, arguments, brand, target, policy):
+    value = lookup(**{**arguments, "query": target, "brand": brand})
+    if (value.get("match_type") not in {"exact", "alias"} or value.get("total") != 1
+            or value.get("truncated") is not False or len(value.get("candidates", [])) != 1
+            or value["candidates"][0]["brand"] != brand
+            or normalize_name(target) not in model_aliases({**value["candidates"][0], "attributes": {}})):
+        return {**value, "query": arguments["query"], "match_type": "none", "total": 0,
+                "truncated": False, "candidates": []}
+    if normalize_name(arguments["query"]) in {normalize_name(target), brand + normalize_name(target)}:
+        return {**value, "query": arguments["query"]}
+    return {**value, "query": arguments["query"], "match_type": "alias", "brand_policy": policy}
+
+
 def purchase_catalog_lookup(lookup, arguments, source_texts):
     query = normalize_name(arguments["query"])
+    supplied = normalize_name(arguments.get("brand", ""))
+    alias = _purchase_alias(query, source_texts)
+    if alias:
+        brand, target, policy = alias
+        if supplied and supplied not in _brand_names(brand) | ({"huawei"} if brand == "华为" else set()):
+            raise ValueError("purchase alias conflicts with the requested brand")
+        return _unique_purchase_alias(lookup, arguments, brand, target, policy)
     fold = FOLD_ALIAS.fullmatch(query)
     if not fold:
         return trade_catalog_lookup(lookup, arguments, source_texts)
-    supplied = normalize_name(arguments.get("brand", ""))
     if supplied and supplied not in {"三星", "samsung"}:
         raise ValueError("Fold8 shorthand conflicts with the requested brand")
     if not any(re.search(r"f(?:ol|lo)d\s*8(?!\d)", unicodedata.normalize("NFKC", text).casefold())
@@ -48,16 +96,7 @@ def purchase_catalog_lookup(lookup, arguments, source_texts):
             if re.search(r"(?:小米|苹果|红米|华为|荣耀|vivo|oppo|xiaomi|huawei|honor|oneplus|一加|realme|真我|魅族|redmi|iqoo|iphone|apple)(?:mix|magic|find|x|z)?$", prefix):
                 raise ValueError("Fold8 shorthand conflicts with the original brand")
     target = "Galaxy Z Fold8" + (" Ultra" if fold[1] else "")
-    value = lookup(**{**arguments, "query": target, "brand": "三星"})
-    if (value.get("match_type") not in {"exact", "alias"} or value.get("total") != 1
-            or value.get("truncated") is not False or len(value.get("candidates", [])) != 1
-            or value["candidates"][0]["brand"] != "三星"
-            or normalize_name(target) not in model_aliases(value["candidates"][0])):
-        return {**value, "query": arguments["query"], "match_type": "none", "total": 0,
-                "truncated": False, "candidates": []}
-    if query in {normalize_name(target), "三星" + normalize_name(target)}:
-        return {**value, "query": arguments["query"]}
-    return {**value, "query": arguments["query"], "match_type": "alias", "brand_policy": "samsung_fold8"}
+    return _unique_purchase_alias(lookup, arguments, "三星", target, "samsung_fold8")
 
 
 def trade_catalog_lookup(lookup, arguments, source_texts):

@@ -136,6 +136,29 @@ def _mentioned_assistant(route, content):
     return False
 
 
+def _purchase_hint(content, default, intake):
+    text = content.get("text", "")
+    posting = content.get("wecom_posting") or {}
+    if (not isinstance(text, str) or "------" in text or "引用" in text or "://" in text
+            or not isinstance(posting, dict) or posting.get("quote_status", "none") != "none"):
+        return default
+    request = MENTION_TOKEN.sub(" ", text).strip()
+    if default == GUIDE_REPLY_TEXT and re.search(r"出售|卖|出货|取消|撤销|不收|不买|不要", request):
+        return default
+    if re.search(r"(?<![a-z0-9])xt\s*2(?!\d)", request, re.I) and not re.search(r"mate\s*xt|ascend\s*xt", request, re.I):
+        return "XT2 对应多个系列，请重新 @小助手 写明完整机型和求购条件。"
+    if re.fullmatch(r"(?:求购|找|收)?\s*折叠(?:屏|机)?[大小花靓亮丽机成色以上\s。]*", request):
+        return "请重新 @小助手 写明折叠屏的品牌、具体机型和求购条件。"
+    if default == CLARIFY_REPLY_TEXT:
+        if re.match(r"(?:帮我|给我)?(?:找|求购|收)\s*(?:一台)?\s*1\d(?=\s|$|[，,。])", request):
+            return "这个数字对应多个品牌，请重新 @小助手 带上品牌和完整求购条件，例如：苹果13 128G 白色。"
+        if "全套" in request:
+            return "目前无法核实配件是否齐全。如不限定全套，请重新 @小助手 发送完整求购。"
+        if re.search(r"\d{3,}\s*[-~到至]\s*\d{3,}\s*[-~到至]\s*\d{3,}", request):
+            return "请重新 @小助手 写明机型和每种颜色的单台预算，不同预算请分开发送。"
+    return default
+
+
 class AllianceDemandRecall:
     """Recall, recommendation and outbound orchestration for group purchases."""
 
@@ -497,10 +520,11 @@ class AllianceDemandRecall:
         stats = {}
         recommendation = None
         candidates = []
+        intake = ((batch or {}).get("recognition") or {}).get("purchase_intake") or {}
         if demand.get("guide_reply") is True:
-            state, text = "guide", GUIDE_REPLY_TEXT
+            state, text = "guide", _purchase_hint(payload.get("content") or {}, GUIDE_REPLY_TEXT, intake)
         elif demand.get("clarify_requested") is True:
-            state, text = "clarify", CLARIFY_REPLY_TEXT
+            state, text = "clarify", _purchase_hint(payload.get("content") or {}, CLARIFY_REPLY_TEXT, intake)
         elif demand.get("system_unavailable") is True:
             state, text = "unavailable", SYSTEM_REPLY_TEXT
         else:
@@ -550,7 +574,6 @@ class AllianceDemandRecall:
                         text = f"已按 {condition}，暂时没找到符合的"
                     else:
                         text = VERIFY_REPLY_TEXT
-                intake = ((batch or {}).get("recognition") or {}).get("purchase_intake") or {}
                 if intake.get("model_inferred") and state != "partial":
                     summary, separator, _tail = text.partition("，点合集看全部：")
                     text = summary.rstrip("。") + "。" + MODEL_HINT + ("\n点合集看全部：" if separator else "")

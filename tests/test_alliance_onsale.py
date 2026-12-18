@@ -769,6 +769,23 @@ def test_iqoo_is_a_vivo_family_and_pro_plus_is_not_pro(tmp_path):
         assert [item["id"] for item in result["candidates"]] == [expected]
 
 
+def test_huawei_special_editions_and_original_memory_recall(tmp_path):
+    titles = ["华为 Mate 80 RS 非凡大师", "华为 Mate 80", "华为 Mate XT 2 非凡大师", "华为 Ascend XT2",
+              "华为X6 12➕512G 纯原", "华为 Mate X6 12+512G 纯原屏", "华为 Mate X6 12+512G 非纯原",
+              "华为 Mate X6 12+512G 纯原 换屏", "华为 Mate X6 16+512G 纯原", "华为 Mate X6 12+512G 纯原配件"]
+    catalog = Catalog({name: [{"brand": "华为", "model": name}] for name in titles[:4]})
+    source = pool(tmp_path, QueuedClient([[row(str(index), title=title) for index, title in enumerate(titles)],
+                                         [], [member()]]), catalog=catalog)
+    source.refresh()
+    for index, title in enumerate(titles[:4]):
+        result = source.matches({"model": title, "brand": "华为"}, active_only=True)
+        assert [item["id"] for item in result["candidates"]] == [str(index)]
+    filters = {"brand": "华为", "model": "华为 Mate X6", "original": True, "capacity": "512G", "memory": "12G"}
+    result = source.matches(filters, active_only=True)
+    assert [item["id"] for item in result["candidates"]] == ["4"]
+    assert source.revalidate(filters, ["4"], observed_at=result["observed_at"])
+
+
 def test_active_items_require_price_current_state_and_no_departure(tmp_path):
     rows = [row("zero", price=0), row("migrated"), row("left", seller_uid="78")]
     source = pool(tmp_path, QueuedClient([rows, [], [member(), member("78", left_time="2026-01-01")]]))
@@ -1014,7 +1031,7 @@ def test_only_explicit_handset_original_passes_recall_and_revalidation(tmp_path,
 
 @pytest.mark.parametrize("detail", ["附赠一套全原装充电头", "原装的白色数据线", "耳机是原装的", "原机屏幕", "原装电池90%",
                                      "原装20W充电器", "原装全套配件", "原装 数据线", "非原装配件", "原装？", "是否为原装",
-                                     "原装与否不确定", "不保证原装", "原机型"])
+                                     "原装与否不确定", "不保证原装", "原机型", "纯原色", "纯原装屏", "屏幕纯原", "不要纯原"])
 def test_ambiguous_or_accessory_evidence_is_not_a_handset_claim(detail):
     for verified in (True, False):
         assert structured_specs("苹果17 256G", detail, {"original": True}, verified=verified)["original"] is None

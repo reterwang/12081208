@@ -15,11 +15,12 @@ from typing import Callable
 
 from .alliance_recall import ASSISTANT_MENTION_NAMES, MENTION_TOKEN, _mentioned_assistant, has_mention
 from .alliance_specs import (APPLE_SHORT, BRAND_PATTERN, CAPACITY, CHANNEL, COLOR_PATTERN, LOCATION, MEMORY_LABEL,
-                             MEMORY_PAIR, NON_MODEL_SUFFIX, PHONE, STORAGE, _colors, normalized_choice, without_gifts)
+                             MEMORY_PAIR, NON_MODEL_SUFFIX, PHONE, STORAGE, _colors, _original, normalized_choice,
+                             without_gifts)
 from .contracts import (IntegrationUnavailable, JsonEndpoint, PurchaseInterpretationStopped,
                         filter_branches, validate_filters, validate_snapshot)
 from .inbound import extract_source_links
-from .phone_catalog import model_aliases, normalize_name, purchase_catalog_lookup, trade_catalog_lookup
+from .phone_catalog import PURCHASE_ALIASES, model_aliases, normalize_name, purchase_catalog_lookup, trade_catalog_lookup
 from .purchase import (PURCHASE_PROMPT, PURCHASE_RESULT_SCHEMA, PurchaseValidationError, explicit_brand_in_text,
                        validate_catalog_evidence)
 from .seller import SELLER_PROMPT, SELLER_RESULT_SCHEMA, seller_result, validate_seller_evidence
@@ -102,6 +103,7 @@ PURCHASE_TOOLS = [
 
 GROUP_PURCHASE_PROMPT = PURCHASE_PROMPT + """
 多款型号尽量在同一轮并行查询。已有完整目录依据后直接 finish，不重复查相同候选。Fold8 按三星 Galaxy Z Fold8 标准版，Fold8U、Fold 8 U、Flod8U 按 Ultra，查询保留原词，只有目录确认后才能采用。每次 @ 是独立的新请求，不能继承其他求购的条件。
+华为X6、Mate80非凡大师、MateXT2、17proamx 等简称或错拼直接用原词查目录，不改写 query，不要补没写的品牌。唯一别名命中按目录返回的品牌、型号和编号提交；显式品牌仍用 explicit。XT2 不等于一定是 Mate XT 2。原文 12➕512G 是 12G 运存和 512G 容量；整机纯原填 requirements.original=true；256小花以上是 256G 容量、成色偏好小花以上，不是价格。并列的苹果13 14 12，查询词依次是苹果13、14、12，后两款不可补写苹果前缀；model_options 每项都要有 brand_source、model_name、catalog_model_id 和 filters.brand/model。共享容量、成色写在顶层 filters。
 输入是企微群内同一发言人的新文本批次。上面的查表和单求购提交规则仅用于此人明确表达的一项新手机求购。先判断语义，不用固定话术；例如口语的“想收”“谁有货”可以是求购，不能仅凭出现机型或关键词判定。
 规格、机况、颜色、电池数字和💰报价本身不代表求购：“国行 双卡 14pm 512g 紫黑 全原 小花靓 🔋73/75 💰3180/5”是卖货帖，finish空intents交给卖货识别，不得转成buy。价格/多台对应关系不明也应留给卖货待核。“准单求”“求台”“补仓”“长期不限量收”才是对应原文中的求购语义；只说长期收以下机型却没列机型，要保留求购待核。
 卖货、单纯问价、闲聊、引用或转述他人的需求、否定或撤销、补充旧事项、多个独立求购或无法确定是否为新求购，都不要生成求购。此时直接 finish {"intents":[]}，无需查目录；这条例外优先于前文要求恰好一项和先查目录的规则。
@@ -147,31 +149,55 @@ def validate_intents(value: dict) -> dict:
     return value
 
 
-def _mentioned_purchase_lookup(messages, lookup):
-    """Seed only a complete, explicitly branded model in a single direct purchase request."""
+_GRADE = r"(?:大花|小花|花机|靓机|成色好)"
+_APPLE_GROUP = re.compile(
+    rf"(?:帮我找|给我找|找|我要|求购|想收|求|收)\s*(苹果\s*1\d)((?:[\s、，,]+1\d){{1,9}})"
+    rf"[\s，,]+(?:容量|内存)?\s*(?:{STORAGE}|64|128|256|512|1024)\s*(?:{_GRADE}(?:以上|机)?|的(?:机器|手机|机子))?",
+    re.I)
+
+
+def _mentioned_purchase_lookups(messages, lookup):
+    """Precheck complete, explicitly branded models within one direct buy request."""
     if len(messages) != 1 or lookup is None:
-        return None
+        return []
     text = messages[0].get("text", "").strip()
     mention = MENTION_TOKEN.match(text)
     if not mention or mention[1] not in ASSISTANT_MENTION_NAMES or len(text) > 200 or "\n" in text:
-        return None
+        return []
     request = text[mention.end():].strip(" ，,:：。!！\t\u2005")
     storage = rf"(?:{STORAGE}|32|64|128|256|512|1024|2048|4096)"
     color = rf"(?:{COLOR_PATTERN.pattern})"
     match = re.fullmatch(r"(?:我要|求购|想收|求|收)\s*(?:一台|台)?\s*(.+?)"
                          rf"(?:[\s，,]+(?:{storage}(?:[\s，,]*{color})?|{color}))?", request, re.IGNORECASE)
-    if not match or re.search(r"\d\s+\d|[、/，,@或]", match[1]):
-        return None
-    query = match[1].strip()
+    group = _APPLE_GROUP.fullmatch(request)
+    if group:
+        queries = [group[1], *re.findall(r"1\d", group[2])]
+    elif match and not re.search(r"\d\s+\d|[、/，,@或]", match[1]):
+        queries = [match[1].strip()]
+    else:
+        return []
     try:
-        result = purchase_catalog_lookup(lookup, {"query": query}, [text])
-        if (result["match_type"] in {"exact", "alias"} and result["truncated"] is False
-                and result["total"] == 1 and len(result["candidates"]) == 1
-                and explicit_brand_in_text(result["candidates"][0]["brand"], query)):
-            return result
+        results = []
+        for query in queries:
+            result = purchase_catalog_lookup(lookup, {"query": query}, [text])
+            if (result["match_type"] not in {"exact", "alias"} or result["truncated"] is not False
+                    or result["total"] != 1 or len(result["candidates"]) != 1):
+                return []
+            item = result["candidates"][0]
+            if group:
+                if item["brand"] != "苹果" or normalize_name(item["model"]) != "iphone" + query[-2:]:
+                    return []
+            elif not explicit_brand_in_text(item["brand"], query):
+                return []
+            results.append(result)
+        if len({result["candidates"][0]["model_id"] for result in results}) == len(results):
+            return results
     except (IntegrationUnavailable, OSError, KeyError, ValueError, TypeError):
-        return None
-    return None
+        return []
+    return []
+
+
+_MATE_MODEL = re.compile(r"(?<![a-z0-9])mate\s*(?:\d{2}\s*(?:rs\s*)?非凡大师|xt?\s*\d)(?![a-z0-9])")
 
 
 def complete_purchase_message(content):
@@ -188,15 +214,15 @@ def complete_purchase_message(content):
             or re.search(r"[\r\n@]|://|出售|出货|不要|不收|不买|取消|等一下|稍后|待补", request)
             or re.search(r"(?:[,、:;+/]|\.\.\.|或者?|还有|以及|要求|预算|颜色|容量|电池|成色|要|再补充)$", request)):
         return False
-    model = PHONE.search(request) or APPLE_SHORT.search(request) or re.search(
+    model = PHONE.search(request) or APPLE_SHORT.search(request) or _MATE_MODEL.search(request) or re.search(
         r"(?<![a-z0-9])f(?:ol|lo)d\s*8(?:\s*u(?:ltra)?)?(?![a-z0-9])", request)
     if not model:
         return False
     details = request[model.end():]
     return bool(CAPACITY.search(details) or MEMORY_PAIR.search(details) or _colors(details)[0]
-                or "price_max" in (_stated_limits(details) or {})
+                or "price_max" in (_stated_limits(request) or {})
                 or re.search(r"(?:^|[\s,]|容量|内存)(?:32|64|128|256|512|1024|2048|4096)(?=$|的|[\s,。])", details)
-                or re.search(r"(?:电池|电效|🔋|预算|价格)\D{0,6}\d+|靓机|成色好|全原|原装", details))
+                or re.search(rf"(?:电池|电效|🔋|预算|价格)\D{{0,6}}\d+|{_GRADE}|全原|纯原|原装", details))
 
 
 def _lookup_evidence(lookup):
@@ -282,14 +308,16 @@ class ControlledRecognizer:
         ]
         permitted = tools or {}
         if self.allow_no_purchase and not has_images:
-            lookup = _mentioned_purchase_lookup(messages, permitted.get("lookup_phone_models"))
-            if lookup is not None:
-                self.last_catalog_lookups.append(lookup)
-                conversation.extend([
-                    {"role": "assistant", "content": None, "tool_calls": [{"id": "catalog_precheck", "type": "function",
-                        "function": {"name": "lookup_phone_models", "arguments": json.dumps({"query": lookup["query"]}, ensure_ascii=False)}}]},
-                    {"role": "tool", "tool_call_id": "catalog_precheck", "content": json.dumps({"result": lookup}, ensure_ascii=False)},
-                ])
+            lookups = _mentioned_purchase_lookups(messages, permitted.get("lookup_phone_models"))
+            if lookups:
+                self.last_catalog_lookups.extend(lookups)
+                calls = [{"id": f"catalog_precheck_{index}", "type": "function", "function": {
+                    "name": "lookup_phone_models", "arguments": json.dumps({"query": lookup["query"]}, ensure_ascii=False)}}
+                    for index, lookup in enumerate(lookups)]
+                conversation.append({"role": "assistant", "content": None, "tool_calls": calls})
+                conversation.extend({"role": "tool", "tool_call_id": call["id"],
+                                     "content": json.dumps({"result": lookup}, ensure_ascii=False)}
+                                    for call, lookup in zip(calls, lookups))
         group_purchase = self.mode == "purchase" and self.allow_no_purchase
         deadline = None if self.deadline_seconds is None else time.monotonic() + self.deadline_seconds
         bounded_transport = isinstance(self.endpoint, JsonEndpoint) and _accepts_timeout(self.endpoint.request)
@@ -501,7 +529,7 @@ def _stated_specs(request, filters):
         aliases.update(("fold8u", "flod8u", "fold8ultra", "flod8ultra"))
     aliases = tuple(aliases)
     number = (rf"(?<![\d.]){bare}(?!{NON_MODEL_SUFFIX}|\s*(?:版|毫安|mah|瓦|w|次))"
-              rf"(?=的(?:机器|手机|机子)|(?:的(?:就行|就可以)?)?(?:$|[\s,;!?。、/或]|{COLOR_PATTERN.pattern}))")
+              rf"(?=的(?:机器|手机|机子)|(?:的(?:就行|就可以)?)?(?:$|[\s,;!?。、/或]|{COLOR_PATTERN.pattern}|{_GRADE}))")
     for match in re.finditer(number, source):
         before = source[max(0, match.start() - 200):match.start()].rstrip(" ,:")
         prefix = re.sub(r"(?:需?要|为|是)$", "", normalize_name(before))
@@ -559,7 +587,7 @@ _LIMIT = re.compile(
     r"(?!\s*(?:毫安|mah|瓦|w|gb?\b|tb?\b))"
     r"(?:\s*(?P<unit>元|块|%|天|电(?!池|效|\d)))?"
     r"(?:\s*(?:(?P<above>以上|\+)|(?P<below>以下|以内|内)|(?P<around>左右|上下)|(?P<over>出头)))?")
-_ORIGINAL_REQUEST = re.compile(r"(?:非|不是)?(?:全原装?|原机(?!型)|原装(?!屏|电池|配件|充电|壳))")
+_ORIGINAL_REQUEST = re.compile(r"(?:非|不是|不)?(?:全原装?|纯原装?(?!装|色)|原机(?!型)|原装(?!屏|电池|配件|充电|壳))")
 _BATTERY_PLUS = re.compile(r"((?:电池(?:健康(?:度)?)?|电效|🔋|电)\s*[:：]?\s*\d{1,3}%?)\s*\+")
 _SPOKEN_THOUSANDS = re.compile(r"([一二两三四五六七八九])千([一二三四五六七八九])?")
 _CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
@@ -583,6 +611,9 @@ def _stated_limits(request, *, shorthand_only=False):
     """Reject unsupported constraints, missing evidence and model-invented limits before recall."""
     source = without_gifts(_spoken_prices(unicodedata.normalize("NFKC", request).casefold()))
     source = _BATTERY_PLUS.sub(r"\1以上", source)
+    if (re.search(r"(?<!不要求)(?<!无需)(?<!不要)全套(?!不要求|不限|无所谓)", source)
+            or "纯原" in source and _ORIGINAL_REQUEST.search(source) and _original(source) is None):
+        return None
     limits = {}
     for field, pattern in (("location", LOCATION), ("purchase_channel", CHANNEL), ("original", _ORIGINAL_REQUEST)):
         stated = set()
@@ -590,7 +621,7 @@ def _stated_limits(request, *, shorthand_only=False):
             if (re.search(r"(?:不要|不收|不考虑|不接受|排除|无需|不要求|不是|非|除了?)\s*$", source[:match.start()])
                     or re.match(r"\s*(?:不要|不收|除外)", source[match.end():])):
                 return None
-            value = match[0] if field != "original" else not match[0].startswith(("非", "不是"))
+            value = match[0] if field != "original" else not match[0].startswith(("非", "不"))
             stated.add(value)
         if stated:
             limits[field] = stated
@@ -693,6 +724,9 @@ def _model_anchors(source, intent):
                 pattern = rf"(?<![\d.]){pattern}(?![\d.+]|{NON_MODEL_SUFFIX})"
             match = re.search(pattern, remaining)
             if match:
+                version = re.match(r"\s*(典藏版?|鸿蒙next先锋版|非凡大师|青春版|至尊版|旗舰版)", source[match.end():])
+                if version and version[1] not in normalize_name(option["filters"]["model"]):
+                    return []
                 prefix = re.search(rf"({BRAND_PATTERN})\s*$", source[:match.start()])
                 if prefix and normalized_choice("brand", prefix[1]) != normalized_choice("brand", option["filters"]["brand"]):
                     return []
@@ -717,6 +751,7 @@ def _stated_constraints(text, filters):
 
 def _preserves_request(request, intent, filters):
     source = unicodedata.normalize("NFKC", request).casefold()
+    source = re.sub("➕\ufe0f?", "+", source)
     source = _LABEL_BEFORE_SHARED.sub(r"\2\1", source)
     anchors = _model_anchors(source, intent)
     if not anchors:
@@ -903,7 +938,8 @@ class CatalogPurchaseTradeRecognizer:
         if "model_options" in filters:
             _lift_common_conditions(filters)
         if (any(item.get("model_confirmation") for item in raw_intent.get("model_options", [raw_intent]))
-                or any(lookup.get("brand_policy") == "samsung_fold8" for lookup in recognizer.last_catalog_lookups)):
+                or any(lookup.get("brand_policy") in PURCHASE_ALIASES or lookup.get("brand_policy") == "samsung_fold8"
+                       for lookup in recognizer.last_catalog_lookups)):
             evidence["model_inferred"] = True
         if anchor is not None and len(texts) > 1:
             identifiers = [message.get("message_id") for message in messages[anchor:end]]

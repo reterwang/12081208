@@ -1,6 +1,8 @@
 """Verify catalog lookup identity, ambiguity, provenance and bounded results."""
 import hashlib
 import json
+import re
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -198,6 +200,28 @@ def test_import_dry_run_keeps_existing_files_and_cli_overrides_defaults(tmp_path
     assert calls == [(tmp_path / "source.xlsx", "phones")]
     assert output_path.read_text(encoding="utf-8") == "existing catalog"
     assert summary_path.read_text(encoding="utf-8") == "existing summary"
+
+
+def test_tablet_export_keeps_all_rows_despite_incorrect_worksheet_dimensions(tmp_path):
+    import openpyxl
+
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "0"
+    sheet.append(build_phone_catalog.REQUIRED_HEADERS)
+    for size in ("128G", "256G"):
+        sheet.append(["brand", "苹果", "series", "iPad", "device", "iPad 11", "容量", size])
+    book.save(tmp_path / "source.xlsx")
+    destination = tmp_path / "export.xlsx"
+    with zipfile.ZipFile(tmp_path / "source.xlsx") as source, zipfile.ZipFile(destination, "w") as result:
+        for name in source.namelist():
+            content = source.read(name)
+            if name == "xl/worksheets/sheet1.xml":
+                content = re.sub(rb'<dimension ref="[^"]+"', b'<dimension ref="A1"', content)
+            result.writestr(name, content)
+    payload, summary = build_phone_catalog.import_catalog(destination, "0")
+    assert summary["model_count"] == 1 and summary["source"]["row_count"] == 2
+    assert payload["records"][0]["attributes"]["容量"] == ["128G", "256G"]
 
 
 def test_import_refuses_source_workbook_or_colliding_output_paths(tmp_path):

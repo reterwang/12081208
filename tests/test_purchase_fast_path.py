@@ -45,6 +45,122 @@ def apple_result(phones, detail, *, requirements=None, **filters):
     return group_result(phones, ScriptedModel(lookup("16pro"), finish(intent)), "找一台16pro " + detail)
 
 
+@pytest.fixture
+def trade_phones():
+    rows = [("华为", "华为 Mate X6"), ("华为", "华为 Mate X6 典藏版"), ("荣耀", "荣耀 X6"),
+            ("华为", "华为 Mate 80"), ("华为", "华为 Mate 80 RS 非凡大师"),
+            ("华为", "华为 Mate XT 2 非凡大师"), ("华为", "华为 Ascend XT2"),
+            ("苹果", "iPhone 17 Pro Max"), ("小米", "小米 17 Pro Max"), ("vivo", "vivo X500")]
+    rows.extend((brand, prefix + str(generation)) for brand, prefix in (("苹果", "iPhone "), ("小米", "小米 "))
+                for generation in (12, 13, 14))
+    return PhoneCatalog({"records": [{"brand_id": brand, "brand": brand, "series_id": brand, "series": brand,
+                                      "model_id": name, "model": name, "attributes": {}}
+                                     for brand, name in rows]}, "offline")
+
+
+@pytest.mark.parametrize("query,phrase,model,brand,details", [
+    ("华为X6", "找4000出头的华为X6", "华为 Mate X6", "华为", {"price_min": 4000.01, "price_max": 4200}),
+    ("X6", "找华为 X6 512G", "华为 Mate X6", "华为", {"capacity": "512G"}),
+    ("X6", "找Huawei X6 512G", "华为 Mate X6", "华为", {"capacity": "512G"}),
+    ("华为X6典藏版", "找华为X6典藏版 512G", "华为 Mate X6 典藏版", "华为", {"capacity": "512G"}),
+    ("Mate80非凡大师", "帮找Mate80非凡大师白色 电95以上", "华为 Mate 80 RS 非凡大师", "华为", {"color": "白色"}),
+    ("MateXT2", "求购MateXT2 512G", "华为 Mate XT 2 非凡大师", "华为", {"capacity": "512G"}),
+    ("17proamx", "17proamx", "iPhone 17 Pro Max", "苹果", {}),
+])
+def test_catalog_backed_group_shorthands(trade_phones, query, phrase, model, brand, details):
+    intent = {"intent": "buy", "brand_source": "explicit" if brand in phrase else "catalog",
+              "model_name": query, "catalog_model_id": model, "filters": {"brand": brand, "model": model, **details},
+              "model_confirmation": {"source_text": query, "kind": "model_choice", "reason": "目录已核实"}}
+    if "电95" in phrase:
+        intent["requirements"] = {"battery_min": 95}
+    endpoint = ScriptedModel(lookup(query), finish(intent))
+    result = group_result(trade_phones, endpoint, phrase, limit=2)
+    assert result["intents"] == [{"intent": "buy", "filters": {**intent["filters"], **intent.get("requirements", {})}}]
+    assert result["purchase_intake"]["model_inferred"]
+    evidence = result["purchase_intake"]["lookups"][0]
+    assert (evidence["query"], evidence["match_type"], evidence["total"]) == (query, "alias", 1)
+
+
+def test_aliases_do_not_override_brands_versions_or_incomplete_evidence(trade_phones):
+    for text, query in [("找X6", "X6"), ("找荣耀X6", "X6"), ("找XT2", "XT2"), ("找小米17proamx", "17proamx"),
+                        ("找小米的17proamx", "17proamx"), ("找17proamx 小米的", "17proamx"),
+                        ("华为X60", "华为X6"), ("找MateXT20", "MateXT2"), ("找华为X6 典藏版", "华为X6")]:
+        evidence = purchase_catalog_lookup(trade_phones.lookup, {"query": query}, [text])
+        assert not evidence.get("brand_policy")
+    missing = PhoneCatalog({"records": trade_phones.records[1:]}, "no-standard")
+    assert not purchase_catalog_lookup(missing.lookup, {"query": "华为X6"}, ["找华为X6"])["candidates"]
+    with pytest.raises(ValueError):
+        purchase_catalog_lookup(trade_phones.lookup, {"query": "华为X6", "brand": "荣耀"}, ["找华为X6"])
+    wrong = {"intent": "buy", "brand_source": "explicit", "model_name": "华为X6", "catalog_model_id": "华为 Mate X6",
+             "filters": {"brand": "华为", "model": "华为 Mate X6"}}
+    rejected = group_result(trade_phones, ScriptedModel(lookup("华为X6"), finish(wrong)), "找华为X6典藏版", limit=2)
+    assert not rejected["intents"]
+
+
+@pytest.mark.parametrize("storage", ["12+512G", "12＋512G", "12➕512G", "12➕️512G", "12➕512"])
+def test_memory_and_original_must_be_preserved_together(trade_phones, storage):
+    phrase = f"华为MateX6 {storage} 颜色不要求 只求纯原4500以下"
+    base = {"brand": "华为", "model": "华为 Mate X6", "capacity": "512G", "price_max": 4500}
+    intent = {"intent": "buy", "brand_source": "explicit", "model_name": "华为MateX6", "catalog_model_id": base["model"],
+              "memory": "12G", "unrestricted": ["color"], "requirements": {"original": True}, "filters": base}
+    for change in ({}, {"memory": "16G"}, {"requirements": {}}, {"filters": {**base, "price_max": 4800}}):
+        result = group_result(trade_phones, ScriptedModel(lookup("华为MateX6"), finish({**intent, **change})), phrase)
+        if change:
+            assert not result["intents"]
+        else:
+            assert result["intents"][0]["filters"] == {**base, "memory": "12G", "original": True}
+
+
+@pytest.mark.parametrize("detail", ["纯原屏", "纯原色", "纯原装电池", "不要纯原", "非纯原", "不纯原", "屏幕纯原",
+                                    "纯原 换屏", "纯原 全套"])
+def test_unverified_original_must_not_pass_as_a_verified_handset(phones, detail):
+    assert not apple_result(phones, detail, requirements={"original": True})["intents"]
+
+
+def test_repeat_plus_only_separates_memory_from_storage(trade_phones):
+    base = {"brand": "vivo", "model": "vivo X500", "capacity": "512G"}
+    intent = {"intent": "buy", "brand_source": "explicit", "model_name": "vivoX500", "catalog_model_id": "vivo X500",
+              "filters": base, "memory": "12G"}
+    for detail in ("12++512", "12＋＋512G", "12++512元", "12++3500", "12++512毫安"):
+        result = group_result(trade_phones, ScriptedModel(lookup("vivoX500"), finish(intent)), "找vivoX500." + detail)
+        if detail in ("12++512", "12＋＋512G"):
+            assert result["intents"][0]["filters"] == {**base, "memory": "12G"}
+        else:
+            assert not result["intents"]
+
+
+def test_multiple_generations_seed_complete_directory_evidence_before_the_first_turn(trade_phones):
+    choices = [{"brand_source": "explicit", "model_name": name, "catalog_model_id": model,
+                "filters": {"brand": "苹果", "model": model}} for name, model in
+               [("苹果13", "iPhone 13"), ("14", "iPhone 14"), ("12", "iPhone 12")]]
+    phrase = "帮我找苹果13 14 12 128G大花"
+    shared = {"capacity": "128G", "condition": "大花"}
+    intent = {"intent": "buy", "model_options": choices, "filters": shared}
+    endpoint = ScriptedModel(finish(intent))
+    result = group_result(trade_phones, endpoint, phrase, limit=1)
+    assert result["intents"] == [{"intent": "buy", "filters": {
+        "model_options": [choice["filters"] for choice in choices], **shared}}]
+    messages = endpoint.requests[0]["messages"]
+    assert [message["tool_call_id"] for message in messages[3:]] == [call["id"] for call in messages[2]["tool_calls"]]
+    assert [json.loads(message["content"])["result"]["query"] for message in messages[3:]] == ["苹果13", "14", "12"]
+    for change in ({"model_options": choices[::2]}, {"filters": {}}, {"filters": {"capacity": "256G"}}):
+        assert not group_result(trade_phones, ScriptedModel(finish({**intent, **change})), phrase, limit=1)["intents"]
+
+
+@pytest.mark.parametrize("phrase", ["找苹果13 14", "找苹果13 13 128G", "找苹果13 15 128G", "找苹果13 14台 128G",
+                                    "找苹果13 12➕256G", "找苹果13 小米14 256G", "找13 14 128G", "卖苹果13 14 128G"])
+def test_generation_precheck_never_seeds_a_partial_set(trade_phones, phrase):
+    result = group_result(trade_phones, ScriptedModel(tool_call("finish", {"intents": []})), phrase)
+    assert not result["purchase_intake"]["lookups"]
+
+
+@pytest.mark.parametrize("detail", ["小花以上", "大花机", "靓机", "花机"])
+def test_grade_after_bare_capacity_is_not_part_of_the_number(phones, detail):
+    result = apple_result(phones, "256" + detail, capacity="256G", condition=detail)
+    assert result["intents"][0]["filters"]["capacity"] == "256G"
+    assert not apple_result(phones, "256" + detail, condition=detail)["intents"]
+
+
 @pytest.mark.parametrize("detail,expected", [
     ("4000", {"price_max": 4000}), ("4k以内", {"price_max": 4000}), ("4千", {"price_max": 4000}),
     ("预算四千", {"price_max": 4000}), ("3.5k", {"price_max": 3500}),

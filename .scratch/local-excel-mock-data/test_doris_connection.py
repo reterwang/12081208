@@ -36,6 +36,24 @@ def members_reader(route):
     return {"route": route, "members": []}
 
 
+def test_tablet_directory_is_shared_only_by_doris_purchases_and_onsale_mirror(deployment, monkeypatch, tmp_path):
+    harness = ReplyHarness(deployment, monkeypatch)
+    configure_doris(deployment, alliance_onsale={"enabled": True, "refresh_seconds": 600,
+                                               "db_file": str(tmp_path / "alliance.sqlite3")})
+    catalog_file = tmp_path / "tablets.json"
+    write_json(catalog_file, {"records": [{"brand": "苹果", "brand_id": "apple", "model": "iPad 11 (2025) 11.0英寸",
+                                          "model_id": "ipad-11", "series": "iPad", "series_id": "ipad", "attributes": {}}]})
+    original_file = Path(deployment["config"]["original_settings_file"])
+    original = json.loads(original_file.read_text(encoding="utf-8"))
+    original["environment"]["TRADE_TABLET_CATALOG_FILE"] = str(catalog_file)
+    write_json(original_file, original)
+    application = excel_reply_backend.create_app(deployment["file"], members_reader=harness.read_members, start_worker=False)
+    service = application.extensions["trade_service"]
+    assert service.recognizer.tablet_catalog is service.alliance_recall.pool.tablet_catalog
+    assert service.recognizer.tablet_catalog.resolve("iPad11")["model_id"] == "ipad-11"
+    assert service.recognizer.catalog is not service.recognizer.tablet_catalog
+
+
 def test_runtime_logs_successful_recommendations_once_with_warning_only_parent(monkeypatch, capsys):
     logger = logging.Logger("offline.recommendation")
     logger.parent = logging.Logger("offline")

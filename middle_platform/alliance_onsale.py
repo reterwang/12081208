@@ -461,6 +461,7 @@ class AllianceOnsalePool:
         prepared, conflicts = [], []
         for row, record, source in extracted_rows:
             member = membership.get(row["seller_uid"]) or {}
+            category = other_product(row["title"], row["text"])
             specs = structured_specs(row["title"], row["text"], record, verified=source == "deterministic")
             destination = conflicts if row.get("conflict") else prepared
             destination.append((row["id"], row["seller_uid"], row["price_fen"], row["title"], row["text"],
@@ -468,7 +469,7 @@ class AllianceOnsalePool:
                              str(member.get("active_group_id") or member.get("group_id") or ""),
                              str(member.get("group_name") or ""), member.get("group_state"), member.get("active_flag"),
                              member.get("join_type"), str(member.get("joined_time") or ""), str(member.get("left_time") or ""),
-                             row["state"], other_product(row["title"], row["text"]),
+                             row["state"], category,
                              *(specs[name] for name in SPEC_TYPES)))
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -495,8 +496,7 @@ class AllianceOnsalePool:
             connection.commit()
         return self.status()
 
-    @classmethod
-    def _predicates(cls, filters):
+    def _predicates(self, filters):
         try:
             branches = filter_branches(filters)
         except (ValueError, TypeError):
@@ -505,16 +505,17 @@ class AllianceOnsalePool:
         predicates = []
         for branch in branches:
             identity = None
+            category = 0
             if "model" in branch:
                 identity = model_identity(branch.get("brand", ""), branch["model"])
                 if not identity or identity in identities:
                     raise IntegrationUnavailable("alliance recall requires distinct unambiguous models and brands")
                 identities.add(identity)
-            predicates.append(cls._branch_predicate(branch, identity))
+            predicates.append(self._branch_predicate(branch, identity, category))
         return predicates
 
     @staticmethod
-    def _branch_predicate(branch, identity):
+    def _branch_predicate(branch, identity, category):
         """SQLite's NULL result means at least one requirement lacks evidence and none contradict it."""
         filters = dict(branch)
         clauses, parameters, matched = [], [], {}
@@ -551,6 +552,8 @@ class AllianceOnsalePool:
             matched[field] = True
         if not clauses:
             raise IntegrationUnavailable("alliance recall needs structured purchase conditions")
+        clauses.append("other_product = ?")
+        parameters.append(category)
         return " AND ".join(clauses), parameters, condition, matched, target
 
     def _snapshot(self, connection, *, active_only=True):
@@ -582,7 +585,7 @@ class AllianceOnsalePool:
             raise ValueError("invalid alliance recall query options")
         predicates = self._predicates(filters)
         eligibility = ACTIVE_ITEM if active_only else VISIBLE_ITEM
-        scope = "refreshed_at = ? AND other_product = 0"
+        scope = "refreshed_at = ?"
         records = {}
         missing = set()
         model_complete = []
@@ -678,7 +681,7 @@ class AllianceOnsalePool:
                     placeholders = ",".join("?" for _ in identifiers)
                     rows = connection.execute(
                         f"SELECT commodity_id FROM items WHERE commodity_id IN ({placeholders}) "
-                        f"AND refreshed_at = ? AND other_product = 0 AND {ACTIVE_ITEM} AND ({predicate})",
+                        f"AND refreshed_at = ? AND {ACTIVE_ITEM} AND ({predicate})",
                         [*identifiers, observed_at, QILIN_GROUP_NAME, *values])
                     verified.update(row[0] for row in rows)
                 return len(verified) == len(item_ids)

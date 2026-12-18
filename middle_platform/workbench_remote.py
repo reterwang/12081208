@@ -356,6 +356,12 @@ class WorkbenchRemoteRuntime:
             raise PermissionError("a local workbench administrator is required")
         return self._request("POST", "/group-invite-sync/run", _payload(payload, actor))
 
+    def run_tag_sync(self, payload, operator):
+        actor = _operator(operator)
+        if actor["role"] != "admin":
+            raise PermissionError("a local workbench administrator is required")
+        return self._request("POST", "/group-invite-sync/tag-contacts", _payload(payload, actor))
+
     def group_invite_snapshot(self, operator):
         actor = _operator(operator)
         query = urllib.parse.urlencode({"operator_id": actor["id"], "operator_role": actor["role"]})

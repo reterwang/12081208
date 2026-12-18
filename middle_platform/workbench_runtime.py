@@ -457,6 +457,10 @@ class WorkbenchRuntime:
     def close(self):
         """停止后台同步线程；测试与进程退出时释放数据文件。"""
         self._sync_stop.set()
+        with self.lock:
+            tag_timer = getattr(self, "_tag_timer", None)
+            if tag_timer:
+                tag_timer.cancel()
         self._sync_wake.set()
         thread = getattr(self, "_sync_thread", None)
         if thread is not None and thread.is_alive():
@@ -466,6 +470,9 @@ class WorkbenchRuntime:
         invite_thread = getattr(self, "_invite_thread", None)
         if invite_thread is not None and invite_thread.is_alive():
             invite_thread.join(timeout=5)
+        tag_thread = getattr(self, "_tag_sync_thread", None)
+        if tag_thread is not None and tag_thread.is_alive():
+            tag_thread.join(timeout=5)
 
     def _run_group_invite_sync(self, trigger):
         with self.lock:
@@ -496,7 +503,7 @@ class WorkbenchRuntime:
                 self._sync_running = False
 
     def group_invite_sync_snapshot(self, operator):
-        require_operator(operator)
+        actor = require_operator(operator)
         from .group_invite_sync import cookie_masked
 
         with self.lock:
@@ -505,7 +512,15 @@ class WorkbenchRuntime:
             values = dict(stored["values"])
             cookie = values.get("weibang_cookie") or ""
             values["weibang_cookie"] = ""
+            tag_sync = getattr(self, "_tag_sync", None)
+            tag_schedule = None
+            if operator["role"] == "admin" and not self.synthetic:
+                tag_schedule = self._tag_schedule_config()
+                tag_schedule["running"] = bool(tag_sync and tag_sync["running"])
+            if not tag_schedule or not tag_sync or tag_sync["actor"] != actor:
+                tag_sync = None
             return {"version": stored["version"], "values": values,
+                    "tag_sync": copy.deepcopy(tag_sync), "tag_schedule": tag_schedule,
                     "cookie_set": bool(cookie), "cookie_masked": cookie_masked(cookie),
                     "history": stored.get("history") or [], "last_run": last,
                     "running": self._sync_running,
@@ -528,6 +543,9 @@ class WorkbenchRuntime:
                 raise TradeConflict("群邀请同步配置已更新，请刷新后重试")
             values = validate_values({key: value for key, value in payload.items() if key in CONFIG_FIELDS},
                                      keep_cookie=stored["values"].get("weibang_cookie") or "")
+            binding_ids = [item["binding_user_id"] for item in values["accounts"] if item["binding_user_id"]]
+            if len(binding_ids) != len(set(binding_ids)):
+                raise ValueError("WeLing 账号绑定 user_id 重复，请核对账号列表")
             before = dict(stored["values"])
             before["weibang_cookie"] = cookie_masked(before.get("weibang_cookie") or "")
             after = dict(values)
@@ -563,6 +581,148 @@ class WorkbenchRuntime:
                 raise ValueError("请先填写微伴 Cookie")
             self._sync_wake.set()
             return {"accepted": True, "running": self._sync_running}
+
+    def _tag_schedule_config(self):
+        from .group_invite_sync import default_tag_schedule
+
+        return self.management.get("tag_contacts", "schedule") or default_tag_schedule()
+
+    def _arm_tag_schedule(self, schedule):
+        previous = getattr(self, "_tag_timer", None)
+        if previous:
+            previous.cancel()
+        if self.synthetic or self._sync_stop.is_set() or not schedule["enabled"]:
+            return
+        delay = max(0.0, schedule["next_run_at"] - time.time())
+        self._tag_timer = threading.Timer(delay, self._run_due_tag_sync, args=(schedule["version"],))
+        self._tag_timer.daemon = True
+        self._tag_timer.name = "weiban-signup-schedule"
+        self._tag_timer.start()
+
+    def _run_due_tag_sync(self, version):
+        with self.lock:
+            if self.synthetic or self._sync_stop.is_set():
+                return
+            schedule = self._tag_schedule_config()
+            if not schedule["enabled"] or schedule["version"] != version or getattr(self, "_tag_sync", {}).get("running"):
+                return
+            if time.time() < schedule["next_run_at"]:
+                self._arm_tag_schedule(schedule)
+                return
+            self._start_tag_sync("scheduled", schedule["operator"], self._group_invite_sync_config(),
+                                 schedule["request"], schedule["interval_minutes"])
+
+    def run_tag_sync(self, payload, operator):
+        from .group_invite_sync import tag_sync_request
+
+        actor = require_operator(operator, admin=True)
+        require_object(payload, {"action", "expected_version", "target", "tags", "accounts", "preview_id",
+                                 "interval_minutes", "schedule_version"})
+        if self.synthetic:
+            raise ValueError("请在已连接业务后端的工作台中使用名单同步")
+        action = payload.get("action")
+        if action not in ("preview", "write", "enable", "pause", "run"):
+            raise ValueError("请选择有效的报名名单操作")
+        with self.lock:
+            schedule = self._tag_schedule_config()
+            if action in ("enable", "pause", "run") and (
+                    type(payload.get("schedule_version")) is not int or payload["schedule_version"] != schedule["version"]):
+                raise TradeConflict("报名定时设置已变化，请刷新后重试")
+            if action == "pause":
+                if not schedule["enabled"]:
+                    raise TradeConflict("报名名单定时同步尚未启用")
+                schedule.update(enabled=False, next_run_at=None, version=schedule["version"] + 1)
+                with self.management.transaction():
+                    self.management.put("tag_contacts", "schedule", schedule)
+                    self._audit("tag_schedule_paused", actor, {"version": schedule["version"]}, management=True)
+                self._arm_tag_schedule(schedule)
+                return {"paused": True}
+            stored = self._group_invite_sync_config()
+            if type(payload.get("expected_version")) is not int or payload["expected_version"] != stored["version"]:
+                raise TradeConflict("账号配置已变化，请重新读取并预览")
+            last = getattr(self, "_tag_sync", None)
+            if last and last["running"]:
+                raise TradeConflict("名单同步正在执行，请稍后刷新")
+            if action == "run":
+                if not schedule["enabled"]:
+                    raise TradeConflict("报名名单定时同步尚未启用")
+                return self._start_tag_sync(action, actor, stored, schedule["request"], schedule["interval_minutes"])
+            if schedule["enabled"]:
+                raise TradeConflict("请先暂停定时同步，再调整报名名单")
+            interval = payload.get("interval_minutes", 30)
+            if type(interval) is not int or not 5 <= interval <= 1440:
+                raise ValueError("报名同步间隔须为 5-1440 分钟的整数")
+            request = tag_sync_request(payload, stored["values"])
+            revision = None
+            if action in ("write", "enable"):
+                if (not last or last["action"] != "preview" or not last.get("revision")
+                        or last["id"] != payload.get("preview_id") or last["actor"] != actor
+                        or last["version"] != stored["version"] or last["request"] != request
+                        or last["interval_minutes"] != interval):
+                    raise TradeConflict("请先用当前标签、账号和目标表重新预览")
+                revision = last["revision"]
+            return self._start_tag_sync(action, actor, stored, request, interval, revision)
+
+    def _start_tag_sync(self, action, actor, stored, request, interval, revision=None):
+        job = {"id": uuid.uuid4().hex, "action": action, "actor": actor, "version": stored["version"],
+               "request": request, "interval_minutes": interval, "running": True, "started_at": time.time()}
+        with self.management.transaction():
+            self._audit("tag_sync_started", actor, {"id": job["id"], "action": action,
+                        "tag_count": len(request["tags"]), "account_count": len(request["accounts"])}, management=True)
+        self._tag_sync = job
+        self._tag_sync_thread = threading.Thread(target=self._execute_tag_sync,
+                                                 args=(job, stored["values"], revision),
+                                                 name="weiban-tag-sync", daemon=True)
+        self._tag_sync_thread.start()
+        return copy.deepcopy(job)
+
+    def _execute_tag_sync(self, job, values, revision):
+        from integrations.group_invite_sync import tag_contacts
+
+        try:
+            target = job["request"]["target"]
+            table_id = tag_contacts.table_coordinates(target)[2] if target else None
+            saved = self.management.get("tag_advisors", table_id) if table_id else None
+            previous = saved["links"] if saved else {}
+            links = dict(previous)
+            options = {"advisor_links": links}
+            signup_reader = getattr(self, "tag_signup_reader", None)
+            if signup_reader is not None:
+                options["signup_reader"] = signup_reader
+            if job["action"] in ("scheduled", "run"):
+                stats, preview = tag_contacts.execute(values, job["request"], scheduled=True, **options)
+            else:
+                stats, preview = tag_contacts.execute(values, job["request"], revision, **options)
+            if job["action"] != "preview" and links != previous:
+                self.management.put("tag_advisors", table_id, {"links": links},
+                                    expected_version=saved["_version"] if saved else 0)
+            result = {"stats": stats, "revision": preview, "ok": True}
+        except TradeConflict:
+            result = {"ok": False, "error": "顾问 ID 关联已变化，飞书可能已写入，请重新预览核对"}
+        except tag_contacts.SyncError as exc:
+            result = {"ok": False, "error": str(exc)}
+        except Exception:
+            result = {"ok": False, "error": "名单同步未完成，请核对接入配置并重新预览"}
+        with self.lock:
+            finished = time.time()
+            self._tag_sync = {**job, **result, "running": False, "finished_at": finished}
+            schedule = None
+            with self.management.transaction():
+                if job["action"] in ("scheduled", "run") or (job["action"] == "enable" and result["ok"]):
+                    schedule = self._tag_schedule_config()
+                    if job["action"] == "enable":
+                        schedule.update(enabled=True, version=schedule["version"] + 1, request=job["request"],
+                                        operator=job["actor"], interval_minutes=job["interval_minutes"])
+                    schedule["last_run"] = {**result, "action": job["action"], "finished_at": finished}
+                    if result["ok"]:
+                        schedule["last_success_at"] = finished
+                    if schedule["enabled"]:
+                        schedule["next_run_at"] = finished + schedule["interval_minutes"] * 60
+                    self.management.put("tag_contacts", "schedule", schedule)
+                self._audit("tag_sync_finished", job["actor"], {"id": job["id"], "ok": result["ok"],
+                            "rows": result.get("stats", {}).get("rows")}, management=True)
+            if schedule:
+                self._arm_tag_schedule(schedule)
 
     # ---------- 自动拉人（独立开关 + 定时触发） ----------
 

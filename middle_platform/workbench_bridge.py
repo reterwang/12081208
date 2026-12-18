@@ -72,6 +72,8 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         self._invite_thread = threading.Thread(target=self._group_invite_loop,
                                                name="group-invite-schedule", daemon=True)
         self._invite_thread.start()
+        if not self.synthetic:
+            self._arm_tag_schedule(self._tag_schedule_config())
 
     @property
     def service(self):
@@ -781,6 +783,14 @@ def register_workbench_bridge(application, service, settings, require, body, run
         operator = actor(payload)
         with run_lock:
             return jsonify(manager.run_group_invite_sync_now(payload, operator))
+
+    @application.post(PREFIX + "/group-invite-sync/tag-contacts")
+    @require("operator")
+    def bridge_run_tag_sync():
+        payload = body()
+        operator = actor(payload)
+        with run_lock:
+            return jsonify(manager.run_tag_sync(payload, operator))
 
     @application.get(PREFIX + "/group-invite")
     @require("operator")

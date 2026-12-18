@@ -579,6 +579,14 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
             raise ValueError("operator identity must come from the local session")
         return call_runtime("run_group_invite_sync_now", payload, current_operator())
 
+    @application.post("/api/workbench/group-invite-sync/tag-contacts")
+    @require("admin")
+    def run_tag_sync():
+        payload = body()
+        if "_operator" in payload:
+            raise ValueError("operator identity must come from the local session")
+        return call_runtime("run_tag_sync", payload, current_operator())
+
     @application.get("/api/workbench/group-invite")
     @require()
     def group_invite():

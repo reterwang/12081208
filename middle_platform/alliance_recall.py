@@ -45,6 +45,8 @@ MODEL_HINT = "如机型有误，请重新 @小助手 发送完整求购。"
 
 ASSISTANT_MENTION_NAMES = ("侠客联盟-AI小助手",)
 MENTION_TOKEN = re.compile(r"@([^\s@，。.!！?？、:：]+)")
+QUOTE_MESSAGE_PREFIX = "[引用消息] "
+QUOTE_MESSAGE_SEPARATOR = "\n------\n"
 
 RECOMMENDATION_LOGGER = logging.getLogger(__name__ + ".recommendation")
 DEEPSEEK_FLASH_MODEL = "deepseek-flash"
@@ -128,6 +130,10 @@ def _mentioned_assistant(route, content):
     text = content.get("text")
     if not isinstance(text, str):
         return False
+    if text.startswith(QUOTE_MESSAGE_PREFIX):
+        _, separator, reply_text = text.partition(QUOTE_MESSAGE_SEPARATOR)
+        if separator:
+            text = reply_text
     for token in MENTION_TOKEN.findall(text):
         if account and token == account:
             return True

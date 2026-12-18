@@ -135,7 +135,8 @@ def validate_config(config_file=None):
     if not isinstance(environment, dict):
         raise ValueError("original environment must be an object")
     settings = Settings.from_env(environment)
-    doris_enabled = doris_settings(deployment)["enabled"]
+    doris = doris_settings(deployment)
+    doris_enabled = doris["enabled"]
     alliance_enabled = all(isinstance(deployment.get(section), dict) and deployment[section].get("enabled") is True
                            for section in ("alliance_onsale", "alliance_shortlink"))
     # A configured alliance keeps its production routes even with outbound paused.
@@ -198,7 +199,8 @@ def validate_config(config_file=None):
         posting_account_id=route["account_id"], posting_binding_id=route["binding_id"], posting_group_id=route["group_id"])
     return {"settings": settings, "route": route, "start_at": start_at,
             "native": native, "members_options": {**options, **({"native_groups": True, "cache_seconds": 0} if native else {})},
-            "hold_reason": hold_reason, "source_commit": deployment["source_commit"], "local_patrol": patrol}
+            "hold_reason": hold_reason, "source_commit": deployment["source_commit"], "local_patrol": patrol,
+            "doris_connection": doris.get("conn")}
 
 
 def create_app(config_file=None, *, members_reader=None, group_directory=None, start_worker=True,
@@ -215,6 +217,11 @@ def create_app(config_file=None, *, members_reader=None, group_directory=None, s
                                     posting_roster_reader=members_reader, native_groups=native)
     service = application.extensions["trade_service"]
     manager = application.extensions["workbench_bridge"]
+    if config.get("doris_connection"):
+        from middle_platform.doris_supply import DorisClient
+        from middle_platform.signup_directory import DorisSignupReader
+
+        manager.tag_signup_reader = DorisSignupReader(DorisClient(config["doris_connection"]))
     service.run = lambda _context: {"outcome": "nothing", "summary": config["hold_reason"]}
     previous_guard = service.store.action_guard
     service.store.action_guard = lambda action: action["kind"] not in BLOCKED_ACTIONS and previous_guard(action)

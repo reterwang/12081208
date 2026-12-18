@@ -107,6 +107,7 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
     application = excel_reply_backend.create_app(deployment["file"], members_reader=harness.read_members,
                                                  recognizer=None if configured_model else harness.recognizer,
                                                  start_worker=False)
+    assert callable(application.extensions["workbench_bridge"].tag_signup_reader)
     source = application.extensions["local_doris_source"]
     assert source["enabled"] is True and source["inventory_source"] == "doris_alliance"
     assert source["recheck_before_reply"] is alliance_enabled

@@ -670,6 +670,27 @@ def test_assistant_mention_detected_from_structured_mentions(tmp_path):
     assert harness.recall.send_due() == 1
 
 
+@pytest.mark.parametrize(("reply_text", "expected_mention"), [
+    ("我私信您解答", False),
+    ("@侠客联盟-AI小助手\u2005请查求购", True),
+])
+def test_quoted_assistant_mention_only_triggers_from_reply_body(tmp_path, reply_text, expected_mention):
+    harness = Harness(tmp_path, candidates=[])
+    quoted_message = ('[引用消息] "大拿：\n@侠客联盟-AI小助手\u2005您好，'
+                      '我这边别人不能支付是什么情况"\n------\n')
+    event = harness.source_event(at_assistant=False,
+                                 text=quoted_message + reply_text,
+                                 extra_content={"mentions": []})
+    demand = harness.demand(event["event_id"], filters={}, extra={"guide_reply": True})
+
+    record = harness.recall.check(demand, ROUTE)
+
+    assert record["assistant_mentioned"] is expected_mention
+    assert harness.recall.send_due() == int(expected_mention)
+    plan = harness.store.get(REPLY_KIND, "demand-1")
+    assert plan["status"] == ("submitted" if expected_mention else "blocked")
+
+
 def test_send_due_distinguishes_partial_from_no_stock(tmp_path):
     harness = Harness(tmp_path, candidates=[], complete=False)
     event = harness.source_event()

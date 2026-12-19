@@ -37,6 +37,10 @@ PURCHASE_PROMPT += "\n" + TRADE_BRAND_PROMPT + """
 使用model_options时不填顶层brand_source/model_name/catalog_model_id/version/model_candidates或filters.brand/model。机型清单后统一说明的共同条件只存顶层，不能只给最后一款。“给我找苹果13、14、15，内存256的机器”是三个标准版，顶层filters.capacity=256G，不是运行内存。不同款的专属条件写入各自选项的filters（容量、颜色、成色、预算）、memory（运行内存）、requirements、options，不与顶层重复。如“苹果13 128G黑色 或 小米14 256G白色”，分别在苹果13的filters中保存128G和黑色，在小米14的filters中保存256G和白色；绝不能合成共同的容量或颜色任选。每款各自数量或无法判断条件归属时逐字写reason并置needs_review=true。某个选项未查清仍保留该选项的model_name和候选，以便后端显示待核。"""
 PURCHASE_PROMPT += "\n并列基础代际的原词必须逐字保留：原文苹果11 12 13 14 15，对应model_name依次为苹果11、12、13、14、15；不能给后四个model_name补苹果或iPhone。品牌可以共同采用原文苹果，标准filters.model分别由各自目录填写iPhone 11至15。needs_review放buy项内，finish顶层只有intents。"
 
+PURCHASE_PROMPT += """
+明确基本条件后的条件加价偏好不是硬限制。例如“求16pm512 89电 5500靓机，如白色和高电或100电能加”：基本容量512G、电池至少89、预算上限5500、成色靓机；后缀只是白色或更高电池可商量加价。逐字保留偏好原文到reason，不增加白色/100电硬限制，不推算或提高预算，不仅因未给加价金额置needs_review。89电和电池89均表示battery_min=89，裸价5500表示price_max=5500。purchase_guidance是调用方对原文基本段及偏好段的提示资料，完整messages仍是原始证据；必须保留基本段所有硬条件。其他冲突、排除项、总价、条件归属不明及无法表达的硬限制仍须needs_review，不能借偏好绕过。
+"""
+
 TEXT = {"type": "string", "minLength": 1, "maxLength": 200, "pattern": r"\S"}
 STRING_LIST = {"type": "array", "items": TEXT, "minItems": 1, "maxItems": 20, "uniqueItems": True}
 PURCHASE_FILTER_SCHEMA = {"type": "object", "properties": {

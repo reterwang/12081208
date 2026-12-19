@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -313,6 +314,225 @@ def test_model_failure_falls_back_to_top_candidates(tmp_path):
 def recommendation_logs(caplog):
     return [json.loads(entry.getMessage().removeprefix("alliance_recommendation "))
             for entry in caplog.records if entry.getMessage().startswith("alliance_recommendation ")]
+
+
+def dynamic_reply_logs(caplog):
+    return [json.loads(entry.getMessage().removeprefix("alliance_dynamic_reply "))
+            for entry in caplog.records if entry.getMessage().startswith("alliance_dynamic_reply ")]
+
+
+def test_dynamic_clarify_repairs_natural_reply_without_keyword_fallback(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="middle_platform.alliance_recall.recommendation")
+    reply = "老板，13我先按苹果iPhone 13理解；如果是其他品牌，重发时补充品牌就好。请重新 @小助手 发完整求购。"
+    harness = Harness(tmp_path, candidates=[], recommendation=[completion(json.dumps({"reply": reply}, ensure_ascii=False))])
+    event = harness.source_event(text="找13 256G小花")
+    intake = {"intent": {"model_name": "13", "model_candidates": [
+        {"brand": "苹果", "model": "iPhone 13"}, {"brand": "小米", "model": "小米 13"}]}}
+    harness.store.put("batch", "batch-clarify", {"events": [event], "state": "processed",
+                                                "recognition": {"purchase_intake": intake}})
+    demand = harness.demand(event["event_id"], filters={}, extra={"clarify_requested": True,
+                                                                  "last_batch_id": "batch-clarify"})
+    record = harness.recall.check(demand, ROUTE)
+    request, = harness.model_calls
+    diagnostic, = dynamic_reply_logs(caplog)
+    assert request["max_tokens"] == 4096 and request["thinking"] == {"type": "disabled"}
+    assert request["model"] == "deepseek-flash"
+    assert "苹果" in request["messages"][1]["content"] and "小米" not in request["messages"][1]["content"]
+    assert record["text"].startswith("老板，13我先按苹果iPhone 13理解")
+    assert "重新" in record["text"] and "@小助手" in record["text"] and "完整" in record["text"]
+    assert diagnostic["source"] == "model" and diagnostic["failure_branch"] is None
+    assert diagnostic["request_ref"] == record["request_token"][:16]
+    assert record["text"].count("@小助手") == 1
+    assert harness.recall.send_due() == 1
+    assert harness.recall.outbound.channel.calls[-1]["text"] == record["text"]
+    trace, = harness.store.list(TRACE_KIND)
+    assert trace["feedback"] == diagnostic == record["feedback"]
+    assert trace["reply_text"] == record["text"]
+
+
+def test_dynamic_reply_logs_parse_failure_then_repairs_once(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="middle_platform.alliance_recall.recommendation")
+    reply = "华为折叠屏有好几款，您想找哪一款？麻烦重新 @小助手 把完整需求发我。"
+    answers = [completion("不是JSON"), completion(json.dumps({"reply": reply}, ensure_ascii=False))]
+    harness = Harness(tmp_path, candidates=[], recommendation=answers)
+    event = harness.source_event(text="找华为折叠屏靓机")
+    demand = harness.demand(event["event_id"], filters={}, extra={"clarify_requested": True})
+    record = harness.recall.check(demand, ROUTE)
+    diagnostic, = dynamic_reply_logs(caplog)
+    assert len(harness.model_calls) == 2
+    assert all(call["max_tokens"] == 4096 and call["thinking"] == {"type": "disabled"}
+               for call in harness.model_calls)
+    assert record["text"] == reply
+    assert [attempt["failure_branch"] for attempt in diagnostic["attempts"]] == ["invalid_json", None]
+    assert diagnostic["source"] == "model" and diagnostic["failure_branch"] is None
+    assert "华为折叠屏靓机" not in caplog.text
+
+
+def test_foldable_question_uses_real_choices_from_current_catalog(tmp_path):
+    harness = Harness(tmp_path, recommendation=[completion('{"reply":"请补充机型"}'), completion("not JSON")])
+    harness.pool.catalog = Mock(records=[
+        {"brand": "华为", "series": "华为·Mate X系列", "model": "华为 Mate X6"},
+        {"brand": "华为", "series": "华为·Mate X系列", "model": "华为 Mate X5"},
+        {"brand": "华为", "series": "华为·Mate X系列", "model": "华为 Mate Xs"},
+        {"brand": "华为", "series": "Mate 60", "model": "华为 Mate 60"},
+        {"brand": "三星", "series": "Z Fold8", "model": "三星 Galaxy Z Fold8"}])
+    event = harness.source_event(text="给我找华为折叠屏靓机")
+    intake = {"intent": {"model_name": "华为折叠屏", "filters": {"brand": "华为", "condition": "靓机"}}}
+    harness.store.put("batch", "fold", {"events": [event], "state": "blocked", "recognition": {"purchase_intake": intake}})
+    demand = harness.demand(event["event_id"], extra={"clarify_requested": True, "last_batch_id": "fold"})
+    record = harness.recall.check(demand, ROUTE)
+    prompt = json.loads(harness.model_calls[0]["messages"][1]["content"])
+    assert prompt["verified_guidance"]["choices"] == ["Mate X6", "Mate X5", "Mate Xs"]
+    assert record["feedback"]["attempts"][0]["failure_branch"] == "missing_choices"
+    assert record["feedback"]["source"] == "contextual_fallback"
+    assert harness.recall.send_due() == 1
+    action, = harness.recall.outbound.channel.calls
+    assert "Mate X6、Mate X5、Mate Xs" in action["text"] and "重新 @小助手" in action["text"]
+    assert not harness.service.backend.product_link.called
+
+
+def test_dynamic_guide_preserves_natural_reminder_and_repairs_omission(tmp_path):
+    natural = "有平板想找？再 @小助手，把品牌型号和要求一起发我就行。"
+    harness = Harness(tmp_path, recommendation=[completion(json.dumps({"reply": natural})),
+                                                completion('{"reply":"可以帮你找二手平板，想要哪个品牌？"}')])
+    for index, expected in enumerate((natural, "可以帮你找二手平板，想要哪个品牌？请重新 @小助手 发完整求购。")):
+        event = harness.source_event(message_id=str(index), text="你能找平板吗")
+        demand = harness.demand(event["event_id"], demand_id=str(index), extra={"guide_reply": True})
+        record = harness.recall.check(demand, ROUTE)
+        assert record["text"] == expected
+        assert harness.recall.send_due() == 1
+        assert harness.recall.outbound.channel.calls[-1]["text"] == expected
+
+
+@pytest.mark.parametrize("kind,reply,evidence,expected", [
+    ("partial", "其实已经没货了，请重新 @小助手 发完整求购。", {"state": "partial"}, "unverified_stock_status"),
+    ("declined", "这个型号没货，请重新 @小助手 发完整求购。", {"state": "declined"}, "unverified_stock_status"),
+    ("empty", "把上限从5500调成6800元行吗？请重新 @小助手 发完整求购。",
+     {"state": "empty", "field": "price_max", "value": "5800元"}, "unverified_number"),
+    ("guide", "帮您找iPad 17代平板，请重新 @小助手 发完整求购。", {"state": "guide"}, "unverified_number"),
+    ("clarify", "iPhone 13还是小米13？请重新 @小助手 发完整求购。",
+     {"field": "brand", "choices": ["苹果 iPhone 13", "小米 13"]}, "missing_choices"),
+    ("empty", "能提高预算吗？请重新 @小助手 发完整求购。",
+     {"field": "locked"}, "conflicts_with_hard_condition"),
+])
+def test_model_reply_validation_rejects_unverified_inventory_and_numbers(kind, reply, evidence, expected):
+    from middle_platform.purchase_guidance import validate_reply
+
+    assert validate_reply(reply, evidence, kind, "") == (None, expected)
+
+
+@pytest.mark.parametrize("reason", ["snapshot", "strict", "no_evidence", "unsafe", "wrong_price"])
+def test_unverified_alternatives_never_become_matches(tmp_path, reason):
+    bad = "https://invalid.test 5800元" if reason == "unsafe" else "加到6800元行吗？"
+    harness = Harness(tmp_path, recommendation=[completion(json.dumps({"reply": bad}))] * 2, live=True)
+    filters = {"model": "iPhone 15 Pro", "capacity": "256G", "price_max": 5500}
+    original = harness.pool.matches
+
+    def matches(query, **options):
+        result = original(query, **options)
+        if "price_max" not in query:
+            assert query == {"model": "15 Pro", "capacity": "256G"} and options["active_only"]
+            assert reason != "strict"
+            if reason == "snapshot":
+                result["observed_at"] += 1
+            if reason != "no_evidence":
+                result["candidates"] = [candidate(price=5800)]
+        return result
+
+    harness.pool.matches = matches
+    event = harness.source_event(text="求15pro256G 5500以内" + ("，一分不加" if reason == "strict" else ""))
+    record = harness.recall.check(harness.demand(event["event_id"], filters=filters), ROUTE)
+    assert record["state"] == "empty" and record["filters"] == filters
+    assert harness.recall.send_due() == 1
+    action, = harness.recall.outbound.channel.calls
+    assert "6800" not in action["text"] and "https" not in action["text"]
+    assert ("5800" in action["text"]) == (reason in ("unsafe", "wrong_price"))
+    if reason == "strict":
+        assert record["feedback"]["field"] == "locked"
+        assert not re.search(r"提高|加价|接受|考虑|预算|容量", action["text"])
+    if reason in ("unsafe", "wrong_price"):
+        assert record["feedback"]["attempts"][-1]["failure_branch"] in ("unsafe_or_invalid_reply", "unverified_number")
+    assert not harness.service.backend.product_link.called
+
+
+def test_failed_numeric_clarification_falls_back_without_leaking_or_brand_hedging(tmp_path, caplog):
+    harness = Harness(tmp_path, candidates=[], recommendation=[completion("not JSON"), {"choices": []}])
+    event = harness.source_event(text="找13 256G小花 PRIVATE")
+    intake = {"intent": {"model_name": "13", "model_candidates": [
+        {"brand": "苹果", "model": "iPhone 13"}, {"brand": "小米", "model": "小米 13"}]}}
+    harness.store.put("batch", "batch-contextual-fallback", {"events": [event], "state": "processed",
+                                                               "recognition": {"purchase_intake": intake}})
+    demand = harness.demand(event["event_id"], filters={}, extra={"clarify_requested": True,
+                                                                  "last_batch_id": "batch-contextual-fallback"})
+    record = harness.recall.check(demand, ROUTE)
+    diagnostic, = dynamic_reply_logs(caplog)
+    assert "苹果、小米" not in record["text"]
+    assert "小米" not in record["text"]
+    assert "重新 @小助手" in record["text"] and "完整需求" in record["text"]
+    assert "PRIVATE" not in record["text"] and "PRIVATE" not in caplog.text
+    assert diagnostic["source"] == "fixed_fallback"
+    assert diagnostic["failure_branch"] == "invalid_choices"
+    assert len(diagnostic["attempts"]) == 2
+
+
+@pytest.mark.parametrize(("field", "value", "expected"), [
+    ("price_max", 5800.0, "5800元"),
+    ("battery_min", 86.0, "86%"),
+])
+def test_empty_purchase_suggests_only_verified_budget_or_battery_values(tmp_path, caplog, field, value, expected):
+    caplog.set_level(logging.INFO, logger="middle_platform.alliance_recall.recommendation")
+    reply = f"同款{expected}的，您考虑吗？请重新 @小助手 发完整求购。"
+    harness = Harness(tmp_path, candidates=[], recommendation=[completion(json.dumps({"reply": reply}, ensure_ascii=False))],
+                      live=True)
+    item = candidate("nearby", "iPhone 15 Pro 256G 黑色", value if field == "price_max" else 4900)
+    item["specs"] = {"price": item["price"], "battery_health": 86, "color": "黑色", "capacity": "256G"}
+    item["matched_fields"] = {"model": True}
+    original_matches = harness.pool.matches
+
+    def matches(filters, *, limit=20, active_only=False):
+        if field not in filters:
+            return {**original_matches(filters, limit=limit, active_only=active_only), "candidates": [item]}
+        return original_matches(filters, limit=limit, active_only=active_only)
+
+    harness.pool.matches = matches
+    filters = {"model": "iPhone 15 Pro", "capacity": "256G", field: 5500 if field == "price_max" else 89}
+    event = harness.source_event(text="求购 iPhone 15 Pro 256G，条件严格" if field == "price_max"
+                                 else "求购 iPhone 15 Pro 256G，电池89以上")
+    demand = harness.demand(event["event_id"], filters=filters)
+    record = harness.recall.check(demand, ROUTE)
+    request, = harness.model_calls
+    payload = json.loads(request["messages"][1]["content"])
+    diagnostic, = dynamic_reply_logs(caplog)
+    assert record["state"] == "empty" and not record["candidates"]
+    assert field in record["filters"]
+    assert payload["verified_guidance"]["value"] == expected
+    assert record["text"].endswith(reply)
+    assert diagnostic["source"] == "model"
+
+
+def test_live_empty_reply_sent_matches_logged_dynamic_text(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="middle_platform.alliance_recall.recommendation")
+    reply = "预算若能到5800元，货盘有同款可供核对。您愿意考虑吗？请重新 @小助手 发完整需求。"
+    harness = Harness(tmp_path, candidates=[], recommendation=[completion(json.dumps({"reply": reply}, ensure_ascii=False))],
+                      live=True)
+    item = candidate("nearby", "iPhone 15 Pro 256G", 5800)
+    item["specs"] = {"price": 5800, "color": "黑色", "capacity": "256G"}
+    harness.pool.matches = lambda filters, **_kwargs: {
+        "source": "alliance_onsale", "dataset_id": "alliance-onsale-v1", "available": True,
+        "complete": True, "observed_at": harness.pool.observed_at,
+        "total_rows": int("price_max" not in filters), "stats": {},
+        "candidates": [item] if "price_max" not in filters else [],
+    }
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"], filters={"model": "iPhone 15 Pro", "capacity": "256G",
+                                                        "price_max": 5500})
+    record = harness.recall.check(demand, ROUTE)
+    assert record["state"] == "empty" and record["text"].endswith(reply)
+    assert harness.recall.send_due() == 1
+    sent = harness.service.group_replies.outbound.channel.calls[-1]["text"]
+    assert sent == record["text"]
+    diagnostic, = dynamic_reply_logs(caplog)
+    assert diagnostic["source"] == "model" and diagnostic["request_ref"] == record["request_token"][:16]
 
 
 def test_recommendation_logs_truncation_once_without_content(tmp_path, caplog):
@@ -665,7 +885,7 @@ def test_send_due_sends_no_match_reply(tmp_path):
     plan = harness.store.get(REPLY_KIND, "demand-1")
     assert plan["status"] == "submitted"
     action = harness.service.group_replies.outbound.channel.calls[-1]
-    assert action["text"] == "已按 15 Pro 256G，暂时没找到符合的如要调整条件，麻烦重新 @小助手 发完整求购。"
+    assert action["text"] == "已按 15 Pro 256G，暂时没找到符合的。预算、颜色、容量、成色等条件还有哪些其他可接受范围？请重新 @小助手 发完整求购。"
     assert harness.service.backend.product_link.call_count == 0
     assert harness.recall.send_due() == 0
 

@@ -24,6 +24,7 @@ from .phone_catalog import PURCHASE_ALIASES, model_aliases, normalize_name, purc
 from .pricing_text import RequestEvidence
 from .purchase import (PURCHASE_PROMPT, PURCHASE_RESULT_SCHEMA, PurchaseValidationError, explicit_brand_in_text,
                        validate_catalog_evidence, validate_purchase)
+from .purchase_guidance import direct_foldable_ambiguity
 from .seller import SELLER_PROMPT, SELLER_RESULT_SCHEMA, seller_result, validate_seller_evidence
 from .tablet_specs import TABLET_FIELDS, tablet_budget_text, tablet_capacity_text, tablet_scope
 
@@ -335,7 +336,14 @@ class ControlledRecognizer:
         model = (self.vision_model or self.model) if has_images else self.model
         if not model:
             raise IntegrationUnavailable("trade recognition model is not configured")
-        content = json.dumps({"messages": messages, "context": context}, ensure_ascii=False)
+        payload = {"messages": messages, "context": context}
+        if self.mode == "purchase":
+            source = purchase_request or (messages[0].get("text", "") if len(messages) == 1 else "")
+            basic, preference = _purchase_preference_parts(source)
+            if preference:
+                payload["purchase_guidance"] = {"basic_request": basic, "preference_original": preference}
+                purchase_request = basic if purchase_request else ""
+        content = json.dumps(payload, ensure_ascii=False)
         if has_images:
             if self.media_resolver is None:
                 raise IntegrationUnavailable("image media resolver is not configured")
@@ -387,6 +395,8 @@ class ControlledRecognizer:
                 raise IntegrationUnavailable("purchase recognition time limit reached")
             request = {"model": model, "messages": conversation, "tools": tool_spec, "tool_choice": "required",
                        "stream": False, "max_tokens": self.max_tokens}
+            if group_purchase and model in ("deepseek-v4-flash", "deepseek-flash"):
+                request["thinking"] = {"type": "disabled"}
             tools_seen = []
             metadata = {"model": model, "call_index": _attempt + 1, "finish_reason": None}
             if group_purchase:
@@ -564,6 +574,23 @@ class ControlledRecognizer:
 
 
 _SHARED = re.compile(r"(?:全部|统一|所有|均|都)(?:是|需?要|需|为)?")
+
+
+def _purchase_preference_parts(request):
+    attribute = r"(?:白色?|黑色?|银色?|高电(?:池)?|电池高(?:点|一点)?|满电|100\s*%?\s*电)"
+    suffix = re.search(
+        rf"[，,。\s]+(?P<preference>(?:如(?:果)?|要是|若(?:是)?|有)\s*{attribute}"
+        rf"(?:\s*(?:和|或(?:者)?|、|及|的)\s*{attribute})*\s*(?:的话|的)?\s*"
+        r"(?:能加(?:价)?|可(?:以)?加(?:价)?|愿意加价|加点(?:钱)?也行)[。！!\s]*)$", request)
+    if not suffix:
+        return request, ""
+    basic = request[:suffix.start()].rstrip(" ，,。")
+    limits = _stated_limits(basic)
+    if not limits or not {"price_max", "battery_min"}.issubset(limits):
+        return request, ""
+    return basic, suffix["preference"]
+
+
 _LABEL_BEFORE_SHARED = re.compile(
     rf"(预算|价格|价位|单价|报价|电池(?:健康(?:度)?)?|保修|质保|运行内存|运存|容量|内存)\s*({_SHARED.pattern})")
 
@@ -963,14 +990,17 @@ class CatalogPurchaseTradeRecognizer:
         request = ""
         if anchor is not None:
             request = "\n".join(MENTION_TOKEN.sub(" ", message["text"]).strip(" ，,:：。!！\t\u2005\n") for message in texts).strip()
+        basic_request, preference = _purchase_preference_parts(request)
         multi_model = _multiple_models(request or "\n".join(message["text"] for message in texts))
         call_budget = min(self.max_calls, 6 if multi_model else 4)
         deadline_seconds = 25 if multi_model else 15
         try:
+            direct = anchor is not None and len(texts) == 1 and _direct_request(messages[anchor])
+            if direct and (ambiguous := direct_foldable_ambiguity(request)):
+                return result("needs_review", reason="model_unresolved", intent=ambiguous)
             recognizer = ControlledRecognizer(self.endpoint, self.model, mode="purchase", allow_no_purchase=True,
                                               max_calls=call_budget, max_tokens=self.max_tokens,
                                               deadline_seconds=deadline_seconds)
-            direct = anchor is not None and len(texts) == 1 and _direct_request(messages[anchor])
             purchase = recognizer.recognize_purchase(texts, self.catalog, {}, request=request if direct else "",
                                                      pricing=self.pricing, multi_model=multi_model)
         except PurchaseInterpretationStopped:
@@ -987,6 +1017,15 @@ class CatalogPurchaseTradeRecognizer:
         raw_intent = evidence["intent"] = purchase["intents"][0]
         if raw_intent.get("needs_review"):
             return result("needs_review", reason="unsupported_conditions")
+        if not preference and re.search(
+                r"(?:如(?:果)?|要是|若(?:是)?|有)[^\n]*(?:能加|可(?:以)?加|愿意加价|加点)", request):
+            return result("needs_review", reason="unsupported_conditions")
+        if preference:
+            evidence["preference_original"] = preference
+            grades = re.findall(_GRADE, basic_request)
+            if grades and raw_intent.get("filters", {}).get("condition") != grades[-1]:
+                return result("needs_review", reason="unsupported_conditions")
+            request = basic_request
         filters = _purchase_filters(raw_intent)
         tablet = filters.get("category") == "tablet"
         if request and tablet_scope(request) is not None and not tablet:

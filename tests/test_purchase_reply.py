@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from middle_platform.purchase_guidance import alternative
 from tests.test_alliance_recall import Harness, ROUTE, candidate, completion
 
 
@@ -75,13 +76,15 @@ class SnapshotPool:
         self.calls = []
 
     def status(self):
-        return {"available": True, "pending_refresh": False, "observed_at": self.observed_at}
+        return {"available": True, "complete": self.complete, "pending_refresh": False,
+                "observed_at": self.observed_at}
 
     def matches(self, filters, *, limit=20, active_only=False):
         self.calls.append(dict(filters))
         is_alternative_query = "color" not in filters
         complete = self.complete if is_alternative_query else True
-        return {"observed_at": self.observed_at if not is_alternative_query or self.same_snapshot else 101.0,
+        return {"available": True,
+                "observed_at": self.observed_at if not is_alternative_query or self.same_snapshot else 101.0,
                 "complete": complete,
                 "candidates": ([{**candidate("black-1", "iPhone 15 Pro 黑色", 2800),
                                  "specs": {"color": "黑色", "capacity": "256G"}}]
@@ -123,3 +126,39 @@ def test_alternative_reply_does_not_attach_alternative_inventory_or_link(tmp_pat
     assert harness.service.backend.product_link.call_count == 0
     assert record["candidates"] == [] and record["recommendation"] is None
     assert "#小程序" not in record["text"]
+
+
+def test_condition_alternative_chooses_nearest_grade():
+    candidates = [
+        {"id": "rough", "title": "iPhone 15 Pro 大花", "specs": {"condition": "大花"}},
+        {"id": "flower", "title": "iPhone 15 Pro 小花", "specs": {"condition": "小花"}},
+        {"id": "light-flower", "title": "iPhone 15 Pro 小花靓", "specs": {"condition": "小花靓"}},
+    ]
+
+    suggestion = alternative("condition", "靓机", candidates, {})
+
+    assert suggestion["value"] == "小花靓"
+
+
+def test_empty_exact_grade_searches_nearest_alternative_without_recommending_it(tmp_path):
+    harness = Harness(tmp_path, candidates=[], complete=True)
+    candidates = [
+        {**candidate("rough", "iPhone 15 Pro 大花", 2800), "specs": {"condition": "大花"}},
+        {**candidate("light-flower", "iPhone 15 Pro 小花靓", 2900), "specs": {"condition": "小花靓"}},
+    ]
+
+    def matches(filters, **_options):
+        changed = {**filters, "model": "iPhone 15 Pro"}
+        is_grade_alternative = "condition" not in filters
+        return {"available": True, "complete": True, "observed_at": harness.pool.observed_at,
+                "candidates": candidates if is_grade_alternative else []}
+
+    harness.pool.matches = matches
+    event = harness.source_event(text="求购 iPhone 15 Pro 靓机")
+    filters = {"model": "iPhone 15 Pro", "condition": "靓机"}
+    record = harness.recall.check(harness.demand(event["event_id"], filters=filters), ROUTE)
+
+    assert record["state"] == "empty" and record["filters"] == filters
+    assert "大花" not in record["text"] and "小花靓" in record["text"]
+    assert record["candidates"] == [] and record["recommendation"] is None
+    assert harness.service.backend.product_link.call_count == 0

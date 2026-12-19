@@ -1,0 +1,179 @@
+"""Ground single-turn purchase questions in catalog and listing evidence."""
+
+import math
+import re
+import unicodedata
+
+from .alliance_specs import COLORS
+
+
+REASK = "请重新 @小助手 发完整求购。"
+_FOLDABLES = {"华为": r"Mate\s*X|Pocket|Pura\s*X|nova\s*Flip", "三星": r"Z\s*(?:Fold|Flip)",
+              "小米": r"Mix\s*(?:Fold|Flip)", "荣耀": r"Magic\s*(?:V|Flip)",
+              "OPPO": r"Find\s*N", "vivo": r"X\s*(?:Fold|Flip)"}
+_GRADE_ORDER = {"充新": 0, "靓机": 1, "小靓": 2, "小花靓": 3, "小花": 4, "大花": 5}
+_FAULTS = re.compile(r"无法|不开机|不能开机|不充电|主板故障|变形|彩斑|黑斑|漏液|外碎|屏碎|摄像异常|进水|配件机|报废")
+_LOCKED = re.compile(r"只要|限于|必须|只收|非.+不可|不要|不接受|一分不加|不加价|不考虑|不能超过|不超预算|预算不变|不议价")
+_BUY_PREFIX = re.compile(r"^(?:请|麻烦)?(?:我|给我|帮我)?想?(?:求购|求|收|找|要|买|需要|谁有|有没有)\s*(?:[一两\d]*台|一个|个)?\s*")
+
+
+def direct_foldable_ambiguity(request):
+    """Keep an explicitly broad foldable request from becoming an invented model."""
+    body = _BUY_PREFIX.sub("", unicodedata.normalize("NFKC", request)).strip()
+    if not body or len(body) > 120 or re.search(r"[\r\n@]|://|------|引用|出售|出货|不要|不收|取消", request):
+        return None
+    fold = re.fullmatch(r"(.{1,8}?)\s*折[叠迭](?:屏)?(?:手机|机)?(?:[ 、,，的]*(?:样机|靓机|小花|小靓|大花|展示机))?[。?!？！]*", body)
+    if fold and fold[1] in _FOLDABLES:
+        return {"intent": "buy", "brand_source": "explicit", "model_name": fold[1] + "折叠屏",
+                "filters": {"brand": fold[1]}}
+    return None
+
+
+def _label(value):
+    if isinstance(value, str) and re.fullmatch(r"[\w +.（）()-]{1,40}", value) and not re.search(r"\d{7}", value):
+        return value.strip()
+    return ""
+
+
+def clarification(intake, request, catalog):
+    intent = intake.get("intent") or {}
+    filters = intent.get("filters") or {}
+    name = _label(intent.get("model_name"))
+    brand = _label(filters.get("brand"))
+    candidates = [entry for entry in intent.get("model_candidates", []) if isinstance(entry, dict)]
+    if not candidates and name and not filters.get("model") and catalog and name.isdecimal():
+        candidates = catalog.lookup(name, brand=brand).get("candidates", [])
+    apple_numeric_default = False
+    if name.isdecimal():
+        candidates = [entry for entry in candidates if name in re.findall(r"\d+", _label(entry.get("model")))]
+        apple_candidates = [entry for entry in candidates if _label(entry.get("brand")) == "苹果"]
+        if not brand and apple_candidates:
+            candidates = apple_candidates
+            apple_numeric_default = True
+    brands = list(dict.fromkeys(_label(entry.get("brand")) for entry in candidates))
+    brands = [value for value in brands if value]
+    if not brand and len(brands) > 1:
+        brands.sort(key=lambda value: {"苹果": 0, "小米": 1}.get(value, 2))
+        return {"field": "brand", "choices": brands[:2],
+                "question": f"你说的{name or '这款'}是{brands[0]}、{brands[1]}，还是其他品牌？"}
+    models = [_label(entry.get("model")) for entry in candidates if not brand or entry.get("brand") == brand]
+    foldable = re.search(r"折[叠迭]", request) and not intent.get("catalog_model_id")
+    if foldable:
+        brand = brand or next((value for value in _FOLDABLES if value in request), "")
+        if brand in _FOLDABLES and catalog:
+            records = getattr(catalog, "records", ())
+            model_labels = set()
+            for entry in records:
+                if entry["brand"] == brand and re.search(_FOLDABLES[brand], entry["model"], re.I):
+                    label = entry["model"].removeprefix(brand).strip(" ·")
+                    label = re.sub(r"\s*(?:典藏版|鸿蒙NEXT先锋版|优享版|非凡大师|\([45]G\))$", "", label, flags=re.I)
+                    model_labels.add(_label(label))
+
+            def priority(value):
+                patterns = ((5, r"Mate X(\d+)"), (4, r"Mate XT\s*(\d*)"),
+                            (3, r"Pura X(?:\s+Max)?"), (2, r"nova Flip(?:\s+S)?"), (1, r"Pocket\s*(\d*)"))
+                for rank, pattern in patterns:
+                    match = re.fullmatch(pattern, value, re.I)
+                    if match:
+                        number = next((int(part) for part in match.groups() if part and part.isdigit()), 0)
+                        return rank, number, value.casefold()
+                return 0, 0, value.casefold()
+
+            models = sorted((value for value in model_labels if value), key=priority, reverse=True)
+    models = list(dict.fromkeys(model for model in models if model))[:3]
+    if models and (foldable or (not filters.get("model") and not apple_numeric_default)):
+        return {"field": "model", "choices": models,
+                "question": f"{brand}具体想找哪款？比如{'、'.join(models)}，还是别的型号？"}
+    if name and not filters.get("model") and not apple_numeric_default:
+        return {"field": "model", "question": f"你说的{name}具体是哪款？麻烦带上品牌和型号。"}
+    if filters.get("model"):
+        if re.search(r"加价|能加|可以加", request):
+            return {"field": "premium", "question": "哪些情况可以加价，最多能加到多少？"}
+        if re.search(r"电池|电效|\d电", request):
+            return {"field": "battery", "question": "电池最低接受多少，其他电池情况也考虑吗？"}
+        if re.search(r"预算|价格|\d{3,5}元", request):
+            return {"field": "price", "question": "单台预算上限是多少？"}
+    return {}
+
+
+def alternative(field, original, candidates, listings):
+    options = []
+    for item in candidates:
+        specs = item.get("specs") or {}
+        title, description = listings.get(item["id"], (item.get("title", ""), ""))
+        if _FAULTS.search(f"{title} {description}"):
+            continue
+        value = specs.get(field)
+        distance = 0
+        if field in ("price_max", "battery_min"):
+            value = item.get("price") if field == "price_max" else specs.get("battery_health")
+            if type(value) not in (int, float) or not math.isfinite(value):
+                continue
+            if field == "price_max" and value > original:
+                display = f"{value}元" if not float(value).is_integer() else f"{int(value)}元"
+                question = f"同款看到有标价{display}的，预算能到这个价吗？"
+            elif field == "battery_min" and 0 < value < original:
+                display = f"{value:g}%"
+                question = f"同款电池健康度{display}的也考虑吗？"
+            else:
+                continue
+            distance = abs(value - original)
+        elif (isinstance(value, str) and value != original and (
+                field == "color" and value in COLORS.values()
+                or field == "capacity" and re.fullmatch(r"\d{2,4}G", value)
+                or field == "year" and re.fullmatch(r"20[12]\d", value)
+                or field == "condition" and value in _GRADE_ORDER)):
+            display = value + "款" if field == "year" else value
+            question = f"同款有{display}的，能考虑吗？"
+            if field == "condition" and original in _GRADE_ORDER:
+                distance = abs(_GRADE_ORDER[value] - _GRADE_ORDER[original])
+        else:
+            continue
+        options.append((distance, {"field": field, "value": display, "question": question}))
+    return min(options, key=lambda option: option[0])[1] if options else {}
+
+
+def adjustment_locked(request):
+    return bool(_LOCKED.search(request))
+
+
+def validate_reply(reply, evidence, kind, request):
+    if not isinstance(reply, str) or not reply.strip():
+        return None, "missing_reply"
+    text = re.sub(r"@\s*(?:侠客联盟-AI)?小助手", "@小助手", reply.strip())
+    if (len(text) > 300 or any(not char.isprintable() and char not in "\r\n" for char in text)
+            or re.search(r"://|www\.|@|\d{7,}|加微信|私聊|已下单|保证有货", text.replace("@小助手", ""), re.I)):
+        return None, "unsafe_or_invalid_reply"
+    choices = evidence.get("choices", [])
+    compact = re.sub(r"\s", "", text).casefold().replace("iphone", "苹果")
+    if choices and sum(re.sub(r"\s", "", choice).casefold().replace("iphone", "苹果") in compact
+                       for choice in choices) < min(len(choices), 2):
+        return None, "missing_choices"
+    number_source = (" ".join([request, *choices]) if kind in ("guide", "clarify") else evidence.get("value", ""))
+    numbers = r"\d+(?:\.\d+)?"
+    if not set(re.findall(numbers, text)).issubset(re.findall(numbers, number_source)):
+        return None, "unverified_number"
+    if kind in ("partial", "declined") and re.search(r"没货|无货|没有货|没找到|卖完|售罄|有现货|有货", text):
+        return None, "unverified_stock_status"
+    if evidence.get("value"):
+        value = evidence["value"].casefold()
+        if value.rstrip("元%") not in compact or re.search(r"无货|已售罄|最低价|有现货|没有货|在售|下单|保证|现货", text):
+            return None, "unverified_alternative"
+        if evidence["field"] == "price_max" and ("%" in text or not re.search(r"元|块|预算|价|钱", text)):
+            return None, "unverified_alternative"
+        if evidence["field"] == "battery_min" and not re.search(r"%|电", text):
+            return None, "unverified_alternative"
+    if evidence.get("field") == "flexibility" and re.search(r"\d|有货|无货|报价|现货", text):
+        return None, "unverified_alternative"
+    if evidence.get("field") == "locked" and re.search(r"调整|放宽|提高|加价|接受|考虑|能到|可到|预算|容量|成色", text):
+        return None, "conflicts_with_hard_condition"
+    if "@小助手" not in text:
+        text = text.rstrip("，, ") + ("" if text.endswith(("。", "？", "！", "?", "!")) else "。") + REASK
+    else:
+        if not re.search(r"再|重新|重发|新消息|另发", text):
+            text = text.replace("@小助手", "重新 @小助手", 1)
+        if not re.search(r"完整|一[起次并]|全[部都]|说全|写全|发全|带上.*(?:需求|条件)", text):
+            text = text.rstrip("。，, ") + "，把完整需求一起发来。"
+    if len(text) > 300:
+        return None, "reply_contract_exceeded_limit"
+    return text, None

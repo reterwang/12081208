@@ -365,14 +365,51 @@ def test_15_pro_color_and_capacity_remain_mandatory_even_on_model_failure(flow, 
 
 @pytest.mark.parametrize("title, state, reply", [("苹果17 256G", "declined", "没有合适的推荐"),
                                                  ("苹果17 512G", "empty", "暂时没找到符合的"),
-                                                 ("苹果17", "partial", VERIFY_REPLY_TEXT)])
+                                                 ("苹果17", "partial", "暂时无法核实有没有完全符合的")])
 def test_declined_no_stock_and_missing_evidence_are_distinct_without_links(flow, title, state, reply):
     flow.doris.external("301", title)
+    if state == "empty":
+        flow.recall.live_transport = True
     record = flow.check(selected=[])
-    assert record["state"] == state and bool(flow.model_calls) == (state == "declined")
+    assert record["state"] == state
+    ranking = [call for call in flow.model_calls if "purchase_intake" not in call["messages"][1]["content"]]
+    assert len(ranking) == int(state == "declined")
+    if state == "empty":
+        assert "512G" in record["text"] and record["feedback"]["field"] == "capacity"
     assert flow.recall.send_due() == 1 and flow.recall.send_due() == 0
     action, = flow.actions
     assert reply in action["text"] and "#小程序" not in action["text"]
+    flow.post.assert_not_called()
+
+
+def test_partial_price_suggestion_keeps_only_verified_evidence_without_link(flow):
+    flow.doris.external("301", "苹果16 Pro 256G 白色", price=288800, text="前后彩斑，无法连接电脑")
+    flow.doris.external("302", "苹果16 Pro 256G 白色", price=435000)
+    flow.doris.external("303", "苹果16 Pro 256G", price=180000)
+    flow.doris.external("304", "苹果16 Pro 256G 黑色", price=230000)
+    flow.doris.external("305", "苹果16 Pro 256G 白色", price=210000, seller="99")
+    flow.recall.live_transport = True
+    filters = {"model": "16 Pro", "brand": "苹果", "capacity": "256G", "color": "白色", "price_max": 2000}
+    flow.answers.append(completion('{"reply":"预算能到4350元吗？"}'))
+    record = flow.check("找苹果16 Pro 256G 白色 2000以内", filters)
+    assert record["state"] == "partial" and record["stats"]["missing_evidence"]
+    assert record["feedback"]["field"] == "price_max" and record["filters"] == filters
+    assert not record["candidates"] and not record["recommendation"]
+    assert flow.recall.send_due() == 1 and flow.recall.send_due() == 0
+    action, = flow.actions
+    assert "4350元" in action["text"] and "暂时无法核实" in action["text"]
+    assert "重新 @小助手" in action["text"] and "无货" not in action["text"]
+    flow.post.assert_not_called()
+
+
+def test_declined_grade_suggestion_never_adds_a_pick(flow):
+    flow.doris.external("301", "苹果17 256G 小花")
+    flow.recall.live_transport = True
+    flow.answers.extend([completion('{"selected":[]}'), completion('{"reply":"小花的能考虑吗？"}')])
+    record = flow.check("找苹果17 256G 靓机", {"model": "17", "brand": "苹果", "capacity": "256G", "condition": "靓机"})
+    assert record["state"] == "declined" and not record["recommendation"]["selected"]
+    assert record["feedback"]["field"] == "condition" and "小花" in record["text"]
+    assert flow.recall.send_due() == 1
     flow.post.assert_not_called()
 
 

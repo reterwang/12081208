@@ -302,8 +302,16 @@ def release_directory(root, apply):
     try:
         with handle:
             handle.write(str(os.getpid()))
-        directory = root / "releases" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-        directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+        stamp = datetime.now(timezone.utc).strftime("%m%dT%H%M%S%f")
+        for name in (f"r-{stamp}", f"r-{os.getpid()}"):
+            directory = root / "releases" / name
+            try:
+                directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise ReleaseBlocked("release directory collision; inspect prior release records")
         yield directory
     finally:
         lock.unlink()

@@ -61,7 +61,8 @@ def test_preflight_is_disposable_and_parallel_apply_is_refused(tmp_path):
         with pytest.raises(release.ReleaseBlocked, match="another release"):
             with release.release_directory(tmp_path, True):
                 pytest.fail("must not run simultaneous switches")
-    assert first.is_dir() and not (tmp_path / "managed-release.lock").exists()
+    assert first.is_dir() and first.name.startswith("r-") and len(first.name) <= 20
+    assert not (tmp_path / "managed-release.lock").exists()
 
 
 def test_already_current_does_not_stage_stop_or_save(tmp_path, monkeypatch, groups, capsys):

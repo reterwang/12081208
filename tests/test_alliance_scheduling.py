@@ -9,7 +9,7 @@ import pytest
 from middle_platform.alliance_recall import REPLY_KIND, AllianceDemandRecall
 from middle_platform.inbound import WECOM_RECOVERY_MODE
 from middle_platform.recognition import CatalogTradeRecognizer
-from tests.test_alliance_recall import Pool
+from tests.test_alliance_recall import GROUP, Pool
 from tests.test_catalog_purchase_trade import ScriptedModel, catalog, tool_call
 from tests.test_group_posting_compliance import forbid_network
 from tests.test_sale_announcements import LINK, Sales
@@ -20,7 +20,8 @@ from tests.test_wecom_whitelist_enforcement import WhitelistHarness
 @pytest.fixture
 def alliance(tmp_path):
     harness = WhitelistHarness(tmp_path)
-    harness.select("production", outbound=True)
+    harness.routes[0]["name"] = GROUP["group_name"]
+    harness.select("production", demand_reply=True)
     harness.confirm(STAFF)
     harness.approve_buyer()
     harness.trade.settings = replace(harness.trade.settings, batch_seconds=30)

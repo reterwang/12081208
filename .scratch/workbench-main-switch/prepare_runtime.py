@@ -21,6 +21,9 @@ USER_CONFIG = {
     "backend_port": 19484,
     "ui_port": 19483,
     "scrm_port": 18082,
+    "native_scrm_port": None,
+    "native_binding_id": None,
+    "native_account_id": None,
     "cache_seconds": 0,
     "page_size": 100,
     "max_members": 1000,
@@ -112,6 +115,15 @@ def prepare(root, registry_db, python_executable, commit, *, write=False, option
                             "max_members": options["max_members"], "timeout": options["timeout_seconds"]},
         **({"native_group_onboarding": True} if options["native_group_onboarding"] else {}),
     }
+    selection = {"listen_port": options["native_scrm_port"], "binding_id": options["native_binding_id"],
+                 "account_id": options["native_account_id"]}
+    if any(value is not None for value in selection.values()):
+        if not options["native_group_onboarding"]:
+            raise ValueError("native SCRM requires native group onboarding")
+        from wecom_members import native_scrm_options
+
+        native_scrm_options(config["members_options"], selection, options["backend_port"])
+        config["native_scrm"] = selection
     for field in ("admin_password_file", "operator_password_file", "remote_password_file", "remember_login_key_file"):
         if not Path(frontend[field]).is_file():
             raise ValueError("an original frontend credential file is unavailable")
@@ -132,9 +144,9 @@ def prepare(root, registry_db, python_executable, commit, *, write=False, option
 def main():
     parser = argparse.ArgumentParser(description="Prepare a new local main deployment using existing private references")
     for name in ("deployment_root", "registry_db", "python_executable", "source_commit", "operator_password_file",
-                 "admin_username", "operator_username"):
+                 "admin_username", "operator_username", "native_binding_id", "native_account_id"):
         parser.add_argument("--" + name.replace("_", "-"), default=USER_CONFIG[name])
-    for name in ("backend_port", "ui_port", "scrm_port", "page_size", "max_members"):
+    for name in ("backend_port", "ui_port", "scrm_port", "native_scrm_port", "page_size", "max_members"):
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=USER_CONFIG[name])
     for name in ("cache_seconds", "timeout_seconds"):
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=USER_CONFIG[name])

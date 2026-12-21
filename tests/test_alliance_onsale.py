@@ -3,22 +3,29 @@
 import json
 import sqlite3
 from contextlib import closing
+from functools import partial
 
 import pytest
 
 from middle_platform.alliance_onsale import (AllianceOnsalePool, extract_commodity,
                                              MODEL_BATCH_SIZE, MODEL_EXTRACT_PROMPT)
-from middle_platform.alliance_specs import QILIN_GROUP_NAME, structured_specs
+from middle_platform.alliance_specs import structured_specs
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.doris_supply import (EXTERNAL_VIEW, GROUP_TABLE, INTERNAL_INDEX, MEMBER_TABLE, STATE_TABLE,
                                           DorisSupplyBackend, listing_digest)
+from tests.test_alliance_recall import QILIN_GROUP_NAME
 from tests.test_alliance_recall_flow import SyntheticDoris
 from tests.test_trade_business import Clock
 
 
-def row(commodity_id="2001", seller_uid="77", price=280000, title="iPhone 15 Pro 256G 黑色 靓机", text=""):
+GROUP_ID = "fixture-main-group"
+TEST_GROUP_ID = "fixture-test-group"
+
+
+def row(commodity_id="2001", seller_uid="77", price=280000, title="iPhone 15 Pro 256G 黑色 靓机", text="",
+        created="2026-12-12 00:00:00"):
     return {"commodity_id": commodity_id, "seller_uid": seller_uid, "commodity_title": title,
-            "commodity_text": text, "commodity_price": price, "commodity_state": 1}
+            "commodity_text": text, "commodity_price": price, "commodity_state": 1, "create_time": created}
 
 
 class QueuedClient:
@@ -28,6 +35,11 @@ class QueuedClient:
 
     def query(self, sql, params=()):
         self.queries.append((sql, params))
+        if f"FROM {GROUP_TABLE} " in sql:
+            return [{"group_id": GROUP_ID, "group_name": QILIN_GROUP_NAME, "corp_id": "corp", "chat_id": "chat-1"},
+                    {"group_id": "other", "group_name": "其他群", "corp_id": "corp", "chat_id": "chat-2"},
+                    {"group_id": TEST_GROUP_ID, "group_name": "111测试",
+                     "corp_id": "corp", "chat_id": "chat-3"}]
         if not self.responses:
             raise AssertionError("unexpected extra Doris query")
         response = self.responses.pop(0)
@@ -66,8 +78,13 @@ def completion(content):
 
 
 def pool(tmp_path, client, *, catalog=None, model_endpoint=None, model="", **overrides):
-    return AllianceOnsalePool(tmp_path / "alliance-onsale.sqlite3", client, Clock(),
-                              catalog=catalog, endpoint=model_endpoint, model=model, **overrides)
+    source = AllianceOnsalePool(tmp_path / "alliance-onsale.sqlite3", client, Clock(),
+                               catalog=catalog, endpoint=model_endpoint, model=model, **overrides)
+    group_id = "eligible" if isinstance(client, SyntheticDoris) else GROUP_ID
+    source.matches = partial(source.matches, group_id=group_id)
+    source.revalidate = partial(source.revalidate, group_id=group_id)
+    source.list_rows = partial(source.list_rows, group_id=group_id)
+    return source
 
 
 def test_extract_commodity_deterministic_fields():
@@ -100,23 +117,24 @@ def test_refresh_queries_filter_to_on_sale_publish_state(tmp_path):
     assert "JOIN hero_own_uid owner ON owner.uid=c.seller_uid" in internal
     assert "s.is_latest_by_commodity=1" in internal and "s.commodity_state=1" in internal
     assert "COALESCE" not in internal
-    assert "m.state=1" in client.queries[2][0]
+    assert "corp_id, chat_id" in client.queries[2][0]
+    assert "m.state=1" in client.queries[3][0]
 
 
 def test_refresh_stores_seller_group_and_source_fields(tmp_path):
     catalog = Catalog({})
     membership = [
-        {"uid": "77", "group_id": "c8bc7821-ea2f-463f-a3ad-f5749fb85fce",
-         "active_group_id": "c8bc7821-ea2f-463f-a3ad-f5749fb85fce", "active_flag": 1,
+        {"uid": "77", "group_id": GROUP_ID,
+         "active_group_id": GROUP_ID, "active_flag": 1,
          "join_type": 1, "joined_time": "2026-12-11 22:22:35", "left_time": None,
          "group_name": "侠客联盟麒麟贸易群", "group_state": 1},
-        {"uid": "88", "group_id": "c8bc7821-ea2f-463f-a3ad-f5749fb85fce",
+        {"uid": "88", "group_id": GROUP_ID,
          "active_group_id": None, "active_flag": 0, "join_type": 1,
          "joined_time": "2026-12-10 14:07:26", "left_time": "2026-12-11 22:18:51",
          "group_name": "侠客联盟麒麟贸易群", "group_state": 1},
     ]
     client = QueuedClient([[row("2001", seller_uid="77")],
-                           [row("2002", seller_uid="88", title="iPhone 15 Pro 256G 银色")],
+                           [row("2002", seller_uid="88", title="iPhone 15 Pro 256G 银色", created="2026-12-11 10:00:00")],
                            membership])
     source = pool(tmp_path, client, catalog=catalog)
     status = source.refresh()
@@ -322,17 +340,17 @@ def test_matches_enforces_capacity_options(tmp_path):
 def test_matches_active_only_excludes_inactive_and_ungrouped_sellers(tmp_path):
     catalog = Catalog({"iPhone 15 Pro": [{"brand": "Apple", "model": "iPhone 15 Pro"}]})
     membership = [
-        {"uid": "77", "group_id": "c8bc7821-ea2f-463f-a3ad-f5749fb85fce",
-         "active_group_id": "c8bc7821-ea2f-463f-a3ad-f5749fb85fce", "active_flag": 1,
+        {"uid": "77", "group_id": GROUP_ID,
+         "active_group_id": GROUP_ID, "active_flag": 1,
          "join_type": 1, "joined_time": "2026-12-11 22:22:35", "left_time": None,
          "group_name": "侠客联盟麒麟贸易群", "group_state": 1},
-        {"uid": "88", "group_id": "c8bc7821-ea2f-463f-a3ad-f5749fb85fce",
+        {"uid": "88", "group_id": GROUP_ID,
          "active_group_id": None, "active_flag": 0, "join_type": 1,
          "joined_time": "2026-12-10 14:07:26", "left_time": "2026-12-11 22:18:51",
          "group_name": "侠客联盟麒麟贸易群", "group_state": 1},
     ]
     client = QueuedClient([[row("2001", seller_uid="77"),
-                            row("2002", seller_uid="88"),
+                            row("2002", seller_uid="88", created="2026-12-11 10:00:00"),
                             row("2003", seller_uid="99")], [], membership])
     source = pool(tmp_path, client, catalog=catalog)
     source.refresh()
@@ -384,21 +402,21 @@ def test_list_rows_rejects_invalid_paging(tmp_path):
 def test_list_rows_filters_group_and_active_sellers(tmp_path):
     catalog = Catalog({})
     membership = [
-        {"uid": "77", "group_id": "c8bc7821-ea2f-463f-a3ad-f5749fb85fce",
-         "active_group_id": "c8bc7821-ea2f-463f-a3ad-f5749fb85fce", "active_flag": 1,
+        {"uid": "77", "group_id": GROUP_ID,
+         "active_group_id": GROUP_ID, "active_flag": 1,
          "join_type": 1, "joined_time": "2026-12-11 22:22:35", "left_time": None,
          "group_name": "侠客联盟麒麟贸易群", "group_state": 1},
-        {"uid": "88", "group_id": "c8bc7821-ea2f-463f-a3ad-f5749fb85fce",
+        {"uid": "88", "group_id": GROUP_ID,
          "active_group_id": None, "active_flag": 0, "join_type": 1,
          "joined_time": "2026-12-10 14:07:26", "left_time": "2026-12-11 22:18:51",
          "group_name": "侠客联盟麒麟贸易群", "group_state": 1},
-        {"uid": "99", "group_id": "2d97c938-83a5-4848-b7fe-16f93c79d4c7",
-         "active_group_id": "2d97c938-83a5-4848-b7fe-16f93c79d4c7", "active_flag": 1,
+        {"uid": "99", "group_id": TEST_GROUP_ID,
+         "active_group_id": TEST_GROUP_ID, "active_flag": 1,
          "join_type": 1, "joined_time": "2026-12-11 22:22:35", "left_time": None,
          "group_name": "111测试", "group_state": 1},
     ]
     client = QueuedClient([[row("2001", seller_uid="77"),
-                            row("2002", seller_uid="88"),
+                            row("2002", seller_uid="88", created="2026-12-11 10:00:00"),
                             row("2003", seller_uid="99")], [], membership])
     source = pool(tmp_path, client, catalog=catalog)
     assert source.refresh()["total_rows"] == 3
@@ -414,7 +432,11 @@ def test_list_rows_filters_group_and_active_sellers(tmp_path):
 
 
 def member(uid="77", **changes):
-    return {"uid": uid, "group_id": "group", "active_group_id": "group", "active_flag": 1,
+    group_id = GROUP_ID if changes.get("group_name", QILIN_GROUP_NAME) == QILIN_GROUP_NAME else "other"
+    if changes.get("group_state", 1) != 1:
+        group_id = "not-in-active-directory"
+    return {"uid": uid, "group_id": group_id, "active_group_id": group_id, "active_flag": 1,
+            "joined_time": "2025-01-01",
             "group_name": QILIN_GROUP_NAME, "group_state": 1, "left_time": None, **changes}
 
 
@@ -618,7 +640,7 @@ def test_migrate_old_pool_backfills_specs_without_remote_refresh(tmp_path):
     with pytest.raises(IntegrationUnavailable):
         source.matches(filters, active_only=True)
     with sqlite3.connect(source.db_path) as connection:
-        assert {row[1] for row in connection.execute("PRAGMA index_list(items)")} >= {"items_model", "items_member"}
+        assert {row[1] for row in connection.execute("PRAGMA index_list(items)")} >= {"items_model", "items_publication_group"}
         connection.execute("UPDATE items SET title = 'iPhone 14 红色', raw_text = '17', extracted = '{}'")
     assert source.matches(filters)["candidates"][0]["id"] == "old"
 
@@ -630,6 +652,17 @@ def test_uninitialized_mirror_distinguishes_pending_from_failed_export(tmp_path)
     assert not failed["available"] and not failed["pending_refresh"] and failed["last_error"]
     ready = source.refresh()
     assert ready["available"] and ready["complete"] and not ready["pending_refresh"]
+
+
+@pytest.mark.parametrize("invalid", [None, [], {"eligible": None}, {"eligible": {"group_id": "wrong"}}])
+def test_corrupt_trade_group_index_never_resolves_a_route(sql_export, invalid):
+    client, source = sql_export
+    client.external("101", "苹果17 256G")
+    source.refresh()
+    assert "eligible" in source.trade_groups()
+    with sqlite3.connect(source.db_path) as connection:
+        connection.execute("UPDATE meta SET value=? WHERE key='trade_groups'", (json.dumps(invalid),))
+    assert source.trade_groups() == {}
 
 
 @pytest.mark.parametrize("bad_stamp", ["invalid", "inf", "99999999999"])
@@ -822,6 +855,44 @@ def sql_export(tmp_path):
     with closing(sqlite3.connect(":memory:")) as database:
         client = SyntheticDoris(database)
         yield client, pool(tmp_path, client)
+def test_each_listing_belongs_to_its_unique_creation_period_not_all_current_memberships(sql_export):
+    client, source = sql_export
+    client.database.executescript(f"""
+        UPDATE {MEMBER_TABLE} SET left_time='2026-01-02', active_flag=0, active_group_id=NULL WHERE uid='77';
+        INSERT INTO {MEMBER_TABLE} VALUES ('77','other','other',1,1,'2026-01-02',NULL,1),
+                                          ('77','eligible','eligible',1,1,'2026-01-03',NULL,1);
+    """)
+    for identifier, created in [("before", "2025-12-31"), ("first", "2026-01-01"), ("second", "2026-01-02"),
+                                ("ambiguous", "2026-01-03"), ("missing", None), ("invalid", "not a date")]:
+        client.external(identifier, "苹果17 256G", created=created)
+    stamp = source.refresh()["observed_at"]
+    filters = {"model": "iPhone 17"}
+    for group_id, expected, other in [("eligible", "first", "second"), ("other", "second", "first")]:
+        result = source.matches(filters, active_only=True, group_id=group_id, limit=1)
+        assert [item["id"] for item in result["candidates"]] == [expected]
+        assert not result["complete"] and result["stats"]["missing_evidence"] == 4
+        assert source.revalidate(filters, [expected], observed_at=stamp, group_id=group_id)
+        assert not source.revalidate(filters, [other], observed_at=stamp, group_id=group_id)
+        assert [item["id"] for item in source.list_rows(group_id=group_id, active_only=True)["rows"]] == [expected]
+        backend = DorisSupplyBackend(client, None, source.clock)
+        assert backend.verify_product_link([expected], expected_items=result["candidates"])["group_id"] == group_id
+    with pytest.raises(IntegrationUnavailable):
+        source.matches(filters, active_only=True, group_id=None)
+
+
+@pytest.mark.parametrize("created", ["2026-01-01T00:00:00+08:00", "2025-12-31T16:00:00Z", "1767196800", "1767196800000"])
+def test_publication_uses_beijing_start_boundary_and_rejects_invalid_history(sql_export, created):
+    client, source = sql_export
+    client.external("101", "苹果17 256G", created=created)
+    source.refresh()
+    assert [item["id"] for item in source.list_rows(active_only=True)["rows"]] == ["101"]
+    client.database.executescript(f"""
+        UPDATE {MEMBER_TABLE} SET state=0, left_time='2026-01-02', active_flag=0 WHERE uid='77';
+        INSERT INTO {MEMBER_TABLE} VALUES ('77','eligible','eligible',1,1,'2026-01-03',NULL,1);
+    """)
+    source.refresh()
+    result = source.matches({"model": "iPhone 17"}, active_only=True)
+    assert not result["candidates"] and not result["complete"]
 
 
 def test_export_retains_only_relevant_unknowns_without_display_or_recommendation(sql_export):
@@ -907,7 +978,7 @@ def test_newer_other_group_cannot_hide_current_qilin_period(sql_export, active):
 def test_uncertain_group_period_cannot_authorize_recommendation(sql_export, group, joined, state):
     client, source = sql_export
     client.external("101", "苹果17 256G")
-    client.database.execute(f"INSERT INTO {GROUP_TABLE} VALUES ('another',?,1)", (QILIN_GROUP_NAME,))
+    client.database.execute(f"INSERT INTO {GROUP_TABLE} VALUES ('another',?,1,'corp','chat-3')", (QILIN_GROUP_NAME,))
     client.database.execute(f"INSERT INTO {MEMBER_TABLE} VALUES ('77',?,?,?,1,?,NULL,1)", (group, group, state, joined))
     source.refresh()
     result = source.matches({"model": "iPhone 17"}, active_only=True)

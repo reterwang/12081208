@@ -171,6 +171,54 @@ class WeComMembersTests(unittest.TestCase):
         assert updated["binding_revision"] == directory[0]["binding_revision"]
         assert updated["identity_revision"] == directory[0]["identity_revision"]
 
+    def directory_reader(self, pages, **options):
+        def post(endpoint, payload, timeout):
+            if payload["type"] != 11038:
+                return self.provider.post(endpoint, payload, timeout)
+            page = payload["data"]["page_num"]
+            data = {**payload["data"], **pages[page - 1]}
+            return {"code": 200, "type": 11038, "client": 1, "data": data}
+
+        reader = self.reader(native_groups=True, **options)
+        reader.post = post
+        return reader
+
+    def test_native_directory_follows_has_more_and_checks_account_after_last_page(self):
+        rooms = [{"conversation_id": "R:" + name, "room_name": name} for name in ("First", "Second", "Third")]
+        pages = [{"has_more": True, "room_list": rooms[:2]}, {"has_more": False, "room_list": rooms[2:]}]
+        reader = self.directory_reader(pages, max_groups=3)
+        assert [row["name"] for row in reader.group_directory()] == ["First", "Second", "Third"]
+        assert [command["type"] for command in self.provider.commands] == [11035, 11035, 11035]
+        assert not self.registry_writes and not self.state_writes
+        for metadata in ({"has_more": False}, {"has_more": False, "total_page": 1, "total": 2}, {"total_page": 1}):
+            assert len(self.directory_reader([{**metadata, "room_list": rooms[:2]}]).group_directory()) == 2
+        assert self.directory_reader([{"has_more": False, "room_list": []}]).group_directory() == []
+
+        def switch_account(payload, response):
+            if payload["type"] == 11035:
+                self.registered["version"] += 1
+
+        self.provider.hook = switch_account
+        with self.assertRaises(MembersUnavailable):
+            reader.group_directory()
+
+    def test_native_directory_never_returns_a_partial_or_contradictory_snapshot(self):
+        rooms = [{"conversation_id": group} for group in ("R:first", "R:second", "R:third")]
+        first = {"room_list": rooms[:2], "has_more": True}
+        last = {"room_list": rooms[2:], "has_more": False}
+        for pages in (
+            [{"room_list": rooms[:1]}], [{**last, "has_more": 0}], [{**last, "has_more": "false"}],
+            [{**last, "page_num": 2}], [{**last, "page_size": 8}], [{**last, "total": 2}],
+            [{**first, "total_page": 1}], [{**last, "total_page": 2}], [{**last, "total_page": 1, "has_more": 0}],
+            [{**first, "room_list": rooms[:1]}, last], [first, {**last, "room_list": []}],
+            [first, {**last, "room_list": rooms[:1]}], [first, {**last, "page_num": 1}],
+            [first, {**last, "total_page": 2}], [{**first, "total": 4}, {**last, "total": 3}],
+        ):
+            with self.subTest(pages=pages), self.assertRaises(MembersUnavailable):
+                self.directory_reader(pages).group_directory()
+        with self.assertRaises(MembersUnavailable):
+            self.directory_reader([first, last], max_groups=2).group_directory()
+
     def test_default_does_not_cache_confirmation_reads(self):
         reader = self.reader()
         reader(ROUTE)

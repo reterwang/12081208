@@ -15,9 +15,10 @@ from flask import jsonify, request, session
 
 from .alliance_onsale import DATASET_ID as ALLIANCE_DATASET_ID
 from .alliance_onsale import SOURCE as ALLIANCE_SOURCE
+from .alliance_onsale import catalog_routes
 from .autoloop_client import AutoloopError
 from .business import stable_id
-from .contracts import IntegrationUnavailable, validate_snapshot
+from .contracts import IntegrationUnavailable, alliance_catalog_query, validate_snapshot
 from .inbound import sandbox_product_reference
 from .posting_compliance import ISSUE_REASON
 from .sandbox_state import MERCHANTS
@@ -30,7 +31,6 @@ from .workbench_simulation import DEFAULT_PRODUCTS, DIRECTORY, SCENARIOS
 
 
 PREFIX = "/api/workbench/bridge"
-ALLIANCE_CATALOG_GROUP_NAMES = ("侠客联盟麒麟贸易群",)
 SALE_FIELDS = ("id", "stock_id", "seller_id", "group_id", "quantity", "status", "version",
                "model", "capacity", "condition", "color", "price")
 
@@ -539,16 +539,26 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
                 "state": self.snapshot({"id": self.settings.operator_id, "role": "admin"}),
                 "catalog": self.sandbox.snapshot() if self.synthetic else None, "runs": self.management.list("run")}
 
-    def alliance_onsale(self, limit=1000, offset=0):
+    def alliance_onsale(self, limit=1000, offset=0, group_id=None):
         """Paged read-only listing of the parsed Doris on-sale mirror."""
         alliance = getattr(self.service, "alliance_recall", None)
         pool = getattr(alliance, "pool", None)
-        if pool is None:
-            return {"enabled": False, "available": False, "complete": False, "observed_at": None,
+        routes = catalog_routes(self.service.group_whitelist.snapshot(), pool) if pool is not None else []
+        choices = [{"group_id": entry["route"]["group_id"], "name": entry["name"],
+                    "trade_group_id": (entry["trade_group"] or {}).get("group_id")} for entry in routes]
+        if group_id is None and len(choices) == 1:
+            group_id = choices[0]["group_id"]
+        selected = next((row for row in choices if row["group_id"] == group_id), None)
+        if group_id is not None and not selected:
+            raise PermissionError("当前群未获授权")
+        result = {"enabled": pool is not None, "groups": choices, "group_id": group_id}
+        if not selected or not selected["trade_group_id"]:
+            return {**result, "available": False, "complete": False, "observed_at": None,
                     "refreshed_at": None, "total_rows": 0, "rows": [], "limit": limit, "offset": offset,
-                    "truncated": False, "source": ALLIANCE_SOURCE, "dataset_id": ALLIANCE_DATASET_ID}
-        return {"enabled": True, **pool.list_rows(limit=limit, offset=offset,
-                                                  group_names=ALLIANCE_CATALOG_GROUP_NAMES, active_only=True)}
+                    "truncated": False, "source": ALLIANCE_SOURCE, "dataset_id": ALLIANCE_DATASET_ID,
+                    "last_error": "未匹配唯一有效贸易群，请核实群名和绑定" if selected else "请选择已授权的群"}
+        return {**result, **pool.list_rows(limit=limit, offset=offset, group_id=selected["trade_group_id"],
+                                          group_names=(selected["name"],), active_only=True)}
 
 
 def register_workbench_bridge(application, service, settings, require, body, run_lock, queue_notifications):
@@ -910,19 +920,7 @@ def register_workbench_bridge(application, service, settings, require, body, run
     @application.get(PREFIX + "/alliance-onsale")
     @require("operator")
     def bridge_alliance_onsale():
-        if set(request.args) - {"limit", "offset"}:
-            raise ValueError("alliance catalog query only accepts limit and offset")
-        for key in request.args:
-            if len(request.args.getlist(key)) != 1:
-                raise ValueError("one " + key + " selector is required")
-        try:
-            limit = int(request.args.get("limit", "1000"))
-            offset = int(request.args.get("offset", "0"))
-        except (TypeError, ValueError):
-            raise ValueError("alliance catalog limit and offset must be integers") from None
-        if not 1 <= limit <= 2000 or offset < 0:
-            raise ValueError("alliance catalog limit must be between 1 and 2000 and offset non-negative")
-        return jsonify(manager.alliance_onsale(limit=limit, offset=offset))
+        return jsonify(manager.alliance_onsale(*alliance_catalog_query(request.args)))
 
     def viewer():
         if set(request.args) - {"viewer_id"} or any(len(request.args.getlist(key)) != 1 for key in request.args):

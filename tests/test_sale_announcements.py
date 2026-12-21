@@ -29,23 +29,25 @@ class Sales(PostingHarness):
                                             {"member_id": s, "merchant_id": s, "verified": True, "current": True}
                                             for s in self.sellers]})
         self.facts = {}
+        self.sale_routes = [self.route]
         self.restart()
         self.whitelist()
         self.activate(True)
 
     def restart(self):
         self.start(enabled=False, reminders=False, wecom_group_mode="production",
-                   group_route_reader=lambda: [{"route": self.route, "name": "离线贸易群"}])
+                   group_route_reader=lambda: [{"route": route, "name": route["group_id"]} for route in self.sale_routes])
         self.engine = self.service.sale_announcements
         self.engine.reader = self.read
         self.engine.outbound = WeComGroupOutbound(self.store, self.clock, self.native, self.service.wecom_source_current)
 
-    def whitelist(self, outbound=True):
+    def whitelist(self, sale_announcement=False, *, intake=True):
         whitelist = self.service.group_whitelist
         snapshot = whitelist.snapshot()
         whitelist.save({"expected_version": snapshot["version"], "route_revision": snapshot["route_revision"],
-                        "selections": [{"route": self.route, "category": "production", "intake": True,
-                                        "outbound": outbound}]}, "admin")
+                        "selections": [{"route": route, "category": "production", "intake": intake,
+                                        "outbound": False, "sale_announcement": sale_announcement}
+                                       for route in self.sale_routes]}, "admin")
 
     def activate(self, enabled):
         config = self.client.get(PATH).json
@@ -150,6 +152,70 @@ def test_regular_cycle_preserves_case_original_and_payment_time(sales, title, el
     assert view["records"] == [record] and view["posts"][0]["source_text"] == event["content"]["text"]
     assert view["metrics"]["submitted_count"] == view["metrics"]["confirmed_count"] == 1
     assert not sales.channel.calls
+
+
+@pytest.mark.parametrize("with_post_reader", [False, True], ids=["sale-only", "with-post-reader"])
+def test_same_order_quotes_each_posting_group_once_with_independent_timing_and_limits(sales, with_post_reader):
+    if with_post_reader:
+        sales.service.group_product_posts.evidence.reader = lambda key: None
+    second = {**sales.route, "group_id": "R:second"}
+    third = {**sales.route, "group_id": "R:third"}
+    original = sales.service.sale_configuration.effective(sales.route)
+    first = sales.post("shared")
+    sales.run()
+    sales.sale_routes.extend([second, third])
+    sales.whitelist(True)
+    assert sales.service.sale_configuration.effective(sales.route) == original
+    sales.configure(daily_limit=1)
+    sales.clock.advance(601)
+    other = sales.post("shared", group=second["group_id"])
+    sales.run()
+    latest = sales.post("shared")
+    sales.run()
+    paid = sales.pay("shared")["order_pay_time"]
+    sales.engine.run()
+    sales.restart()
+    sales.engine.run()
+    assert len(sales.native.calls) == 2
+    calls = {call["route"]["group_id"]: call for call in sales.native.calls}
+    assert calls[sales.route["group_id"]]["quote"]["event_id"] == latest["event_id"]
+    assert calls[second["group_id"]]["quote"]["event_id"] == other["event_id"]
+    keys = set()
+    for route, start, text in ((sales.route, first, "已售"), (second, other, "秒出")):
+        data = sales.service.sale_configuration.records({"route": route})
+        record, = data["records"]
+        action, = data["actions"]
+        assert record["order_id"] == "order-shared" and record["status"] == "submitted"
+        assert record["elapsed_seconds"] == paid - start["occurred_at"]
+        assert action["number"] == action["seller_count"] == data["metrics"]["submitted_count"] == 1
+        assert action["text"] == text and action["route"] == route
+        keys.add(action["action_id"])
+    assert len(keys) == 2
+    assert sales.engine.snapshot(third) == {"posts": [], "records": [], "actions": []}
+
+
+@pytest.mark.parametrize("switch", ["intake", "sale_announcement"])
+def test_whitelist_reactivation_never_resumes_old_sale_tracking(sales, switch):
+    sales.post("before")
+    sales.run()
+    previous = sales.service.sale_configuration.effective(sales.route)
+    sales.whitelist(switch == "intake", intake=switch != "intake")
+    assert not sales.service.sale_configuration.effective(sales.route)["enabled"]
+    sales.pay("before")
+    sales.post("during")
+    sales.clock.advance(2)
+    sales.whitelist(True)
+    sales.restart()
+    current = sales.service.sale_configuration.effective(sales.route)
+    assert current["activation_id"] != previous["activation_id"] and current["activated_at"] > previous["activated_at"]
+    sales.pay("during")
+    fresh = sales.post("after")
+    sales.run()
+    sales.pay("after")
+    sales.engine.run()
+    assert list(sales.records()) == ["order-after"]
+    call, = sales.native.calls
+    assert call["quote"]["event_id"] == fresh["event_id"]
 
 
 def test_only_a_verified_order_on_the_exact_product_can_trigger(sales):
@@ -839,7 +905,7 @@ def test_activation_during_quiet_batch_requires_the_exact_intake_activation(sale
     assert sales.native.calls[0]["quote"]["message_id"] == current["message_id"]
 
 
-@pytest.mark.parametrize("change", ["deactivate", "remove_group", "outbound", "pause", "merchant", "refund", "expiry"])
+@pytest.mark.parametrize("change", ["deactivate", "remove_group", "whitelist", "pause", "merchant", "refund", "expiry"])
 def test_final_check_uses_current_gates_and_prevents_replay(sales, change, monkeypatch):
     sales.post("post")
     sales.run()
@@ -855,7 +921,7 @@ def test_final_check_uses_current_gates_and_prevents_replay(sales, change, monke
             draft = whitelist.snapshot()
             whitelist.save({"expected_version": draft["version"], "route_revision": draft["route_revision"],
                             "selections": [{"route": sales.route, "category": "off"}]}, "admin")
-        elif change == "outbound":
+        elif change == "whitelist":
             sales.whitelist(False)
         elif change == "pause":
             from types import SimpleNamespace

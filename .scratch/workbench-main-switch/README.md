@@ -13,6 +13,7 @@
 | `sample_inventory.py` | 校验 JSON 货盘指纹，按已审核角色及当前入群身份查询样本，并生成明确标注的样本求购结果。 |
 | `local_reply_backend.py`、`configure_local_reply.py` | 为启动后的新求购提供专用机器引用回复；单独检查来源、启用状态、时间窗口和提交回执。 |
 | `start_workbench.py`、`start_workbench.ps1` | 读取显式提供的私有部署配置，默认展示启动计划；另加启动参数才运行。 |
+| `managed_release.py`、`release_authorization.py` | 已有受管 Doris 工作台与独立 SCRM 的配套发布、授权演练与有条件回退。 |
 | `state_backup.py`、`verify_local_reply.py` | 备份、读取备份指纹及逐项核对本机就绪状态和原有数据保留情况。 |
 
 ## 身份与外发边界
@@ -33,7 +34,49 @@ JSON 货盘用于模拟小程序查询，固定指纹且每次读取复核。样
 
 本机工具必须显式提供目标参数。先检查每个脚本顶部的 `USER_CONFIG` 和 `--help`，命令行参数覆盖可编辑默认值；没有完整私有配置时应停止，不发现、猜测或回退到在用实例。读取 `verify_local_reply.py` 同样属于针对指定实例的操作，须显式给出部署和备份目录。`--check`、默认计划模式、`--write`、`--apply`、`--start` 的含义按对应脚本区分，不能把一次配置检查当作启动授权。
 
-本批工作台适配限定原前端 `19483`、后端 `19484` 和 SCRM `18082`，不会自动换端口；工具中的端口参数用于核对原部署，不能绕过运行适配器的固定端口门禁。SCRM 启动器还须显式核对原回调路由器及原生接口端口，不会替换已有监听进程。
+工作台保留原前端 `19483`、后端 `19484` 和原样本 SCRM `18082`。`--scrm-port`、`members_options.route`、样本角色、巡检与样本引用地址仍对应原授权，不要整体替换端口。SCRM 启动器还须显式核对原回调路由器及原生接口端口，不会替换已有监听进程。
+
+运营账号与样本账号不同时，在私有 `deployment.json` 中一次性指定以下字段（身份均为示例）：
+
+```json
+{
+  "native_group_onboarding": true,
+  "native_scrm": {"listen_port": 18083, "binding_id": "synthetic-binding", "account_id": "synthetic-wecom-user"}
+}
+```
+
+`account_id` 是微灵登录身份 `weling_user_id`，不是注册库的内部账号编号。新建配置时可向 `prepare_runtime.py` 同时传 `--native-scrm-port`、`--native-binding-id`、`--native-account-id`；已有部署不要重新生成。预检只读核对唯一有效的本机实例、工作台地址与作用域、注册绑定及在线状态。实际读取再核对微灵登录身份；不改写 SCRM 注册库或运行状态。缺少整段 `native_scrm` 时保留原账号模式，部分指定或校验失败不会回退到样本账号。
+
+切换须另行授权，SCRM 也须在 `continuous` 下启用 `MIDDLE_PLATFORM_WECOM_NATIVE_ONBOARDING`。此后群列表、成员和入站都使用运营账号；在工作台选择新群即可，不维护第二份群名单。目录读取与保存不授予新群外发权限。
+
+### 已有部署的重复发布
+
+不要重新运行上一版按提交号命名的一次性升级脚本。`managed_release.py` 面向 Windows 上已有的本机管理员工作台和独立源码 SCRM，要求运行工具的 Python 已安装 `psutil`，工作台子进程仍用原部署的解释器。SCRM 代码由独立仓库交付；当前提交、工作树、进程和启动回执均与目标匹配才跳过，版本不一致则在停机前要求先独立发布。不切 SCRM 分支、不重启 SCRM 或回调、不清空旧名单。
+
+每次在仓库外准备一份私有 JSON。下列字段是示例，提交必须替换为完整已审核 SHA；`scrm_receipt` 是实际进程的启动回执（`commit`、`port`、`pid`、`started_at` 为进程创建的 Unix 时间秒）。实例重启后不能复用旧回执。不要在清单中加入凭据。
+
+```json
+{
+  "version": 1,
+  "runtime": "C:/example/private/main-runtime",
+  "workbench_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "scrm_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "scrm_repository": "C:/example/scrm",
+  "scrm_receipt": "C:/example/private/scrm-receipt.json",
+  "native_scrm": {"listen_port": 18083, "binding_id": "synthetic-binding", "account_id": "synthetic-wecom-user"}
+}
+```
+
+```powershell
+python -B -X utf8 .scratch/workbench-main-switch/managed_release.py --manifest C:/example/private/release.json
+```
+
+- 默认只预检：临时解包目标 Git 快照，校验现有回执、文件、服务、原库和绑定，读取原生群和已授权群的成员，内存演练授权变化，运行前后端 `--check` 后清理临时目录。`preflight_only` 不等于发布成功；`idle` 仅为当时的观察，`matches_tracking_main` 仅比较本地远端跟踪引用。未选群不增加权限，现有开关、启用时间、撤销状态不应变化。
+- 另获部署授权、协调停止人工改配置后，使用已核对的干净 `origin/main` 检出和对应提交，在同一命令后加 `--apply`。实际执行会重新读取远端 `main`，拒绝并发发布；`--timeout` 默认 60 秒，空闲窗口内才切换。两端均已到位返回 `already_current`，不重复保存或重启。发布进程仅管理固定工作台端口，原 `TRADE_DATA_DIR` 必须是绝对路径且两库均在。
+- 先保留原代码快照并备份适配器、配置、授权所在库、管理库、库存和 SCRM 库。仅在工作台需要更新时重启它。工作台验收通过后，使用独立 SCRM 已有的配置保存接口启用接入并复查。该接口保存完整配置，可能同时将过期的磁盘 `client_id` 规范为已核实的当前在线值（`client_metadata_sync`）；其他设置漂移、写保护、身份不明均停止。禁止绕过登录和配置密码。切换不重放消息，也不保证切换窗口无延迟；回调和真实送达另行验收。
+- 回执和备份保存在运行目录同级的私有 `releases/<时间>/`。切换失败时，只有能确认进程归属、队列空闲和授权未被另行修改才自动回退。先恢复 SCRM 接入模式，工作台只撤销本次给授权补上的证明并记录新版本及审计，再启动旧配置；绝不覆盖整库。发现新操作、授权变化、锁残留或状态不明时，先核对运行回执、日志和备份，禁止直接重跑旧脚本、强行恢复授权或重投消息。
+
+### 其他工具
 
 以下 PowerShell 命令仅展示参数形式。`C:\example\private` 是占位目录，需要替换成已经核对并获准使用的私有配置位置；这些命令不会主动寻找实例。
 

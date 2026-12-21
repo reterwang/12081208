@@ -19,7 +19,7 @@ import excel_reply_backend
 import main_backend
 import wecom_members
 from middle_platform.wecom_group_outbound import WeComExecChannel
-from test_main_backend import deployment, write_json
+from test_main_backend import configure_operating_scrm, deployment, write_json
 from test_local_reply_backend import ReplyHarness
 from tests.test_group_posting_compliance import forbid_network
 from tests.test_sale_announcements import Sales
@@ -152,7 +152,7 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
     assert callable(getattr(service.backend, "supply_check", None))
     assert service.group_product_posts.test_route is None
     assert isinstance(service.sale_announcements.reader, excel_reply_backend.DorisSaleReader)
-    assert service.sale_configuration.active_route() is None
+    assert not service.sale_configuration.active_routes()
     assert service.group_whitelist.mode == ("production" if send_enabled else "test")
     assert service.group_replies.outbound.channel is None
     assert isinstance(service.sale_announcements.outbound.channel, WeComExecChannel) is send_enabled
@@ -184,7 +184,8 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
         "selections": [{"route": harness.route, "category": service.group_whitelist.mode, "outbound": group_outbound}]},
         "admin")
     monkeypatch.setattr(service.backend.supply_backend, "repair_pairings", Mock())
-    service.sale_configuration.activate({"route": harness.route, "enabled": True, "expected_version": 0}, "admin")
+    version = service.sale_configuration.snapshot()["activation_version"]
+    service.sale_configuration.activate({"route": harness.route, "enabled": True, "expected_version": version}, "admin")
     harness.clock.advance(1)
     text = "出 15 Pro 256G #小程序://侠客汇/AbC9"
     original = harness.event("sale-doris", text=text, sender="second-merchant")
@@ -210,14 +211,17 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
     record, = result["records"]
     assert record["confirmed"] and record["seller_uid"] == "701"
     assert not service.store.list("supply_bridge_pairing")
-    if send_enabled and group_outbound:
+    assert service.group_whitelist.permit(harness.route, sending=True) is group_outbound
+    assert service.group_whitelist.permit(harness.route, sending=True, purpose="sale_announcement")
+    assert not service.group_whitelist.permit(harness.route, sending=True, purpose="demand_reply")
+    if send_enabled:
         action, = result["actions"]
         assert action["status"] == "submitted"
         assert action["text"] == "秒出" and action["ai"] is False
         assert quotes == [{"conversation_id": harness.route["group_id"], "message_id": original["message_id"],
                            "text": action["text"]}]
     else:
-        assert record["reason"] == "群外发未开启" and not result["actions"] and not quotes
+        assert record["reason"] == "系统自动发送未开启" and not result["actions"] and not quotes
 
 
 def test_doris_default_reader_preserves_native_directory_and_refreshes_members(deployment, monkeypatch):
@@ -238,6 +242,39 @@ def test_doris_default_reader_preserves_native_directory_and_refreshes_members(d
     reader.assert_called_with(route, force_refresh=True)
 
 
+def test_doris_operating_account_does_not_inherit_sample_merchant_or_quote_authority(deployment, monkeypatch, tmp_path):
+    harness = ReplyHarness(deployment, monkeypatch)
+    configure_doris(deployment, alliance_onsale={"enabled": True, "refresh_seconds": 600,
+                                               "db_file": str(tmp_path / "alliance.sqlite3")})
+    selected = configure_operating_scrm(deployment, tmp_path)["selection"]
+    route = {"scope": harness.route["scope"], "account_id": selected["account_id"],
+             "binding_id": selected["binding_id"], "group_id": "R:operating"}
+
+    def post(endpoint, payload, timeout):
+        assert payload["client"] == 2
+        if payload["type"] == 11035:
+            return {"data": {"user_id": selected["account_id"]}}
+        assert payload["type"] == 11038
+        return {"data": {**payload["data"], "has_more": False, "room_list": [{"conversation_id": route["group_id"]}]}}
+
+    monkeypatch.setattr(wecom_members, "post_command", post)
+    monkeypatch.setattr(wecom_members, "probe_live_clients", lambda *args, **kwargs: 2)
+    application = excel_reply_backend.create_app(deployment["file"], recognizer=harness.recognizer, start_worker=False)
+    service = application.extensions["trade_service"]
+    assert service.test_purchase_quotes.endpoint.url == "http://127.0.0.1:18082"
+    assert service.backend.route == harness.route and not service.backend._startup_memberships
+    snapshot = service.group_whitelist.snapshot()
+    assert [row["route"] for row in snapshot["routes"]] == [route]
+    service.group_whitelist.save({"expected_version": snapshot["version"], "route_revision": snapshot["route_revision"],
+        "selections": [{"route": route, "category": "test"}]}, "synthetic-admin")
+    assert not service.group_whitelist.permit(harness.route)
+    assert not service.test_purchase_quotes.configured
+    merchant = service.backend.resolve_member("sender-original", route["group_id"])
+    assert merchant["merchant_id"] == "native-merchant:R:operating:sender-original"
+    assert not service.backend.resolve_member("sender-original", harness.route["group_id"])["approved"]
+    harness.ordinary_send.assert_not_called()
+
+
 @pytest.mark.parametrize("send_enabled,shortlink", [(True, False), (True, True), (False, True), (False, False)])
 def test_native_directory_and_outbound_are_independent_of_shortlink_generation(
         deployment, monkeypatch, send_enabled, shortlink):
@@ -253,12 +290,13 @@ def test_native_directory_and_outbound_are_independent_of_shortlink_generation(
     service = app.extensions["trade_service"]
     assert reader.group_directory.called and service.group_whitelist.snapshot()["available"]
     assert service.group_whitelist.mode == ("production" if send_enabled or shortlink else "test")
-    assert service.sale_configuration.active_route() is None
+    assert not service.sale_configuration.active_routes()
     assert isinstance(service.sale_announcements.outbound.channel, WeComExecChannel) is send_enabled
     assert service.group_replies.outbound.channel is None
     assert service.alliance_recall.live_since == service.posting.started_at
     if send_enabled and shortlink:
-        assert service.alliance_recall.outbound is service.sale_announcements.outbound
+        assert service.alliance_recall.outbound is not service.sale_announcements.outbound
+        assert isinstance(service.alliance_recall.outbound.channel, WeComExecChannel)
     else:
         assert not service.alliance_recall.live_transport and service.alliance_recall.outbound.channel is None
 

@@ -13,7 +13,8 @@ const values = {tracking_hours: 24, freshness_minutes: 30, group_interval_minute
   hourly_limit: 6, daily_limit: 30, fast_minutes: 10};
 const group = {route, name: '测试贸易群', enabled: false, version: 2, values: {...values}, work_start: '09:00',
   work_end: '21:00', outbound: false, modes: Object.fromEntries(Object.keys(values).map(name => [name,'inherit']))};
-const snapshot = {global: {route: null, version: 4, values, modes: {}}, routes: [group], activation_version: 1};
+const other = {...group, route: {...route, group_id: 'R:second'}, name: '另一贸易群', enabled: true};
+const snapshot = {global: {route: null, version: 4, values, modes: {}}, routes: [group, other], activation_version: 1};
 const records = {
   posts: [{event_id: 'one', message_id: 'original-1', source_text: '整条商品原帖', occurred_at: 99,
     commodity_id: 'item-1', commodity_title: '15 Pro 256G', short_link: 'link-1', merchant_id: 'store-1', seller_uid: 'uid-1'},
@@ -63,7 +64,8 @@ assert.equal(calls.at(-1)[0], '/api/workbench/sale-announcements');
 assert.match(render(), /通用配置/);
 assert.doesNotMatch(render(), /admin-sale-activate/);
 await selectGroup();
-assert.match(render(), /群外发关闭/);
+assert.match(render(), /可同时启用多个群/);
+assert.doesNotMatch(render(), /群外发关闭|请先停用/);
 assert.match(render(), /09:00–21:00/);
 assert.match(render(), /通用配置 v4 · 本群配置 v2/);
 assert.match(render(), /本群覆盖/);

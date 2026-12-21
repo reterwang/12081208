@@ -11,6 +11,7 @@ from middle_platform.config import Settings
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.server import create_app
 from middle_platform.store import TradeStore
+from middle_platform.wecom_group_whitelist import WeComGroupWhitelist
 from tests.test_trade_business import Backend, Clock, Messenger, Recognizer, product
 from tests.test_trade_sandbox_runtime import attach_model, input_message, run_ready, runtime_app
 from tests.test_trade_sandbox_state import product as sandbox_product
@@ -689,8 +690,11 @@ def test_alliance_onsale_lists_decoded_pool_rows(bridge):
     class FakePool:
         calls = []
 
-        def list_rows(self, *, limit=1000, offset=0, group_names=(), active_only=False):
-            self.calls.append((limit, offset, tuple(group_names), active_only))
+        def trade_groups(self):
+            return {"catalog-a": {"group_id": "catalog-a", "group_name": "侠客联盟麒麟贸易群"}}
+
+        def list_rows(self, *, limit=1000, offset=0, group_id=None, group_names=(), active_only=False):
+            self.calls.append((limit, offset, group_id, tuple(group_names), active_only))
             return {"source": "alliance_onsale", "dataset_id": "alliance-onsale-v1", "available": True,
                     "complete": True, "observed_at": 1000.0, "refreshed_at": 1000.0, "total_rows": 1,
                     "rows": [{"id": "2001", "seller_uid": "77", "price_fen": 280000, "price": 2800.0,
@@ -698,7 +702,7 @@ def test_alliance_onsale_lists_decoded_pool_rows(bridge):
                               "extracted": {"brand": "Apple", "model": "iPhone 15 Pro", "capacity": "256G",
                                             "color": "黑色", "condition": "靓机"},
                               "extraction_source": "model", "source": "external_view", "refreshed_at": 1000.0,
-                              "seller_group_id": "", "seller_group_name": "侠客联盟麒麟贸易群",
+                              "seller_group_id": "catalog-a", "seller_group_name": "侠客联盟麒麟贸易群",
                               "seller_group_state": 1, "seller_active_flag": 1, "seller_join_type": 1,
                               "seller_joined_time": "", "seller_left_time": ""}],
                     "limit": limit, "offset": offset, "truncated": False, "last_error": ""}
@@ -707,8 +711,27 @@ def test_alliance_onsale_lists_decoded_pool_rows(bridge):
         pool = FakePool()
 
     bridge.service.alliance_recall = FakeRecall()
+    route = {"scope": bridge.service.store.scope, "account_id": "fixture", "binding_id": "binding", "group_id": "R:a"}
+    entries = [{"route": route, "name": "侠客联盟麒麟贸易群"},
+               {"route": {**route, "group_id": "R:b"}, "name": "测试群"},
+               {"route": {**route, "group_id": "R:c"}, "name": "未授权"}]
+    whitelist = WeComGroupWhitelist(bridge.service.store, bridge.service.clock, "production", lambda: entries)
+    bridge.service.group_whitelist = whitelist
+    initial = whitelist.snapshot()
+    whitelist.save({"expected_version": initial["version"], "route_revision": initial["route_revision"],
+                    "selections": [{"route": entry["route"], "category": "off" if entry == entries[2] else "production"}
+                                   for entry in entries]}, "test")
     bridge.login()
-    response = bridge.client.get(PREFIX + "/alliance-onsale")
+    path = PREFIX + "/alliance-onsale"
+    configured = bridge.client.get(PREFIX + "/wecom-group-whitelist").json["routes"]
+    assert {row["route"]["group_id"]: row["trade_group_id"] for row in configured if "trade_group_id" in row} == {
+        "R:a": "catalog-a", "R:b": None}
+    chooser = bridge.client.get(path).json
+    assert not chooser["rows"] and {entry["group_id"] for entry in chooser["groups"]} == {"R:a", "R:b"}
+    assert not bridge.client.get(path + "?group_id=R:b").json["available"]
+    assert bridge.client.get(path + "?group_id=R:c").status_code == 403
+    assert not FakePool.calls
+    response = bridge.client.get(path + "?group_id=R:a")
     assert response.status_code == 200, response.text
     payload = response.json
     assert payload["enabled"] is True and payload["available"] is True
@@ -716,7 +739,7 @@ def test_alliance_onsale_lists_decoded_pool_rows(bridge):
     assert payload["rows"][0]["price"] == 2800.0
     assert payload["rows"][0]["extracted"]["model"] == "iPhone 15 Pro"
     assert payload["rows"][0]["seller_group_name"] == "侠客联盟麒麟贸易群"
-    assert FakePool.calls == [(1000, 0, ("侠客联盟麒麟贸易群",), True)]
+    assert FakePool.calls == [(1000, 0, "catalog-a", ("侠客联盟麒麟贸易群",), True)]
 
 
 def test_alliance_onsale_rejects_invalid_query_arguments(bridge):

@@ -74,7 +74,7 @@ class _LocalResponse(io.BytesIO):
 
 
 class WeComWorkbenchCase:
-    def __init__(self, directory, source, patch, forbidden):
+    def __init__(self, directory, source, patch, forbidden, *, instance_config=None):
         self.forbidden = forbidden
         self.trade = BridgeHarness(directory)
         self.trade.service.settings = replace(self.trade.service.settings, send_enabled=False)
@@ -106,6 +106,7 @@ class WeComWorkbenchCase:
             "MIDDLE_PLATFORM_WECOM_SENDER": BUYER, "MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT": TEXT,
             "MIDDLE_PLATFORM_WECOM_START_AT": self.start, "MIDDLE_PLATFORM_SCOPE": self.trade.settings.scope,
             "MIDDLE_PLATFORM_URL": ORIGIN,
+            **(instance_config or {}),
         }
         (state_dir / "customer_service_config.json").write_text(json.dumps(config), encoding="utf-8")
         (state_dir / "test.env").touch()
@@ -288,6 +289,58 @@ def test_wecom_continuous_group_text_reaches_the_same_workbench(wecom_workbench,
         (receipt["event_id"], receipt["batch_id"], sample["data"]["content"], sample["data"]["sender"],
          sample["data"]["send_time"], GROUP, ACCOUNT, "in")
         for sample, receipt in zip(originals, case.receipts, strict=True)]
+
+
+@pytest.mark.parametrize("mode,enabled", [("single_sample", True), ("continuous", False)])
+def test_native_onboarding_requires_explicit_continuous_ingress(wecom_workbench, mode, enabled):
+    case, patch = wecom_workbench
+    bridge = case.scrm.middle_platform_bridge()
+    assert bridge.settings()["MIDDLE_PLATFORM_WECOM_NATIVE_ONBOARDING"] is False
+    patch.setenv("MIDDLE_PLATFORM_WECOM_NATIVE_ONBOARDING", "true")
+    patch.setenv("MIDDLE_PLATFORM_WECOM_INGRESS_MODE", mode)
+    patch.setenv("MIDDLE_PLATFORM_WECOM_INGRESS_ENABLED", str(enabled).lower())
+    patch.setattr(case.scrm, "CONFIG", case.scrm.apply_instance_environment(case.scrm.CONFIG))
+    with pytest.raises(ValueError, match="native_onboarding_requires_continuous_ingress"):
+        bridge.settings()
+    assert not case.rows("middle_platform_source_outbox") and not case.receipts
+
+
+def test_native_onboarding_does_not_trust_partial_or_mismatched_authorization(wecom_workbench):
+    case, patch = wecom_workbench
+    case.scrm.CONFIG.update(MIDDLE_PLATFORM_WECOM_NATIVE_ONBOARDING=True,
+        MIDDLE_PLATFORM_WECOM_INGRESS_MODE="continuous", MIDDLE_PLATFORM_WECOM_SENDER="",
+        MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT="")
+    group = "R:outside-static-config"
+    now = int(case.trade.clock())
+    probe = {"type": "scrm.onboarding.v1", "scope": case.trade.settings.scope, "account_id": ACCOUNT,
+             "binding_id": BINDING, "group_id": group, "sender_id": BUYER, "occurred_at": now}
+    receipt = {**probe, "status": "non_employee", "epoch": "a" * 32}
+
+    def respond(request, timeout):
+        assert request.full_url == ORIGIN + "/api/events" and json.loads(request.data) == probe
+        assert request.get_header("Authorization") == case.trade.token("api")["Authorization"]
+        return io.BytesIO(json.dumps({**receipt, **change}).encode())
+
+    transport = Mock(side_effect=respond)
+    patch.setattr(case.scrm.middle_platform_bridge(), "transport", transport)
+    incoming = callback("probe-origin", now, conversation=group)
+    assert post_callback(case.scrm, incoming, address="192.0.2.1")[0] == 403
+    assert case.submit({**incoming, "client": CLIENT + 1})[0] == 403
+    assert case.submit({**incoming, "data": {**incoming["data"], "receiver": "another"}})[0] == 403
+    with patch.context() as mismatched:
+        mismatched.setenv("SCRM_BINDING_ID", "another")
+        assert case.submit(incoming)[0] == 503
+    assert case.submit(callback("probe-before-start", case.start, conversation=group)) == (200, b"ok")
+    transport.assert_not_called()
+    changes = [{"group_id": GROUP}, {"account_id": "another"}, {"binding_id": "another"},
+               {"sender_id": "another"}, {"occurred_at": now - 1}, {"type": "scrm.handoff.probe"},
+               {"status": "employee"}, {"status": "ready"}, {"epoch": None}, {"epoch": "invalid"}]
+    for index, change in enumerate(changes):
+        assert case.submit(callback(f"probe-{index}", now, conversation=group)) == (200, b"ok")
+    assert transport.call_count == len(changes)
+    assert not case.rows("messages") and not case.rows("middle_platform_source_outbox")
+    case.legacy.assert_not_called()
+    case.legacy_needs.assert_not_called()
 
 
 def test_trade_inbox_probe_verifies_source_identity_and_scope_without_admitting_an_event(wecom_workbench):

@@ -18,17 +18,23 @@
 | --- | --- |
 | 实例模式 | 在已核对的实例 `customer_service_config.json` 设 `trade_inbox_enabled: true`，保持 `messaging_channel` 为 `wecom`。`SCRM_TRADE_INBOX_ENABLED=1` 只用于单个隔离进程的启动覆盖，不设置为账号管理器的全局变量。 |
 | 登录与设备 | 启用现有正式登录及设备租约，复用该实例原配的账号管理器绑定、`SCRM_BINDING_ID`、`SCRM_WELING_USER_ID`、`SCRM_CLIENT_STATE_FILE` 与原回调。不要手填或复用另一绑定的 Client ID。保留原数据目录和数据库；缺少可核对的绑定时不显示其他群。 |
-| 现有入站路由 | 用 `MIDDLE_PLATFORM_WECOM_INGRESS_ENABLED=true`、`MIDDLE_PLATFORM_WECOM_INGRESS_MODE=continuous`、`MIDDLE_PLATFORM_SCOPE`、`MIDDLE_PLATFORM_WECOM_GROUP`、`MIDDLE_PLATFORM_WECOM_START_AT` 显式指定现有路由。单样本发送人和样本文本两项留空。首版沿用每个实例一个精确授权群的交接契约，不从群名、聊天记录或前端拓展路由。 |
+| 现有入站路由 | 用 `MIDDLE_PLATFORM_WECOM_INGRESS_ENABLED=true`、`MIDDLE_PLATFORM_WECOM_INGRESS_MODE=continuous`、`MIDDLE_PLATFORM_SCOPE`、`MIDDLE_PLATFORM_WECOM_GROUP`、`MIDDLE_PLATFORM_WECOM_START_AT` 显式指定现有路由。单样本发送人和样本文本两项留空。保留原群；要从工作台管理多群收件，另须满足下述原生接入条件。 |
 | 工作台交接 | `MIDDLE_PLATFORM_URL` 指向接收 `/api/events` 的已核准后端，`MIDDLE_PLATFORM_WORKBENCH_URL` 设为「商户运营 AI 工作台」前端的源站（不含 `/ui` 路径）。入口缺配置时不可点击，不跳到后端简版。同端口使用获准的验收运行器时，两项填相同源站，沿用 `--resume --ui-only --wecom-ingress`。`MIDDLE_PLATFORM_API_KEY` 用现有私有启动环境注入；接收白名单须同一 scope、账号、绑定、群及运行模式。不要将密钥或真实群目录写进仓库。 |
 | 外发 | 联调期间旧自动和通用外发门禁保持关闭：工作台 `TRADE_SEND_ENABLED`、`TRADE_POSTING_REMINDERS_ENABLED`、`TRADE_WECOM_TEST_QUOTE_ENABLED` 与 SCRM `MIDDLE_PLATFORM_EXECUTOR_ENABLED`、`MIDDLE_PLATFORM_WECOM_POSTING_REMINDERS_ENABLED`、`MIDDLE_PLATFORM_WECOM_TEST_QUOTE_ENABLED` 都不为联调开启。只有声明了人工外发授权且 `send_mode` 为 `live`、设备租约有效、绑定企微在线时，才用 A 人工回复。 |
 
 顶栏「工作台在线」只表示同范围、同凭据的入站路径已观测可用，不代表某条消息已交接；企微状态独立验证实际绑定客户端。只有排队且仍符合路由和入站时间起点的文本才会在恢复时补交接，保留原时间与事件标识，不回扫历史；补同步只供查看和判定。查看 backlog 中的「待核对」，不要为清空它而回放历史或重发人工回复。
 
+### 工作台管理多群收件
+
+仅在获准的受管部署中一次性启用[原生群接入](../../docs/integrations.md#受管原生群接入)：工作台后端显式设置 `native_group_onboarding: true`，SCRM 在上述 `continuous` 配置上显式设置 `MIDDLE_PLATFORM_WECOM_NATIVE_ONBOARDING=true`。两端须支持 `scrm.onboarding.v1`，来源凭据、作用域、账号、绑定和原生目录均须可核实。`local_main_inbox.py` 会过滤父进程的 `MIDDLE_PLATFORM_*`，使用该启动器时须核对目标实例 `customer_service_config.json` 中的布尔值 `"MIDDLE_PLATFORM_WECOM_NATIVE_ONBOARDING": true`，不能只设父进程变量。单样本、未启用或旧版实例不会自动切换。
+
+此后只在工作台选择群。不要把新群追加到 `MIDDLE_PLATFORM_WECOM_GROUP` 或客服、挑货的 `group_whitelist`；原群的人工收件、样本和发送授权不随之扩大。每条合格的本机 `11041` 新文本先由 SCRM 携来源凭据向 `/api/events` 提交路由、发件人和时间预检，不含原文。只有回显一致、返回有效接管批次且身份为 `non_employee` 或 `review` 时才排队交接，待核不等于获批。未选群、预检失败或断连时不回退到旧自动处理；已排队的重试和重启恢复标为补同步，不补发历史。
+
 ### 本机只读入口
 
 单机受管企微试点可由启动器仅对指定实例同时设置 `SCRM_TRADE_INBOX_ENABLED=1` 和 `SCRM_TRADE_INBOX_LOCAL_READ_ONLY=1`。管理器仍打开原回环端口的裸 URL，不传账号或令牌。该模式只显示既有授权群的聊天和已缓存图像，不执行网页已读写入、发送、技术设置或历史图片补抓；其他会话仍留在原库。原生回调的设备授权不变，新回调仍按原绑定处理。回环和同源校验不是 Windows 用户身份认证；此模式仅用于获准的单机，不向局域网开放或经反向代理对外暴露。
 
-本机只读试点沿用原工作台的认证入站及事件回执，不走新版探测，不声称具有补同步保障。必须核对同一回调、绑定、数据库、已授权群、入站起点、工作台及来源凭据；默认禁止外发与提醒，拒绝把标有恢复语义的待发记录交给旧工作台。试点模式不迁移已有数据库。用相同启动环境加 `--check-local-trade-inbox` 可先校验，不启动监听；切换前另做一致备份并保留旧启动入口。只关环境开关不等于安全回退。
+未启用原生群接入时，本机只读试点沿用原工作台的认证入站及事件回执，不走新版探测，不声称具有补同步保障。必须核对同一回调、绑定、数据库、已授权群、入站起点、工作台及来源凭据；默认禁止外发与提醒，拒绝把标有恢复语义的待发记录交给旧工作台。试点模式不迁移已有数据库。用相同启动环境加 `--check-local-trade-inbox` 可先校验，不启动监听；切换前另做一致备份并保留旧启动入口。只关环境开关不等于安全回退。
 
 单独获准测试求购引用回复时，才在上述原实例额外启用 `SCRM_TRADE_INBOX_LOCAL_TEST_QUOTE=1`，并配置 `MIDDLE_PLATFORM_WECOM_TEST_QUOTE_ENABLED=true`、同一个授权群和独立的 `MIDDLE_PLATFORM_WECOM_TEST_QUOTE_KEY_FILE`。网页仍只读；唯一机器接口为 `POST /v1/channel/wecom-test-purchase-quote`，拒绝浏览器请求和不明确的认证头。发送前重核绑定、当前客户端资料、原生入站及一次提交记录，其他执行器与提醒仍关闭。原生 `11035` 同步资料回包若未回显 `type`，须有严格整数或字符串 `200` 的成功码；显式类型、客户端、账号及错误状态仍核对。超时、不明和已失败记录不自动重试。完整本机适配与合成验证见[本机工作台工具](../../.scratch/workbench-main-switch/README.md)。
 

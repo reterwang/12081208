@@ -26,6 +26,7 @@ const GROUP_WHITELIST_PATH = "/api/workbench/wecom-group-whitelist";
 const GLOBAL_EMPLOYEES_PATH = "/api/workbench/wecom-global-employees";
 const GROUP_WHITELIST_LABELS = {off: "不参与", test: "测试群", production: "正式群"};
 const GROUP_WHITELIST_MODES = {test: "测试模式", production: "正式模式"};
+const GROUP_WHITELIST_HELP = "新群默认只收件。成交播报和求购自动回复分别授权，关闭收件会暂停两项。仅商户主动 @小助手 才自动回复求购。重新开启不补发历史消息。";
 const WECOM_RULE_PATH = "/api/workbench/wecom-group-rules";
 const SALE_PATH = "/api/workbench/sale-announcements";
 const SALE_TYPES = {normal: "普通成交", fast: "快速成交", purchase: "引导求购", restock: "引导补货"};
@@ -377,17 +378,15 @@ function renderSales(ctx) {
   const editor = (name, label) => saleField(ctx, store, name, label, busy || !editable);
   const read = button(ctx, snapshot ? "重新读取配置" : "读取成交播报", "admin-sale-read", {disabled: busy});
   const error = store.error ? `<p class="form-error" role="alert">${escape(ctx, store.error)}</p>` : "";
-  const header = `<div class="admin-card-heading"><div><h2 id="sale-title">成交播报</h2><p class="muted">核实付款后引用商品原帖。每次可启用一个群，按本群工作时间发送。</p></div>${read}</div>`;
+  const header = `<div class="admin-card-heading"><div><h2 id="sale-title">成交播报</h2><p class="muted">核实付款后引用本群商品原帖。可同时启用多个群，各群独立计时和限频，与群接入页共用同一开关。</p></div>${read}</div>`;
   const opening = `<section class="card admin-policy-card admin-sale" aria-labelledby="sale-title">${header}${error}`;
   if (!snapshot) return opening + "</section>";
-  const active = snapshot.routes.find(item => item.enabled);
   const activation = entry && editable ? button(ctx, entry.enabled ? "停用成交播报" : "按已保存配置启用", "admin-sale-activate", {
-    data: {enabled: String(!entry.enabled)}, disabled: busy || (active && active !== entry),
-    disabledReason: active && active !== entry ? `请先停用 ${active.name}` : "正在处理请求",
+    data: {enabled: String(!entry.enabled)}, disabled: busy, disabledReason: "正在处理请求",
   }) : "";
   return `${opening}${select(ctx, "配置范围", "sale_scope", scopes, scope, `data-action="admin-input" data-draft="sale"${busy ? " disabled" : ""}`)}
     ${entry ? `<div class="admin-card-footer"><span>${ctx.badge(entry.enabled ? "已启用" : "已停用", entry.enabled ? "brand" : "muted")}
-      北京时间 ${escape(ctx, entry.work_start)}–${escape(ctx, entry.work_end)}${entry.intake === false ? " · 群收件关闭" : ""}${entry.outbound === false ? " · 群外发关闭" : ""}</span>${activation}</div>`
+      北京时间 ${escape(ctx, entry.work_start)}–${escape(ctx, entry.work_end)}${entry.intake === false ? " · 群收件关闭，暂停播报" : ""}</span>${activation}</div>`
     : `<p class="admin-help">${snapshot.routes.length ? "继承通用配置的群将使用下方设置。选择群可逐项覆盖、启停并查看记录。" : "暂无已获准的群。"}</p>`}
     <p class="admin-help">通用配置 v${escape(ctx, snapshot.global.version)}${entry ? ` · 本群配置 v${escape(ctx, entry.version)}` : ""}${entry?.activated_at ? ` · 本次启用 ${escape(ctx, ctx.formatTime(entry.activated_at, true))}` : ""}</p>
     <form class="admin-sale-form">
@@ -440,6 +439,10 @@ async function useSales(ctx, action, element) {
     else {
       store.snapshot = result;
       selectSaleScope(store, scope);
+      if (suffix === "/activation" && ui(ctx).groupWhitelist?.snapshot) {
+        ui(ctx).groupWhitelist.stale = true;
+        ui(ctx).groupWhitelist.feedback = {text: "成交播报开关已变化，请刷新群白名单。", tone: "warning"};
+      }
       if (options) ctx.toast(suffix ? "已更新成交播报启停状态" : "已保存成交播报配置");
     }
   } catch (error) {
@@ -909,10 +912,10 @@ function renderWecomRules(ctx) {
       ? "当前只查本群 CSV 样本库存。首查规则启用后，符合条件的新求购会按下方设置引用回复，可选随后单独 @ 求购人。"
       : "当前只查本群 CSV 样本库存。结果引用求购原消息，只有工作台预览，不发送。") : ""}
     ${entry?.inventory_source === "group_message" ? notice(ctx, "当前只匹配本群商品帖形成的商家自报货源，不查询其他库存；请核对原帖和实时可售情况。自动回复仍须满足现有启用设置及发送门禁。") : ""}
-    ${store.snapshot?.alliance_onsale?.enabled ? notice(ctx, `联盟在架回查：本地镜像 ${escape(ctx, String(store.snapshot.alliance_onsale.pool?.total_rows ?? 0))} 条 · ${store.snapshot.alliance_onsale.pool?.available ? "已导出" : "导出异常"} · ${store.snapshot.alliance_onsale.pool?.complete ? "覆盖完整" : "覆盖不完整"}${store.snapshot.alliance_onsale.pool?.last_error ? ` · ${escape(ctx, store.snapshot.alliance_onsale.pool.last_error)}` : ""}。外发受群「外发」开关与求购工作时间约束。`) : ""}
+    ${store.snapshot?.alliance_onsale?.enabled ? notice(ctx, `联盟在架回查：全量镜像 ${escape(ctx, String(store.snapshot.alliance_onsale.pool?.total_rows ?? 0))} 条 · ${store.snapshot.alliance_onsale.pool?.available ? "已导出" : "导出异常"} · ${store.snapshot.alliance_onsale.pool?.complete ? "覆盖完整" : "覆盖不完整"}${store.snapshot.alliance_onsale.pool?.last_error ? ` · ${escape(ctx, store.snapshot.alliance_onsale.pool.last_error)}` : ""}。仅推荐发布到本群的商品，回复受本群「求购自动回复」开关与工作时间约束。`) : ""}
     ${entry ? `${select(ctx, "授权路由", "rule_route", options, store.route, `data-action="admin-input" data-draft="wecom-rules"${busy ? " disabled" : ""}`)}
       <form class="admin-wecom-rule-form">
-        ${entry.window_only ? `<p class="admin-help">仅设置本群的联盟在架求购回复时段；不改变收件、外发开关或样本货源规则。</p>
+        ${entry.window_only ? `<p class="admin-help">仅设置本群的工作时段；不改变收件、成交播报、求购自动回复开关或样本货源规则。</p>
         <div class="admin-field-grid">${["work_start", "work_end"].map((name) => field(ctx, WECOM_RULE_FIELDS[name], name, store.draft[name], {required: true, disabled, draft: "wecom-rules"})).join("")}</div>` : `
         <div class="admin-field-grid">${Object.entries(WECOM_RULE_FIELDS).map(([name, label]) => field(ctx, label, name, store.draft[name], {type: name.startsWith("work_") ? "text" : "number", required: true, min: name.startsWith("work_") ? undefined : 1, disabled, draft: "wecom-rules"})).join("")}</div>
         ${entry.inventory_source ? `${select(ctx, "引用回复时是否 @ 求购人", "purchase_reply_mention",
@@ -1741,6 +1744,7 @@ const canEditGroupWhitelist = (ctx, store) => currentGroupWhitelist(ctx, store) 
 const groupWhitelistChanges = (store) => list(store.snapshot?.routes).filter((entry) => {
   const draft = store.draft.get(groupSendKey(entry.route));
   return draft?.category !== entry.category || draft?.intake !== entry.intake || draft?.outbound !== entry.outbound
+    || draft?.sale_announcement !== entry.sale_announcement || draft?.demand_reply !== entry.demand_reply
     || entry.status === "confirmation_required";
 });
 const groupWhitelistStatus = (changes) => changes.length ? `${changes.length} 个路由的分组尚未保存` : "未修改分组";
@@ -1755,28 +1759,38 @@ function readGroupWhitelist(value) {
     const route = patrolRoute(entry?.route);
     if (!route?.group_id.startsWith("R:") || route.group_id.length <= 2 || typeof entry.name !== "string"
         || typeof entry.category !== "string" || !Object.hasOwn(GROUP_WHITELIST_LABELS, entry.category) || typeof entry.active !== "boolean"
-        || typeof entry.intake !== "boolean" || typeof entry.outbound !== "boolean" || groupIds.has(route.group_id)) return null;
+        || typeof entry.intake !== "boolean" || typeof entry.outbound !== "boolean"
+        || entry.sale_announcement !== undefined && typeof entry.sale_announcement !== "boolean"
+        || entry.demand_reply !== undefined && typeof entry.demand_reply !== "boolean" || groupIds.has(route.group_id)) return null;
     groupIds.add(route.group_id);
     routes.push({route, name: entry.name, category: entry.category, active: entry.active, status: entry.status,
       intake: entry.intake, outbound: entry.outbound,
+      sale_announcement: entry.sale_announcement ?? false, demand_reply: entry.demand_reply ?? entry.outbound,
       member_count: Number.isSafeInteger(entry.member_count) && entry.member_count >= 0 ? entry.member_count : null,
-      business_identity: entry.business_identity});
+      business_identity: entry.business_identity, trade_group_id: entry.trade_group_id});
   }
   return {mode: value.mode, version: value.version, route_revision: value.route_revision, native: value.native === true, routes};
 }
 
 function applyGroupWhitelist(store, snapshot) {
   store.snapshot = snapshot;
-  store.draft = new Map(list(snapshot?.routes).map(({route, category, intake, outbound}) =>
-    [groupSendKey(route), {category, intake, outbound}]));
+  store.draft = new Map(list(snapshot?.routes).map(({route, category, intake, outbound, sale_announcement, demand_reply}) =>
+    [groupSendKey(route), {category, intake, outbound, sale_announcement, demand_reply}]));
   store.stale = false;
 }
 
 function groupWhitelistEffective(state, active, native) {
   if (state === "confirmation_required") return {label: "待重新确认", tone: "warning"};
-  if (state === "handoff_unverified") return {label: "已选择，交接待核", tone: "warning"};
+  if (state === "intake_disabled") return {label: "已授权，收件关闭", tone: "neutral"};
+  if (state === "handoff_unverified") return {label: "已授权，最近未核实交接", tone: "warning"};
   if (active) return {label: native ? "已接管" : "在白名单内", tone: "brand"};
   return {label: "不参与", tone: "neutral"};
+}
+
+function groupSwitches(ctx, route, draft, editable) {
+  const toggle = (field, title) => `<label class="admin-toggle-label"><input type="checkbox" name="${field}" data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, groupSendKey(route))}" aria-label="${escape(ctx, route.group_id)} ${title}"${draft?.[field] ? " checked" : ""}${editable && draft?.category !== "off" ? "" : " disabled"}><span>${title}</span></label>`;
+  return `<div class="admin-group-switches">${toggle("intake", "收件")}${toggle("sale_announcement", "成交播报")}${toggle("demand_reply", "求购自动回复")}
+    <details><summary>其他外发 · ${draft?.outbound ? "开" : "关"}</summary>${toggle("outbound", "允许人工群发、到货提醒等")}</details></div>`;
 }
 
 function renderGroupWhitelist(ctx) {
@@ -1791,38 +1805,37 @@ function renderGroupWhitelist(ctx) {
   const native = snapshot?.native === true;
   const identityNote = (identity) => ({pending: "商户身份后端未就绪", requires_member_approval: "业务身份须逐人核准",
     sample: "仅原群样本身份，非真实商户后端"}[identity] || "");
-  const rows = list(snapshot?.routes).filter(({route, name}) => `${name} ${route.group_id}`.toLowerCase().includes(query)).map(({route, name, category, active, status: state, member_count: count, business_identity: identity, intake, outbound}) => {
+  const tradeLabel = id => id === undefined ? "" : `<small class="admin-cell-meta">贸易群 ID：${id ? escape(ctx, id) : "待核实，不借用其他群货盘"}</small>`;
+  const visible = list(snapshot?.routes).filter(({route, name, trade_group_id}) => `${name} ${route.group_id} ${trade_group_id || ""}`.toLowerCase().includes(query));
+  const rows = native ? [] : visible.map(({route, name, category, active, status: state, trade_group_id, business_identity: identity}) => {
     const key = groupSendKey(route);
     const draft = store.draft.get(key);
-    const adjustment = native ? `<label><input type="checkbox" data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" ${draft?.category === snapshot.mode ? "checked" : ""}${editable ? "" : " disabled"}> 纳入 ${escape(ctx, route.group_id)}</label>` : [
+    const adjustment = [
       select(ctx, "分组草稿", "whitelist_category", options, draft?.category,
         `data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" aria-label="调整 ${escape(ctx, route.group_id)}（${escape(ctx, route.account_id)} / ${escape(ctx, route.binding_id)}）的分组"${editable ? "" : " disabled"}`),
-      `<label class="admin-toggle-label"><input type="checkbox" name="intake" data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" aria-label="允许 ${escape(ctx, route.group_id)} 收件"${draft?.intake ? " checked" : ""}${editable ? "" : " disabled"}><span>收件</span></label>`,
-      `<label class="admin-toggle-label"><input type="checkbox" name="outbound" data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" aria-label="允许向 ${escape(ctx, route.group_id)} 外发"${draft?.outbound ? " checked" : ""}${editable ? "" : " disabled"}><span>外发</span></label>`,
+      groupSwitches(ctx, route, draft, editable),
     ].join("");
     const effective = groupWhitelistEffective(state, active, native);
     const note = identityNote(identity);
-    return [`<strong>${escape(ctx, name || route.group_id)}</strong>${patrolScope(ctx, route)}${native ? `<small>人数：${count ?? "未知"}</small>` : ""}`,
+    return [`<strong>${escape(ctx, name || route.group_id)}</strong>${patrolScope(ctx, route)}${tradeLabel(trade_group_id)}`,
       escape(ctx, GROUP_WHITELIST_LABELS[category]),
-      ctx.badge(effective.label, effective.tone) + (note ? `<small>${note}</small>` : ""),
+      ctx.badge(effective.label, effective.tone) + (note ? `<small>${note}</small>` : "") + (canConfigure ? "" : groupSwitches(ctx, route, draft, false)),
       ...(canConfigure ? [adjustment] : [])];
   });
-  const selected = native ? list(snapshot?.routes).filter((entry) => store.draft.get(groupSendKey(entry.route))?.category === snapshot.mode
-      || entry.status === "confirmation_required") : [];
-  const chips = selected.map(({route, name, active, status: state, business_identity: identity}) => {
+  const included = entry => store.draft.get(groupSendKey(entry.route))?.category !== "off";
+  const selected = native ? list(snapshot?.routes).filter(included) : [];
+  const chips = selected.map(({route, name, active, status: state, trade_group_id, business_identity: identity}) => {
     const effective = groupWhitelistEffective(state, active, true);
     const note = identityNote(identity);
-    return `<span class="admin-group-chip"><strong>${escape(ctx, name || route.group_id)}</strong><small>${escape(ctx, route.group_id)} · ${effective.label}${note ? ` · ${note}` : ""}</small></span>`;
+    const draft = store.draft.get(groupSendKey(route));
+    return `<span class="admin-group-chip"><strong>${escape(ctx, name || route.group_id)}</strong><small>企微群 ID：${escape(ctx, route.group_id)} · ${effective.label}${note ? ` · ${note}` : ""}</small>${tradeLabel(trade_group_id)}<small>收件${draft.intake ? "开" : "关"} · 成交${draft.sale_announcement ? "开" : "关"} · 求购${draft.demand_reply ? "开" : "关"} · 其他外发${draft.outbound ? "开" : "关"}</small></span>`;
   }).join("");
-  const pickerItems = native ? list(snapshot?.routes).filter(({route, name}) => `${name} ${route.group_id}`.toLowerCase().includes(query)).sort((left, right) => {
-    const leftChecked = store.draft.get(groupSendKey(left.route))?.category === snapshot.mode;
-    const rightChecked = store.draft.get(groupSendKey(right.route))?.category === snapshot.mode;
-    return Number(rightChecked) - Number(leftChecked);
-  }).map(({route, name, active, status: state, member_count: count}) => {
+  const pickerItems = native ? visible.sort((left, right) => Number(included(right)) - Number(included(left))).map(({route, name, active, status: state, member_count: count}) => {
     const key = groupSendKey(route);
-    const checked = store.draft.get(key)?.category === snapshot.mode;
     const effective = groupWhitelistEffective(state, active, true);
-    return `<li><label class="admin-checkbox"><input type="checkbox" data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" aria-label="纳入 ${escape(ctx, name || route.group_id)}（${escape(ctx, route.group_id)}）"${checked ? " checked" : ""}${editable ? "" : " disabled"}><span>${escape(ctx, name || route.group_id)}<small class="admin-cell-meta">${escape(ctx, route.group_id)} · 人数：${count ?? "未知"} · ${effective.label}</small></span></label>${ctx.badge(effective.label, effective.tone)}</li>`;
+    const draft = store.draft.get(key);
+    const checked = draft.category !== "off";
+    return `<li><label class="admin-checkbox"><input type="checkbox" data-action="admin-input" data-draft="group-whitelist" data-route-key="${escape(ctx, key)}" aria-label="纳入 ${escape(ctx, name || route.group_id)}（${escape(ctx, route.group_id)}）"${checked ? " checked" : ""}${editable ? "" : " disabled"}><span>${escape(ctx, name || route.group_id)}<small class="admin-cell-meta">${escape(ctx, route.group_id)} · 人数：${count ?? "未知"} · ${effective.label}</small></span></label>${checked ? groupSwitches(ctx, route, draft, editable) : ""}</li>`;
   }) : [];
   const changes = groupWhitelistChanges(store);
   const status = busy === "read" ? "正在读取群白名单…" : busy === "save" ? "正在核对群白名单保存结果…"
@@ -1832,7 +1845,7 @@ function renderGroupWhitelist(ctx) {
       ${selected.length ? `<p class="admin-group-chips" aria-label="已选群">${chips}</p>` : `<p class="admin-help">尚未勾选任何群。</p>`}
       ${canConfigure ? button(ctx, store.pickerOpen ? "收起群列表" : "添加 / 调整群", "admin-group-whitelist-picker", {className: "ghost admin-desktop-write", disabled: !editable, disabledReason: stale ? "请先刷新群白名单" : "正在处理请求"}) : ""}
       <div class="admin-group-picker"${store.pickerOpen ? "" : " hidden"}>
-        ${field(ctx, "按群名或原生群 ID 搜索", "group_query", store.query || "", {type: "search", draft: "group-whitelist-query"})}
+        ${field(ctx, "按群名、企微群 ID 或贸易群 ID 搜索", "group_query", store.query || "", {type: "search", draft: "group-whitelist-query"})}
         <ul class="admin-patrol-roster" aria-label="可勾选接入的群">${pickerItems.join("") || "<li>没有匹配的群</li>"}</ul>
       </div>` : "";
   return `<section class="card admin-policy-card admin-group-whitelist" aria-labelledby="admin-group-whitelist-title" aria-busy="${Boolean(connected && busy)}">
@@ -1842,7 +1855,7 @@ function renderGroupWhitelist(ctx) {
       : notice(ctx, "仅连接中台时可读取群白名单；本地演练不能配置正式接入范围。")}
     ${store.pending?.length ? `<ul>${store.pending.map(({route, name}) => `<li>${escape(ctx, name)} · ${patrolScope(ctx, route)} · 已保存，目录待核</li>`).join("")}</ul>` : ""}
     ${connected && snapshot ? `${native ? nativePanel : `${table(ctx, ["已授权路由", stale ? "上次保存分组" : "已保存分组", stale ? "上次白名单状态" : "当前模式白名单", ...(canConfigure ? ["调整分组"] : [])], rows, "没有可配置的授权群路由")}`}
-      <p class="admin-help">测试群与正式群收件、外发能力一致，区别只在用途。外发默认关闭，逐群开启后仍须遵守独立的规则和发送开关。保存不启用规则、不回放历史、不发送消息。</p>
+      <p class="admin-help">${GROUP_WHITELIST_HELP}</p>
       ${canConfigure ? `<footer class="admin-card-footer"><span class="muted" data-whitelist-status role="status">${groupWhitelistStatus(changes)}</span>${button(ctx, "核对后保存", "admin-group-whitelist-confirm", {className: "primary admin-desktop-write", disabled: !editable || !changes.length, disabledReason: stale ? "请先刷新群白名单" : "没有修改或正在处理请求"})}</footer>`
         : '<p class="admin-help">仅电脑端管理员可以修改分组。</p>'}` : ""}
   </section>`;
@@ -1895,26 +1908,31 @@ function confirmGroupWhitelist(ctx, store) {
   const draft = new Map(store.draft);
   const selections = snapshot.routes.map(({route}) => {
     const row = draft.get(groupSendKey(route));
-    return {route, category: row.category, intake: row.intake, outbound: row.outbound};
+    return {route, category: row.category, intake: row.intake, outbound: row.outbound,
+      sale_announcement: row.sale_announcement, demand_reply: row.demand_reply};
   });
   const productionChange = changes.some(({route, category}) => category === "production"
     || draft.get(groupSendKey(route))?.category === "production");
-  const outboundChange = changes.some(({route, outbound}) => outbound || draft.get(groupSendKey(route))?.outbound);
-  const label = (route) => {
-    const row = draft.get(groupSendKey(route));
-    return `${GROUP_WHITELIST_LABELS[row.category]} · ${row.intake ? "收件开" : "收件关"} · ${row.outbound ? "外发开" : "外发关"}`;
-  };
-  const rows = changes.map(({route, name, category, intake, outbound}) => [`<strong>${escape(ctx, name || route.group_id)}</strong>${patrolScope(ctx, route)}`,
-    `${GROUP_WHITELIST_LABELS[category]} · ${intake ? "收件开" : "收件关"} · ${outbound ? "外发开" : "外发关"}`,
-    label(route)]);
+  const outboundChange = changes.some(entry => {
+    const row = draft.get(groupSendKey(entry.route));
+    return row.intake && ["sale_announcement", "demand_reply"].some(field => row[field]
+      && (!entry.intake || !entry[field] || entry.category !== row.category || entry.status === "confirmation_required"));
+  });
+  const otherChange = changes.some(entry => !entry.outbound && draft.get(groupSendKey(entry.route)).outbound);
+  const label = row => row.category === "off" ? GROUP_WHITELIST_LABELS.off :
+    `${GROUP_WHITELIST_LABELS[row.category]} · 收件${row.intake ? "开" : "关"} · 成交${row.sale_announcement ? "开" : "关"} · 求购${row.demand_reply ? "开" : "关"} · 其他外发${row.outbound ? "开" : "关"}`;
+  const rows = changes.map(entry => [`<strong>${escape(ctx, entry.name || entry.route.group_id)}</strong>${patrolScope(ctx, entry.route)}`,
+    label(entry), label(draft.get(groupSendKey(entry.route)))]);
   ctx.openModal({title: "确认企微群白名单变更", subtitle: `当前运行模式：${GROUP_WHITELIST_MODES[snapshot.mode]}（只读）`,
-    body: `${productionChange ? notice(ctx, "本次变更涉及正式群，请逐一核对接收账号、绑定、群及作用域。", "warning") : ""}${outboundChange ? notice(ctx, "本次变更开启群外发开关，视为对该群外发的运营授权；发送仍受独立规则与发送开关约束。", "warning") : ""}
-      ${table(ctx, ["已授权路由", "修改前", "修改后"], rows)}${notice(ctx, "仅保存分组，不开启规则、不回放历史，也不发送消息。")}`,
+    body: `${productionChange ? notice(ctx, "本次变更涉及正式群，请逐一核对接收账号、绑定、群及作用域。", "warning") : ""}${outboundChange ? notice(ctx, "本次变更开启成交播报或求购自动回复，仍受系统停发、工作时段和发送前核验约束。", "warning") : ""}
+      ${otherChange ? notice(ctx, "本次还允许其他外发，包括人工群发、到货提醒等。此权限不控制成交播报或求购自动回复。", "warning") : ""}
+      ${table(ctx, ["已授权路由", "修改前", "修改后"], rows)}${notice(ctx, "保存后开关立即生效，不补发历史消息。")}`,
     footer: footer(ctx, productionChange ? "确认保存正式群变更" : "确认保存分组"), onSubmit: async () => {
       if (!canEditGroupWhitelist(ctx, store) || store.snapshot !== snapshot
-          || selections.some(({route, category, intake, outbound}) => {
+          || selections.some(({route, category, intake, outbound, sale_announcement, demand_reply}) => {
             const row = store.draft.get(groupSendKey(route));
-            return row?.category !== category || row?.intake !== intake || row?.outbound !== outbound;
+            return row?.category !== category || row?.intake !== intake || row?.outbound !== outbound
+              || row?.sale_announcement !== sale_announcement || row?.demand_reply !== demand_reply;
           })) {
         throw new Error("白名单、分组或会话已变化，请关闭后重新核对。");
       }
@@ -1927,14 +1945,16 @@ function confirmGroupWhitelist(ctx, store) {
         const saved = readGroupWhitelist(await ctx.api(GROUP_WHITELIST_PATH, {method: "PUT", body}));
         if (!currentGroupWhitelist(ctx, store)) return;
         if (!saved || saved.mode !== snapshot.mode || saved.route_revision !== snapshot.route_revision || saved.version <= snapshot.version
-            || saved.routes.length !== selections.length || saved.routes.some(({route, category, intake, outbound}) => {
+            || saved.routes.length !== selections.length || saved.routes.some(({route, category, intake, outbound, sale_announcement, demand_reply}) => {
               const row = draft.get(groupSendKey(route));
-              return row?.category !== category || row?.intake !== intake || row?.outbound !== outbound;
+              return row?.category !== category || row?.intake !== intake || row?.outbound !== outbound
+                || row?.sale_announcement !== sale_announcement || row?.demand_reply !== demand_reply;
             })) {
           throw new Error("unverified whitelist save");
         }
         applyGroupWhitelist(store, saved);
-        store.feedback = {text: "已核实群分组保存结果，未开启规则或发送消息。", tone: "brand"};
+        delete ui(ctx).sales;
+        store.feedback = {text: "已核实群分组保存结果及各群开关。", tone: "brand"};
       } catch (error) {
         if (!currentGroupWhitelist(ctx, store)) return;
         store.stale = true;
@@ -1956,7 +1976,8 @@ function updateGroupWhitelistDraft(ctx, element, value) {
   if (!canEditGroupWhitelist(ctx, store) || !store.draft.has(key)) return;
   const draft = { ...store.draft.get(key) };
   if (typeof value === "boolean") {
-    if (element.name === "intake" || element.name === "outbound") {
+    if (["intake", "sale_announcement", "demand_reply", "outbound"].includes(element.name)) {
+      if (draft.category === "off") return;
       draft[element.name] = value;
     } else if (store.snapshot?.native) {
       draft.category = value ? store.snapshot.mode : "off";
@@ -1968,7 +1989,10 @@ function updateGroupWhitelistDraft(ctx, element, value) {
   } else {
     return;
   }
+  if (draft.category === "off") Object.assign(draft, {intake: true, outbound: false, sale_announcement: false, demand_reply: false});
+  const categoryChanged = store.draft.get(key).category !== draft.category;
   store.draft.set(key, draft);
+  if (store.snapshot.native || categoryChanged || element.name === "outbound") return ctx.render();
   const changes = groupWhitelistChanges(store);
   const panel = element.closest?.(".admin-group-whitelist");
   const status = panel?.querySelector("[data-whitelist-status]");
@@ -2580,11 +2604,17 @@ function allianceSellerLine(ctx, row) {
   return `<span class="admin-cell-meta">${escape(ctx, row.seller_uid)}</span><span class="admin-cell-meta">${escape(ctx, group)}${membership ? ` ${membership}` : ""}</span>`;
 }
 
-async function openAllianceCatalog(ctx) {
+async function openAllianceCatalog(ctx, groupId) {
   let data;
   let failure = "";
   try {
-    data = await ctx.api(ALLIANCE_ONSALE_PATH);
+    const result = await ctx.api(ALLIANCE_ONSALE_PATH + (groupId ? `?group_id=${encodeURIComponent(groupId)}` : ""));
+    const selected = list(result.groups).find(group => group.group_id === result.group_id);
+    if ((groupId && result.group_id !== groupId) || list(result.rows).some(row => !selected?.trade_group_id
+        || row.seller_group_id !== selected.trade_group_id || row.seller_group_name !== selected.name)) {
+      throw new Error("货盘与所选群不一致，请重新读取。");
+    }
+    data = result;
   } catch (error) {
     failure = error?.message || "读取联盟在架货失败，请检查连接后重试。";
   }
@@ -2592,20 +2622,25 @@ async function openAllianceCatalog(ctx) {
     ctx.badge(allianceExtractionLabel(row.extraction_source), row.extraction_source === "model" ? "brand" : "neutral"),
     allianceSellerLine(ctx, row), escape(ctx, ctx.formatTime(row.refreshed_at, true))]);
   const updated = data?.observed_at ? ` · 导出时间 ${escape(ctx, ctx.formatTime(data.observed_at, true))}` : "";
+  const groups = list(data?.groups);
+  const current = groups.find(group => group.group_id === data.group_id);
+  const buttons = groups.map(group => button(ctx, group.name + (group.trade_group_id ? "" : " · 待核实"), "admin-catalog-open",
+    {className: group === current ? "primary" : "secondary", data: {"group-id": group.group_id}})).join("");
   const notices = [];
   if (failure) notices.push(notice(ctx, failure, "warning"));
+  else if (!data?.enabled) notices.push(notice(ctx, "尚未接入联盟在架货盘。"));
+  else if (!current) notices.push(notice(ctx, groups.length ? "请选择要查看的群。" : "暂无可核实的授权群。"));
   else if (data?.available === false) notices.push(notice(ctx, `联盟在架导出暂不可用：${data.last_error || "最近一次导出未完成"}。`, "warning"));
-  else if (data?.complete === false) notices.push(notice(ctx, "本次导出超过单次上限，清单可能不完整。", "warning"));
+  else if (data?.complete === false) notices.push(notice(ctx, "本次导出覆盖不完整。", "warning"));
   if (data?.truncated) notices.push(notice(ctx, `当前仅显示前 ${data.rows.length} 条，共 ${data.total_rows} 条。`, "warning"));
-  if (data?.available === true && !rows.length) notices.push(notice(ctx, "当前快照没有解析后的在架商品。", "warning"));
-  ctx.openModal({title: "联盟在架货", subtitle: `仅麒麟贸易群 · 卖家当前在群 · 共 ${data?.total_rows ?? 0} 行${updated}`,
-    body: `${notices.join("")}${notices.length ? "" : notice(ctx, "以下商品来自 Doris 在架表导出并已在本地解析（机型 / 容量 / 颜色 / 成色），仅展示麒麟贸易群且卖家当前在群的货源，不代表实时可售数量。")}${table(ctx, ["商品 / 解析", "价格", "解析方式", "卖家 / 群", "更新"], rows, failure ? "暂未取得联盟在架货" : "当前没有符合条件（麒麟贸易群 · 卖家在群）的在架商品")}`,
+  ctx.openModal({title: "联盟在架货", subtitle: current ? `${current.name} · ${current.trade_group_id || "群 ID 待核实"} · 共 ${data.total_rows} 行${updated}` : "按发布群查看",
+    body: `<div class="actions">${buttons}</div>${notices.join("")}${current?.trade_group_id ? notice(ctx, "按商品创建时唯一有效的贸易群推断发布群，仅显示卖家仍在本群的在架商品。归属不明的商品不列入。") + table(ctx, ["商品 / 解析", "价格", "解析方式", "卖家 / 发布群", "更新"], rows, "当前快照暂无可核实的本群商品") : ""}`,
     footer: `<button type="button" class="button secondary" data-modal-close>关闭</button>`});
 }
 
-function openCatalog(ctx) {
+function openCatalog(ctx, groupId) {
   const env = environment(ctx);
-  if (env.connected && !env.simulationAllowed) return openAllianceCatalog(ctx);
+  if (env.connected && !env.simulationAllowed) return openAllianceCatalog(ctx, groupId);
   const products = list(ctx.state.products);
   const rows = products.map((item) => [`<strong>${escape(ctx, safeProductTitle(item))}</strong><span class="admin-cell-meta">${escape(ctx, item.id)} · ${escape(ctx, item.seller_id)} · ${escape(ctx, item.group_id)}</span>`, item.price === undefined ? "未提供" : `¥${escape(ctx, item.price)}`, item.quantity === undefined ? "未提供" : `${escape(ctx, item.quantity)} 台`, ctx.badge(PRODUCT_STATES[item.status] || "状态待确认", item.status === "available" ? "brand" : "neutral"), env.simulationAllowed ? button(ctx, "修改", "admin-product-edit", {className: "ghost admin-desktop-write", data: {id: item.id}}) : "只读"]);
   ctx.openModal({title: env.simulationAllowed ? "模拟货盘" : "货盘快照", subtitle: env.connected ? env.simulationAllowed ? "修改共享原中台沙盒货盘；后续业务处理使用原 Worker。" : "当前原中台运行未开放模拟货盘修改。" : "修改当前本地演练的合成商品。", body: `${notice(ctx, env.simulationAllowed ? "商品状态、价格和库存来自当前沙盒，不代表真实商品或成交。" : "仅展示当前快照提供的商品。未返回商品不代表真实货盘为空。")}${table(ctx, ["商品 / 来源", "价格", "库存", "状态", "操作"], rows, "当前快照未提供商品")}`, footer: `<button type="button" class="button secondary" data-modal-close>关闭</button>${env.simulationAllowed ? button(ctx, "新增模拟商品", "admin-product-edit", {className: "primary admin-desktop-write"}) : ""}`});
@@ -2996,7 +3031,7 @@ export async function handleAdminAction(action, element, ctx) {
     else if (action === "admin-control") openControl(ctx, element);
     else if (action === "admin-permissions") openPermissions(ctx, element.dataset.id);
     else if (action === "admin-scene-open") openScene(ctx, element.dataset.id, element.dataset.reset === "true");
-    else if (action === "admin-catalog-open") await openCatalog(ctx);
+    else if (action === "admin-catalog-open") await openCatalog(ctx, element.dataset.groupId);
     else if (action === "admin-product-edit") openProduct(ctx, element.dataset.id);
     else if (action === "admin-role-switch") openRoleSwitch(ctx, element.dataset.role);
     else if (action === "admin-role-demo") {

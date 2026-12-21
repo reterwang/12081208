@@ -71,7 +71,7 @@ class GroupProductPosts:
     def _managed_enabled(self, route):
         return (self.test_route is not None or self.evidence.reader is not None
                 or self.trade.settings.posting_compliance_enabled
-                or self.trade.sale_configuration.active_route() == route)
+                or self.trade.sale_configuration.effective(route)["enabled"])
 
     def batch_coordinates(self, batch):
         if not self.trade.group_whitelist.managed:

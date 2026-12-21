@@ -10,7 +10,6 @@ from .phone_catalog import normalize_name
 from .tablet_specs import ACCESSORIES, TABLET_MARKER, tablet_capacity_text, tablet_scope
 
 
-QILIN_GROUP_NAME = "侠客联盟麒麟贸易群"
 SPEC_TYPES = {
     "category": "TEXT", "model_id": "TEXT", "year": "TEXT", "screen_size": "TEXT", "network": "TEXT", "platform": "TEXT",
     "brand": "TEXT", "model": "TEXT", "memory": "TEXT", "capacity": "TEXT", "color": "TEXT",

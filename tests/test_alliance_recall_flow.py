@@ -12,13 +12,12 @@ from middle_platform.alliance_onsale import AllianceOnsalePool
 from middle_platform.alliance_recall import (LIVE_CHECK_MAX_AGE_SECONDS, REPLY_KIND, TRACE_KIND,
                                              VERIFY_REPLY_TEXT, AllianceDemandRecall)
 from middle_platform.alliance_shortlink import AllianceShortlinkClient
-from middle_platform.alliance_specs import QILIN_GROUP_NAME
 from middle_platform.alliance_weiling import _receipt
 from middle_platform.contracts import IntegrationUnavailable, filter_branches, validate_filters
 from middle_platform.doris_supply import (EXTERNAL_VIEW, GROUP_TABLE, INTERNAL_INDEX, MEMBER_TABLE,
                                           OWN_UID_TABLE, STATE_TABLE, DorisSupplyBackend)
 from middle_platform.wecom_group_outbound import WeComExecChannel
-from tests.test_alliance_recall import ROUTE, Harness, completion
+from tests.test_alliance_recall import QILIN_GROUP_NAME, ROUTE, Harness, completion
 from tests.test_group_posting_compliance import forbid_network
 
 
@@ -27,13 +26,13 @@ class SyntheticDoris:
         self.database = database
         database.row_factory = sqlite3.Row
         fields = ("commodity_id TEXT, seller_uid TEXT, commodity_title TEXT, commodity_text TEXT, "
-                  "commodity_price INT, state INT")
+                  "commodity_price INT, state INT, create_time TEXT")
         database.executescript(f"""
             CREATE TABLE {EXTERNAL_VIEW} ({fields}, commodity_state INT);
             CREATE TABLE {INTERNAL_INDEX} ({fields}, terminal_source INT);
             CREATE TABLE {STATE_TABLE} (commodity_id TEXT, is_latest_by_commodity INT, commodity_state INT);
             CREATE TABLE {OWN_UID_TABLE} (uid TEXT);
-            CREATE TABLE {GROUP_TABLE} (group_id TEXT, group_name TEXT, state INT);
+            CREATE TABLE {GROUP_TABLE} (group_id TEXT, group_name TEXT, state INT, corp_id TEXT, chat_id TEXT);
             CREATE TABLE {MEMBER_TABLE} (uid TEXT, group_id TEXT, active_group_id TEXT, state INT, active_flag INT,
                                          joined_time TEXT, left_time TEXT, join_type INT);
             INSERT INTO {OWN_UID_TABLE} VALUES ('88');
@@ -41,18 +40,20 @@ class SyntheticDoris:
                                               ('88','eligible','eligible',1,1,'2026-01-01',NULL,1),
                                               ('99','other','other',1,1,'2026-01-01',NULL,1);
         """)
-        database.execute(f"INSERT INTO {GROUP_TABLE} VALUES ('eligible',?,1), ('other','其他贸易群',1)",
+        database.execute(f"INSERT INTO {GROUP_TABLE} VALUES ('eligible',?,1,'corp','chat-1'), "
+                         "('other','其他贸易群',1,'corp','chat-2')",
                          (QILIN_GROUP_NAME,))
 
     def query(self, sql, params=()):
         return [dict(record) for record in self.database.execute(sql.replace("%s", "?"), params)]
 
-    def external(self, identifier, title, price=280000, seller="77", text=""):
-        self.database.execute(f"INSERT INTO {EXTERNAL_VIEW} VALUES (?,?,?,?,?,1,1)",
-                              (identifier, seller, title, text, price))
+    def external(self, identifier, title, price=280000, seller="77", text="", created="2026-01-01 12:00:00"):
+        self.database.execute(f"INSERT INTO {EXTERNAL_VIEW} VALUES (?,?,?,?,?,1,?,1)",
+                              (identifier, seller, title, text, price, created))
 
     def internal(self, identifier, title, price=290000):
-        self.database.execute(f"INSERT INTO {INTERNAL_INDEX} VALUES (?,'88',?,'',?,1,2)", (identifier, title, price))
+        self.database.execute(f"INSERT INTO {INTERNAL_INDEX} VALUES (?,'88',?,'',?,1,'2026-01-01 12:00:00',2)",
+                              (identifier, title, price))
         self.database.execute(f"INSERT INTO {STATE_TABLE} VALUES (?,0,0), (?,1,1)", (identifier, identifier))
 
 
@@ -97,6 +98,74 @@ class RecallFlow(Harness):
 def flow(tmp_path):
     with closing(sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)) as database:
         yield RecallFlow(tmp_path, SyntheticDoris(database))
+
+
+def test_one_buyer_three_routes_keep_selection_collection_and_quote_in_publication_group(flow):
+    flow.doris.database.executescript(f"""
+        UPDATE {GROUP_TABLE} SET group_name='联盟乙贸易群' WHERE group_id='other';
+        INSERT INTO {GROUP_TABLE} VALUES ('third','联盟丙贸易群',1,'corp','chat-3');
+        INSERT INTO {MEMBER_TABLE} VALUES ('100','third','third',1,1,'2026-01-01',NULL,1);
+    """)
+    flow.recall.max_candidates = 1
+    groups = [("eligible", QILIN_GROUP_NAME, "77"), ("other", "联盟乙贸易群", "99"),
+              ("third", "联盟丙贸易群", "100")]
+    routes = flow.service.group_whitelist.snapshot.return_value["routes"] = []
+    for index, (identifier, name, seller) in enumerate(groups):
+        routes.append({"route": {**ROUTE, "group_id": f"R:chat-{index}"}, "name": name, "active": True})
+        flow.doris.external(str(101 + index), "苹果17 256G", price=200000 + index * 10000, seller=seller)
+    assert flow.pool.refresh()["available"]
+    for index, (identifier, name, seller) in enumerate(groups):
+        route = routes[index]["route"]
+        event = flow.source_event(text="求苹果17 256G", route=route)
+        demand = flow.demand(event["event_id"], filters={"model": "iPhone 17"}, demand_id=f"demand-{index}",
+                             extra={"group_id": route["group_id"]})
+        flow.answers.append(completion('{"selected":[0]}'))
+        record = flow.recall.check(demand, route)
+        assert record["trade_group"]["group_id"] == identifier
+        assert [item["id"] for item in record["candidates"]] == [str(101 + index)]
+        flow.post.side_effect = [{"collectionId": str(800 + index)}, {"link": f"#小程序://侠客汇/L{index}"}]
+        assert flow.recall.send_due() == 1
+        path, payload = flow.post.call_args_list[-2].args
+        assert path == "/collection/save" and payload["groupId"] == identifier
+        assert payload["selection"]["itemIds"] == [str(101 + index)]
+        action = flow.actions[-1]
+        assert action["route"] == route and action["quote"]["event_id"] == event["event_id"]
+        assert action["text"].endswith(f"/L{index}")
+    assert len(flow.actions) == 3 and not flow.recall.send_due()
+
+
+@pytest.mark.parametrize("conflict", ["unknown", "duplicate_chat_name", "duplicate_trade_name", "duplicate_id",
+                                      "duplicate_binding", "unbound"])
+def test_unverified_route_never_borrows_first_groups_inventory(flow, conflict):
+    routes = flow.service.group_whitelist.snapshot.return_value["routes"]
+    if conflict == "unknown":
+        routes[0]["name"] = "麒麟"
+    elif conflict == "duplicate_chat_name":
+        routes.append({**routes[0], "route": {**ROUTE, "group_id": "R:duplicate"}})
+    elif conflict == "duplicate_trade_name":
+        flow.doris.database.execute(f"UPDATE {GROUP_TABLE} SET group_name=?", (QILIN_GROUP_NAME,))
+    elif conflict == "duplicate_id":
+        flow.doris.database.execute(f"INSERT INTO {GROUP_TABLE} VALUES ('eligible','另一个群',1,'corp',NULL)")
+    elif conflict == "duplicate_binding":
+        flow.doris.database.execute(f"UPDATE {GROUP_TABLE} SET chat_id='chat-1'")
+    else:
+        flow.doris.database.execute(f"UPDATE {GROUP_TABLE} SET chat_id=NULL WHERE group_id='eligible'")
+    flow.doris.external("101", "苹果17 256G")
+    record = flow.check()
+    assert record["state"] == "unavailable" and not record["trade_group"]
+    assert "无法核实本群货盘" in record["text"]
+    assert not record["candidates"] and not flow.model_calls
+    flow.recall.send_due()
+    flow.post.assert_not_called()
+
+
+def test_route_remapped_before_dispatch_cannot_send_previous_recommendation(flow):
+    flow.doris.external("101", "苹果17 256G")
+    assert flow.check()["state"] == "matched"
+    flow.service.group_whitelist.snapshot.return_value["routes"][0]["name"] = "其他贸易群"
+    flow.recall.send_due()
+    assert not flow.actions
+    flow.post.assert_not_called()
 
 
 def test_per_model_filters_preserve_common_and_specific_requirements():
@@ -427,7 +496,9 @@ def test_declined_grade_suggestion_never_adds_a_pick(flow):
     f"INSERT INTO {MEMBER_TABLE} VALUES ('88','eligible',NULL,1,0,'2026-01-03','2026-01-04',1)",
     f"INSERT INTO {MEMBER_TABLE} VALUES ('88','eligible',NULL,1,0,'2026-01-01','2026-01-04',1)",
     f"UPDATE {GROUP_TABLE} SET group_name='其他贸易群' WHERE group_id='eligible'",
-    f"INSERT INTO {EXTERNAL_VIEW} SELECT commodity_id,seller_uid,commodity_title,commodity_text,commodity_price,1,1 "
+    f"UPDATE {EXTERNAL_VIEW} SET create_time='2026-01-01 12:05:00'",
+    f"UPDATE {GROUP_TABLE} SET chat_id='changed' WHERE group_id='eligible'",
+    f"INSERT INTO {EXTERNAL_VIEW} SELECT commodity_id,seller_uid,commodity_title,commodity_text,commodity_price,1,create_time,1 "
     f"FROM {INTERNAL_INDEX}",
 ])
 def test_live_change_to_any_selected_listing_blocks_whole_collection(flow, change):
@@ -435,8 +506,6 @@ def test_live_change_to_any_selected_listing_blocks_whole_collection(flow, chang
     flow.doris.internal("402", "iPhone 17 256GB")
     record = flow.check(selected=[0, 1])
     assert [item["id"] for item in record["recommendation"]["selected"]] == ["401", "402"]
-    if MEMBER_TABLE in change or GROUP_TABLE in change:
-        flow.clock.advance(301)
     flow.doris.database.execute(change)
     flow.recall.send_due()
     reply = flow.store.get(REPLY_KIND, record["demand_id"])
@@ -445,8 +514,8 @@ def test_live_change_to_any_selected_listing_blocks_whole_collection(flow, chang
     flow.post.assert_not_called()
 
 
-@pytest.mark.parametrize("age,live_members", [(0, False), (300, False), (301, True), (None, True)])
-def test_first_send_reuses_only_recent_membership_and_times_each_step(flow, age, live_members):
+@pytest.mark.parametrize("age", [0, 300, 301, None])
+def test_first_send_requires_live_publication_and_membership_and_times_each_step(flow, age):
     flow.doris.external("411", "苹果17 256G")
     flow.check()
     if age is None:
@@ -465,10 +534,9 @@ def test_first_send_reuses_only_recent_membership_and_times_each_step(flow, age,
     assert flow.recall.send_due() == 1
     assert transport.call_count == 2
     queries = [call.args[0] for call in flow.doris.query.call_args_list]
-    assert len(queries) == 1 + int(live_members) and "UNION ALL" in queries[0]
-    assert any(MEMBER_TABLE in sql for sql in queries) == live_members
+    assert len(queries) == 3 and "UNION ALL" in queries[0]
+    assert GROUP_TABLE in queries[1] and MEMBER_TABLE in queries[2]
     timings = flow.store.list(TRACE_KIND)[0]["timings"]
-    assert timings["member_snapshot_hit"] == int(not live_members)
     assert {"product_sql_ms", "member_sql_ms", "collection_create_ms", "shortlink_ms", "quote_ms",
             "mention_ms", "dispatch_check_ms"} <= timings.keys()
     assert "final_check_ms" not in timings

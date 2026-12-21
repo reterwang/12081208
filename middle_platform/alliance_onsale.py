@@ -18,25 +18,25 @@ import math
 import re
 import sqlite3
 import time
+from collections import Counter
 from contextlib import closing, contextmanager
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
 
 from .alliance_sku import load_listing_specs
-from .alliance_specs import (QILIN_GROUP_NAME, SPEC_TYPES, model_identity, normalized_choice,
+from .alliance_specs import (SPEC_TYPES, model_identity, normalized_choice,
                              numeric_model_in_title, other_product, structured_specs, without_gifts)
 from .contracts import IntegrationUnavailable, SPEC_FILTER_FIELDS, filter_branches
 from .doris_supply import (EXTERNAL_VIEW, INTERNAL_INDEX, OWN_UID_TABLE, STATE_TABLE,
-                           clean_listing_text as _clean_text, listing_digest, seller_membership)
+                           clean_listing_text as _clean_text, listing_digest, listing_membership, trade_groups)
 from .pricing_text import matched_candidate, storage_pair
 from .tablet_specs import ACCESSORIES, TABLET_MARKER, tablet_scope
 
 
 SOURCE = "alliance_onsale"
 DATASET_ID = "alliance-onsale-v1"
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 DEFAULT_REFRESH_SECONDS = 300
-MEMBERSHIP_MAX_AGE_SECONDS = 300
 MAX_POOL_ROWS = 20000
 MAX_LISTING_CHARS = 8192
 SUMMARY_CHARS = 240
@@ -47,6 +47,8 @@ ITEM_EXTRA_COLUMNS = (
     ("source", "TEXT NOT NULL DEFAULT ''"),
     ("seller_group_id", "TEXT NOT NULL DEFAULT ''"),
     ("seller_group_name", "TEXT NOT NULL DEFAULT ''"),
+    ("seller_group_binding", "TEXT NOT NULL DEFAULT ''"),
+    ("commodity_created_at", "TEXT NOT NULL DEFAULT ''"),
     ("seller_group_state", "INTEGER"),
     ("seller_active_flag", "INTEGER"),
     ("seller_join_type", "INTEGER"),
@@ -66,9 +68,10 @@ UPSERT_ITEM = (f"INSERT INTO items ({ITEM_FIELDS}) VALUES ({ITEM_VALUES}) "
                + ",".join(f"{name}=excluded.{name}" for name in ITEM_COLUMNS[1:]))
 LEGACY_STATE = -1
 VISIBLE_ITEM = f"onsale_state IN (1, {LEGACY_STATE})"
-ACTIVE_SELLER = ("NULLIF(price_fen, 0) > 0 AND NULLIF(seller_group_name, '') = ? "
+ACTIVE_SELLER = ("NULLIF(price_fen, 0) > 0 AND NULLIF(seller_group_id, '') = ? "
                  "AND seller_group_state = 1 AND seller_active_flag = 1 AND seller_left_time = '' "
-                 "AND NULLIF(TRIM(seller_group_id), '') <> '' AND NULLIF(TRIM(seller_uid), '') <> ''")
+                 "AND NULLIF(seller_group_binding, '') <> '' AND NULLIF(commodity_created_at, '') <> '' "
+                 "AND NULLIF(TRIM(seller_uid), '') <> ''")
 ACTIVE_ITEM = f"NULLIF(onsale_state, {LEGACY_STATE}) = 1 AND {ACTIVE_SELLER}"
 
 PRICE_RE = re.compile(r"[¥￥]\s*(\d+(?:\.\d+)?)")
@@ -161,6 +164,17 @@ def _timestamp(value):
     return stamp if math.isfinite(stamp) else None
 
 
+def catalog_routes(directory, pool):
+    """Map trusted chat routes to business IDs; neither a name nor an ID grants access."""
+    if not directory.get("available"):
+        return []
+    names = Counter(entry["name"] for entry in directory["routes"])
+    groups = {group["group_name"]: group for group in pool.trade_groups().values()}
+    return [{"route": entry["route"], "name": entry["name"],
+             "trade_group": groups.get(entry["name"]) if names[entry["name"]] == 1 else None}
+            for entry in directory["routes"] if entry["active"]]
+
+
 class AllianceOnsalePool:
     """Export, extract and query the on-sale pool with bounded external calls."""
 
@@ -240,8 +254,8 @@ class AllianceOnsalePool:
                                     row["commodity_id"]])
         connection.execute("CREATE INDEX IF NOT EXISTS items_model ON items "
                            "(spec_brand, spec_model, refreshed_at, spec_capacity, spec_color, price_fen)")
-        connection.execute("CREATE INDEX IF NOT EXISTS items_member ON items "
-                           "(seller_group_name, seller_active_flag, seller_group_state, refreshed_at, price_fen)")
+        connection.execute("CREATE INDEX IF NOT EXISTS items_publication_group ON items "
+                           "(seller_group_id, refreshed_at, seller_active_flag, seller_group_state, price_fen)")
 
     def _meta(self):
         try:
@@ -273,7 +287,27 @@ class AllianceOnsalePool:
                     "model_extracted": 0, "observed_at": None, "last_error": "无法读取货盘镜像"}
         return {"enabled": True, **meta}
 
-    def list_rows(self, *, limit=1000, offset=0, group_names=(), active_only=False):
+    def trade_groups(self):
+        try:
+            with self._connect() as connection:
+                connection.execute("BEGIN")
+                if self._read_meta(connection)["schema_version"] != SCHEMA_VERSION:
+                    return {}
+                row = connection.execute("SELECT value FROM meta WHERE key='trade_groups'").fetchone()
+                groups = json.loads(row[0]) if row else {}
+                fields = ("group_id", "group_name", "group_binding")
+                if not isinstance(groups, dict) or any(
+                        not isinstance(group, dict) or group.get("group_id") != identifier
+                        or not all(isinstance(group.get(field), str) and group[field].strip() for field in fields)
+                        for identifier, group in groups.items()):
+                    return {}
+                if any(len({group[field] for group in groups.values()}) != len(groups) for field in fields):
+                    return {}
+                return groups
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            return {}
+
+    def list_rows(self, *, limit=1000, offset=0, group_names=(), group_id=None, active_only=False):
         """Read-only paged listing of the mirrored on-sale pool for the operator UI."""
         if type(limit) is not int or not 1 <= limit <= 2000:
             raise ValueError("alliance catalog page size must be between 1 and 2000 rows")
@@ -294,14 +328,16 @@ class AllianceOnsalePool:
             clauses.append(f"seller_group_name IN ({placeholders})")
             parameters.extend(normalized_groups)
         if active_only:
+            if not group_id:
+                raise IntegrationUnavailable("请先核实发布群")
             clauses.append(ACTIVE_SELLER)
-            parameters.append(QILIN_GROUP_NAME)
+            parameters.append(group_id)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._connect() as connection:
             total = int(connection.execute("SELECT COUNT(*) FROM items" + where, parameters).fetchone()[0])
             records = connection.execute(
                 "SELECT commodity_id, seller_uid, price_fen, title, raw_text, extracted, extraction_source, "
-                "source, seller_group_id, seller_group_name, seller_group_state, seller_active_flag, "
+                "source, seller_group_id, seller_group_name, commodity_created_at, seller_group_state, seller_active_flag, "
                 "seller_join_type, seller_joined_time, seller_left_time, refreshed_at FROM items "
                 + where + " ORDER BY price_fen ASC, commodity_id ASC LIMIT ? OFFSET ?",
                 parameters + [limit, offset]).fetchall()
@@ -319,6 +355,7 @@ class AllianceOnsalePool:
                          "raw_text": _clean_text(record["raw_text"], SUMMARY_CHARS), "extracted": extracted,
                          "extraction_source": record["extraction_source"], "source": record["source"],
                          "refreshed_at": record["refreshed_at"],
+                         "commodity_created_at": record["commodity_created_at"],
                          "seller_group_id": record["seller_group_id"],
                          "seller_group_name": record["seller_group_name"],
                          "seller_group_state": record["seller_group_state"],
@@ -335,7 +372,7 @@ class AllianceOnsalePool:
     def _fetch(self):
         limit = self.max_rows + 1
         external = self.client.query(
-            f"SELECT e.commodity_id, e.seller_uid, e.commodity_title, e.commodity_text, e.commodity_price, "
+            f"SELECT e.commodity_id, e.seller_uid, e.commodity_title, e.commodity_text, e.commodity_price, e.create_time, "
             f"CASE WHEN e.state=1 THEN e.commodity_state END AS commodity_state, other.commodity_id AS duplicate_id "
             f"FROM {EXTERNAL_VIEW} e LEFT JOIN (SELECT c.commodity_id FROM {INTERNAL_INDEX} c "
             f"JOIN {OWN_UID_TABLE} owner ON owner.uid=c.seller_uid WHERE c.terminal_source=2) other "
@@ -343,7 +380,7 @@ class AllianceOnsalePool:
             f"AND (e.state=1 OR e.state IS NULL) ORDER BY commodity_state DESC, e.commodity_id LIMIT %s", (limit,))
         internal = self.client.query(
             f"SELECT c.commodity_id AS commodity_id, c.seller_uid AS seller_uid, "
-            f"c.commodity_title AS commodity_title, c.commodity_text AS commodity_text, "
+            f"c.commodity_title AS commodity_title, c.commodity_text AS commodity_text, c.create_time, "
             f"c.commodity_price AS commodity_price, CASE WHEN c.state=1 THEN s.commodity_state END AS commodity_state, "
             f"other.commodity_id AS duplicate_id "
             f"FROM {INTERNAL_INDEX} c JOIN {OWN_UID_TABLE} owner ON owner.uid=c.seller_uid "
@@ -375,7 +412,8 @@ class AllianceOnsalePool:
                 if state is not None and str(state) != "1":
                     continue
                 rows.append({"id": identifier, "seller_uid": str(row.get("seller_uid") or ""),
-                             "price_fen": price, "title": title, "text": text, "state": state, "source": source})
+                             "price_fen": price, "title": title, "text": text, "state": state, "source": source,
+                             "create_time": str(row.get("create_time") or "")})
         for row in rows:
             if row["id"] in duplicates:
                 row.update(state=None, conflict=True)
@@ -422,9 +460,9 @@ class AllianceOnsalePool:
             return {}
         eligible = []
         for row in rows:
-            member = membership.get(row["seller_uid"]) or {}
+            member = membership.get(row["id"]) or {}
             if (row["state"] == 1 and row["price_fen"] > 0 and not row.get("conflict")
-                    and member.get("group_name") == QILIN_GROUP_NAME and member.get("group_state") == 1
+                    and member.get("group_id") and member.get("group_state") == 1
                     and member.get("active_flag") == 1 and not member.get("left_time")):
                 eligible.append(row)
         fields = load_listing_specs(self.client, eligible) if self.sku_enabled else {}
@@ -478,7 +516,8 @@ class AllianceOnsalePool:
         try:
             rows, complete = self._fetch()
             membership_observed_at = float(self.clock())
-            membership = seller_membership(self.client, sorted({row["seller_uid"] for row in rows if row["seller_uid"]}))
+            groups = trade_groups(self.client)
+            membership = listing_membership(self.client, rows, groups)
             listing_specs = self._listing_evidence(rows, membership)
         except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError) as error:
             with self._connect() as connection:
@@ -539,14 +578,15 @@ class AllianceOnsalePool:
             extracted_rows = final_rows
         prepared, conflicts = [], []
         for row, record, source in extracted_rows:
-            member = membership.get(row["seller_uid"]) or {}
+            member = membership.get(row["id"]) or {}
             category = other_product(row["title"], row["text"])
             specs = structured_specs(row["title"], row["text"], record, verified=source in ("deterministic", "upstream", "internal_api"))
             destination = conflicts if row.get("conflict") else prepared
             destination.append((row["id"], row["seller_uid"], row["price_fen"], row["title"], row["text"],
                              json.dumps(record, ensure_ascii=False), source, row["source"],
-                             str(member.get("active_group_id") or member.get("group_id") or ""),
-                             str(member.get("group_name") or ""), member.get("group_state"), member.get("active_flag"),
+                             member.get("group_id", ""), member.get("group_name", ""),
+                             member.get("group_binding", ""), row["create_time"],
+                             member.get("group_state"), member.get("active_flag"),
                              member.get("join_type"), str(member.get("joined_time") or ""), str(member.get("left_time") or ""),
                              row["state"], category,
                              *(specs[name] for name in SPEC_TYPES)))
@@ -565,6 +605,7 @@ class AllianceOnsalePool:
             count = sum(1 for row, _, source in extracted_rows if source == "model" and row["state"] is not None)
             visible = sum(row["state"] is not None for row in rows)
             for key, value in (("schema_version", SCHEMA_VERSION), ("observed_at", str(now)),
+                               ("trade_groups", json.dumps({key: group for key, group in groups.items() if group})),
                                ("membership_observed_at", str(membership_observed_at)),
                                ("complete", "1" if complete else "0"),
                                ("available", "1"), ("total_rows", str(visible)),
@@ -659,15 +700,18 @@ class AllianceOnsalePool:
         if row["preferred"]:
             fields["condition"] = True
         return {"id": row["commodity_id"], "price": specs["price"], "title": _clean_text(row["title"], SUMMARY_CHARS),
+                "commodity_created_at": row["commodity_created_at"],
                 "listing_digest": listing_digest(row["title"], row["raw_text"]),
                 "source": row["source"], "specs": specs, "matched_fields": fields,
                 **{name: row[name] for name in row.keys() if name.startswith("seller_")}}
 
-    def matches(self, filters, *, limit=20, active_only=False):
+    def matches(self, filters, *, limit=20, active_only=False, group_id=None):
         """Take up to limit listings per distinct model from the same published snapshot."""
         if type(active_only) is not bool or type(limit) is not int or limit <= 0:
             raise ValueError("invalid alliance recall query options")
         predicates = self._predicates(filters)
+        if active_only and not group_id:
+            raise IntegrationUnavailable("无法核实求购所在贸易群")
         eligibility = ACTIVE_ITEM if active_only else VISIBLE_ITEM
         scope = "refreshed_at = ?"
         records = {}
@@ -678,7 +722,7 @@ class AllianceOnsalePool:
                 meta = self._snapshot(connection, active_only=active_only)
                 base = [meta["observed_at"]]
                 if active_only:
-                    base.append(QILIN_GROUP_NAME)
+                    base.append(group_id)
                 for index, (predicate, values, conditions, matched, target) in enumerate(predicates):
                     preference = "0"
                     if conditions:
@@ -720,30 +764,9 @@ class AllianceOnsalePool:
                                        for identifier, (row, _, _) in records.items()}
         return result
 
-    def member_snapshot(self, sellers, *, observed_at):
-        """Read membership only from the published generation used for this selection."""
-        try:
-            with self._connect() as connection:
-                meta = self._snapshot(connection)
-                if meta["observed_at"] != observed_at:
-                    raise IntegrationUnavailable("alliance mirror changed")
-                sampled = meta["membership_observed_at"]
-                if sampled is None or not 0 <= self.clock() - sampled <= MEMBERSHIP_MAX_AGE_SECONDS:
-                    return None
-                placeholders = ",".join("?" for _ in sellers)
-                rows = connection.execute(
-                    f"SELECT commodity_id, seller_uid AS uid, seller_group_id AS group_id, "
-                    f"seller_group_name AS group_name FROM items WHERE commodity_id IN ({placeholders}) "
-                    f"AND refreshed_at = ? AND {ACTIVE_ITEM}", [*sellers, observed_at, QILIN_GROUP_NAME]).fetchall()
-                if {row["commodity_id"]: row["uid"] for row in rows} != sellers:
-                    raise IntegrationUnavailable("alliance listing membership changed")
-                return [dict(row) for row in rows]
-        except (sqlite3.Error, ValueError, OverflowError) as error:
-            raise IntegrationUnavailable("alliance on-sale mirror is unavailable") from error
-
-    def revalidate(self, filters, item_ids, *, observed_at, model_indices=None):
+    def revalidate(self, filters, item_ids, *, observed_at, group_id, model_indices=None):
         """Verify selected items against the same mirror generation and their assigned models."""
-        if (not isinstance(item_ids, (list, tuple)) or not item_ids
+        if (not group_id or not isinstance(item_ids, (list, tuple)) or not item_ids
                 or not all(isinstance(value, str) and value for value in item_ids)
                 or len(set(item_ids)) != len(item_ids) or type(observed_at) not in (int, float)):
             return False
@@ -766,7 +789,7 @@ class AllianceOnsalePool:
                     rows = connection.execute(
                         f"SELECT commodity_id FROM items WHERE commodity_id IN ({placeholders}) "
                         f"AND refreshed_at = ? AND {ACTIVE_ITEM} AND ({predicate})",
-                        [*identifiers, observed_at, QILIN_GROUP_NAME, *values])
+                        [*identifiers, observed_at, group_id, *values])
                     verified.update(row[0] for row in rows)
                 return len(verified) == len(item_ids)
         except (sqlite3.Error, ValueError, OverflowError) as error:

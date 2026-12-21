@@ -5,7 +5,7 @@ import pytest
 from unittest.mock import Mock
 
 from middle_platform.contracts import IntegrationUnavailable
-from middle_platform.doris_supply import (DorisClient, DorisSupplyBackend, clean_listing_text, listing_digest,
+from middle_platform.doris_supply import (GROUP_TABLE, DorisClient, DorisSupplyBackend, clean_listing_text, listing_digest,
                                           parse_product_conditions)
 from tests.test_trade_business import Clock
 
@@ -22,6 +22,9 @@ class QueuedClient:
 
     def query(self, sql, params=()):
         self.queries.append((sql, params))
+        if f"FROM {GROUP_TABLE} " in sql:
+            return [{"group_id": identifier, "group_name": name, "corp_id": "corp", "chat_id": "chat-" + identifier}
+                    for identifier, name in {(item["group_id"], item["group_name"]) for item in self.responses[0]}]
         if not self.responses:
             raise AssertionError("unexpected extra Doris query")
         response = self.responses.pop(0)
@@ -56,15 +59,17 @@ def commodity(commodity_id="2001", price=280000, title="iPhone 15 Pro 256G 国�
 
 def seller(commodity_id="2001", seller_uid="100"):
     return {"commodity_id": commodity_id, "seller_uid": seller_uid, "state": 1, "commodity_state": 1,
-            "commodity_price": 280000}
+            "commodity_price": 280000, "create_time": "2026-01-02"}
 
 
 def selection(**overrides):
     return [{"id": "2001", "seller_uid": "100", "price": 2800.0, "seller_group_id": member()["group_id"],
+             "seller_group_name": member()["group_name"], "commodity_created_at": "2026-01-02",
+             "seller_group_binding": listing_digest("corp", "chat-" + member()["group_id"]),
              **overrides}]
 
 
-def member(uid="100", group_id="c8bc7821-ea2f-463f-a3ad-f5749fb85fce", group_name="侠客联盟麒麟贸易群"):
+def member(uid="100", group_id="fixture-main-group", group_name="侠客联盟麒麟贸易群"):
     return {"uid": uid, "group_id": group_id, "group_name": group_name, "active_flag": 1, "group_state": 1,
             "joined_time": "2026-01-01", "left_time": None}
 
@@ -208,7 +213,7 @@ def test_product_link_creates_collection_and_returns_short_link():
     assert result == "#小程序://侠客汇/TEST"
     assert fake.collection_create.call_count == 1
     args, kwargs = fake.collection_create.call_args
-    assert args[0] == "c8bc7821-ea2f-463f-a3ad-f5749fb85fce"
+    assert args[0] == member()["group_id"]
     assert args[1] == ["2001"]
     assert kwargs["name"].startswith("侠客联盟麒麟贸易群-商品集-")
     fake.collection_link.assert_called_once_with("9")
@@ -261,12 +266,12 @@ def test_verify_product_link_checks_both_sources_without_calling_shortlink():
     client = QueuedClient([[seller()], [member()]])
     group = backend(client, shortlink=fake).verify_product_link(["2001"], expected_items=selection())
     assert group["group_id"] == member()["group_id"]
-    listings, members = client.queries
+    listings, directory, members = client.queries
     assert "UNION ALL" in listings[0] and "hero_own_uid" in listings[0]
     assert "s.is_latest_by_commodity=1" in listings[0] and "COALESCE" not in listings[0]
     assert listings[1] == ("2001", "2001")
     assert "m.state=1 AND m.left_time IS NULL THEN m.active_flag" in members[0]
-    assert "m.joined_time" in members[0] and "g.state AS group_state" in members[0]
+    assert "m.joined_time" in members[0] and "chat_id" in directory[0] and "state=1" in directory[0]
     assert not fake.mock_calls
 
 
@@ -343,10 +348,13 @@ def test_alliance_selection_rejects_changed_inactive_or_ambiguous_group(members)
     assert not fake.mock_calls
 
 
-def test_alliance_selection_accepts_other_active_membership_only_with_confirmed_qilin_group():
+def test_alliance_selection_allows_membership_in_another_group_only_after_publication():
     fake = shortlink()
     other = member(group_id="other", group_name="其他联盟群")
-    client = QueuedClient([[seller()], [other, member()]])
+    with pytest.raises(IntegrationUnavailable):
+        backend(QueuedClient([[seller()], [other, member()]]), shortlink=fake).product_link(
+            ["2001"], "viewer", expected_items=selection())
+    client = QueuedClient([[seller()], [{**other, "joined_time": "2026-01-03"}, member()]])
     backend(client, shortlink=fake).product_link(["2001"], "viewer", expected_items=selection())
     assert fake.collection_create.call_args.args == (member()["group_id"], ["2001"])
     with pytest.raises(IntegrationUnavailable, match="多个联盟群"):

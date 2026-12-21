@@ -36,7 +36,9 @@ def _receipt(response, client, command, route):
     return "unknown", "result_unverified"
 
 
-def alliance_outbound(service, options, *, directory):
+def alliance_outbound(service, options, *, directory, purpose="demand_reply"):
+    if purpose not in ("demand_reply", "sale_announcement"):
+        raise ValueError("unknown alliance action")
     endpoint = options["endpoint"]
     if endpoint.lower() != "http://127.0.0.1:8060/api/client/execcommand":
         raise ValueError("alliance replies require the local Weiling endpoint")
@@ -45,7 +47,7 @@ def alliance_outbound(service, options, *, directory):
     def client_for(route):
         if (route["scope"] != service.store.scope or not service.group_whitelist.managed
                 or service.settings.send_enabled is not True
-                or not service.group_whitelist.permit(route, sending=True)):
+                or not service.group_whitelist.permit(route, sending=True, purpose=purpose)):
             raise IntegrationUnavailable("group outbound disabled")
         registration = directory.read_registry(options["registry_db"], route["binding_id"], timeout)
         if (registration["state"] != "active" or registration["weling_user_id"] != route["account_id"]

@@ -20,6 +20,18 @@ class PurchaseInterpretationStopped(IntegrationUnavailable):
     """Model output needs clarification rather than a service-availability reply."""
 
 
+def alliance_catalog_query(args):
+    if set(args) - {"limit", "offset", "group_id"} or any(len(args.getlist(key)) != 1 for key in args):
+        raise ValueError("invalid alliance catalog selectors")
+    group_id = args.get("group_id")
+    if group_id is not None and not re.fullmatch(r"R:\S{1,510}", group_id):
+        raise ValueError("invalid WeCom group")
+    limit, offset = int(args.get("limit", "1000")), int(args.get("offset", "0"))
+    if not 1 <= limit <= 2000 or offset < 0:
+        raise ValueError("invalid alliance catalog page")
+    return limit, offset, group_id
+
+
 class TradeBackend(Protocol):
     def resolve_member(self, wechat_id: str, group_id: str) -> dict: ...
     def query_goods(self, viewer_id: str, filters: dict, *, seller_id: str = "", group_id: str = "") -> dict: ...

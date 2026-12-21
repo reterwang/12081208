@@ -5,7 +5,7 @@ import json
 import pytest
 
 from middle_platform.purchase_guidance import alternative
-from tests.test_alliance_recall import Harness, ROUTE, candidate, completion
+from tests.test_alliance_recall import Harness, Pool, ROUTE, candidate, completion
 
 
 def response(selected, **fields):
@@ -68,7 +68,7 @@ def test_selected_tablet_versions_are_reported_without_model_id(tmp_path):
     assert "sku-1" not in record["text"] and "sku-2" not in record["text"]
 
 
-class SnapshotPool:
+class SnapshotPool(Pool):
     def __init__(self, *, same_snapshot=True, complete=True):
         self.observed_at = 100.0
         self.complete = complete
@@ -79,7 +79,8 @@ class SnapshotPool:
         return {"available": True, "complete": self.complete, "pending_refresh": False,
                 "observed_at": self.observed_at}
 
-    def matches(self, filters, *, limit=20, active_only=False):
+    def matches(self, filters, *, limit=20, active_only=False, group_id=None):
+        assert group_id == "eligible"
         self.calls.append(dict(filters))
         is_alternative_query = "color" not in filters
         complete = self.complete if is_alternative_query else True
@@ -90,7 +91,7 @@ class SnapshotPool:
                                  "specs": {"color": "黑色", "capacity": "256G"}}]
                                if is_alternative_query else [])}
 
-    def revalidate(self, filters, item_ids, *, observed_at):
+    def revalidate(self, filters, item_ids, *, observed_at, group_id):
         return True
 
 

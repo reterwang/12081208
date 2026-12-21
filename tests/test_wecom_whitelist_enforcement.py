@@ -20,6 +20,17 @@ MANUAL_PATH = "/api/workbench/bridge/group-sends"
 IGNORED = "wecom_group_not_active"
 
 
+def test_catalog_validation_probe_does_not_require_store_initialization():
+    from types import SimpleNamespace
+    from middle_platform.wecom_group_whitelist import WeComGroupWhitelist, route_key
+
+    probe = object.__new__(WeComGroupWhitelist)
+    probe.mode = "test"
+    probe.reader = lambda: [{"route": ROUTE, "name": "合成群"}]
+    probe.store = SimpleNamespace(scope=ROUTE["scope"])
+    assert probe._catalog()[route_key(ROUTE)]["route"] == ROUTE
+
+
 class WhitelistHarness(PatrolHarness):
     def __init__(self, directory, *, mode="production"):
         self.mode = mode

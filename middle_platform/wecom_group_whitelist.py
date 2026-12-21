@@ -100,7 +100,7 @@ class WeComGroupWhitelist:
     def _catalog(self):
         if not self.managed or self.reader is None:
             return None
-        scoped = getattr(self._catalog_local, "entries", _CATALOG_NOT_FETCHED)
+        scoped = getattr(getattr(self, "_catalog_local", None), "entries", _CATALOG_NOT_FETCHED)
         if scoped is not _CATALOG_NOT_FETCHED:
             return scoped
         try:

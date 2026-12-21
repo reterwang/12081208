@@ -540,14 +540,6 @@ class TradeService:
                               reply_group_id=payload.get("reply_group_id"))
             self.store.settle(action["action_key"], "confirmed", {"refreshed": current}, token=claimed["lease_token"])
 
-    def _queue_demand_refresh(self, demand, *, initial=False, request_key="", conversation="", reply_group_id=None):
-        payload = {"demand_id": demand["id"], "condition_version": demand["condition_version"],
-                   "initial": initial, "request_key": request_key, "conversation": conversation,
-                   "reply_group_id": reply_group_id, "batch_id": demand.get("last_batch_id", "")}
-        key = "refresh:" + stable_id(demand["id"], demand["condition_version"], request_key, conversation, reply_group_id)
-        return self.store.queue(key, "refresh", demand["id"], payload,
-                                group_id=demand.get("group_id", ""), merchant_id=demand["merchant_id"])
-
     def _resolve(self, sender: str, group: str, *, event=None) -> dict:
         if self.group_whitelist.native and (group or self._group_related(event or {})):
             if (not event or event.get("sender_id") != sender or event.get("group_id") != group
@@ -722,6 +714,7 @@ class TradeService:
         patrol_reply_review = any(verdict in INTAKE_REPLY_REVIEW for verdict in patrol_verdicts.values())
         for index, intent in enumerate(batch["recognition"]["intents"]):
             key = f"intent:{batch['id']}:{batch.get('recognition_revision', 0)}:{index}"
+            refresh = None
             with self._catalog_transaction():
                 if not self._same_batch_version(batch):
                     return
@@ -743,12 +736,14 @@ class TradeService:
                         self.store.finish_event(key, intent, {"posting_review": True})
                         continue
                 try:
-                    self._intent(intent, batch, key)
+                    refresh = self._intent(intent, batch, key)
                 except (ValueError, TypeError, KeyError, IntegrationUnavailable) as exc:
                     self._issue("batch", batch["id"], "intent_" + str(index), str(exc), batch)
                     self.store.finish_event(key, intent, {"review_required": True})
                 else:
                     self.store.finish_event(key, intent, {"processed": True})
+            if refresh:
+                self._refresh(**refresh)
         if defer_arrivals:
             with self._catalog_transaction():
                 current = self.store.get("batch", batch["id"])
@@ -778,7 +773,7 @@ class TradeService:
                         and issue.get("reason") == "purchase_conditions_need_review"):
                     self.store.put("issue", issue["id"], {**issue, "state": "resolved", "decision": "recognition_rechecked"})
 
-    def _intent(self, intent: dict, batch: dict, key: str) -> None:
+    def _intent(self, intent: dict, batch: dict, key: str) -> dict | None:
         if not isinstance(intent, dict):
             raise ValueError("intent must be structured")
         name = intent.get("intent")
@@ -824,9 +819,9 @@ class TradeService:
         filters = self._filters(intent.get("filters", {}))
         if name == "buy":
             self._validate_buy_source_condition(filters, batch)
-            self._buy(intent, filters, batch, key)
+            return self._buy(intent, filters, batch, key)
         elif name in {"revise", "update", "cancel", "complete", "partial"}:
-            self._change_demand(intent, filters, batch, key)
+            return self._change_demand(intent, filters, batch, key)
         elif name == "sell":
             quantity = self._quantity(intent.get("quantity"))
             quoted_price = intent.get("quoted_price")
@@ -949,7 +944,7 @@ class TradeService:
         self.store.audit(key, "demand_created", batch["group_id"], demand["id"], "fallback_reply")
         return demand
 
-    def _buy(self, intent: dict, filters: dict, batch: dict, key: str) -> None:
+    def _buy(self, intent: dict, filters: dict, batch: dict, key: str) -> dict | None:
         source = self.group_rules.purchase_source(intent, batch)
         owned = self.group_rules.purchase_takeover(intent, batch)
         rule_fields = self.group_rules.purchase_fields(source, owned)
@@ -968,9 +963,8 @@ class TradeService:
             known_filters = normalize_filters(demand["filters"])
             if (any(known_filters.get(field) != value for field, value in filters.items())
                     or quantity is not None and quantity != demand.get("quantity")):
-                self._change_demand({**intent, "intent": "revise"}, filters, batch, key,
-                                    rule_source=source, rule_owned=owned)
-                return
+                return self._change_demand({**intent, "intent": "revise"}, filters, batch, key,
+                                           rule_source=source, rule_owned=owned)
         else:
             if not filters:
                 self._issue("batch", batch["id"], "buy_conditions_missing", "需要明确求购条件", batch)
@@ -1018,8 +1012,8 @@ class TradeService:
         elif owned:
             self.group_rules.record_unverified_purchase(owned, demand)
         if not demand.get("human_paused"):
-            self._queue_demand_refresh(demand, initial=True, request_key=key,
-                                       conversation=batch["conversation_id"], reply_group_id=batch["group_id"])
+            return {"demand": demand, "initial": True, "request_key": key,
+                    "conversation": batch["conversation_id"], "reply_group_id": batch["group_id"]}
 
     def _verify_demand_actor(self, batch: dict) -> None:
         identifier_characters = r"A-Za-z0-9_.:@/-"
@@ -1050,7 +1044,7 @@ class TradeService:
             raise ValueError("demand reference is missing, ambiguous or belongs to another merchant")
         return candidates[0]
 
-    def _change_demand(self, intent: dict, filters: dict, batch: dict, key: str, *, rule_source=None, rule_owned=()) -> None:
+    def _change_demand(self, intent: dict, filters: dict, batch: dict, key: str, *, rule_source=None, rule_owned=()) -> dict | None:
         demand = self._target_demand(intent, batch)
         if batch["id"] in demand.get("manual_protected_batches", []):
             self._issue("batch", batch["id"], "stale_before_manual_correction", "人工纠正前的旧批次仅保留证据，须复核后续办", batch)
@@ -1105,7 +1099,7 @@ class TradeService:
             self.group_rules.record_unverified_purchase(rule_owned, demand)
         self.store.audit(key, "demand_" + demand["state"], demand["group_id"], demand["id"], "buyer_request")
         if demand["state"] == "active" and not demand.get("human_paused"):
-            self._queue_demand_refresh(demand)
+            return {"demand": demand, "initial": False}
 
     def _snapshot(self, demand: dict, *, preferred_group_id: str | None = None) -> dict:
         group_id = demand["group_id"] if preferred_group_id is None else preferred_group_id
@@ -2088,11 +2082,8 @@ class TradeService:
             self.store.audit(decision_key, "human_decision", result.get("group_id", ""),
                              identifier, "operator", {"operator": operator, "decision": body, "target_kind": kind})
         if kind == "demand" and result["state"] == "active" and not result.get("human_paused"):
-            if decision in {"revise", "correct"}:
-                self._refresh(result, initial=False)
-                result = self.store.get("demand", identifier)
-            else:
-                self._queue_demand_refresh(result)
+            self._refresh(result, initial=False)
+            result = self.store.get("demand", identifier)
         if kind == "publication" and decision in {"resume", "continue"} and result.get("reference_required"):
             self._link_reference_publication(result)
             result = self.store.get("publication", identifier)

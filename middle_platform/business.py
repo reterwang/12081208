@@ -2083,7 +2083,7 @@ class TradeService:
                              identifier, "operator", {"operator": operator, "decision": body, "target_kind": kind})
         if kind == "demand" and result["state"] == "active" and not result.get("human_paused"):
             self._refresh(result, initial=False)
-            result = self.store.get("demand", identifier)
+            result = self.store.get("demand", result["id"])
         if kind == "publication" and decision in {"resume", "continue"} and result.get("reference_required"):
             self._link_reference_publication(result)
             result = self.store.get("publication", identifier)

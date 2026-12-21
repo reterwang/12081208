@@ -1099,7 +1099,8 @@ class TradeService:
             self.group_rules.record_unverified_purchase(rule_owned, demand)
         self.store.audit(key, "demand_" + demand["state"], demand["group_id"], demand["id"], "buyer_request")
         if demand["state"] == "active" and not demand.get("human_paused"):
-            return {"demand": demand, "initial": False}
+            return {"demand": demand, "initial": True, "request_key": key,
+                    "conversation": batch["conversation_id"], "reply_group_id": batch["group_id"]}
 
     def _snapshot(self, demand: dict, *, preferred_group_id: str | None = None) -> dict:
         group_id = demand["group_id"] if preferred_group_id is None else preferred_group_id
@@ -1199,7 +1200,7 @@ class TradeService:
         result = self.store.get("result", result_id) if plan_reply else None
         link = None
         link_error = None
-        if result is None:
+        if result is None and plan_reply:
             try:
                 link = self.backend.result_link(result_id, demand["filters"], demand["buyer_id"])
                 if not isinstance(link, str) or not link.strip():

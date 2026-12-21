@@ -84,6 +84,7 @@ def test_permission_checks_read_one_fresh_catalog_per_decision(policies):
         if selection["route"] == route:
             selection["outbound"] = True
     whitelist.save(payload, "synthetic-admin")
+    assert not whitelist.permit(route, sending=True, purpose="sale_announcement")
     catalogs = iter([policies.catalog, []])
     whitelist.reader = lambda: next(catalogs)
     assert whitelist.permit(route, sending=True)
@@ -103,10 +104,89 @@ def test_group_switches_gate_intake_and_outbound_independently(policies):
     assert {row["route"]["group_id"]: row["outbound"] for row in saved["routes"]} == {
         production["group_id"]: True, test["group_id"]: False, policies.catalog[2]["route"]["group_id"]: False}
     assert whitelist.category(production) == "production" and whitelist.category(test) == "test"
-    assert whitelist.toggles(test) == {"intake": False, "outbound": False}
+    assert whitelist.toggles(test) == {"intake": False, "outbound": False,
+                                      "sale_announcement": False, "demand_reply": False}
 
     repeated = whitelist.save({**submission(saved), "selections": rows}, "synthetic-admin")
     assert repeated == saved and whitelist.epoch(production) is not None
+
+
+@pytest.mark.parametrize("intake,outbound,sale,demand", [
+    (True, False, False, False), (True, True, False, False), (True, False, True, False),
+    (True, False, False, True), (True, False, True, True), (False, True, True, True),
+])
+def test_purpose_grants_do_not_authorize_other_sends(policies, intake, outbound, sale, demand):
+    whitelist = policies.production
+    route, other = [entry["route"] for entry in policies.catalog[:2]]
+    draft = submission(whitelist.snapshot(), {route["group_id"]: "production", other["group_id"]: "production"})
+    selected = next(row for row in draft["selections"] if row["route"] == route)
+    selected.update(intake=intake, outbound=outbound, sale_announcement=sale, demand_reply=demand)
+    saved = whitelist.save(draft, "admin")
+    assert whitelist.permit(route) is intake
+    assert whitelist.permit(route, sending=True) is outbound
+    assert whitelist.permit(route, sending=True, purpose="arrival_push") is outbound
+    assert whitelist.permit(route, sending=True, purpose="sale_announcement") is (intake and sale)
+    assert whitelist.permit(route, sending=True, purpose="demand_reply") is (intake and demand)
+    assert whitelist.demand_reply_current(route, 1_800_000_001) is (intake and demand)
+    assert whitelist.permit(other)
+    assert not any(whitelist.permit(other, sending=True, purpose=purpose)
+                   for purpose in (None, "sale_announcement", "demand_reply"))
+    assert whitelist.save(submission(saved), "admin") == saved
+
+
+@pytest.mark.parametrize("field", ["intake", "outbound", "sale_announcement", "demand_reply"])
+def test_switches_require_real_booleans(policies, field):
+    whitelist = policies.production
+    snapshot = whitelist.snapshot()
+    draft = submission(snapshot, {"R:production": "production"})
+    draft["selections"][0][field] = 1
+    with pytest.raises(ValueError):
+        whitelist.save(draft, "admin")
+    assert whitelist.snapshot() == snapshot
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_transient_catalog_errors_preserve_grants_but_confirmed_changes_revoke_only_one(policies, native):
+    catalog = [{**entry, "binding_revision": "proof-1", "identity_revision": "identity-1"}
+               for entry in policies.catalog]
+    first, second = [entry["route"] for entry in catalog[:2]]
+    now = 1_800_000_000
+    whitelist = WeComGroupWhitelist(policies.store, lambda: now, "production", lambda: catalog, native=native)
+    draft = submission(whitelist.snapshot(), {route["group_id"]: "production" for route in (first, second)})
+    for selection in draft["selections"]:
+        if selection["category"] != "off":
+            selection.update(demand_reply=True, sale_announcement=True)
+    saved = whitelist.save(draft, "admin")
+    first_epoch, second_epoch = whitelist.epoch(first), whitelist.epoch(second)
+    sale_state = whitelist.sale_state()
+    now += 100
+
+    def unavailable():
+        raise OSError("offline catalog unavailable")
+
+    for reader in (unavailable, lambda: [*catalog, catalog[0]]):
+        whitelist.reader = reader
+        failed = whitelist.snapshot()
+        assert not failed["available"] and failed["version"] == saved["version"]
+        assert len(failed["pending_routes"]) == 2 and whitelist.epoch(first) is None
+        assert not whitelist.permit(first) and not whitelist.permit(second, sending=True, purpose="sale_announcement")
+        assert not whitelist.demand_reply_current(first, now) and not whitelist.sale_state()[1]
+        whitelist.reader = lambda: catalog
+        assert whitelist.snapshot() == saved and whitelist.epoch(first) == first_epoch
+        assert whitelist.sale_state() == sale_state and whitelist.demand_reply_current(first, now)
+
+    catalog.append({**candidate("R:new"), "binding_revision": "proof-2"})
+    assert whitelist.epoch(first) == first_epoch and whitelist.epoch(second) == second_epoch
+    assert whitelist.sale_state() == sale_state and not whitelist.permit(catalog[-1]["route"])
+    catalog[0]["binding_revision"] = "proof-2"
+    assert whitelist.epoch(first) is None and whitelist.epoch(second) == second_epoch
+    catalog[0]["binding_revision"] = "proof-1"
+    assert not whitelist.permit(first) and whitelist.demand_reply_enabled_at(first) is None
+    assert whitelist.permit(second, sending=True, purpose="sale_announcement")
+    whitelist.save(submission(whitelist.snapshot()), "admin")
+    assert whitelist.epoch(first)["id"] != first_epoch["id"] and whitelist.epoch(second) == second_epoch
+    assert whitelist.demand_reply_enabled_at(first) == now and not whitelist.demand_reply_current(first, now)
+    assert whitelist.sale_state()[1][route_key(second)] == sale_state[1][route_key(second)]
 
 
 def test_whitelist_generations_survive_restart_and_only_rotate_on_observed_activation_changes(policies):
@@ -158,7 +238,7 @@ def test_whitelist_rejects_partial_unapproved_or_stale_selections(policies):
     assert whitelist.snapshot() == saved
 
 
-def test_route_file_reconciles_removal_and_revokes_selections_on_unavailability(tmp_path):
+def test_route_file_reconciles_removal_but_preserves_grants_on_unavailability(tmp_path):
     path = tmp_path / "routes.json"
     entries = [candidate("R:first"), candidate("R:second")]
     first, second = [entry["route"] for entry in entries]
@@ -188,7 +268,8 @@ def test_route_file_reconciles_removal_and_revokes_selections_on_unavailability(
     with pytest.raises(IntegrationUnavailable):
         whitelist.save(submission(saved), "synthetic-admin")
     write(entries)
-    assert whitelist.snapshot()["available"] and not whitelist.permit(first) and not whitelist.permit(second)
+    assert whitelist.snapshot()["available"] and not whitelist.permit(first) and whitelist.permit(second)
+    assert whitelist.epoch(second) == second_epoch
 
 
 @pytest.mark.parametrize("corrupt", ["duplicate-field", "duplicate-route", "ambiguous-group", "non-native", "wrong-scope"])
@@ -225,6 +306,7 @@ def test_settings_are_fail_closed_for_normal_deployment_but_leave_offline_di_com
         Settings.from_env({"TRADE_WECOM_GROUP_MODE": "typo"})
     legacy = policies.registry("")
     assert not legacy.managed and legacy.permit({}, sending=True) and legacy.epoch({}) is None
+    assert legacy.demand_reply_enabled_at({}) is None and legacy.demand_reply_current({}, None)
     assert not legacy.snapshot()["available"] and legacy.routes() == {}
 
 

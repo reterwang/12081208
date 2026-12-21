@@ -1,9 +1,9 @@
 """Demand-side alliance recall over the local on-sale mirror.
 
 For each active group purchase, match its structured conditions against the
-mirrored mini-program on-sale pool restricted to merchants currently active in
-the Qilin alliance group, ask the model to rank eligible items, and
-drive one group reply (native quote plus mention) under the per-group outbound
+mirrored mini-program on-sale pool restricted to the original publication
+group and its current merchants, ask the model to rank eligible items, and
+drive one group reply (native quote plus mention) under the per-group demand reply
 switch. Before sending, the selected products become an alliance collection in
 recommendation order and the reply carries the issued collection short link;
 the collection identifier is cached on the check record so retries reuse the
@@ -21,6 +21,7 @@ import uuid
 from contextlib import closing
 from datetime import datetime
 
+from .alliance_onsale import catalog_routes
 from .contracts import IntegrationUnavailable, filter_branches, validate_filters
 from .inbound import is_wecom_recovery
 from .purchase_guidance import REASK, adjustment_locked, alternative, clarification, validate_reply
@@ -31,7 +32,7 @@ from .wecom_group_rules import BEIJING, _minutes, route_key
 CHECK_KIND = "wecom_group_alliance_check"
 REPLY_KIND = "wecom_group_alliance_reply"
 TRACE_KIND = "wecom_group_alliance_trace"
-RULE_VERSION = "structured-qilin-v3"
+RULE_VERSION = "structured-publication-group-v4"
 VERIFY_REPLY_TEXT = "这批货里有些条件还没核实，暂时无法核实有没有合适的。稍后请重新 @小助手 发完整求购。"
 SYSTEM_REPLY_TEXT = "查询服务暂时不可用，这次没查成。稍后请重新 @小助手 发完整求购。"
 LINK_REPLY_TEXT = "这次商品合集没生成好，稍后请重新 @小助手 发完整求购。"
@@ -483,7 +484,23 @@ class AllianceDemandRecall:
             parts.append(f"{amount(minimum)}元以上")
         return " ".join(part for part in parts if part)
 
-    def _nearby_evidence(self, filters, result, request):
+    def _trade_group(self, route):
+        if self.pool is None:
+            return None
+        whitelist = self.service.group_whitelist
+        group = next((entry["trade_group"] for entry in catalog_routes(whitelist.snapshot(), self.pool)
+                      if entry["route"] == route), None)
+        epoch = whitelist.epoch(route) if group else None
+        return {**group, "epoch_id": epoch["id"]} if epoch else None
+
+    def _matches(self, filters, group):
+        result = self.pool.matches(filters, limit=self.max_candidates, active_only=True, group_id=group["group_id"])
+        if any(item.get("seller_" + field) != group[field] for item in result["candidates"]
+               for field in ("group_id", "group_name", "group_binding")):
+            raise IntegrationUnavailable("商品发布群与求购群不一致")
+        return result
+
+    def _nearby_evidence(self, filters, result, group):
         if not filters.get("model") and filters.get("category") != "tablet":
             return {}
         if result["candidates"] and filters.get("condition"):
@@ -497,7 +514,7 @@ class AllianceDemandRecall:
             if field == "price_max":
                 relaxed.pop("price_prefer", None)
             try:
-                nearby = self.pool.matches(relaxed, limit=self.max_candidates, active_only=True)
+                nearby = self._matches(relaxed, group)
             except (IntegrationUnavailable, ValueError, TypeError):
                 continue
             if (nearby.get("observed_at") != result["observed_at"] or not nearby.get("available", nearby.get("complete"))
@@ -508,11 +525,11 @@ class AllianceDemandRecall:
                 return change
         return {}
 
-    def _adjustment_question(self, filters, result, status, request, state):
+    def _adjustment_question(self, filters, result, status, request, state, group):
         if adjustment_locked(request):
             return {"field": "locked", "question": "我会按你说的条件来，不改要求。"}
         if status.get("complete", result.get("complete")) and status.get("observed_at") == result["observed_at"]:
-            change = self._nearby_evidence(filters, result, request)
+            change = self._nearby_evidence(filters, result, group)
             if change:
                 return change
         if state == "partial":
@@ -687,7 +704,9 @@ class AllianceDemandRecall:
         observed = status.get("observed_at")
         source_event_id = demand.get("group_rule_source") or self._demand_source_event(demand, route) or ""
         record = self.store.get(CHECK_KIND, demand["id"])
-        same_request = self._same_request(record, demand, route, source_event_id)
+        group = self._trade_group(route) if demand.get("group_id") == route["group_id"] else None
+        same_request = (self._same_request(record, demand, route, source_event_id)
+                        and record.get("trade_group") == group)
         reusable = same_request and record.get("pool_observed_at") == observed and status.get("available") is True
         if not force and reusable and record["state"] not in ("unavailable", "pending_refresh"):
             return record
@@ -725,10 +744,12 @@ class AllianceDemandRecall:
             if (branches and status.get("pending_refresh") and source
                     and self.service.clock() < source["created_at"] + MIRROR_WAIT_SECONDS):
                 state, text = "pending_refresh", ""
+            elif branches and status.get("available") is True and not group:
+                text = "暂时无法核实本群货盘，无法为您推荐商品。请稍后重新 @小助手 发完整求购。"
             elif branches and status.get("available") is True:
                 started = time.monotonic()
                 try:
-                    result = self.pool.matches(validated, limit=self.max_candidates, active_only=True)
+                    result = self._matches(validated, group)
                     groups = self._candidate_groups(result["candidates"], len(branches))
                 except IntegrationUnavailable:
                     state = "unavailable"
@@ -767,7 +788,7 @@ class AllianceDemandRecall:
                 if (state != "matched" and len(branches) == 1 and assistant_mentioned
                         and self._live_source(payload)):
                     request = self._ranking_request_text(payload, batch or {})
-                    guidance = self._adjustment_question(validated, result, status, request, state)
+                    guidance = self._adjustment_question(validated, result, status, request, state, group)
                     if state == "partial" and len(branches) == 1:
                         text = f"{condition}，暂时无法核实有没有完全符合的。"
                     text = text.rstrip("。") + "。" + generate(state, guidance)
@@ -776,7 +797,7 @@ class AllianceDemandRecall:
                     summary, separator, _tail = text.partition("，点合集看全部：")
                     text = summary.rstrip("。") + "。" + MODEL_HINT + ("\n点合集看全部：" if separator else "")
         body = {"route": dict(route), "group_id": route["group_id"], "merchant_id": demand["merchant_id"],
-                "demand_id": demand["id"],
+                "demand_id": demand["id"], "trade_group": group,
                 "source_event_id": source_event_id, "batch_id": demand.get("last_batch_id"),
                 "rule_version": RULE_VERSION, "request_token": request_token,
                 "filters": demand.get("filters", {}), "stats": stats, "timings": timings,
@@ -790,7 +811,7 @@ class AllianceDemandRecall:
         if same_request and record.get("collection") and recommendation and recommendation["selected"]:
             collection = record["collection"]
             item_ids = [item["id"] for item in recommendation["selected"]]
-            if collection.get("item_ids") == item_ids:
+            if collection.get("item_ids") == item_ids and collection.get("trade_group") == group:
                 previous = {item["id"]: item for item in record["candidates"]}
                 selected = self._selected_items(body)
                 if reusable or (collection.get("collection_id") and all(
@@ -811,7 +832,7 @@ class AllianceDemandRecall:
                 continue
             group_id = demand.get("group_id")
             route = next((entry for entry in routes.values() if entry.get("group_id") == group_id), None)
-            if route is None:
+            if route is None or not self.service.group_whitelist.permit(route):
                 continue
             targets.append((demand, route))
         if not targets:
@@ -951,8 +972,11 @@ class AllianceDemandRecall:
         route = record["route"]
         if not self.live_transport and (self.live_since is not None or isinstance(self.outbound.channel, WeComExecChannel)):
             return "alliance_transport_disabled"
-        if self.service.group_whitelist.permit(route, sending=True) is not True:
-            return "group_outbound_disabled"
+        if self.service.group_whitelist.permit(route, sending=True, purpose="demand_reply") is not True:
+            return "group_demand_reply_disabled"
+        source = self.store.event_record(record["source_event_id"])
+        if not source or not self.service.group_whitelist.demand_reply_current(route, source["payload"].get("occurred_at")):
+            return "before_demand_reply_activation"
         if self.service.settings.send_enabled is not True:
             return "automatic_send_disabled"
         if not self._in_work_window(route):
@@ -1003,8 +1027,12 @@ class AllianceDemandRecall:
         return outbound_key(REPLY_KIND, route_key(route), "event", source_id)
 
     def _already_answered(self, prior, source_id):
-        if not prior or prior.get("status") == "blocked":
+        if not prior:
             return False
+        if prior.get("status") == "blocked":
+            return (prior.get("source_event_id") == source_id
+                    and prior.get("reason") in ("group_outbound_disabled", "group_demand_reply_disabled",
+                                                "before_demand_reply_activation"))
         previous_source = prior.get("source_event_id")
         if not previous_source and prior.get("action_key"):
             old = self.store.get(self.outbound.kind, prior["action_key"])
@@ -1066,7 +1094,7 @@ class AllianceDemandRecall:
         prior = self.store.get(REPLY_KIND, demand["id"])
         failures = prior.get("link_failures", 0) if prior and prior.get("action_key") == key else 0
         trace = {field: record.get(field) for field in (
-            "rule_version", "batch_id", "filters", "pool_observed_at", "state", "stats", "recommendation", "collection")}
+            "rule_version", "batch_id", "filters", "pool_observed_at", "trade_group", "state", "stats", "recommendation", "collection")}
         trace["candidate_ids"] = [item["id"] for item in record["candidates"]]
         timings = trace["timings"] = {**record["timings"], "link_ms": 0}
         started = time.monotonic()
@@ -1161,16 +1189,21 @@ class AllianceDemandRecall:
                 or not current or any(current.get(field) != record.get(field) for field in
                                       ("recommendation", "text", "source_event_id", "route", "state", "filters",
                                        "assistant_mentioned", "candidates", "rule_version", "pool_observed_at",
-                                       "condition_version", "batch_id", "merchant_id")) or self._send_gate(record, demand)):
+                                       "condition_version", "batch_id", "merchant_id", "trade_group")) or self._send_gate(record, demand)):
             raise IntegrationUnavailable("alliance reply authorization changed")
+        group = self._trade_group(route)
+        if group != record.get("trade_group") or not group and record["state"] in ("matched", "empty", "partial", "declined"):
+            raise IntegrationUnavailable("alliance publication group changed")
         source = self.outbound._approved_source(route, record["source_event_id"])
         if not source or is_wecom_recovery(source) or not _mentioned_assistant(route, source.get("content")):
             raise IntegrationUnavailable("alliance reply source changed")
         items = self._selected_items(current)
         if items:
             assignments = {"model_indices": [item["model_index"] for item in items]} if "model_options" in record["filters"] else {}
-            if not self.pool.revalidate(record["filters"], [item["id"] for item in items],
-                                        observed_at=record["pool_observed_at"], **assignments):
+            if (any(item.get("seller_" + field) != group[field] for item in items
+                    for field in ("group_id", "group_name", "group_binding"))
+                    or not self.pool.revalidate(record["filters"], [item["id"] for item in items],
+                                                group_id=group["group_id"], observed_at=record["pool_observed_at"], **assignments)):
                 raise IntegrationUnavailable("alliance listing changed")
         elif record["state"] in ("empty", "partial", "declined"):
             status = self.pool.status()
@@ -1186,10 +1219,11 @@ class AllianceDemandRecall:
         backend = self.service.backend
         item_ids = [item["id"] for item in items]
         cached = current.get("collection") or {}
-        if cached.get("item_ids") != item_ids:
+        group = current["trade_group"]
+        if cached.get("item_ids") != item_ids or cached.get("trade_group") != group:
             cached = {}
-        request_key = str(uuid.uuid5(uuid.NAMESPACE_URL, outbound_key(key, item_ids)))
-        collection = {**cached, "item_ids": item_ids, "request_key": request_key}
+        request_key = str(uuid.uuid5(uuid.NAMESPACE_URL, outbound_key(key, group, item_ids)))
+        collection = {**cached, "item_ids": item_ids, "trade_group": group, "request_key": request_key}
 
         def save(**changes):
             nonlocal current
@@ -1202,14 +1236,10 @@ class AllianceDemandRecall:
         if link:
             backend.verify_product_link(item_ids, expected_items=items, timings=trace["timings"])
         else:
-            snapshot = getattr(self.pool, "member_snapshot", None)
-            options = {}
-            if snapshot and not cached and not trace["retry"]:
-                options["member_snapshot"] = lambda sellers: snapshot(sellers, observed_at=current["pool_observed_at"])
             link = backend.product_link(item_ids, current["merchant_id"], expected_items=items,
                                         collection_id=cached.get("collection_id"), request_key=request_key,
                                         on_created=lambda identifier: save(collection_id=identifier),
-                                        timings=trace["timings"], **options)
+                                        timings=trace["timings"])
         if not isinstance(link, str) or not re.fullmatch(r"#小程序://侠客汇/[^\s/]+", link):
             raise IntegrationUnavailable("invalid collection link")
         if not cached.get("link"):

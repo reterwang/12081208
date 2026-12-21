@@ -146,6 +146,10 @@ class GroupPostingCompliance:
     def _send_enabled(self):
         return self.settings.posting_reminders_enabled
 
+    def _reminder_allowed(self, event):
+        return (self.trade.wecom_source_current(event, sending=True)
+                and self.trade.group_whitelist.permit({field: event[field] for field in ROUTE_FIELDS}, sending=True))
+
     def _group_allowed(self, group):
         control = self.trade.workbench_control
         return control is None or control.group_allowed(group)
@@ -196,7 +200,7 @@ class GroupPostingCompliance:
             "batch_id": batch_id, "activation": self.activation,
             **({"reply_plan": plans[SCENARIO], "promotion_reply_plan": plans[PROMOTION_SCENARIO]} if plans else {}),
             "advertisement_reply_plan": plans.get(ADVERTISEMENT_SCENARIO) or unavailable_plan(ADVERTISEMENT_SCENARIO),
-            "reminders_at_intake": self._send_enabled() and self.trade.wecom_source_current(event, sending=True),
+            "reminders_at_intake": self._send_enabled() and self._reminder_allowed(event),
             **({"publication_reminders_at_intake": self._send_enabled() and self._test_publication_source_current(event)}
                if self.test_remediation is not None else {}),
             **({"roster_version": roster_version} if self.roster.configured else {}),
@@ -464,7 +468,7 @@ class GroupPostingCompliance:
                 return None
         source_current = (self._test_publication_source_current(event)
                           if targeted and self.test_remediation is not None and self.trade.group_whitelist.mode == "test"
-                          else self.trade.wecom_source_current(event, sending=True))
+                          else self._reminder_allowed(event))
         if (not self.settings.posting_compliance_enabled or not self._send_enabled()
                 or record["activation"] != self.activation or record["state"] != "violation" or record.get("resolution")
                 or record.get("action_key") != action["action_key"] or record["sender_id"] != event["sender_id"]

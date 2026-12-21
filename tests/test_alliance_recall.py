@@ -22,6 +22,8 @@ from tests.test_trade_business import Clock
 
 ROUTE = {"scope": "alliance-recall-test", "account_id": "account-1", "binding_id": "binding-1",
          "group_id": "R:alliance-group"}
+QILIN_GROUP_NAME = "侠客联盟麒麟贸易群"
+GROUP = {"group_id": "eligible", "group_name": QILIN_GROUP_NAME, "group_binding": "example"}
 
 
 class Pool:
@@ -35,7 +37,11 @@ class Pool:
         return {"enabled": True, "available": not self.fail, "complete": self.complete,
                 "total_rows": 1, "model_extracted": 0, "observed_at": self.observed_at, "last_error": ""}
 
-    def matches(self, filters, *, limit=20, active_only=False):
+    def trade_groups(self):
+        return {"eligible": GROUP}
+
+    def matches(self, filters, *, limit=20, active_only=False, group_id=None):
+        assert group_id == GROUP["group_id"]
         self.last_active_only = active_only
         if self.fail:
             raise IntegrationUnavailable("pool unavailable")
@@ -43,13 +49,15 @@ class Pool:
                 "complete": self.complete, "observed_at": self.observed_at, "total_rows": 1,
                 "candidates": self.candidates[:limit]}
 
-    def revalidate(self, filters, item_ids, *, observed_at):
+    def revalidate(self, filters, item_ids, *, observed_at, group_id):
+        assert group_id == GROUP["group_id"]
         return (not self.fail and self.observed_at == observed_at
                 and set(item_ids) <= {item["id"] for item in self.candidates})
 
 
 def candidate(commodity_id="2001", title="iPhone 15 Pro 256G 黑色 靓机", price=2800.0):
-    return {"id": commodity_id, "seller_uid": "77", "price": price, "title": title, "matched_fields": {}}
+    return {"id": commodity_id, "seller_uid": "77", "price": price, "title": title, "matched_fields": {},
+            **{"seller_" + field: value for field, value in GROUP.items()}}
 
 
 def endpoint(answers):
@@ -82,14 +90,18 @@ class Harness:
         whitelist = Mock()
         whitelist.managed = True
         whitelist.routes.return_value = {route_key(ROUTE): dict(ROUTE)}
-        whitelist.permit.side_effect = lambda route, sending=False: self.gate["sending"] if sending else True
+        whitelist.snapshot.return_value = {"available": True, "routes": [
+            {"route": dict(ROUTE), "active": True, "name": QILIN_GROUP_NAME}]}
+        whitelist.epoch.return_value = {"id": "epoch"}
+        whitelist.demand_reply_current.return_value = True
+        whitelist.permit.side_effect = lambda route, sending=False, **options: self.gate["sending"] if sending else True
         settings = Mock()
         settings.send_enabled = send_enabled
         group_rules = Mock()
         group_rules._settings.return_value = {"work_start": work[0], "work_end": work[1]}
         channel = OfflineWeComChannel(
-            lambda route: {"route": dict(ROUTE), "operations": ["native_mention_and_quote", "native_quote"]},
-            lambda route: {"route": dict(ROUTE), "members": [
+            lambda route: {"route": dict(route), "operations": ["native_mention_and_quote", "native_quote"]},
+            lambda route: {"route": dict(route), "members": [
                 {"merchant_id": "buyer", "member_id": "buyer", "current": True, "verified": True,
                  "mentionable": True}]})
         outbound = WeComGroupOutbound(self.store, self.clock, channel=channel,
@@ -114,14 +126,14 @@ class Harness:
                                            outbound=outbound if live else None)
 
     def source_event(self, sender="buyer", message_id="msg-1", text="求购 iPhone 15 Pro 256G 一台",
-                     at_assistant=True, extra_content=None):
-        event_id = wecom_event_id(ROUTE["binding_id"], ROUTE["account_id"], ROUTE["group_id"], message_id)
+                     at_assistant=True, extra_content=None, route=ROUTE):
+        event_id = wecom_event_id(route["binding_id"], route["account_id"], route["group_id"], message_id)
         content = {"text": ("@侠客联盟-AI小助手 " + text) if at_assistant else text}
         if extra_content:
             content.update(extra_content)
-        event = {**ROUTE, "event_id": event_id, "message_id": message_id, "sender_id": sender,
+        event = {**route, "event_id": event_id, "message_id": message_id, "sender_id": sender,
                  "occurred_at": self.clock.now + 1000, "type": "wechat.message", "direction": "in",
-                 "conversation_id": ROUTE["group_id"], "content": content}
+                 "conversation_id": route["group_id"], "content": content}
         self.store.finish_event(event_id, event, {"accepted": True})
         return event
 
@@ -489,10 +501,10 @@ def test_empty_purchase_suggests_only_verified_budget_or_battery_values(tmp_path
     item["matched_fields"] = {"model": True}
     original_matches = harness.pool.matches
 
-    def matches(filters, *, limit=20, active_only=False):
+    def matches(filters, **options):
         if field not in filters:
-            return {**original_matches(filters, limit=limit, active_only=active_only), "candidates": [item]}
-        return original_matches(filters, limit=limit, active_only=active_only)
+            return {**original_matches(filters, **options), "candidates": [item]}
+        return original_matches(filters, **options)
 
     harness.pool.matches = matches
     filters = {"model": "iPhone 15 Pro", "capacity": "256G", field: 5500 if field == "price_max" else 89}
@@ -714,7 +726,8 @@ def test_send_due_reuses_cached_collection_link(tmp_path):
     demand = harness.demand(event["event_id"])
     record = harness.recall.check(demand, ROUTE)
     harness.store.put(CHECK_KIND, "demand-1",
-                      {**record, "collection": {"item_ids": ["2001"], "link": "#小程序://侠客汇/CACHED"}},
+                      {**record, "collection": {"item_ids": ["2001"], "trade_group": record["trade_group"],
+                                                "link": "#小程序://侠客汇/CACHED"}},
                       expected_version=record["_version"])
     assert harness.recall.send_due() == 1
     action = harness.service.group_replies.outbound.channel.calls[-1]
@@ -723,18 +736,32 @@ def test_send_due_reuses_cached_collection_link(tmp_path):
     assert harness.service.backend.verify_product_link.call_count == 1
 
 
-def test_send_due_blocked_without_group_outbound_toggle_then_retries(tmp_path):
+@pytest.mark.parametrize("scope", [None, {**GROUP, "group_id": "unrelated"}, {**GROUP, "epoch_id": "old"}])
+def test_collection_with_missing_or_wrong_group_cannot_be_reused(tmp_path, scope):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    demand = harness.demand(harness.source_event()["event_id"])
+    record = harness.recall.check(demand, ROUTE)
+    cached = {"item_ids": ["2001"], "collection_id": "old", "link": "#小程序://侠客汇/OLD", "trade_group": scope}
+    harness.store.put(CHECK_KIND, demand["id"], {**record, "collection": cached})
+    assert harness.recall.send_due() == 1
+    assert harness.service.backend.product_link.call_args.kwargs["collection_id"] is None
+    assert harness.recall.outbound.channel.calls[0]["text"].endswith(harness.link)
+
+
+def test_send_due_blocked_without_group_demand_toggle_never_replays_on_reactivation(tmp_path):
     harness = Harness(tmp_path, sending=False, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
     event = harness.source_event()
     demand = harness.demand(event["event_id"])
     harness.recall.check(demand, ROUTE)
     assert harness.recall.send_due() == 0
     plan = harness.store.get(REPLY_KIND, "demand-1")
-    assert plan["status"] == "blocked" and plan["reason"] == "group_outbound_disabled"
+    assert plan["status"] == "blocked" and plan["reason"] == "group_demand_reply_disabled"
     harness.gate["sending"] = True
+    harness.service.group_whitelist.demand_reply_current.return_value = False
     harness.clock.advance(30)
-    assert harness.recall.send_due() == 1
-    assert harness.store.get(REPLY_KIND, "demand-1")["status"] == "submitted"
+    assert harness.recall.send_due() == 0
+    assert not harness.recall.outbound.channel.calls
+    harness.service.backend.product_link.assert_not_called()
 
 
 def test_send_due_blocked_when_send_disabled(tmp_path):
@@ -964,7 +991,7 @@ def test_send_due_dispatches_all_due_records_without_five_cap(tmp_path):
 
 
 def test_refresh_active_checks_concurrently(tmp_path):
-    class SlowPool:
+    class SlowPool(Pool):
         def __init__(self):
             self.active = 0
             self.peak = 0
@@ -974,7 +1001,7 @@ def test_refresh_active_checks_concurrently(tmp_path):
             return {"enabled": True, "available": True, "complete": True,
                     "total_rows": 0, "model_extracted": 0, "observed_at": 100.0, "last_error": ""}
 
-        def matches(self, filters, *, limit=20, active_only=False):
+        def matches(self, filters, *, limit=20, active_only=False, group_id=None):
             with self.lock:
                 self.active += 1
                 self.peak = max(self.peak, self.active)
@@ -1184,7 +1211,8 @@ def test_preflight_rechecks_even_cached_collection(tmp_path, change):
         harness.pool.fail = True
     else:
         harness.service.backend.verify_product_link.side_effect = IntegrationUnavailable("seller left")
-    harness.store.put(CHECK_KIND, demand["id"], {**record, "collection": {"item_ids": ["2001"], "link": harness.link}})
+    harness.store.put(CHECK_KIND, demand["id"], {**record, "collection": {"item_ids": ["2001"], "link": harness.link,
+                                                                          "trade_group": record["trade_group"]}})
     harness.recall.send_due()
     assert not harness.recall.outbound.channel.calls
     harness.service.backend.product_link.assert_not_called()

@@ -258,7 +258,8 @@ def test_whitelist_single_test_route_and_roster_unconfirmed(deployment):
     assert len(snapshot["routes"]) == 1
     assert snapshot["routes"][0] == {"route": deployment["route"], "name": "Synthetic authorized group",
                                       "category": "test", "active": True,
-                                      "intake": True, "outbound": False}
+                                      "intake": True, "outbound": False,
+                                      "sale_announcement": False, "demand_reply": False}
     epoch = service.group_whitelist.epoch(deployment["route"])
     assert not service.group_whitelist.permit(deployment["route"], sending=True)
     roster = service.posting.roster.snapshot(deployment["route"]["group_id"])
@@ -402,6 +403,7 @@ def test_ingress_admits_whitelisted_second_group_and_injects_epoch(deployment, m
 
 
 def test_workbench_native_second_group_via_scrm(deployment, tmp_path, monkeypatch):
+    from tests.test_scrm_trade_inbox import LOCAL_HOST, local_request
     from tests.test_trade_business import Backend, Recognizer
     from tests.test_wecom_workbench_ingress import (
         ACCOUNT, BINDING, BUYER, GROUP, ROOT, TEXT, WeComWorkbenchCase, _LocalResponse, callback,
@@ -459,9 +461,10 @@ def test_workbench_native_second_group_via_scrm(deployment, tmp_path, monkeypatc
     whitelist_path = "/api/workbench/bridge/wecom-group-whitelist"
     global_path = "/api/workbench/bridge/wecom-global-employees"
 
-    def save_groups(snapshot, selected):
+    def save_groups(snapshot, selected, *, intake_off=None):
         payload = {"expected_version": snapshot["version"], "route_revision": snapshot["route_revision"],
-            "selections": [{"route": row["route"], "category": "test" if row["route"]["group_id"] in selected else "off"}
+            "selections": [{"route": row["route"], "category": "test" if row["route"]["group_id"] in selected else "off",
+                            "intake": row["route"] != intake_off}
                            for row in snapshot["routes"]]}
         return upstream.put(whitelist_path, json=payload, headers=headers)
 
@@ -474,12 +477,15 @@ def test_workbench_native_second_group_via_scrm(deployment, tmp_path, monkeypatc
     assert service.group_whitelist.epoch(unselected) is None
     assert all(not row["active"] for row in upstream.get(whitelist_path).json["routes"])
 
-    case = WeComWorkbenchCase(tmp_path, ROOT / "integrations" / "scrm106", monkeypatch, forbidden)
+    case = WeComWorkbenchCase(tmp_path, ROOT / "integrations" / "scrm106", monkeypatch, forbidden, instance_config={
+        "MIDDLE_PLATFORM_WECOM_NATIVE_ONBOARDING": True, "MIDDLE_PLATFORM_WECOM_INGRESS_MODE": "continuous",
+        "MIDDLE_PLATFORM_SCOPE": service.store.scope, "MIDDLE_PLATFORM_WECOM_START_AT": now - 500,
+        "MIDDLE_PLATFORM_WECOM_SENDER": "", "MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT": "",
+        "internal_sender_ids": [BUYER], "group_whitelist": [unselected["group_id"]],
+    })
     monkeypatch.setenv("MIDDLE_PLATFORM_API_KEY", "api" * 40)
-    case.scrm.CONFIG.update(MIDDLE_PLATFORM_WECOM_NATIVE_ONBOARDING=True,
-        MIDDLE_PLATFORM_WECOM_INGRESS_MODE="continuous", MIDDLE_PLATFORM_SCOPE=service.store.scope,
-        MIDDLE_PLATFORM_WECOM_START_AT=now - 500, MIDDLE_PLATFORM_WECOM_SENDER="", MIDDLE_PLATFORM_WECOM_SAMPLE_TEXT="",
-        internal_sender_ids=[BUYER])
+    assert case.scrm.managed_trade_inbox_route().group == GROUP
+    assert case.scrm.in_scope(unselected["group_id"]) and not case.scrm.in_scope(second["group_id"])
     monkeypatch.setattr(case.scrm, "now_ts", lambda: now)
     monkeypatch.setattr(case.scrm, "schedule_message_image_persist", Mock())
     receipts = []
@@ -514,7 +520,12 @@ def test_workbench_native_second_group_via_scrm(deployment, tmp_path, monkeypatc
         assert receipts[-1]["event_id"] == wecom_event_id(BINDING, ACCOUNT, route["group_id"], identifier)
         return receipts[-1]
 
+    with monkeypatch.context() as invalid_source:
+        invalid_source.setenv("MIDDLE_PLATFORM_API_KEY", "internal" * 40)
+        assert submit("400", second) == (200, b"ok")
+        assert receipts == [{"error": "authenticated service identity required"}]
     assert submit("401", unselected) == (200, b"ok")
+    assert receipts[-1]["status"] == "not_active"
     assert submit("402", second, reviewed) == (200, b"ok")
     assert submit("403", second, timestamp=epoch["started_at"]) == (200, b"ok")
     assert next(row for row in upstream.get(whitelist_path).json["routes"] if row["route"] == second)["active"] is False
@@ -579,8 +590,40 @@ def test_workbench_native_second_group_via_scrm(deployment, tmp_path, monkeypatc
     assert next(row for row in upstream.get(whitelist_path).json["routes"] if row["route"] == second)["active"] is False
 
     rows.append({"route": future, "name": "Future", "binding_revision": proof})
-    assert save_groups(upstream.get(whitelist_path).json, selected | {future["group_id"]}).status_code == 200
+    assert submit("417", future) == (200, b"ok")
+    assert receipts[-1]["status"] == "not_active" and not case.deliver_once()
+    expanded = selected | {future["group_id"]}
+    assert save_groups(upstream.get(whitelist_path).json, expanded).status_code == 200
+    assert service.group_whitelist.epoch(second) == epoch
     now += 1
+    with monkeypatch.context() as local:
+        local.setenv("SCRM_TRADE_INBOX_ENABLED", "1")
+        local.setenv("SCRM_TRADE_INBOX_LOCAL_READ_ONLY", "1")
+        incoming = callback("418", now, conversation=future["group_id"])
+        assert local_request(case.scrm, "/wecom", (LOCAL_HOST,), method="POST", payload=incoming)[:2] == (200, b"ok")
+        assert receipts[-1]["epoch"] == service.group_whitelist.epoch(future)["id"]
+        accepted = assert_delivered("418", future)
+        assert service.store.get("batch", accepted["batch_id"])["group_id"] == future["group_id"]
+        assert local_request(case.scrm, "/api/trade-inbox/messages?group=" + future["group_id"])[0] == 404
+    assert case.scrm.CONFIG["MIDDLE_PLATFORM_WECOM_GROUP"] == GROUP
+    assert case.scrm.CONFIG["group_whitelist"] == [unselected["group_id"]]
+    assert not case.scrm.in_scope(future["group_id"])
+    with pytest.raises(ValueError, match="pick_record_group_not_in_whitelist"):
+        case.scrm._pick_record_group_id({"group_conversation_id": future["group_id"]})
+    assert not case.rows("middle_platform_outbound")
+    assert submit("419", future) == (200, b"ok")
+    assert save_groups(upstream.get(whitelist_path).json, expanded, intake_off=future).status_code == 200
+    now += 1
+    assert submit("420", future) == (200, b"ok")
+    assert receipts[-1]["status"] == "not_active"
+    assert save_groups(upstream.get(whitelist_path).json, expanded).status_code == 200
+    assert assert_delivered("419", future)["ignored"] == "wecom_group_not_active"
+    assert submit("422", future) == (200, b"ok")
+    assert receipts[-1]["status"] == "outside_activation"
+    assert not case.deliver_once() and service.group_whitelist.epoch(second) == epoch
+    now += 1
+    assert submit("423", future) == (200, b"ok")
+    assert "batch_id" in assert_delivered("423", future)
     nickname = "Renamed employee"
     assert service.posting.roster.effective_role(future, reviewed, now) == "employee"
     assert service.posting.roster.effective_role(second, reviewed, now) == "employee"
@@ -614,15 +657,25 @@ def test_workbench_native_second_group_via_scrm(deployment, tmp_path, monkeypatc
     assert save_groups(upstream.get(whitelist_path).json, {original["group_id"]}).status_code == 200
     assert service.group_whitelist.epoch(second) is None
     now += 1
-    assert save_groups(upstream.get(whitelist_path).json, selected | {future["group_id"]}).status_code == 200
+    assert save_groups(upstream.get(whitelist_path).json, expanded).status_code == 200
     assert service.group_whitelist.epoch(second)["id"] != epoch["id"]
     assert submit("408", second, timestamp=now) == (200, b"ok")
     assert not case.deliver_once()
 
+    now += 1
+    original_epoch = service.group_whitelist.epoch(original)
     directory_failed = True
     unavailable = upstream.get(whitelist_path).json
     assert not unavailable["available"] and len(unavailable["pending_routes"]) == 3
+    assert submit("421", second) == (200, b"ok")
+    assert receipts[-1]["status"] == "not_active" and not case.deliver_once()
     directory_failed = False
+    assert service.group_whitelist.epoch(original) == original_epoch
+    withdrawn = next(row for row in rows if row["route"] == second)
+    rows.remove(withdrawn)
+    assert service.group_whitelist.epoch(second) is None
+    assert service.group_whitelist.epoch(original) == original_epoch
+    rows.append(withdrawn)
     recovered = upstream.get(whitelist_path).json
     assert any(row["route"] == second and row["status"] == "confirmation_required" for row in recovered["routes"])
     assert save_groups(recovered, selected).status_code == 200

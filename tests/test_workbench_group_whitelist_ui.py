@@ -32,8 +32,7 @@ const ctx = {session: adminSession, ui: {}, state: {directory: {groups: [{id: un
     if (!options) return readOverride ? readOverride() : snapshot;
     assert.equal(options.method, 'PUT');
     if (saveOverride) return saveOverride(options.body);
-    const next = new Map(options.body.selections.map(({route, category, intake, outbound}) =>
-      [routeKey(route), {category, intake, outbound}]));
+    const next = new Map(options.body.selections.map(({route, ...switches}) => [routeKey(route), switches]));
     snapshot = {...snapshot, version: snapshot.version + 1, routes: snapshot.routes.map((entry) => {
       const draft = next.get(routeKey(entry.route));
       return {...entry, ...draft, active: draft.category === snapshot.mode};
@@ -57,8 +56,10 @@ assert.match(panel(), /当前运行模式：测试模式（只读）/);
 assert.match(panel(), /&lt;测试名单&gt;.*绑定 binding-test.*在白名单内/s);
 assert.match(panel(), /&lt;正式名单&gt;.*绑定 binding-production.*不参与/s);
 assert.doesNotMatch(panel(), /R:unapproved-observation/);
-assert.match(panel(), /外发默认关闭/);
-assert.match(panel(), /不启用规则、不回放历史、不发送消息/);
+assert.match(panel(), /新群默认只收件/);
+assert.match(panel(), /重新开启不补发历史消息/);
+assert.match(panel(), /name="sale_announcement".*name="demand_reply"/s);
+assert.match(panel(), /<details><summary>其他外发 · 关<\/summary>.*name="outbound"/s);
 assert.equal((panel().match(/<select /g) || []).length, 3);
 await select(unapproved, 'production');
 await select(testRoute, 'unverified-category');
@@ -82,17 +83,23 @@ await select(productionRoute, 'production');
 await confirm();
 await modal.onSubmit();
 assert.deepEqual(calls[1].body, {expected_version: 3, route_revision: 'trusted-routes-v1', selections: [
-  {route: testRoute, category: 'test', intake: true, outbound: false},
-  {route: productionRoute, category: 'production', intake: true, outbound: false},
-  {route: offRoute, category: 'off', intake: true, outbound: false},
+  {route: testRoute, category: 'test', intake: true, outbound: false, sale_announcement: false, demand_reply: false},
+  {route: productionRoute, category: 'production', intake: true, outbound: false, sale_announcement: false, demand_reply: false},
+  {route: offRoute, category: 'off', intake: true, outbound: false, sale_announcement: false, demand_reply: false},
 ]});
 assert.match(panel(), /已核实群分组保存结果/);
 assert.match(panel(), /当前运行模式：测试模式（只读）/);
 assert.match(panel(), /&lt;正式名单&gt;[^]*?<td>正式群<\/td><td>不参与<\/td>/);
 
+await toggle(productionRoute, 'sale_announcement', true);
+await confirm();
+assert.match(modal.body, /开启成交播报或求购自动回复/);
+ctx.closeModal();
+await toggle(productionRoute, 'sale_announcement', false);
 await toggle(productionRoute, 'outbound', true);
 await confirm();
-assert.match(modal.body, /开启群外发开关/);
+assert.match(modal.body, /允许其他外发/);
+assert.doesNotMatch(modal.body, /开启成交播报或求购自动回复/);
 ctx.closeModal();
 await toggle(productionRoute, 'outbound', false);
 
@@ -163,16 +170,17 @@ assert.doesNotMatch(panel(), /<select /);
 
 readOverride = () => ({...snapshot, native: true, mode: 'test', routes: [
   {route: testRoute, name: '样本群', category: 'test', active: false, status: 'handoff_unverified', business_identity: 'sample', member_count: 11, intake: true, outbound: false},
-  {route: productionRoute, name: '独立后端群', category: 'test', active: true, status: 'active', business_identity: 'requires_member_approval', member_count: 24, intake: true, outbound: false},
+  {route: productionRoute, name: '独立后端群', category: 'production', active: true, status: 'active', business_identity: 'requires_member_approval', trade_group_id: 'business-id-2', member_count: 24, intake: true, outbound: false},
   {route: offRoute, name: '无后端群', category: 'test', active: false, status: 'handoff_unverified', business_identity: 'pending', member_count: 5, intake: true, outbound: false},
 ]});
 await read();
 assert.match(panel(), /企微群接入/);
 assert.match(panel(), /已选 3 个群/);
 assert.doesNotMatch(panel(), /<table /);
-assert.match(panel(), /样本群.*R:test-group.*交接待核.*仅原群样本身份，非真实商户后端/s);
+assert.match(panel(), /样本群.*R:test-group.*已授权，最近未核实交接.*仅原群样本身份，非真实商户后端/s);
 assert.match(panel(), /独立后端群.*已接管.*业务身份须逐人核准/s);
-assert.match(panel(), /无后端群.*交接待核.*商户身份后端未就绪/s);
+assert.match(panel(), /企微群 ID：R:production-group.*贸易群 ID：business-id-2/s);
+assert.match(panel(), /无后端群.*已授权，最近未核实交接.*商户身份后端未就绪/s);
 assert.match(panel(), /class="admin-group-picker" hidden/);
 const pick = (route, checked) => action('admin-input', {type: 'checkbox', checked, dataset: {draft: 'group-whitelist', routeKey: routeKey(route)}});
 await action('admin-group-whitelist-picker');
@@ -180,13 +188,17 @@ assert.doesNotMatch(panel(), /class="admin-group-picker" hidden/);
 assert.match(panel(), /无后端群.*R:other-approved.*人数：5/s);
 await pick(offRoute, false);
 assert.match(panel(), /1 个路由的分组尚未保存/);
+await toggle(testRoute, 'demand_reply', true);
+await toggle(productionRoute, 'sale_announcement', true);
 await confirm();
 assert.match(modal.body, /无后端群/);
+assert.match(modal.body, /成交关 · 求购开/);
+assert.match(modal.body, /成交开 · 求购关/);
 await modal.onSubmit();
 assert.deepEqual(calls.at(-1).body.selections, [
-  {route: testRoute, category: 'test', intake: true, outbound: false},
-  {route: productionRoute, category: 'test', intake: true, outbound: false},
-  {route: offRoute, category: 'off', intake: true, outbound: false},
+  {route: testRoute, category: 'test', intake: true, outbound: false, sale_announcement: false, demand_reply: true},
+  {route: productionRoute, category: 'production', intake: true, outbound: false, sale_announcement: true, demand_reply: false},
+  {route: offRoute, category: 'off', intake: true, outbound: false, sale_announcement: false, demand_reply: false},
 ]);
 assert.match(panel(), /已选 2 个群/);
 
@@ -197,6 +209,28 @@ assert.doesNotMatch(panel(), /admin-group-whitelist-read|<select /);
 await read();
 await confirm();
 assert.equal(calls.length, beforeSimulation);
+
+ctx.session = adminSession;
+const groups = [{group_id: 'R:first', trade_group_id: 'gid-1', name: '首群'},
+  {group_id: 'R:next', trade_group_id: 'gid-2', name: '二群'}, {group_id: 'R:test', trade_group_id: null, name: '测试群'}];
+let mismatch = false;
+ctx.api = async url => {
+  const selected = new URL(url, 'https://offline.invalid').searchParams.get('group_id');
+  const rows = selected === 'R:next' ? [{id: 'product-2', seller_uid: 'seller', seller_group_id: mismatch ? 'gid-1' : 'gid-2',
+    seller_group_name: '二群', price_fen: 100, title: '本群商品'}] : [];
+  return {enabled: true, available: true, group_id: selected, groups, rows, total_rows: rows.length};
+};
+await action('admin-catalog-open');
+assert.match(modal.body, /请选择要查看的群/);
+assert.match(modal.body, /data-group-id="R:next"/);
+assert.match(modal.body, /测试群 · 待核实/);
+await action('admin-catalog-open', {dataset: {groupId: 'R:next'}});
+assert.match(modal.subtitle, /二群 · gid-2/);
+assert.match(modal.body, /本群商品/);
+mismatch = true;
+await action('admin-catalog-open', {dataset: {groupId: 'R:next'}});
+assert.match(modal.body, /货盘与所选群不一致/);
+assert.doesNotMatch(modal.body, /本群商品/);
 """
     result = run_command(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
                          cwd=Path(__file__).resolve().parents[1], timeout=15)

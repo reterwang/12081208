@@ -733,8 +733,9 @@ class WeComGroupRules:
         """Read accepted replies again; this is a gate, not dispatch or delivery proof."""
         with self.store.transaction():
             verdict = self._review_before_send(event_id)
-            if verdict["allowed"] and not self.trade.group_whitelist.permit(_coordinates(verdict["record"]), sending=True):
-                verdict["allowed"] = False
+            if verdict["allowed"]:
+                row = verdict["record"]
+                verdict["allowed"] = self.trade.group_demand_reply_current(_coordinates(row), event_id)
             return verdict
 
     def _review_before_send(self, event_id):

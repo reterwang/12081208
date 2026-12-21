@@ -18,7 +18,7 @@ from flask import Flask, jsonify, request, send_from_directory, session
 from itsdangerous import BadData, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
 
-from .contracts import IntegrationUnavailable
+from .contracts import IntegrationUnavailable, alliance_catalog_query
 from .store import TradeConflict
 from .workbench_group_send import authorize_operator, simulation_group_sends
 from .wecom_reply_configuration import UnverifiedInventoryClaim, reply_configuration_shell
@@ -395,19 +395,7 @@ def create_app(data_dir, *, users, initial_scenario="overview", mode="simulation
         @application.get("/api/workbench/alliance-onsale")
         @require()
         def alliance_onsale():
-            if set(request.args) - {"limit", "offset"}:
-                raise ValueError("alliance catalog query only accepts limit and offset")
-            for key in request.args:
-                if len(request.args.getlist(key)) != 1:
-                    raise ValueError("one " + key + " selector is required")
-            try:
-                limit = int(request.args.get("limit", "1000"))
-                offset = int(request.args.get("offset", "0"))
-            except (TypeError, ValueError):
-                raise ValueError("alliance catalog limit and offset must be integers") from None
-            if not 1 <= limit <= 2000 or offset < 0:
-                raise ValueError("alliance catalog limit must be between 1 and 2000 and offset non-negative")
-            return call_runtime("alliance_onsale", current_operator(), limit, offset)
+            return call_runtime("alliance_onsale", current_operator(), *alliance_catalog_query(request.args))
 
     @application.get("/api/matters/<kind>/<identifier>")
     @require()

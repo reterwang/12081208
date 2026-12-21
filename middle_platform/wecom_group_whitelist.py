@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,7 +18,9 @@ ROUTE_FIELD_SET = frozenset(ROUTE_FIELDS)
 MAX_ROUTES = 256
 MAX_CATALOG_BYTES = 512 * 1024
 WHITELIST_KIND = "wecom_group_whitelist"
+SALE_ACTIVATION = "sale_announcement_activation"
 SAVE_FIELDS = {"expected_version", "route_revision", "selections"}
+SWITCHES = {"intake": True, "outbound": False, "sale_announcement": False, "demand_reply": False}
 
 
 def _digest(value):
@@ -119,7 +122,33 @@ class WeComGroupWhitelist:
     def _version(saved):
         return saved["_version"] if saved else 0
 
-    def _write(self, saved, selections, entries, *, actor=None, toggles=None):
+    def _legacy_switches(self, saved):
+        activation = self.store.get(SALE_ACTIVATION, "current") or {}
+        routes = activation.get("routes", {})
+        toggles, sales, replies = {}, {}, {}
+        for key in saved["selections"]:
+            prior = saved.get("toggles", {}).get(key, {})
+            outbound = prior.get("outbound") is True
+            epoch = saved["epochs"].get(key)
+            sale = routes.get(key, activation)
+            route = sale.get("route")
+            enabled = bool(outbound and prior.get("sale_announcement", True) and epoch
+                           and _route_valid(route, self.store.scope) and route_key(route) == key
+                           and sale.get("epoch_id") == epoch["id"] and sale.get("activation_id")
+                           and type(sale.get("activated_at")) in (int, float))
+            switches = {"intake": prior.get("intake", True), "outbound": outbound, "sale_announcement": enabled,
+                        "demand_reply": prior.get("demand_reply", outbound)}
+            toggles[key] = switches
+            if enabled and switches["intake"]:
+                sales[key] = {field: sale[field] for field in ("activation_id", "activated_at")}
+            if epoch and switches["intake"] and switches["demand_reply"]:
+                replies[key] = max(epoch["started_at"], saved["updated_at"])
+        return {**saved, "toggles": toggles, "sale_activations": sales, "demand_reply_enabled_at": replies}
+
+    def _write(self, saved, selections, entries, *, actor=None, toggles=None, reviewed=False):
+        migrating = bool(saved and "sale_activations" not in saved)
+        if migrating:
+            saved = self._legacy_switches(saved)
         previous = saved["selections"] if saved else {}
         old_epochs = saved["epochs"] if saved else {}
         old_toggles = saved.get("toggles", {}) if saved else {}
@@ -132,32 +161,45 @@ class WeComGroupWhitelist:
             if key not in entries or key in old_epochs and any(old_epochs[key].get(field) != entries[key].get(field)
                     for field in ("binding_revision", "identity_revision")):
                 revoked.add(key)
-        if actor is not None:
+        if reviewed:
             revoked.difference_update(entries)
         toggles = {key: dict(value) for key, value in (toggles if toggles is not None else old_toggles).items()
                    if key in selections}
-        toggles = {key: {"intake": value.get("intake", True), "outbound": value.get("outbound", False)}
-                   for key, value in toggles.items()}
-        epochs = {}
+        old_sales = (saved or {}).get("sale_activations", {})
+        old_replies = (saved or {}).get("demand_reply_enabled_at", {})
+        epochs, sales, replies = {}, {}, {}
         for key, category in selections.items():
-            if category not in MANAGED_MODES or key not in entries:
+            if category not in MANAGED_MODES or key not in entries or key in revoked:
                 continue
             proof = entries[key].get("binding_revision")
             old = old_epochs.get(key)
             identity = entries[key].get("identity_revision")
-            if old and previous[key] == category and old.get("binding_revision") == proof and old.get("identity_revision") == identity:
+            switches = toggles[key]
+            resumed = switches["intake"] and not old_toggles.get(key, SWITCHES)["intake"]
+            if (old and not resumed and previous[key] == category and old.get("binding_revision") == proof
+                    and old.get("identity_revision") == identity):
                 epochs[key] = old
-            elif actor is not None or (not self.native and key not in revoked and previous.get(key) == category):
+            elif reviewed or (not self.native and previous.get(key) == category):
                 epochs[key] = {"id": uuid4().hex, "started_at": self.clock(),
                                **({"binding_revision": proof} if proof is not None else {}),
                                **({"identity_revision": identity} if identity is not None else {})}
-        if (previous == selections and old_epochs == epochs and old_toggles == toggles
+            if key not in epochs or not switches["intake"]:
+                continue
+            same_epoch = epochs[key] == old
+            if switches["sale_announcement"]:
+                sales[key] = old_sales[key] if same_epoch and key in old_sales else {
+                    "activation_id": uuid4().hex, "activated_at": self.clock()}
+            if switches["demand_reply"]:
+                replies[key] = old_replies[key] if same_epoch and key in old_replies else self.clock()
+        if (not migrating and previous == selections and old_epochs == epochs and old_toggles == toggles
+                and sales == old_sales and replies == old_replies
                 and known == (saved or {}).get("known", {})
                 and revoked == set((saved or {}).get("revoked", ()))):
             return saved
-        saved = self.store.put(WHITELIST_KIND, "current", {"selections": selections, "epochs": epochs,
-                                                          "toggles": toggles, "known": known, "revoked": sorted(revoked)},
-                               expected_version=self._version(saved))
+        state = {"selections": selections, "epochs": epochs, "toggles": toggles, "known": known,
+                 "revoked": sorted(revoked), "sale_activations": sales,
+                 "demand_reply_enabled_at": replies}
+        saved = self.store.put(WHITELIST_KIND, "current", state, expected_version=self._version(saved))
         version = self._version(saved)
         self.store.audit(f"wecom-group-whitelist:{version}", "wecom_group_whitelist_changed", "", WHITELIST_KIND,
                          "trusted_route_catalog" if actor is None else "authenticated_operator",
@@ -171,8 +213,8 @@ class WeComGroupWhitelist:
         if not self.managed:
             return entries, None
         saved = self.store.get(WHITELIST_KIND, "current")
-        if saved:
-            saved = self._write(saved, saved["selections"], entries or {})
+        if saved and entries is not None:
+            saved = self._write(saved, saved["selections"], entries)
         return entries, saved
 
     def _view(self, entries, saved):
@@ -188,9 +230,8 @@ class WeComGroupWhitelist:
         return {"available": True, "mode": self.mode, "version": version, **extra,
                 "route_revision": self._revision(entries), "routes": [
                     {**entry, "category": selections.get(key, "off"), "active": key in epochs,
-                     "intake": toggles.get(key, {}).get("intake", True),
-                     "outbound": toggles.get(key, {}).get("outbound", False),
-                     **({"status": "confirmation_required"} if selections.get(key) == self.mode and key not in epochs else {})}
+                     **toggles.get(key, SWITCHES),
+                     **({"status": "confirmation_required"} if key in selections and key not in epochs else {})}
                     for key, entry in entries.items()]}
 
     def snapshot(self):
@@ -202,40 +243,86 @@ class WeComGroupWhitelist:
             entries, _saved = self._current()
             return {key: entry["route"] for key, entry in (entries or {}).items()}
 
-    def epoch(self, route):
+    def _authorized(self, route):
         if not self.managed or not _route_valid(route, self.store.scope):
-            return None
+            return None, None
         with self.store.transaction():
             entries, saved = self._current()
             key = route_key(route)
-            if entries and saved and entries.get(key, {}).get("route") == route:
-                return saved["epochs"].get(key)
-            return None
+            if not entries or not saved or key not in saved["epochs"] or entries.get(key, {}).get("route") != route:
+                return None, None
+            return saved, key
 
-    def permit(self, route, *, sending=False):
+    def epoch(self, route, *, intake=False):
+        saved, key = self._authorized(route)
+        if saved and (not intake or saved["toggles"][key]["intake"]):
+            return saved["epochs"][key]
+        return None
+
+    def permit(self, route, *, sending=False, purpose=None):
         if not self.managed:
             return True
-        if not _route_valid(route, self.store.scope):
+        saved, key = self._authorized(route)
+        if not saved:
             return False
+        toggles = saved["toggles"][key]
+        if not sending:
+            return toggles["intake"]
+        if purpose in ("sale_announcement", "demand_reply"):
+            return toggles["intake"] and toggles[purpose]
+        return toggles["outbound"]
+
+    def demand_reply_enabled_at(self, route):
+        saved, key = self._authorized(route)
+        return saved["demand_reply_enabled_at"].get(key) if saved else None
+
+    def demand_reply_current(self, route, occurred_at):
+        if not self.managed:
+            return True
+        enabled_at = self.demand_reply_enabled_at(route)
+        return (enabled_at is not None and type(occurred_at) in (int, float)
+                and math.isfinite(occurred_at) and occurred_at > enabled_at)
+
+    def sale_state(self):
         with self.store.transaction():
             entries, saved = self._current()
-            key = route_key(route)
-            if not saved or not entries or entries.get(key, {}).get("route") != route or not saved["epochs"].get(key):
-                return False
-            toggles = saved.get("toggles", {}).get(key, {})
-            return toggles.get("outbound", False) if sending else toggles.get("intake", True)
+            version = self._version(saved)
+            if not entries or not saved:
+                return version, {}
+            return version, {key: {**entry, **saved["toggles"][key], **saved["sale_activations"].get(key, {})}
+                             for key, entry in entries.items() if key in saved["epochs"]}
+
+    def activate_sale(self, route, enabled, expected_version, actor):
+        if type(enabled) is not bool:
+            raise ValueError("启停请求无效")
+        with self.store.transaction():
+            entries, saved = self._current()
+            key = route_key(route) if _route_valid(route, self.store.scope) else None
+            if not entries or not saved or key not in saved["epochs"] or entries.get(key, {}).get("route") != route:
+                rejected = PermissionError("当前群接入状态已变更")
+            elif type(expected_version) is not int or expected_version != self._version(saved):
+                rejected = TradeConflict("成交播报配置已变更，请重新读取")
+            else:
+                toggles = dict(saved["toggles"])
+                if toggles[key]["sale_announcement"] != enabled:
+                    toggles[key] = {**toggles[key], "sale_announcement": enabled}
+                    self._write(saved, saved["selections"], entries, actor=actor, toggles=toggles)
+                    self.store.audit("sale-activation:" + uuid4().hex, "sale_announcement_activation_changed",
+                                     route["group_id"], key, "authenticated_operator", {"operator": actor, "route": route,
+                                     "enabled": enabled, "expected_version": expected_version})
+                return
+        raise rejected
 
     def toggles(self, route):
         """Per-group intake/outbound switches; outbound defaults to off."""
-        defaults = {"intake": True, "outbound": False}
         if not self.managed or not _route_valid(route, self.store.scope):
-            return dict(defaults)
+            return dict(SWITCHES)
         with self.store.transaction():
             entries, saved = self._current()
             key = route_key(route)
-            if not entries or not saved:
-                return dict(defaults)
-            return {**defaults, **saved.get("toggles", {}).get(key, {})}
+            if not entries or not saved or key not in entries:
+                return dict(SWITCHES)
+            return dict(saved["toggles"].get(key, SWITCHES))
 
     def category(self, route):
         """Current selection category (off/test/production) for one route."""
@@ -260,13 +347,14 @@ class WeComGroupWhitelist:
         if expected_version != self._version(saved) or revision != self._revision(entries):
             raise TradeConflict("WeCom group whitelist or trusted routes changed after review")
         selections = {}
+        toggles = dict((saved or {}).get("toggles", {}))
         for row in rows:
             if (not isinstance(row, dict) or not {"route", "category"} <= row.keys()
-                    or row.keys() - {"route", "category", "intake", "outbound"}):
+                    or row.keys() - {"route", "category"} - SWITCHES.keys()):
                 raise ValueError("invalid WeCom group whitelist selection")
             if not _route_valid(row["route"], self.store.scope) or row["category"] not in CATEGORIES:
                 raise ValueError("invalid WeCom group whitelist selection")
-            if "intake" in row and type(row["intake"]) is not bool or "outbound" in row and type(row["outbound"]) is not bool:
+            if any(field in row and type(row[field]) is not bool for field in SWITCHES):
                 raise ValueError("invalid WeCom group whitelist switches")
             key = route_key(row["route"])
             if entries.get(key, {}).get("route") != row["route"]:
@@ -274,13 +362,12 @@ class WeComGroupWhitelist:
             if key in selections:
                 raise ValueError("duplicate WeCom group whitelist selection")
             selections[key] = row["category"]
+            prior = toggles.get(key, SWITCHES)
+            toggles[key] = {field: row.get(field, prior[field]) for field in SWITCHES}
         if selections.keys() != entries.keys():
             raise ValueError("review and select a category for every trusted WeCom group route")
         selections = {key: category for key, category in {**(saved or {}).get("selections", {}), **selections}.items()
                       if category != "off"}
-        toggles = {**((saved or {}).get("toggles", {})), **{
-            key: {"intake": row.get("intake", True), "outbound": row.get("outbound", False)}
-            for row in rows if row["category"] != "off" for key in (route_key(row["route"]),)}}
         return selections, toggles
 
     def save(self, payload, actor):
@@ -291,5 +378,6 @@ class WeComGroupWhitelist:
             except (IntegrationUnavailable, PermissionError, TradeConflict, ValueError) as error:
                 rejected = error
             else:
-                return self._view(entries, self._write(saved, selections, entries, actor=actor, toggles=toggles))
+                return self._view(entries, self._write(saved, selections, entries, actor=actor, toggles=toggles,
+                                                       reviewed=True))
         raise rejected

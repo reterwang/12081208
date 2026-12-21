@@ -152,7 +152,7 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
     assert callable(getattr(service.backend, "supply_check", None))
     assert service.group_product_posts.test_route is None
     assert isinstance(service.sale_announcements.reader, excel_reply_backend.DorisSaleReader)
-    assert service.sale_configuration.active_route() is None
+    assert not service.sale_configuration.active_routes()
     assert service.group_whitelist.mode == ("production" if send_enabled else "test")
     assert service.group_replies.outbound.channel is None
     assert isinstance(service.sale_announcements.outbound.channel, WeComExecChannel) is send_enabled
@@ -184,7 +184,8 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
         "selections": [{"route": harness.route, "category": service.group_whitelist.mode, "outbound": group_outbound}]},
         "admin")
     monkeypatch.setattr(service.backend.supply_backend, "repair_pairings", Mock())
-    service.sale_configuration.activate({"route": harness.route, "enabled": True, "expected_version": 0}, "admin")
+    version = service.sale_configuration.snapshot()["activation_version"]
+    service.sale_configuration.activate({"route": harness.route, "enabled": True, "expected_version": version}, "admin")
     harness.clock.advance(1)
     text = "出 15 Pro 256G #小程序://侠客汇/AbC9"
     original = harness.event("sale-doris", text=text, sender="second-merchant")
@@ -210,14 +211,17 @@ def test_doris_deployment_config_validates_and_builds_without_any_connection(
     record, = result["records"]
     assert record["confirmed"] and record["seller_uid"] == "701"
     assert not service.store.list("supply_bridge_pairing")
-    if send_enabled and group_outbound:
+    assert service.group_whitelist.permit(harness.route, sending=True) is group_outbound
+    assert service.group_whitelist.permit(harness.route, sending=True, purpose="sale_announcement")
+    assert not service.group_whitelist.permit(harness.route, sending=True, purpose="demand_reply")
+    if send_enabled:
         action, = result["actions"]
         assert action["status"] == "submitted"
         assert action["text"] == "秒出" and action["ai"] is False
         assert quotes == [{"conversation_id": harness.route["group_id"], "message_id": original["message_id"],
                            "text": action["text"]}]
     else:
-        assert record["reason"] == "群外发未开启" and not result["actions"] and not quotes
+        assert record["reason"] == "系统自动发送未开启" and not result["actions"] and not quotes
 
 
 def test_doris_default_reader_preserves_native_directory_and_refreshes_members(deployment, monkeypatch):
@@ -253,12 +257,13 @@ def test_native_directory_and_outbound_are_independent_of_shortlink_generation(
     service = app.extensions["trade_service"]
     assert reader.group_directory.called and service.group_whitelist.snapshot()["available"]
     assert service.group_whitelist.mode == ("production" if send_enabled or shortlink else "test")
-    assert service.sale_configuration.active_route() is None
+    assert not service.sale_configuration.active_routes()
     assert isinstance(service.sale_announcements.outbound.channel, WeComExecChannel) is send_enabled
     assert service.group_replies.outbound.channel is None
     assert service.alliance_recall.live_since == service.posting.started_at
     if send_enabled and shortlink:
-        assert service.alliance_recall.outbound is service.sale_announcements.outbound
+        assert service.alliance_recall.outbound is not service.sale_announcements.outbound
+        assert isinstance(service.alliance_recall.outbound.channel, WeComExecChannel)
     else:
         assert not service.alliance_recall.live_transport and service.alliance_recall.outbound.channel is None
 

@@ -309,13 +309,16 @@ def test_connected_alliance_onsale_forwards_paging_with_operator(connected):
     response = client.get("/api/workbench/alliance-onsale?limit=500&offset=100", headers=headers)
     assert response.status_code == 200
     assert response.json["operation"] == "alliance_onsale"
-    assert runtime.calls == [("alliance_onsale", (ADMIN, 500, 100))]
+    assert runtime.calls == [("alliance_onsale", (ADMIN, 500, 100, None))]
+    response = client.get("/api/workbench/alliance-onsale?group_id=R%3Asecond", headers=headers)
+    assert response.status_code == 200 and runtime.calls[-1] == ("alliance_onsale", (ADMIN, 1000, 0, "R:second"))
 
 
 def test_connected_alliance_onsale_rejects_invalid_paging(connected):
     client, runtime, _application = connected
     headers = login(client)
     assert client.get("/api/workbench/alliance-onsale?group_id=x", headers=headers).status_code == 400
+    assert client.get("/api/workbench/alliance-onsale?group_id=R:a&group_id=R:b", headers=headers).status_code == 400
     assert client.get("/api/workbench/alliance-onsale?limit=abc", headers=headers).status_code == 400
     assert client.get("/api/workbench/alliance-onsale?limit=0", headers=headers).status_code == 400
     assert client.get("/api/workbench/alliance-onsale?offset=-1", headers=headers).status_code == 400

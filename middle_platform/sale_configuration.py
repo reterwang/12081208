@@ -6,7 +6,7 @@ from uuid import uuid4
 from .sale_copy import compose_sale
 from .sale_metrics import sale_metrics
 from .store import TradeConflict
-from .wecom_group_whitelist import ROUTE_FIELD_SET, route_key
+from .wecom_group_whitelist import ROUTE_FIELD_SET, SALE_ACTIVATION, route_key
 
 
 DEFAULTS = {
@@ -17,7 +17,7 @@ DEFAULTS = {
 LEGACY_FIELDS = {"normal_enabled", "normal_every", "fast_enabled", "fast_every", "purchase_enabled",
                  "purchase_every", "restock_enabled", "restock_every", "prompt"}
 SETTINGS = "sale_announcement_settings"
-ACTIVATION = "sale_announcement_activation"
+ACTIVATION = SALE_ACTIVATION
 
 
 def _settings(values, defaults=DEFAULTS):
@@ -64,38 +64,35 @@ class SaleConfiguration:
         self.trade = trade
         self.store = trade.store
 
-    def _routes(self):
-        whitelist = self.trade.group_whitelist
-        if whitelist.managed:
-            return {route_key(entry["route"]): entry for entry in whitelist.snapshot()["routes"] if entry["active"]}
-        return {key: {"route": route} for key, route in self.trade.group_rules.routes.items()}
-
     def _authorize(self, route):
         if not isinstance(route, dict) or route.keys() != ROUTE_FIELD_SET:
             raise PermissionError("请选择已获准的群")
         key = route_key(route)
-        if self._routes().get(key, {}).get("route") != route:
+        if self._state()[1].get(key, {}).get("route") != route:
             raise PermissionError("当前群接入状态已变更")
         return key
 
-    def _activation(self):
-        return self.store.get(ACTIVATION, "current") or {"_version": 0, "route": None}
+    def _offline_activations(self):
+        saved = self.store.get(ACTIVATION, "current") or {}
+        routes = dict(saved.get("routes", {}))
+        if saved.get("route"):
+            routes[route_key(saved["route"])] = {field: saved[field]
+                for field in ("route", "activation_id", "activated_at", "epoch_id")}
+        return saved.get("_version", 0), routes
 
-    def _current(self, activation):
-        route = activation["route"]
-        if route is None:
-            return None
+    def _state(self):
         if self.trade.group_whitelist.managed:
-            epoch = self.trade.group_whitelist.epoch(route)
-            if epoch and epoch["id"] == activation["epoch_id"]:
-                return route
-        elif not activation["epoch_id"] and self.trade.group_rules.routes.get(route_key(route)) == route:
-            return route
-        return None
+            return self.trade.group_whitelist.sale_state()
+        version, activations = self._offline_activations()
+        entries = {}
+        for key, route in self.trade.group_rules.routes.items():
+            activation = activations.get(key, {})
+            enabled = activation.get("route") == route and not activation.get("epoch_id")
+            entries[key] = {"route": route, "sale_announcement": enabled, **(activation if enabled else {})}
+        return version, entries
 
-    def active_route(self):
-        with self.store.transaction():
-            return self._current(self._activation())
+    def active_routes(self):
+        return [entry["route"] for entry in self._state()[1].values() if entry.get("activation_id")]
 
     def _entry(self, route=None, defaults=None):
         key = route_key(route) if route else "global"
@@ -108,8 +105,8 @@ class SaleConfiguration:
 
     def effective(self, route):
         with self.store.transaction():
-            activation = self._activation()
-            if not route or activation["route"] != route or self._current(activation) != route:
+            activation = self._state()[1].get(route_key(route), {}) if route else {}
+            if activation.get("route") != route or not activation.get("activation_id"):
                 return {"enabled": False}
             entry = self._entry(route, self._entry()["values"])
             return {**entry["effective"], "enabled": True, "activation_id": activation["activation_id"],
@@ -117,19 +114,17 @@ class SaleConfiguration:
 
     def snapshot(self):
         with self.store.transaction():
-            activation = self._activation()
-            active = self._current(activation)
+            version, entries = self._state()
             defaults = self._entry()
             routes = []
-            for key, entry in self._routes().items():
+            for key, entry in entries.items():
                 route = entry["route"]
                 window = self.trade.group_rules._settings(key)
-                routes.append({**self._entry(route, defaults["values"]), "enabled": route == active,
+                routes.append({**self._entry(route, defaults["values"]), "enabled": entry["sale_announcement"],
                                "name": entry.get("name") or route["group_id"], "work_start": window["work_start"],
                                "work_end": window["work_end"], "outbound": entry.get("outbound"),
-                               "intake": entry.get("intake"),
-                               "activated_at": activation.get("activated_at") if route == active else None})
-            return {"global": defaults, "routes": routes, "activation_version": activation["_version"]}
+                               "intake": entry.get("intake"), "activated_at": entry.get("activated_at")})
+            return {"global": defaults, "routes": routes, "activation_version": version}
 
     def _draft(self, payload):
         if set(payload) != {"route", "values", "modes", "expected_version", "expected_global_version"}:
@@ -162,23 +157,27 @@ class SaleConfiguration:
     def activate(self, payload, operator):
         if set(payload) != {"route", "enabled", "expected_version"} or type(payload["enabled"]) is not bool:
             raise ValueError("启停请求无效")
+        route = payload["route"]
+        if self.trade.group_whitelist.managed:
+            self.trade.group_whitelist.activate_sale(route, payload["enabled"], payload["expected_version"], operator)
+            return self.snapshot()
         with self.store.transaction():
-            route = payload["route"]
             key = self._authorize(route)
-            old = self._activation()
-            _check_version(payload["expected_version"], old["_version"])
-            active = self._current(old)
-            if active and active != route:
-                raise TradeConflict("请先停用已启用成交播报的群")
-            if payload["enabled"] == bool(active):
+            version, routes = self._offline_activations()
+            _check_version(payload["expected_version"], version)
+            current = routes.get(key, {})
+            active = current.get("route") == route and not current.get("epoch_id")
+            if payload["enabled"] == active:
                 return self.snapshot()
-            epoch = self.trade.group_whitelist.epoch(route)
-            if payload["enabled"] and self.trade.group_whitelist.managed and not epoch:
-                raise PermissionError("当前群接入状态已变更")
-            state = {"route": route if payload["enabled"] else None, "activation_id": uuid4().hex,
-                     "activated_at": self.trade.clock(), "epoch_id": epoch["id"] if epoch else None}
-            self.store.put(ACTIVATION, "current", state, expected_version=old["_version"])
-            self.store.audit("sale-activation:" + state["activation_id"], "sale_announcement_activation_changed",
+            activation_id = uuid4().hex
+            if payload["enabled"]:
+                routes[key] = {"route": route, "activation_id": activation_id,
+                               "activated_at": self.trade.clock(), "epoch_id": None}
+            else:
+                routes.pop(key, None)
+            self.store.put(ACTIVATION, "current", {"routes": routes, "route": None, "activation_id": activation_id},
+                           expected_version=version)
+            self.store.audit("sale-activation:" + activation_id, "sale_announcement_activation_changed",
                              route["group_id"], key, "authenticated_operator", {"operator": operator, **payload})
             return self.snapshot()
 

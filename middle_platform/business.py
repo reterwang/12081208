@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .alliance_onsale import catalog_routes
 from .alliance_recall import _mentioned_assistant, has_mention
 from .contracts import (IntegrationUnavailable, MissingTradeBackend, exact_match, normalize_filters, query_goods_options,
                         validate_filters, validate_snapshot)
@@ -115,7 +116,7 @@ class TradeService:
         occurred = event.get("occurred_at")
         if type(occurred) not in (int, float) or not 0 < occurred <= self.clock() + 5:
             return None
-        epoch = self.group_whitelist.epoch(_coordinates(event))
+        epoch = self.group_whitelist.epoch(_coordinates(event), intake=True)
         if self.group_whitelist.native and (not epoch or occurred <= self.native_started_at
                 or event.get("wecom_onboarding_epoch") != epoch["id"] or is_wecom_recovery(event)):
             return None
@@ -131,7 +132,7 @@ class TradeService:
                 or not route["group_id"].startswith("R:") or type(occurred) is not int
                 or not 0 < occurred <= self.clock() + 5):
             raise ValueError("invalid native onboarding verification")
-        epoch = self.group_whitelist.epoch(route)
+        epoch = self.group_whitelist.epoch(route, intake=True)
         if not epoch:
             return {**probe, "status": "not_active", "epoch": None}
         if (occurred <= max(self.native_started_at, epoch["started_at"])
@@ -143,6 +144,12 @@ class TradeService:
         return {**probe, "status": role, "epoch": epoch["id"]}
 
     def wecom_group_status(self, snapshot):
+        if self.alliance_recall is not None and self.alliance_recall.pool is not None:
+            mapped = {entry["route"]["group_id"]: (entry["trade_group"] or {}).get("group_id")
+                      for entry in catalog_routes(snapshot, self.alliance_recall.pool)}
+            for row in snapshot["routes"]:
+                if row["active"]:
+                    row["trade_group_id"] = mapped.get(row["route"]["group_id"])
         if not snapshot.get("native"):
             return snapshot
         route_capability = getattr(type(self.backend), "business_identity_capability", None)
@@ -150,11 +157,11 @@ class TradeService:
         for row in snapshot["routes"]:
             if not row["active"]:
                 continue
-            epoch = self.group_whitelist.epoch(row["route"])
+            epoch = self.group_whitelist.epoch(row["route"], intake=True)
             evidence = self.native_handoff.get(row["route"]["group_id"]) if epoch else None
             row["active"] = bool(evidence and evidence[0] == epoch["id"] and 0 <= self.clock() - evidence[1] <= 120
                 and self.posting.roster.effective_role(row["route"], evidence[2], evidence[3]) == "non_employee")
-            row["status"] = "active" if row["active"] else "handoff_unverified"
+            row["status"] = "intake_disabled" if not row["intake"] else "active" if row["active"] else "handoff_unverified"
             row["business_identity"] = route_capability(self.backend, row["route"]) if callable(route_capability) else default_capability
         return snapshot
 
@@ -221,6 +228,16 @@ class TradeService:
             self._wecom_recovery_batch(self._source_batch(self.store.get("demand", entry["demand_id"])))
             for entry in action["payload"].get("entries", ()))
 
+    def group_demand_reply_current(self, route, event_id):
+        if not self.group_whitelist.managed:
+            return True
+        source = self.store.event_record(event_id) if event_id else None
+        event = source["payload"] if source else {}
+        return bool(event.get("direction") == "in" and _coordinates(event) == route
+                    and _mentioned_assistant(route, event.get("content"))
+                    and self.group_whitelist.demand_reply_current(route, event.get("occurred_at"))
+                    and self.wecom_source_current(event, sending=True))
+
     def group_action_current(self, action, *, sending=True):
         payload = action["payload"]
         batch = self.store.get("batch", payload.get("batch_id", ""))
@@ -237,6 +254,12 @@ class TradeService:
         if action["kind"] == "message" and (payload["conversation_id"] != route["group_id"]
                                             or _coordinates(payload) != route):
             return False
+        if sending and action["kind"] in {"message", "backend"}:
+            if action["kind"] == "message" and payload.get("entries") and not payload.get("followup"):
+                if not self.group_demand_reply_current(route, self._assistant_source(batch)):
+                    return False
+            elif not self.group_whitelist.permit(route, sending=True):
+                return False
         for entry in payload.get("entries", []):
             source = self._source_batch(self.store.get("demand", entry["demand_id"]))
             if not source or not self._same_group_work(batch, source):

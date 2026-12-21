@@ -469,8 +469,10 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
         import wecom_members
 
         members_options = {**wecom_members.USER_CONFIG, **config["members_options"]}
-        outbound = alliance_outbound(service, members_options, directory=wecom_members)
-        service.sale_announcements.outbound = outbound
+        service.sale_announcements.outbound = alliance_outbound(
+            service, members_options, directory=wecom_members, purpose="sale_announcement")
+        if alliance["enabled"] and shortlink["enabled"]:
+            outbound = alliance_outbound(service, members_options, directory=wecom_members, purpose="demand_reply")
     if alliance["enabled"]:
         recognition_model = getattr(service.recognizer, "model", "") or ""
         pool = AllianceOnsalePool(alliance["db_file"], client, service.clock,
@@ -479,7 +481,7 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
             endpoint=getattr(service.recognizer, "endpoint", None),
             model=recognition_model,
             refresh_seconds=alliance["refresh_seconds"])
-        service.alliance_recall = AllianceDemandRecall(service, pool, outbound=outbound if shortlink["enabled"] else None,
+        service.alliance_recall = AllianceDemandRecall(service, pool, outbound=outbound,
             live_since=service.posting.started_at,
             endpoint=getattr(service.recognizer, "endpoint", None),
             model=USER_CONFIG["alliance_recommendation_model"] if recognition_model else "",

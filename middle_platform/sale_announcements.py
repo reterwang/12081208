@@ -117,24 +117,25 @@ class SaleAnnouncements:
             return {"posts": self._rows(POST, route), "records": records, "actions": list(actions.values())}
 
     def run(self):
-        route = self.trade.sale_configuration.active_route()
-        if not route:
+        routes = self.trade.sale_configuration.active_routes()
+        if not routes:
             return
         with self.store.transaction() as connection:
             database = Path(connection.execute("PRAGMA database_list").fetchone()["file"])
-        name = outbound_key(database.name, route)[:24]
-        # Never wait behind a slow channel or hold the trade database across I/O.
-        with (database.parent / f".sale-{name}.lock").open("a+b") as claim:
-            if not _try_claim(claim):
-                return
-            settings = self.trade.sale_configuration.effective(route)
-            if not settings["enabled"]:
-                return
-            posts = [post for post in self._rows(POST, route) if post["activation_id"] == settings["activation_id"]]
-            tracking = settings["tracking_hours"] * 3600
-            active = [post for post in posts if post.get("finished_at", 0) < post["occurred_at"] + tracking]
-            if active:
-                self._poll(route, settings, posts, active)
+        for route in routes:
+            name = outbound_key(database.name, route)[:24]
+            # Never wait behind a slow channel or hold the trade database across I/O.
+            with (database.parent / f".sale-{name}.lock").open("a+b") as claim:
+                if not _try_claim(claim):
+                    continue
+                settings = self.trade.sale_configuration.effective(route)
+                if not settings["enabled"]:
+                    continue
+                posts = [post for post in self._rows(POST, route) if post["activation_id"] == settings["activation_id"]]
+                tracking = settings["tracking_hours"] * 3600
+                active = [post for post in posts if post.get("finished_at", 0) < post["occurred_at"] + tracking]
+                if active:
+                    self._poll(route, settings, posts, active)
 
     def _read(self, posts):
         if self.reader is None:
@@ -452,10 +453,10 @@ class SaleAnnouncements:
     def _gate(self, route, settings, post, records):
         if self.trade.sale_configuration.effective(route) != settings:
             return "成交播报场景已停用或配置已变化"
-        if not self.trade.settings.send_enabled or not self.trade.group_whitelist.permit(route, sending=True):
-            return "群外发未开启"
-        if not self.trade.group_whitelist.permit(route):
-            return "群接收已关闭"
+        if not self.trade.settings.send_enabled:
+            return "系统自动发送未开启"
+        if not self.trade.group_whitelist.permit(route, sending=True, purpose="sale_announcement"):
+            return "本群成交播报未获授权"
         control = self.trade.workbench_control
         if control is not None and not control.group_allowed(route["group_id"]):
             return "当前群已暂停"

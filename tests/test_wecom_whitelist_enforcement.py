@@ -49,12 +49,14 @@ class WhitelistHarness(PatrolHarness):
         self.classified.append(text)
         return self.classify(text)
 
-    def select(self, category, *, other_group="off", outbound=False, intake=True):
+    def select(self, category, *, other_group="off", outbound=False, intake=True, other_outbound=False,
+               demand_reply=False, sale_announcement=False):
         whitelist = self.trade.group_whitelist
         before = whitelist.snapshot()
         saved = whitelist.save({"expected_version": before["version"], "route_revision": before["route_revision"],
-            "selections": [{"route": ROUTE, "category": category, "intake": intake, "outbound": outbound},
-                           {"route": OTHER_GROUP, "category": other_group}]}, "admin")
+            "selections": [{"route": ROUTE, "category": category, "intake": intake, "outbound": outbound,
+                            "demand_reply": demand_reply, "sale_announcement": sale_announcement},
+                           {"route": OTHER_GROUP, "category": other_group, "outbound": other_outbound}]}, "admin")
         self.clock.advance(1)
         return saved
 
@@ -105,6 +107,78 @@ def test_intake_requires_exact_active_route_and_denied_replay_stays_denied(tmp_p
     assert [[item["message_id"] for item in messages] for messages, _context in harness.recognizer.calls] == [[fresh["event_id"]]]
 
 
+def test_intake_toggle_blocks_ingress_and_retires_waiting_batches_without_affecting_other_groups(tmp_path):
+    harness = WhitelistHarness(tmp_path)
+    switches = {"other_group": "production", "sale_announcement": True, "demand_reply": True}
+    harness.select("production", **switches)
+    whitelist = harness.trade.group_whitelist
+    other = whitelist.epoch(OTHER_GROUP)
+    old = harness.legacy("收件关闭前等待处理")
+    before = harness.intake(old)
+    activation = harness.trade.sale_configuration.effective(ROUTE)
+    harness.select("production", intake=False, **switches)
+    denied = harness.legacy("收件关闭时原文不落库")
+    assert harness.intake(denied)["ignored"] == IGNORED
+    assert set(harness.store.event_record(denied["event_id"])["payload"]) == {"ignored_digest"}
+    assert whitelist.demand_reply_enabled_at(ROUTE) is None
+    assert not harness.trade.sale_configuration.effective(ROUTE)["enabled"]
+    assert not harness.trade.wecom_source_current(old)
+    harness.select("production", **switches)
+    assert whitelist.epoch(OTHER_GROUP) == other and whitelist.epoch(ROUTE)["id"] != before["wecom_epoch"]
+    assert harness.trade.sale_configuration.effective(ROUTE)["activation_id"] != activation["activation_id"]
+    assert not whitelist.demand_reply_current(ROUTE, old["occurred_at"])
+    assert harness.intake(denied)["status"] == "duplicate"
+    late = {**harness.legacy("从停收期间延迟到达"), "occurred_at": denied["occurred_at"]}
+    assert harness.intake(late)["ignored"] == IGNORED
+    fresh = harness.legacy("重新收件后可以识别")
+    assert harness.intake(fresh)["batch_id"]
+    harness.run()
+    assert [[item["message_id"] for item in messages] for messages, _ in harness.recognizer.calls] == [[fresh["event_id"]]]
+    assert not harness.messenger.sends
+
+
+def test_demand_only_sends_new_purchases_not_clarifications_or_old_queued_replies(tmp_path):
+    harness = WhitelistHarness(tmp_path)
+    harness.select("production", demand_reply=True)
+    harness.approve_buyer()
+    harness.backend.permissions["business-" + BUYER] = {GROUP}
+
+    def buy(model, mention=True):
+        text = ("@侠客联盟-AI小助手 " if mention else "") + "求购一台 " + model
+        harness.recognizer.plans[text] = [{"intent": "buy", "filters": {"model": model}, "quantity": 1}]
+        assert harness.intake(harness.event(text, sender=BUYER))["batch_id"]
+
+    buy("iPhone 14")
+    harness.clock.advance(harness.settings.batch_seconds + 1)
+    assert harness.intake(harness.legacy("另一个需要澄清的问题"))["batch_id"]
+    harness.trade.run({})
+    queued, = [action for action in harness.store.actions() if action["kind"] == "message"]
+    assert queued["state"] == "queued" and queued["payload"]["entries"]
+    harness.select("production", sale_announcement=True)
+    harness.select("production", demand_reply=True)
+    harness.restart()
+    harness.run()
+    assert not harness.messenger.sends and harness.store.action(queued["action_key"])["state"] == "cancelled"
+    buy("iPhone 13", mention=False)
+    harness.run()
+    assert not harness.messenger.sends
+    buy("iPhone 15")
+    harness.run()
+    (reply, _), = harness.messenger.sends
+    assert reply["entries"] and reply["conversation_id"] == GROUP
+
+
+def test_automatic_switches_do_not_authorize_posting_corrections(tmp_path):
+    harness = WhitelistHarness(tmp_path)
+    harness.select("production", demand_reply=True, sale_announcement=True)
+    harness.confirm(STAFF)
+    post = harness.event(sender=SELLER)
+    assert harness.intake(post)["batch_id"]
+    harness.run()
+    assert harness.records()[post["event_id"]]["state"] == "violation"
+    assert not harness.channel.calls and not harness.messenger.sends
+
+
 def test_outbound_callback_on_another_binding_never_closes_or_pauses_current_batch(tmp_path):
     harness = WhitelistHarness(tmp_path)
     harness.select("production")
@@ -123,6 +197,18 @@ def test_outbound_callback_on_another_binding_never_closes_or_pauses_current_bat
     assert ready["state"] == "processed" and not ready.get("human_paused")
     assert [[item["message_id"] for item in messages] for messages, _context in harness.recognizer.calls] == [
         [first["event_id"], second["event_id"]]]
+
+
+@pytest.mark.parametrize("mode,category", [("test", "production"), ("production", "test")])
+def test_exact_selected_route_accepts_both_categories_but_source_submission_depends_on_runtime(tmp_path, mode, category):
+    harness = WhitelistHarness(tmp_path, mode=mode)
+    harness.select(category, demand_reply=True)
+    event = harness.legacy("按实际接收账号和绑定收件")
+    assert harness.intake(event)["batch_id"]
+    assert harness.trade.group_whitelist.category(ROUTE) == category
+    assert harness.trade.wecom_source_current(event)
+    assert harness.trade.wecom_source_current(event, sending=True) is (mode == "production")
+    assert not harness.messenger.sends and not harness.channel.calls
 
 
 @pytest.mark.parametrize("mode", ["test", "production"])
@@ -171,7 +257,7 @@ def test_submission_mode_is_enforced_independently_for_native_legacy_and_manual(
 
 def test_reenable_does_not_revive_old_waiting_batches_or_queued_sends(tmp_path):
     harness = WhitelistHarness(tmp_path)
-    harness.select("production")
+    harness.select("production", outbound=True)
     harness.confirm(STAFF)
     old_source = harness.legacy("要回复，但等待后续补充")
     assert harness.intake(old_source)["batch_id"]
@@ -187,7 +273,7 @@ def test_reenable_does_not_revive_old_waiting_batches_or_queued_sends(tmp_path):
     assert harness.store.action("posting-check:" + stale_post["event_id"])["state"] == "queued"
 
     harness.select("off")
-    harness.select("production")
+    harness.select("production", outbound=True)
     harness.restart()
     harness.run()
     assert harness.channel.calls == harness.messenger.sends == []
@@ -206,7 +292,7 @@ def test_reenable_does_not_revive_old_waiting_batches_or_queued_sends(tmp_path):
 @pytest.mark.parametrize("conversation", ["private:buyer", OTHER_GROUP["group_id"]])
 def test_legacy_queue_cannot_fall_back_to_private_or_another_enabled_group(tmp_path, conversation):
     harness = WhitelistHarness(tmp_path)
-    harness.select("production", other_group="production")
+    harness.select("production", other_group="production", outbound=True, other_outbound=True)
     event = harness.legacy("原群内才允许回复")
     batch_id = harness.intake(event)["batch_id"]
     harness.clock.advance(harness.settings.batch_seconds + 1)
@@ -227,7 +313,7 @@ def test_legacy_queue_cannot_fall_back_to_private_or_another_enabled_group(tmp_p
 
 def test_two_production_routes_receive_and_send_independently(tmp_path, monkeypatch):
     harness = WhitelistHarness(tmp_path)
-    harness.select("production", other_group="production")
+    harness.select("production", other_group="production", outbound=True, other_outbound=True)
     original_resolver = harness.backend.resolve_member
     monkeypatch.setattr(harness.backend, "resolve_member", lambda sender, group: original_resolver(
         sender, GROUP if group == OTHER_GROUP["group_id"] else group))
@@ -242,7 +328,7 @@ def test_two_production_routes_receive_and_send_independently(tmp_path, monkeypa
     retired = harness.legacy("第一群尚未处理的补充")
     survivor = harness.legacy("第二群保留待处理的补充", **OTHER_GROUP)
     assert harness.intake(retired)["batch_id"] != harness.intake(survivor)["batch_id"]
-    harness.select("off", other_group="production")
+    harness.select("off", other_group="production", other_outbound=True)
     harness.run()
     assert len(harness.messenger.sends) == 3
     sent, _key = harness.messenger.sends[-1]
@@ -253,10 +339,10 @@ def test_two_production_routes_receive_and_send_independently(tmp_path, monkeypa
 
 def test_revocation_during_followup_planning_does_not_reserve_quota(tmp_path, monkeypatch):
     harness = WhitelistHarness(tmp_path)
-    harness.select("production")
+    harness.select("production", outbound=True, demand_reply=True)
     harness.approve_buyer()
     harness.backend.permissions["business-" + BUYER] = {GROUP}
-    purchase = "求购一台 iPhone 14"
+    purchase = "@侠客联盟-AI小助手 求购一台 iPhone 14"
     harness.recognizer.plans[purchase] = [{"intent": "buy", "filters": {"model": "iPhone 14"}, "quantity": 1}]
     assert harness.intake(harness.event(purchase, sender=BUYER))["batch_id"]
     harness.run()

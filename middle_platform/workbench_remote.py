@@ -239,9 +239,9 @@ class WorkbenchRemoteRuntime:
             raise IntegrationUnavailable("middle platform returned an invalid connection status")
         return {**result, "operator": dict(operator), "connection": {**connection, "mode": self.mode, "base_url": self.base_url}}
 
-    def alliance_onsale(self, operator, limit=1000, offset=0):
+    def alliance_onsale(self, operator, limit=1000, offset=0, group_id=None):
         _operator(operator)
-        query = urllib.parse.urlencode({"limit": limit, "offset": offset})
+        query = urllib.parse.urlencode({"limit": limit, "offset": offset, **({"group_id": group_id} if group_id else {})})
         try:
             return self._request("GET", "/alliance-onsale?" + query, object_path=True)
         except KeyError:

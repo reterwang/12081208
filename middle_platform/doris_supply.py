@@ -23,12 +23,12 @@ import json
 import math
 import re
 import time
-from datetime import datetime
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 import pymysql
 
-from .alliance_specs import QILIN_GROUP_NAME
 from .contracts import IntegrationUnavailable, validate_filters
 from .wecom_group_whitelist import ROUTE_FIELDS
 
@@ -65,47 +65,85 @@ def listing_digest(title, text):
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
-def _seller_period(entries):
-    periods = {}
-    for entry in entries:
-        group_id = entry.get("active_group_id") or entry.get("group_id")
-        periods.setdefault(group_id, []).append(entry)
-    latest = []
-    for history in periods.values():
-        current = max(history, key=lambda entry: str(entry.get("joined_time") or ""))
-        if len(history) > 1 and (not all(entry.get("joined_time") for entry in history)
-                                 or sum(entry["joined_time"] == current["joined_time"] for entry in history) > 1):
-            if any(entry.get("group_name") == QILIN_GROUP_NAME for entry in history):
-                return {}
+def trade_groups(client):
+    """Index bound trade groups by business ID, retaining ambiguous IDs as unusable evidence."""
+    rows = client.query(f"SELECT group_id, group_name, corp_id, chat_id FROM {GROUP_TABLE} WHERE state=1")
+    bound = [row for row in rows if all(isinstance(row.get(field), str) and row[field].strip()
+                                       for field in ("group_id", "group_name", "corp_id", "chat_id"))]
+    ids = Counter(row.get("group_id") for row in rows)
+    names = Counter(row.get("group_name") for row in rows)
+    bindings = Counter((row["corp_id"], row["chat_id"]) for row in bound)
+    groups = {}
+    for row in bound:
+        identifier, name = row["group_id"], row["group_name"]
+        binding = row["corp_id"], row["chat_id"]
+        groups[identifier] = ({"group_id": identifier, "group_name": name,
+                               "group_binding": listing_digest(*binding)}
+                              if ids[identifier] == names[name] == bindings[binding] == 1 else None)
+    return groups
+
+
+def _business_time(value):
+    text = str(value or "").strip()
+    try:
+        if re.fullmatch(r"\d{10}|\d{13}", text):
+            return int(text) / (1000 if len(text) == 13 else 1)
+        moment = datetime.fromisoformat(text)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone(timedelta(hours=8)))
+        return moment.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _publication_group(created, history, groups):
+    if created is None:
+        return {}
+    hits = set()
+    periods = defaultdict(list)
+    for entry in history:
+        identifier = entry.get("group_id")
+        if identifier not in groups:
             continue
-        latest.append(current)
-    possible = [entry for entry in latest if entry.get("group_name") == QILIN_GROUP_NAME
-                and entry.get("left_time") is None and entry.get("active_flag") != 0 and entry.get("group_state") != 0]
-    if possible:
-        return possible[0] if len(possible) == 1 else {}
-    return max(latest, key=lambda entry: str(entry.get("joined_time") or ""), default={})
+        joined = _business_time(entry.get("joined_time"))
+        left = _business_time(entry.get("left_time")) if entry.get("left_time") is not None else math.inf
+        if joined is None or left is None or left <= joined:
+            return {}
+        if joined <= created < left:
+            if entry.get("period_state", 1) != 1 or entry.get("active_group_id") not in (None, "", identifier):
+                return {}
+            hits.add(identifier)
+        periods[identifier].append((joined, entry))
+    if len(hits) != 1:
+        return {}
+    identifier = hits.pop()
+    current = periods[identifier]
+    latest = max(joined for joined, entry in current)
+    members = [entry for joined, entry in current if joined == latest]
+    if (not groups[identifier] or len(members) != 1
+            or members[0].get("active_group_id") not in (None, "", identifier)):
+        return {}
+    return {**members[0], **groups[identifier], "group_state": 1}
 
 
-def seller_membership(client, uids):
-    """Resolve the latest period per group before filtering out departures, for both export and dispatch."""
-    membership = {}
+def listing_membership(client, listings, groups):
+    """Resolve each listing at creation time, then check the latest period in that group only."""
+    uids = sorted({row["seller_uid"] for row in listings if row["seller_uid"]})
+    history = defaultdict(list)
     for offset in range(0, len(uids), 500):
         chunk = uids[offset:offset + 500]
         placeholders = ",".join("%s" for _ in chunk)
         result = client.query(
-            "SELECT m.uid, m.group_id, m.active_group_id, "
+            "SELECT m.uid, m.group_id, m.active_group_id, m.state AS period_state, "
             "CASE WHEN m.state=1 AND m.left_time IS NULL THEN m.active_flag "
             "WHEN m.state IS NULL THEN NULL ELSE 0 END AS active_flag, "
-            "m.join_type, m.joined_time, m.left_time, g.group_name, g.state AS group_state "
+            "m.join_type, m.joined_time, m.left_time "
             f"FROM {MEMBER_TABLE} m "
-            f"LEFT JOIN {GROUP_TABLE} g ON g.group_id = COALESCE(m.active_group_id, m.group_id) "
             f"WHERE m.uid IN ({placeholders})", tuple(chunk))
-        grouped = {}
         for entry in result:
-            grouped.setdefault(str(entry["uid"]), []).append(entry)
-        for uid, entries in grouped.items():
-            membership[uid] = _seller_period(entries)
-    return membership
+            history[str(entry["uid"])].append(entry)
+    return {row["id"]: _publication_group(_business_time(row.get("create_time")), history[row["seller_uid"]], groups)
+            for row in listings}
 
 
 def _normalized(value):
@@ -302,8 +340,7 @@ class DorisSupplyBackend:
                 or listing_digest(row["commodity_title"], row["commodity_text"]) != expected["listing_digest"]):
             raise IntegrationUnavailable("商品信息已变更或无法核实，无法生成商品集")
 
-    def _collection_group(self, product_ids, expected_items=None, *, alliance=False, member_snapshot=None,
-                          timings=None):
+    def _collection_group(self, product_ids, expected_items=None, *, alliance=False, timings=None):
         """Require one current listing per item and a single active group for all sellers."""
         if (not isinstance(product_ids, list) or not product_ids
                 or any(type(item) not in (int, str) or not str(item).strip() for item in product_ids)):
@@ -322,6 +359,9 @@ class DorisSupplyBackend:
             raise IntegrationUnavailable("商品清单信息不完整，无法生成商品集")
         external_fields = ", commodity_title, commodity_text" if verify_content else ""
         internal_fields = ", c.commodity_title, c.commodity_text" if verify_content else ""
+        if alliance:
+            external_fields += ", create_time"
+            internal_fields += ", c.create_time"
         placeholders = ",".join("%s" for _ in identifiers)
         rows = _timed(timings, "product_sql_ms", self.client.query,
             f"SELECT commodity_id, seller_uid, state, commodity_state, commodity_price{external_fields} "
@@ -331,7 +371,7 @@ class DorisSupplyBackend:
             f"FROM {INTERNAL_INDEX} c JOIN {OWN_UID_TABLE} owner ON owner.uid=c.seller_uid "
             f"LEFT JOIN {STATE_TABLE} s ON s.commodity_id=c.commodity_id AND s.is_latest_by_commodity=1 "
             f"WHERE c.terminal_source=2 AND c.commodity_id IN ({placeholders})", tuple(identifiers) * 2)
-        sellers = {}
+        sellers, listings = {}, []
         for row in rows:
             identifier = str(row.get("commodity_id") or "")
             seller = str(row.get("seller_uid") or "").strip()
@@ -342,19 +382,23 @@ class DorisSupplyBackend:
             if expected:
                 self._check_selection(row, expected[identifier])
             sellers[identifier] = seller
+            if alliance:
+                created = str(row.get("create_time") or "")
+                if not created or created != expected.get(identifier, {}).get("commodity_created_at"):
+                    raise IntegrationUnavailable("商品发布时间已变化或无法核实，无法生成商品集")
+                listings.append({"id": identifier, "seller_uid": seller, "create_time": created})
         if len(sellers) != len(identifiers):
             raise IntegrationUnavailable("商品不存在或已不在在架目录，无法生成商品集")
         uids = sorted(set(sellers.values()))
         if alliance:
-            members = member_snapshot(sellers) if member_snapshot and expected else None
-            if timings is not None:
-                timings["member_snapshot_hit"] = int(members is not None)
-                timings.setdefault("member_sql_ms", 0)
-            if members is None:
-                live = _timed(timings, "member_sql_ms", seller_membership, self.client, uids)
-                members = [entry for entry in live.values()
-                           if entry.get("group_name") == QILIN_GROUP_NAME and entry.get("active_flag") == 1
-                           and entry.get("group_state") == 1 and entry.get("left_time") is None]
+            directory = _timed(timings, "member_sql_ms", trade_groups, self.client)
+            live = _timed(timings, "member_sql_ms", listing_membership, self.client, listings, directory)
+            for identifier, entry in live.items():
+                if (entry.get("active_flag") != 1 or entry.get("left_time") is not None
+                        or any(entry[field] != expected[identifier].get("seller_" + field)
+                               for field in ("group_id", "group_name", "group_binding"))):
+                    raise IntegrationUnavailable("商品发布群或卖家当前资格无法核实，无法生成商品集")
+            members = live.values()
         else:
             uid_placeholders = ",".join("%s" for _ in uids)
             members = self.client.query(
@@ -370,9 +414,7 @@ class DorisSupplyBackend:
         if len(groups) != 1:
             raise IntegrationUnavailable("商品分属多个联盟群，无法合并为一个商品集")
         group_id, group_name = groups.pop()
-        if (not group_id.strip() or alliance and group_name != QILIN_GROUP_NAME
-                or any("seller_group_id" in item and str(item["seller_group_id"]) != group_id
-                       for item in expected.values())):
+        if not group_id.strip():
             raise IntegrationUnavailable("卖家所属联盟群已变更或无法核实，无法生成商品集")
         return {"group_id": group_id, "group_name": group_name}
 
@@ -381,14 +423,13 @@ class DorisSupplyBackend:
         return self._collection_group(product_ids, expected_items, alliance=True, timings=timings)
 
     def product_link(self, product_ids, viewer_id, *, expected_items=None, collection_id=None,
-                     on_created=None, request_key=None, member_snapshot=None, timings=None):
+                     on_created=None, request_key=None, timings=None):
         if self.shortlink is None:
             raise IntegrationUnavailable("Doris 货源核对不生成自动外发入口，链接需人工或正式接口提供")
         if expected_items is None:
             group = self._collection_group(product_ids)
         else:
-            group = self._collection_group(product_ids, expected_items, alliance=True, timings=timings,
-                                           member_snapshot=member_snapshot if collection_id is None else None)
+            group = self._collection_group(product_ids, expected_items, alliance=True, timings=timings)
         if collection_id is None:
             identifiers = [str(identifier) for identifier in product_ids]
             timestamp = datetime.fromtimestamp(self.clock()).strftime("%m-%d %H:%M")

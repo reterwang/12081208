@@ -2,8 +2,9 @@
 
 import pytest
 
+from middle_platform.store import TradeConflict
 from middle_platform.wecom_group_rules import WeComGroupRules
-from middle_platform.wecom_group_whitelist import WeComGroupWhitelist, route_key
+from middle_platform.wecom_group_whitelist import WHITELIST_KIND, WeComGroupWhitelist, route_key
 from tests.test_workbench_end_to_end import connected
 from tests.test_workbench_wecom_group_rules import case, offline
 from tests.test_workbench_wecom_group_whitelist import submission
@@ -35,7 +36,7 @@ def test_draft_preview_on_existing_installation_is_private_and_does_not_enable_o
     before = case.store.evidence()
     snapshot = case.client.get(PATH).json
     assert not any(row["enabled"] for row in snapshot["routes"])
-    assert case.service.sale_configuration.active_route() is None
+    assert not case.service.sale_configuration.active_routes()
     change = draft(snapshot)
     assert change["values"]["fast_minutes"] == 10 and not OLD_COPY.keys() & change["values"].keys()
     change["values"]["fast_minutes"] = 6
@@ -134,7 +135,7 @@ def test_invalid_config_cannot_save_or_preview(case, change):
     assert case.client.get(PATH).json == initial
 
 
-def test_one_authorized_route_only_replayed_activation_and_wrong_binding_fail(case):
+def test_multiple_authorized_routes_activate_independently_and_wrong_binding_fail(case):
     wrong = {**case.route, "binding_id": "unapproved-binding"}
     assert activate(case, wrong, 0).status_code == 403
     assert case.client.post(PATH + "/records", headers=case.csrf, json={"route": wrong}).status_code == 403
@@ -142,13 +143,15 @@ def test_one_authorized_route_only_replayed_activation_and_wrong_binding_fail(ca
     config = case.service.sale_configuration
     initial = config.effective(case.route)
     assert not config.effective(wrong)["enabled"]
-    assert activate(case, case.other, 1).status_code == 409
-    assert activate(case, case.route, 1).json["activation_version"] == 1
-    assert activate(case, case.route, 1, enabled=False).status_code == 200
+    assert activate(case, case.other, 1).status_code == 200
+    assert {route["group_id"] for route in config.active_routes()} == {
+        case.route["group_id"], case.other["group_id"]}
+    assert activate(case, case.route, 2).json["activation_version"] == 2
+    assert activate(case, case.route, 2, enabled=False).status_code == 200
     assert not config.effective(case.route)["enabled"]
-    assert activate(case, case.route, 0).status_code == 409
+    assert activate(case, case.route, 1).status_code == 409
     case.clock.advance(2)
-    assert activate(case, case.route, 2).status_code == 200
+    assert activate(case, case.route, 3).status_code == 200
     active = config.effective(case.route)
     assert active["activation_id"] != initial["activation_id"] and active["activated_at"] > initial["activated_at"]
     case.start(reminders=False)
@@ -173,20 +176,133 @@ def test_live_whitelist_overrides_sample_rule_catalog_and_invalidates_old_activa
     case.service.group_whitelist = whitelist
     assert case.client.get(PATH).json["routes"] == []
     selection = {route["group_id"]: "production"}
-    whitelist.save(submission(whitelist.snapshot(), selection), "admin")
+    selected = whitelist.save(submission(whitelist.snapshot(), selection), "admin")
     entry, = case.client.get(PATH).json["routes"]
     assert entry["route"] == route and not entry["enabled"] and not entry["outbound"]
     assert activate(case, case.route, 0).status_code == 403
-    assert activate(case, route, 0).status_code == 200
+    assert activate(case, route, 0).status_code == 409
+    assert activate(case, route, selected["version"]).status_code == 200
     config = case.service.sale_configuration
+    original_version = config.snapshot()["activation_version"]
     old = config.effective(route)
     assert old["enabled"]
     whitelist.save(submission(whitelist.snapshot(), {route["group_id"]: "off"}), "admin")
-    assert config.active_route() is None and not config.effective(route)["enabled"]
+    assert not config.active_routes() and not config.effective(route)["enabled"]
     whitelist.save(submission(whitelist.snapshot(), selection), "admin")
-    assert config.active_route() is None and not config.effective(route)["enabled"]
-    assert activate(case, route, 1).status_code == 200
+    assert not config.active_routes() and not config.effective(route)["enabled"]
+    assert activate(case, route, original_version).status_code == 409
+    assert activate(case, route, config.snapshot()["activation_version"]).status_code == 200
     assert config.effective(route)["activation_id"] != old["activation_id"]
+
+
+@pytest.mark.parametrize("outbound,activated,epoch_id,enabled", [
+    (True, True, "old", True), (True, False, "old", False),
+    (False, True, "old", False), (True, True, "retired", False),
+])
+def test_old_sale_activation_needs_both_original_permissions_and_same_epoch(case, outbound, activated, epoch_id, enabled):
+    route, other = case.route, case.other
+    catalog = [{"route": item, "name": item["group_id"]} for item in (route, other)]
+    key, second = route_key(route), route_key(other)
+    started = case.clock() - 60
+    case.store.put(WHITELIST_KIND, "current", {
+        "selections": {key: "production", second: "production"},
+        "epochs": {key: {"id": "old", "started_at": started}, second: {"id": "other", "started_at": started}},
+        "toggles": {key: {"intake": True, "outbound": outbound}, second: {"intake": True, "outbound": True}},
+    })
+    if activated:
+        case.store.put("sale_announcement_activation", "current", {
+            "route": route, "epoch_id": epoch_id, "activation_id": "tracked", "activated_at": started + 10})
+    config = case.service.sale_configuration
+    whitelist = case.service.group_whitelist = WeComGroupWhitelist(case.store, case.clock, "production", lambda: catalog)
+    assert whitelist.toggles(route)["sale_announcement"] is enabled
+    assert whitelist.permit(route, sending=True, purpose="demand_reply") is outbound
+    assert whitelist.permit(route, sending=True, purpose="sale_announcement") is enabled
+    assert not whitelist.permit(other, sending=True, purpose="sale_announcement")
+    assert config.effective(route)["enabled"] is enabled and not config.effective(other)["enabled"]
+    if enabled:
+        assert config.effective(route)["activation_id"] == "tracked"
+        assert config.effective(route)["activated_at"] == started + 10
+    version = config.snapshot()["activation_version"]
+    assert activate(case, other, version).status_code == 200
+    restarted = case.service.group_whitelist = WeComGroupWhitelist(case.store, case.clock, "production", lambda: catalog)
+    assert restarted.permit(other, sending=True, purpose="sale_announcement")
+    assert config.effective(route)["enabled"] is enabled
+    if enabled:
+        assert config.effective(route)["activation_id"] == "tracked"
+
+
+def test_whitelist_and_policy_share_one_sale_switch_without_changing_demand_or_other_routes(case):
+    route, other = case.route, case.other
+    catalog = [{"route": item, "name": item["group_id"]} for item in (route, other)]
+    whitelist = case.service.group_whitelist = WeComGroupWhitelist(case.store, case.clock, "production", lambda: catalog)
+    config = case.service.sale_configuration
+    draft = submission(whitelist.snapshot(), {item["group_id"]: "production" for item in (route, other)})
+    for row in draft["selections"]:
+        row.update(sale_announcement=True, demand_reply=row["route"] == route)
+    saved = whitelist.save(draft, "admin")
+    initial, second = config.effective(route), config.effective(other)
+    assert initial["activation_id"] != second["activation_id"]
+    before = config.snapshot()
+    assert before["activation_version"] == saved["version"]
+    assert all(row["enabled"] and not row["outbound"] for row in before["routes"])
+    assert not whitelist.permit(route, sending=True)
+    demand_at = whitelist.demand_reply_enabled_at(route)
+    case.clock.advance(5)
+    assert activate(case, route, before["activation_version"]).json == before
+    assert whitelist.snapshot() == saved
+    stopped = activate(case, route, before["activation_version"], enabled=False).json
+    assert not whitelist.toggles(route)["sale_announcement"] and not config.effective(route)["enabled"]
+    assert config.active_routes() == [other] and config.effective(other) == second
+    assert whitelist.demand_reply_enabled_at(route) == demand_at
+    with pytest.raises(TradeConflict):
+        whitelist.save(submission(saved), "admin")
+
+    latest = submission(whitelist.snapshot())
+    row = next(item for item in latest["selections"] if item["route"] == route)
+    row["sale_announcement"] = True
+    whitelist.save(latest, "admin")
+    assert activate(case, route, stopped["activation_version"], enabled=False).status_code == 409
+    active = config.effective(route)
+    assert active["activated_at"] == case.clock() and active["activation_id"] != initial["activation_id"]
+    assert whitelist.demand_reply_enabled_at(route) == demand_at and config.effective(other) == second
+    case.clock.advance(10)
+    for enabled in (False, True):
+        previous_version = config.snapshot()["activation_version"]
+        draft = submission(whitelist.snapshot())
+        next(item for item in draft["selections"] if item["route"] == route)["demand_reply"] = enabled
+        updated = whitelist.save(draft, "admin")
+        assert updated["version"] == config.snapshot()["activation_version"] > previous_version
+        assert activate(case, route, previous_version, enabled=False).status_code == 409
+        assert config.effective(route) == active and config.effective(other) == second
+        assert whitelist.demand_reply_enabled_at(route) == (case.clock() if enabled else None)
+        assert not whitelist.demand_reply_current(route, demand_at + 1)
+    assert not whitelist.demand_reply_current(route, case.clock())
+    assert whitelist.demand_reply_current(route, case.clock() + 1)
+
+
+@pytest.mark.parametrize("change", [{"category": "test"}, {"intake": False}, {"outbound": True}])
+def test_stale_policy_toggle_cannot_overwrite_new_whitelist_review(case, change):
+    catalog = [{"route": case.route, "name": "合成群"}]
+    whitelist = case.service.group_whitelist = WeComGroupWhitelist(case.store, case.clock, "production", lambda: catalog)
+    first = whitelist.save(submission(whitelist.snapshot(), {case.route["group_id"]: "production"}), "admin")
+    version = case.client.get(PATH).json["activation_version"]
+    draft = submission(first)
+    draft["selections"][0].update(change)
+    current = whitelist.save(draft, "admin")
+    assert activate(case, case.route, version).status_code == 409
+    assert whitelist.snapshot() == current and not whitelist.toggles(case.route)["sale_announcement"]
+
+
+def test_strategy_edit_cannot_reconfirm_another_revoked_group(case):
+    catalog = [{"route": route, "name": route["group_id"], "binding_revision": "original"}
+               for route in (case.route, case.other)]
+    whitelist = case.service.group_whitelist = WeComGroupWhitelist(case.store, case.clock, "production", lambda: catalog)
+    whitelist.save(submission(whitelist.snapshot(), {row["route"]["group_id"]: "production" for row in catalog}), "admin")
+    catalog[1]["binding_revision"] = "rebound"
+    config = case.service.sale_configuration
+    assert activate(case, case.other, config.snapshot()["activation_version"]).status_code == 403
+    assert activate(case, case.route, config.snapshot()["activation_version"]).status_code == 200
+    assert not whitelist.permit(case.other) and config.active_routes() == [case.route]
 
 
 def test_preview_uses_submitted_count_only_and_leaves_actions_untouched(case, monkeypatch):

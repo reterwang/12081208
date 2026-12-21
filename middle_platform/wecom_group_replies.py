@@ -11,7 +11,8 @@ class WeComGroupReplies:
     def __init__(self, trade, channel):
         self.trade, self.store = trade, trade.store
         source_current = trade.wecom_source_current if trade.group_whitelist.managed else None
-        self.outbound = WeComGroupOutbound(trade.store, trade.clock, channel, source_current)
+        self.outbound = WeComGroupOutbound(trade.store, trade.clock, channel, source_current,
+                                           trade._catalog_transaction)
 
     @property
     def rules(self):
@@ -72,7 +73,7 @@ class WeComGroupReplies:
             self._start(row["event_id"])
 
     def _start(self, event_id):
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             if self.store.get(self.kind, event_id):
                 return
             row = self.store.get(self.rules.decision_kind, event_id)

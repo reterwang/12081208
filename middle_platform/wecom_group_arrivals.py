@@ -120,7 +120,7 @@ class WeComGroupArrivals:
 
     def suggest(self, transition_id):
         """Explicit 07 seam: existing transition only, no scheduling or sending."""
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             transition = self.store.get(self.transition_kind, transition_id)
             if not transition:
                 raise KeyError(transition_id)
@@ -146,12 +146,12 @@ class WeComGroupArrivals:
         return {**row, "expires_at": min(deadline, row["expires_at"])}
 
     def list(self):
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             return [self._view(row) for row in reversed(self.store.list(self.suggestion_kind))
                     if self.rules.routes.get(route_key(row["route"])) == row["route"]]
 
     def follow(self, identifier, operator):
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             row = self.store.get(self.suggestion_kind, identifier)
             if not row or self.rules.routes.get(route_key(row["route"])) != row["route"]:
                 raise KeyError(identifier)

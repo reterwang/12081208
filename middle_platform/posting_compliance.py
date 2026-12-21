@@ -344,7 +344,7 @@ class GroupPostingCompliance:
             return role
         result = self._judge(event, merchant, roster_version) if role == "merchant" else None
         record = {key: event[key] for key in ("event_id", "group_id", "binding_id", "account_id", "sender_id", "occurred_at")}
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             if self.store.get("posting_record", identifier) or not self.trade.wecom_source_current(event):
                 return
             if roster_version is not None:
@@ -392,7 +392,7 @@ class GroupPostingCompliance:
         batch = self.store.get("batch", action["payload"]["batch_id"])
         if (not self.settings.posting_compliance_enabled or action["payload"]["activation"] != self.activation
                 or not batch or not self.trade.group_work_current(batch)):
-            with self.store.transaction():
+            with self.trade._catalog_transaction():
                 if self.store.action(key)["state"] == "queued":
                     self.store.settle(key, "cancelled", {"reason": "posting_activation_changed"})
             return False
@@ -591,7 +591,7 @@ class GroupPostingCompliance:
 
     def _dispatch(self, action):
         key = action["action_key"]
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             action = self.store.action(key)
             if action is None or action["state"] != "queued" or not self._group_allowed(action["group_id"]):
                 return
@@ -628,7 +628,7 @@ class GroupPostingCompliance:
                 outcome["reply_plan"] = plan
         except Exception:
             outcome = self._receipt(action, event, None)
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             if self.store.settle(key, outcome["state"], outcome, token=claimed["lease_token"]):
                 self.store.audit("posting-dispatch:" + key, "group_posting_reminder_" + outcome["state"], action["group_id"],
                                  action["subject"], "channel_executor", {"action_key": key, "receiver_visible": False})

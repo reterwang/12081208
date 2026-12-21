@@ -117,7 +117,7 @@ class GroupMessageSupplies:
 
     def _reconcile_claims(self, event_id=None):
         posts = self.trade.group_product_posts
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             supplies = [item for item in self.store.list("publication") if item.get("source") == SOURCE]
             targets = {item.get("event_id") for item in supplies if item["state"] == "reported"
                        and (event_id is None or item.get("event_id") == event_id)}

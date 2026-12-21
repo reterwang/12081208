@@ -135,7 +135,7 @@ class WeComGroupRules:
         return row["rules"] if row else {}
 
     def snapshot(self):
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             snapshot = self._snapshot()
             for entry in self._window_routes().values():
                 route = entry["route"]
@@ -161,7 +161,7 @@ class WeComGroupRules:
         if not isinstance(window, dict) or window.keys() != {"work_start", "work_end"}:
             raise ValueError("work window requires start and end")
         key = route_key(route)
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             if self._window_routes().get(key, {}).get("route") != route:
                 raise PermissionError("inactive work window route")
             row = self.store.get(self.settings_kind, key)
@@ -211,7 +211,7 @@ class WeComGroupRules:
             raise ValueError("save settings and activation separately")
         key = self._authorize(payload["route"])
         values = _config(payload["settings"])
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             row = self.store.get(self.settings_kind, key)
             defaults = self._reply_defaults()
             version = row["_version"] if row else 0
@@ -246,7 +246,7 @@ class WeComGroupRules:
                 or type(payload["enabled"]) is not bool):
             raise ValueError("activation requires one rule and one boolean")
         key = self._authorize(payload["route"])
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             rules = self._activation(key)
             previous = rules.get(payload["rule"], {})
             if previous.get("enabled", False) != payload["enabled"]:
@@ -694,7 +694,7 @@ class WeComGroupRules:
         for candidate in self.store.list(self.decision_kind):
             if candidate["state"] != "waiting":
                 continue
-            with self.store.transaction():
+            with self.trade._catalog_transaction():
                 row = self.store.get(self.decision_kind, candidate["event_id"])
                 if row["state"] != "waiting":
                     continue
@@ -731,7 +731,7 @@ class WeComGroupRules:
 
     def before_send(self, event_id):
         """Read accepted replies again; this is a gate, not dispatch or delivery proof."""
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             verdict = self._review_before_send(event_id)
             if verdict["allowed"]:
                 row = verdict["record"]
@@ -739,7 +739,7 @@ class WeComGroupRules:
             return verdict
 
     def _review_before_send(self, event_id):
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             row = self.store.get(self.decision_kind, event_id)
             if not row:
                 return {"allowed": False, "state": "unknown", "reason": "purchase_not_recorded"}

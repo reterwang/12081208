@@ -4,7 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from contextlib import contextmanager
 from pathlib import Path
+from threading import local
 from uuid import uuid4
 
 from .contracts import IntegrationUnavailable
@@ -21,6 +23,7 @@ WHITELIST_KIND = "wecom_group_whitelist"
 SALE_ACTIVATION = "sale_announcement_activation"
 SAVE_FIELDS = {"expected_version", "route_revision", "selections"}
 SWITCHES = {"intake": True, "outbound": False, "sale_announcement": False, "demand_reply": False}
+_CATALOG_NOT_FETCHED = object()
 
 
 def _digest(value):
@@ -84,9 +87,11 @@ class WeComGroupWhitelist:
         self.reader = reader
         self.native = native
         self.native_binding = dict(native_binding) if native_binding else None
+        self._catalog_local = local()
         if self.managed:
+            entries = self._catalog()
             with self.store.transaction():
-                self._current()
+                self._current(entries)
 
     @property
     def managed(self):
@@ -95,6 +100,9 @@ class WeComGroupWhitelist:
     def _catalog(self):
         if not self.managed or self.reader is None:
             return None
+        scoped = getattr(self._catalog_local, "entries", _CATALOG_NOT_FETCHED)
+        if scoped is not _CATALOG_NOT_FETCHED:
+            return scoped
         try:
             candidates = self.reader()
         except Exception:
@@ -122,6 +130,20 @@ class WeComGroupWhitelist:
             group_ids.add(route["group_id"])
             entries[route_key(route)] = {**candidate, "route": dict(route)}
         return dict(sorted(entries.items()))
+
+    @contextmanager
+    def catalog_context(self):
+        """Read the trusted catalog before a business transaction starts."""
+        previous = getattr(self._catalog_local, "entries", _CATALOG_NOT_FETCHED)
+        if previous is not _CATALOG_NOT_FETCHED:
+            yield previous
+            return
+        entries = self._catalog()
+        self._catalog_local.entries = entries
+        try:
+            yield entries
+        finally:
+            del self._catalog_local.entries
 
     def _revision(self, entries):
         return _digest([self.mode, entries])
@@ -221,9 +243,10 @@ class WeComGroupWhitelist:
                           **({"operator": actor} if actor is not None else {})})
         return saved
 
-    def _current(self):
+    def _current(self, entries=_CATALOG_NOT_FETCHED):
         """Reconcile the latest trusted catalog and retire epochs across activation changes."""
-        entries = self._catalog()
+        if entries is _CATALOG_NOT_FETCHED:
+            entries = self._catalog()
         if not self.managed:
             return entries, None
         saved = self.store.get(WHITELIST_KIND, "current")
@@ -249,19 +272,22 @@ class WeComGroupWhitelist:
                     for key, entry in entries.items()]}
 
     def snapshot(self):
+        entries = self._catalog()
         with self.store.transaction():
-            return self._view(*self._current())
+            return self._view(*self._current(entries))
 
     def routes(self):
+        entries = self._catalog()
         with self.store.transaction():
-            entries, _saved = self._current()
+            entries, _saved = self._current(entries)
             return {key: entry["route"] for key, entry in (entries or {}).items()}
 
     def _authorized(self, route):
         if not self.managed or not _route_valid(route, self.store.scope):
             return None, None
+        entries = self._catalog()
         with self.store.transaction():
-            entries, saved = self._current()
+            entries, saved = self._current(entries)
             key = route_key(route)
             if not entries or not saved or key not in saved["epochs"] or entries.get(key, {}).get("route") != route:
                 return None, None
@@ -298,8 +324,9 @@ class WeComGroupWhitelist:
                 and math.isfinite(occurred_at) and occurred_at > enabled_at)
 
     def sale_state(self):
+        entries = self._catalog()
         with self.store.transaction():
-            entries, saved = self._current()
+            entries, saved = self._current(entries)
             version = self._version(saved)
             if not entries or not saved:
                 return version, {}
@@ -309,8 +336,9 @@ class WeComGroupWhitelist:
     def activate_sale(self, route, enabled, expected_version, actor):
         if type(enabled) is not bool:
             raise ValueError("启停请求无效")
+        entries = self._catalog()
         with self.store.transaction():
-            entries, saved = self._current()
+            entries, saved = self._current(entries)
             key = route_key(route) if _route_valid(route, self.store.scope) else None
             if not entries or not saved or key not in saved["epochs"] or entries.get(key, {}).get("route") != route:
                 rejected = PermissionError("当前群接入状态已变更")
@@ -331,8 +359,9 @@ class WeComGroupWhitelist:
         """Per-group intake/outbound switches; outbound defaults to off."""
         if not self.managed or not _route_valid(route, self.store.scope):
             return dict(SWITCHES)
+        entries = self._catalog()
         with self.store.transaction():
-            entries, saved = self._current()
+            entries, saved = self._current(entries)
             key = route_key(route)
             if not entries or not saved or key not in entries:
                 return dict(SWITCHES)
@@ -342,8 +371,9 @@ class WeComGroupWhitelist:
         """Current selection category (off/test/production) for one route."""
         if not self.managed or not _route_valid(route, self.store.scope):
             return "off"
+        entries = self._catalog()
         with self.store.transaction():
-            entries, saved = self._current()
+            entries, saved = self._current(entries)
             key = route_key(route)
             if not entries or not saved:
                 return "off"
@@ -385,8 +415,9 @@ class WeComGroupWhitelist:
         return selections, toggles
 
     def save(self, payload, actor):
+        entries = self._catalog()
         with self.store.transaction():
-            entries, saved = self._current()
+            entries, saved = self._current(entries)
             try:
                 selections, toggles = self._review(payload, entries, saved)
             except (IntegrationUnavailable, PermissionError, TradeConflict, ValueError) as error:

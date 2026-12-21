@@ -58,7 +58,8 @@ class SaleAnnouncements:
         self.store = trade.store
         self.clock = trade.clock
         self.reader = sale_reader
-        self.outbound = WeComGroupOutbound(self.store, self.clock, source_current=trade.wecom_source_current)
+        self.outbound = WeComGroupOutbound(self.store, self.clock, source_current=trade.wecom_source_current,
+                                           transaction_context=trade._catalog_transaction)
 
     def capture(self, original, event, activation):
         # Called in the existing product-post transaction, before candidate deduplication.
@@ -104,7 +105,7 @@ class SaleAnnouncements:
         return actions
 
     def snapshot(self, route):
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             actions = {action["action_id"]: action for action in self._actions(route)}
             records = self._rows(ORDER, route)
             activation = self.trade.sale_configuration.effective(route).get("activation_id")
@@ -171,7 +172,7 @@ class SaleAnnouncements:
         seen = {post["source_event_id"] for post in posts}
         pending = defaultdict(list)
         activation = settings["activation_id"]
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             for post in self._rows(POST, route):
                 if (post["activation_id"] == activation and post["source_event_id"] not in seen
                         and SINGLE_LINK.fullmatch(post["short_link"] or "")):
@@ -323,7 +324,7 @@ class SaleAnnouncements:
                 record.update(status="skipped", reason="成交跟踪期已结束，订单未能核实")
         slots = {post["event_id"]: post for post in posts}
         selected, action = self._plan(route, settings, records, slots)
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             # A pre-payment message may arrive out of order while composing or
             # rechecking the payment. Check again atomically with reservation.
             if action and action["status"] == "unknown":

@@ -19,7 +19,7 @@ import excel_reply_backend
 import main_backend
 import wecom_members
 from middle_platform.wecom_group_outbound import WeComExecChannel
-from test_main_backend import deployment, write_json
+from test_main_backend import configure_operating_scrm, deployment, write_json
 from test_local_reply_backend import ReplyHarness
 from tests.test_group_posting_compliance import forbid_network
 from tests.test_sale_announcements import Sales
@@ -240,6 +240,39 @@ def test_doris_default_reader_preserves_native_directory_and_refreshes_members(d
     assert [(entry["route"], entry["active"]) for entry in groups["routes"]] == [(route, False)]
     assert service.posting.roster.reader(route) == members_reader(route)
     reader.assert_called_with(route, force_refresh=True)
+
+
+def test_doris_operating_account_does_not_inherit_sample_merchant_or_quote_authority(deployment, monkeypatch, tmp_path):
+    harness = ReplyHarness(deployment, monkeypatch)
+    configure_doris(deployment, alliance_onsale={"enabled": True, "refresh_seconds": 600,
+                                               "db_file": str(tmp_path / "alliance.sqlite3")})
+    selected = configure_operating_scrm(deployment, tmp_path)["selection"]
+    route = {"scope": harness.route["scope"], "account_id": selected["account_id"],
+             "binding_id": selected["binding_id"], "group_id": "R:operating"}
+
+    def post(endpoint, payload, timeout):
+        assert payload["client"] == 2
+        if payload["type"] == 11035:
+            return {"data": {"user_id": selected["account_id"]}}
+        assert payload["type"] == 11038
+        return {"data": {**payload["data"], "has_more": False, "room_list": [{"conversation_id": route["group_id"]}]}}
+
+    monkeypatch.setattr(wecom_members, "post_command", post)
+    monkeypatch.setattr(wecom_members, "probe_live_clients", lambda *args, **kwargs: 2)
+    application = excel_reply_backend.create_app(deployment["file"], recognizer=harness.recognizer, start_worker=False)
+    service = application.extensions["trade_service"]
+    assert service.test_purchase_quotes.endpoint.url == "http://127.0.0.1:18082"
+    assert service.backend.route == harness.route and not service.backend._startup_memberships
+    snapshot = service.group_whitelist.snapshot()
+    assert [row["route"] for row in snapshot["routes"]] == [route]
+    service.group_whitelist.save({"expected_version": snapshot["version"], "route_revision": snapshot["route_revision"],
+        "selections": [{"route": route, "category": "test"}]}, "synthetic-admin")
+    assert not service.group_whitelist.permit(harness.route)
+    assert not service.test_purchase_quotes.configured
+    merchant = service.backend.resolve_member("sender-original", route["group_id"])
+    assert merchant["merchant_id"] == "native-merchant:R:operating:sender-original"
+    assert not service.backend.resolve_member("sender-original", harness.route["group_id"])["approved"]
+    harness.ordinary_send.assert_not_called()
 
 
 @pytest.mark.parametrize("send_enabled,shortlink", [(True, False), (True, True), (False, True), (False, False)])

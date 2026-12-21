@@ -77,23 +77,59 @@ def _integer(value, minimum=0):
     return value
 
 
-def read_registry(registry_db, binding_id, timeout):
+def read_registry(registry_db, binding_id, timeout, *, scrm_port=None):
     database = Path(registry_db).resolve(strict=True)
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=timeout)) as connection:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA query_only=ON")
-        rows = connection.execute(
-            "SELECT b.binding_id,b.instance_id,b.weling_id,b.weling_user_id,b.client_id,b.state,b.version,w.endpoint "
-            "FROM bindings b JOIN weling_instances w ON w.weling_id=b.weling_id WHERE b.binding_id=?",
-            (binding_id,),
-        ).fetchall()
-    if len(rows) != 1:
+        fields = "b.binding_id,b.instance_id,b.weling_id,b.weling_user_id,b.client_id,b.state,b.version,w.endpoint"
+        source = " FROM bindings b JOIN weling_instances w ON w.weling_id=b.weling_id "
+        if scrm_port is None:
+            rows = connection.execute("SELECT " + fields + source + "WHERE b.binding_id=?", (binding_id,)).fetchall()
+        else:
+            rows = connection.execute("SELECT " + fields + ",s.base_dir,s.listen_host" + source +
+                "JOIN scrm_instances s ON s.instance_id=b.instance_id WHERE s.listen_port=? AND b.state='active'",
+                (scrm_port,)).fetchall()
+    if (len(rows) != 1 or rows[0]["binding_id"] != binding_id
+            or scrm_port is not None and rows[0]["listen_host"] != "127.0.0.1"):
         raise MembersUnavailable("authorized binding is unavailable")
     return dict(rows[0])
 
 
 def read_runtime_state(runtime_state_file):
     return json.loads(Path(runtime_state_file).read_text(encoding="utf-8-sig"))
+
+
+def native_scrm_options(options, selection, backend_port):
+    if (not isinstance(selection, dict) or set(selection) != {"listen_port", "binding_id", "account_id"}
+            or type(selection["listen_port"]) is not int or not 1 <= selection["listen_port"] <= 65535
+            or type(backend_port) is not int or not 1 <= backend_port <= 65535
+            or not _identifier(selection["binding_id"]) or not _identifier(selection["account_id"])):
+        raise ValueError("native SCRM requires an explicit port, binding and account")
+    route = {"scope": options["route"]["scope"], "binding_id": selection["binding_id"], "account_id": selection["account_id"]}
+    try:
+        registry = Path(options["registry_db"])
+        if not registry.is_absolute():
+            raise MembersUnavailable("invalid registry path")
+        registered = read_registry(registry, route["binding_id"], options.get("timeout", USER_CONFIG["timeout"]),
+                                   scrm_port=selection["listen_port"])
+        base = Path(registered["base_dir"])
+        if not base.is_absolute() or registered["weling_user_id"] != route["account_id"]:
+            raise MembersUnavailable("invalid operating instance")
+        config = read_runtime_state(base / "customer_service_config.json")
+        backend_url = f"http://127.0.0.1:{backend_port}"
+        if (not isinstance(config, dict) or config.get("messaging_channel") != "wecom"
+                or config.get("binding_id") != route["binding_id"] or config.get("MIDDLE_PLATFORM_SCOPE") != route["scope"]
+                or config.get("MIDDLE_PLATFORM_URL") not in (backend_url, backend_url + "/")):
+            raise MembersUnavailable("invalid operating SCRM configuration")
+        resolved = {**options, "route": route, "native_groups": True, "cache_seconds": 0,
+                    "endpoint": registered["endpoint"], "client_id": _client(registered["client_id"]),
+                    "runtime_state_file": str(base / "state" / "runtime-client.json"),
+                    "native_instance": {"listen_port": selection["listen_port"], "instance_id": registered["instance_id"]}}
+        WeComMembers(resolved)._registration()
+    except (MembersUnavailable, OSError, sqlite3.Error, KeyError, ValueError, TypeError):
+        raise ValueError("native SCRM registration, workbench scope or online identity could not be verified") from None
+    return resolved
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -223,11 +259,15 @@ class WeComMembers:
                  clock=time.time, monotonic=time.monotonic):
         settings = {**USER_CONFIG, **deepcopy(options)}
         route = settings["route"]
-        if (not isinstance(route, dict) or set(route) != ROUTE_FIELDS
-                or not all(_identifier(value) for value in route.values())
-                or not route["group_id"].startswith("R:") or len(route["group_id"]) <= 2):
+        if not isinstance(route, dict) or not all(_identifier(value) for value in route.values()):
+            raise ValueError("invalid native WeCom route")
+        if set(route) == ROUTE_FIELDS:
+            if not route["group_id"].startswith("R:") or len(route["group_id"]) <= 2:
+                raise ValueError("invalid native WeCom group")
+        elif settings["native_groups"] is not True or set(route) != ROUTE_FIELDS - {"group_id"}:
             raise ValueError("one complete native WeCom route is required")
         self.route = deepcopy(route)
+        self.native_instance = settings.get("native_instance")
         self.endpoint = settings["endpoint"]
         try:
             endpoint = urllib.parse.urlsplit(self.endpoint)
@@ -282,8 +322,9 @@ class WeComMembers:
         self._cache = None
         self._live_client_cache = None
 
-    def _binding(self):
-        registered = self.registry_reader(self.registry_db, self.route["binding_id"], self.timeout)
+    def _registration(self):
+        lookup = {"scrm_port": self.native_instance["listen_port"]} if self.native_instance else {}
+        registered = self.registry_reader(self.registry_db, self.route["binding_id"], self.timeout, **lookup)
         state = self.state_reader(self.runtime_state_file)
         if (not isinstance(registered, dict) or not isinstance(state, dict)
                 or registered.get("binding_id") != self.route["binding_id"] or registered.get("state") != "active"
@@ -293,10 +334,20 @@ class WeComMembers:
                 or state.get("weling_user_id") != self.route["account_id"]
                 or not _identifier(registered.get("weling_id")) or not _identifier(registered.get("instance_id"))):
             raise MembersUnavailable("authorized binding or runtime identity changed")
+        if self.native_instance and (registered["instance_id"] != self.native_instance["instance_id"]
+                or (Path(registered["base_dir"]) / "state" / "runtime-client.json").resolve() != self.runtime_state_file
+                or _client(registered.get("client_id")) != _client(state.get("client_id"))):
+            raise MembersUnavailable("operating instance or client changed")
+        return registered, state
+
+    def _binding(self):
+        registered, state = self._registration()
         version = _integer(registered.get("version"), 1)
         live_client = self._live_client()
         if (_client(registered.get("client_id")) != live_client
                 or _client(state.get("client_id")) != live_client):
+            if self.native_instance:
+                raise MembersUnavailable("operating client is not current")
             registered, state = self.registry_writer(
                 self.registry_db, registered, live_client, self.timeout), self.state_writer(
                 self.runtime_state_file, state, live_client)
@@ -426,6 +477,31 @@ class WeComMembers:
             raise MembersUnavailable("native roster is incomplete")
         return [members[identifier] for identifier in sorted(members)]
 
+    def _group_page(self, page_num, pagination):
+        data = self._command(11038, {"page_num": page_num, "page_size": self.page_size})
+        pages = _integer(data["total_page"]) if "total_page" in data else None
+        total = _integer(data["total"]) if "total" in data else None
+        metadata = (pages, total, "has_more" in data)
+        if (pagination is not None and metadata != pagination
+                or pages is None and not {"page_num", "page_size", "has_more"} <= data.keys()
+                or "page_num" in data and _integer(data["page_num"], 1) != page_num
+                or "page_size" in data and _integer(data["page_size"], 1) != self.page_size):
+            raise MembersUnavailable("native group pagination changed or is unproven")
+        more = data["has_more"] if pages is None else page_num < pages
+        if (type(more) is not bool or data.get("has_more", more) is not more
+                or pages is not None and pages > (self.max_groups + self.page_size - 1) // self.page_size):
+            raise MembersUnavailable("native group pagination is inconsistent")
+        rows = data.get("room_list")
+        if (not isinstance(rows, list) or len(rows) > self.page_size or more and len(rows) != self.page_size
+                or pages == 0 and rows or page_num > 1 and not rows):
+            raise MembersUnavailable("native group page is incomplete")
+        received = (page_num - 1) * self.page_size + len(rows)
+        if received > self.max_groups or more and received == self.max_groups:
+            raise MembersUnavailable("native directory exceeds the authorized limit")
+        if total is not None and (not received <= total <= self.max_groups or more != (received < total)):
+            raise MembersUnavailable("native group count is invalid")
+        return rows, more, metadata
+
     def group_directory(self):
         if not self.native_groups:
             raise MembersUnavailable("native group directory is not configured")
@@ -433,24 +509,10 @@ class WeComMembers:
             try:
                 before = self._binding()
                 self._verify_account()
-                catalog, pages, total = {}, None, None
+                catalog, pagination = {}, None
                 page_num = 1
                 while True:
-                    data = self._command(11038, {"page_num": page_num, "page_size": self.page_size})
-                    count = _integer(data.get("total_page"))
-                    expected_total = _integer(data["total"]) if "total" in data else None
-                    rows = data.get("room_list")
-                    if ("page_num" in data and _integer(data["page_num"], 1) != page_num
-                            or "page_size" in data and _integer(data["page_size"], 1) != self.page_size
-                            or pages is not None and (count, expected_total) != (pages, total)
-                            or count > (self.max_groups + self.page_size - 1) // self.page_size
-                            or not isinstance(rows, list) or len(rows) > self.page_size
-                            or page_num < count and len(rows) != self.page_size
-                            or page_num > count and (count != 0 or rows)
-                            or count > 1 and page_num == count and not rows
-                            or len(catalog) + len(rows) > self.max_groups):
-                        raise MembersUnavailable("native group pagination is incomplete")
-                    pages, total = count, expected_total
+                    rows, more, pagination = self._group_page(page_num, pagination)
                     for room in rows:
                         if not isinstance(room, dict):
                             raise MembersUnavailable("invalid native group")
@@ -469,11 +531,11 @@ class WeComMembers:
                             "member_count": members if type(members) is int and members >= 0 else None,
                             "binding_revision": _route_revision(room_route),
                             "identity_revision": _identity_revision(room_route)}
-                    if page_num >= count:
+                    if not more:
                         break
                     page_num += 1
                 self._verify_account()
-                if (total is not None and total != len(catalog)) or self._binding() != before:
+                if self._binding() != before:
                     raise MembersUnavailable("native groups or binding changed during directory read")
                 return list(catalog.values())
             except MembersUnavailable:

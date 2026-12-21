@@ -33,7 +33,20 @@ JSON 货盘用于模拟小程序查询，固定指纹且每次读取复核。样
 
 本机工具必须显式提供目标参数。先检查每个脚本顶部的 `USER_CONFIG` 和 `--help`，命令行参数覆盖可编辑默认值；没有完整私有配置时应停止，不发现、猜测或回退到在用实例。读取 `verify_local_reply.py` 同样属于针对指定实例的操作，须显式给出部署和备份目录。`--check`、默认计划模式、`--write`、`--apply`、`--start` 的含义按对应脚本区分，不能把一次配置检查当作启动授权。
 
-本批工作台适配限定原前端 `19483`、后端 `19484` 和 SCRM `18082`，不会自动换端口；工具中的端口参数用于核对原部署，不能绕过运行适配器的固定端口门禁。SCRM 启动器还须显式核对原回调路由器及原生接口端口，不会替换已有监听进程。
+工作台保留原前端 `19483`、后端 `19484` 和原样本 SCRM `18082`。`--scrm-port`、`members_options.route`、样本角色、巡检与样本引用地址仍对应原授权，不要整体替换端口。SCRM 启动器还须显式核对原回调路由器及原生接口端口，不会替换已有监听进程。
+
+运营账号与样本账号不同时，在私有 `deployment.json` 中一次性指定以下字段（身份均为示例）：
+
+```json
+{
+  "native_group_onboarding": true,
+  "native_scrm": {"listen_port": 18083, "binding_id": "synthetic-binding", "account_id": "synthetic-wecom-user"}
+}
+```
+
+`account_id` 是微灵登录身份 `weling_user_id`，不是注册库的内部账号编号。新建配置时可向 `prepare_runtime.py` 同时传 `--native-scrm-port`、`--native-binding-id`、`--native-account-id`；已有部署不要重新生成。预检只读核对唯一有效的本机实例、工作台地址与作用域、注册绑定及在线状态。实际读取再核对微灵登录身份；不改写 SCRM 注册库或运行状态。缺少整段 `native_scrm` 时保留原账号模式，部分指定或校验失败不会回退到样本账号。
+
+切换须另行授权，SCRM 也须在 `continuous` 下启用 `MIDDLE_PLATFORM_WECOM_NATIVE_ONBOARDING`。此后群列表、成员和入站都使用运营账号；在工作台选择新群即可，不维护第二份群名单。目录读取与保存不授予新群外发权限。
 
 以下 PowerShell 命令仅展示参数形式。`C:\example\private` 是占位目录，需要替换成已经核对并获准使用的私有配置位置；这些命令不会主动寻找实例。
 

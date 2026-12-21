@@ -71,14 +71,19 @@ def unavailable_whitelist(mode="", version=0):
 
 
 class WeComGroupWhitelist:
-    def __init__(self, store, clock, mode="", reader=None, *, native=False):
+    def __init__(self, store, clock, mode="", reader=None, *, native=False, native_binding=None):
         if mode not in ("", *MANAGED_MODES):
             raise ValueError("unsupported WeCom group mode")
+        if native_binding is not None and (not native or not isinstance(native_binding, dict)
+                or set(native_binding) != set(ROUTE_FIELDS[:-1]) or native_binding["scope"] != store.scope
+                or not all(_valid_id(value) for value in native_binding.values())):
+            raise ValueError("invalid native WeCom operating binding")
         self.store = store
         self.clock = clock
         self.mode = mode
         self.reader = reader
         self.native = native
+        self.native_binding = dict(native_binding) if native_binding else None
         if self.managed:
             with self.store.transaction():
                 self._current()
@@ -110,6 +115,9 @@ class WeComGroupWhitelist:
                     or count is not None and (type(count) is not int or count < 0)
                     or (proof is not None or getattr(self, "native", False)) and not _valid_id(proof, 128)
                     or identity is not None and not _valid_id(identity, 128)):
+                return None
+            binding = getattr(self, "native_binding", None)
+            if binding and (not candidate.get("identity_revision") or any(route[field] != binding[field] for field in binding)):
                 return None
             group_ids.add(route["group_id"])
             entries[route_key(route)] = {**candidate, "route": dict(route)}
@@ -150,7 +158,7 @@ class WeComGroupWhitelist:
         if migrating:
             saved = self._legacy_switches(saved)
         previous = saved["selections"] if saved else {}
-        old_epochs = saved["epochs"] if saved else {}
+        old_epochs = dict(saved["epochs"]) if saved else {}
         old_toggles = saved.get("toggles", {}) if saved else {}
         known = dict(saved.get("known", {})) if saved else {}
         known.update({key: {field: entry[field] for field in ("route", "name")}
@@ -158,6 +166,12 @@ class WeComGroupWhitelist:
         known = {key: row for key, row in known.items() if key in selections}
         revoked = set((saved or {}).get("revoked", ())) & selections.keys()
         for key in selections:
+            prior = old_epochs.get(key)
+            if (self.native_binding and prior and key in entries and key not in revoked
+                    and "binding_revision" not in prior and "identity_revision" not in prior
+                    and saved.get("known", {}).get(key, {}).get("route") == entries[key]["route"]):
+                old_epochs[key] = {**prior, "binding_revision": entries[key]["binding_revision"],
+                                   "identity_revision": entries[key]["identity_revision"]}
             if key not in entries or key in old_epochs and any(old_epochs[key].get(field) != entries[key].get(field)
                     for field in ("binding_revision", "identity_revision")):
                 revoked.add(key)
@@ -191,7 +205,7 @@ class WeComGroupWhitelist:
                     "activation_id": uuid4().hex, "activated_at": self.clock()}
             if switches["demand_reply"]:
                 replies[key] = old_replies[key] if same_epoch and key in old_replies else self.clock()
-        if (not migrating and previous == selections and old_epochs == epochs and old_toggles == toggles
+        if (not migrating and previous == selections and (saved or {}).get("epochs", {}) == epochs and old_toggles == toggles
                 and sales == old_sales and replies == old_replies
                 and known == (saved or {}).get("known", {})
                 and revoked == set((saved or {}).get("revoked", ()))):

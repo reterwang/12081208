@@ -111,7 +111,9 @@ class ExcelIdentityBackend(LocalSampleInventoryBackend):
                   "dataset_id": self.roles_dataset_id}
         if not valid_id(wechat_id):
             return denied
-        merchant = self._sender_merchants.get(wechat_id)
+        binding = self.group_whitelist.native_binding
+        same_account = not binding or all(self.route[field] == value for field, value in binding.items())
+        merchant = self._sender_merchants.get(wechat_id) if same_account else None
         if merchant is None:
             merchant = "native-merchant:" + group_id + ":" + wechat_id
         return {**denied, "approved": True, "merchant_id": merchant, "member_role": "merchant",
@@ -449,12 +451,17 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
             if service.group_whitelist.epoch(route) is not None:
                 return route
             fallback = fallback or route
+        if config["native"]:
+            return None
         return fallback or {**config["route"], "group_id": group_id}
 
     def directory_reader(group_id):
         try:
+            route = group_route(group_id)
+            if not route:
+                return {}
             return {member["member_id"]: member["nickname"]
-                    for member in members_reader(group_route(group_id))["members"]}
+                    for member in members_reader(route)["members"]}
         except Exception:
             return {}
 

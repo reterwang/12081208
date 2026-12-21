@@ -62,7 +62,7 @@ class TradeService:
                  posting_classifier=None, group_product_reader=None, group_rule_routes=(), group_rule_catalog=None,
                  group_rule_reply=None, group_rule_outbound=None, new_seller_reader=None, posting_roster_reader=None,
                  posting_product_reader=None, posting_outbound=None, group_route_reader=None, native_groups=False,
-                 sale_reader=None):
+                 sale_reader=None, native_binding=None):
         if store.scope != settings.scope:
             raise ValueError("store and deployment scopes must match")
         self.store = store
@@ -77,7 +77,7 @@ class TradeService:
         if group_route_reader is None and settings.wecom_group_routes_file:
             group_route_reader = wecom_group_route_file_reader(settings.wecom_group_routes_file)
         self.group_whitelist = WeComGroupWhitelist(store, clock, mode=settings.wecom_group_mode, reader=group_route_reader,
-                                                   native=native_groups)
+                                                   native=native_groups, native_binding=native_binding)
         test_inventory = None
         if settings.group_test_inventory_file:
             if any((group_product_reader, group_rule_routes, group_rule_catalog, group_rule_reply,

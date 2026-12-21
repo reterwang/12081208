@@ -145,6 +145,49 @@ def test_switches_require_real_booleans(policies, field):
     assert whitelist.snapshot() == snapshot
 
 
+def test_verified_operating_binding_upgrades_only_matching_active_static_grants(policies):
+    static = policies.production
+    first, withdrawn, unselected = [entry["route"] for entry in policies.catalog]
+    draft = submission(static.snapshot(), {first["group_id"]: "production", withdrawn["group_id"]: "production"})
+    for row in draft["selections"]:
+        if row["route"] == first:
+            row.update(demand_reply=True, sale_announcement=True)
+    static.save(draft, "admin")
+    old = static.epoch(first)
+    activation = static.sale_state()[1][route_key(first)]
+    replies = static.demand_reply_enabled_at(first)
+    directory = [{**entry, "binding_revision": "binding-v1", "identity_revision": "identity-v1"}
+                 for entry in policies.catalog]
+    policies.catalog.pop(1)
+    assert static.epoch(withdrawn) is None
+    version = static.snapshot()["version"]
+    account = {field: first[field] for field in ("scope", "account_id", "binding_id")}
+
+    def native():
+        return WeComGroupWhitelist(policies.store, lambda: 1_800_001_000, "production", lambda: directory,
+                                   native=True, native_binding=account)
+
+    directory[0]["route"] = {**first, "binding_id": "other-binding"}
+    bound = native()
+    assert not bound.snapshot()["available"] and bound.snapshot()["version"] == version
+    directory[0]["route"] = first
+    directory[0].pop("identity_revision")
+    assert not bound.snapshot()["available"] and bound.snapshot()["version"] == version
+    directory[0]["identity_revision"] = "identity-v1"
+    upgraded = bound.epoch(first)
+    assert upgraded == {**old, "binding_revision": "binding-v1", "identity_revision": "identity-v1"}
+    assert bound.epoch(withdrawn) is None and bound.epoch(unselected) is None
+    assert bound.demand_reply_enabled_at(first) == replies
+    assert not bound.permit(first, sending=True) and bound.permit(first, sending=True, purpose="demand_reply")
+    for field in ("activation_id", "activated_at"):
+        assert bound.sale_state()[1][route_key(first)][field] == activation[field]
+    assert native().epoch(first) == upgraded and bound.snapshot()["version"] == version + 1
+    directory[0]["identity_revision"] = "changed"
+    assert bound.epoch(first) is None
+    directory[0]["identity_revision"] = "identity-v1"
+    assert native().epoch(first) is None
+
+
 @pytest.mark.parametrize("native", [False, True])
 def test_transient_catalog_errors_preserve_grants_but_confirmed_changes_revoke_only_one(policies, native):
     catalog = [{**entry, "binding_revision": "proof-1", "identity_revision": "identity-1"}

@@ -118,7 +118,7 @@ def validate_config(config_file=None):
     required = {"original_settings_file", "source_directory", "source_commit", "group_routes_file", "members_options"}
     optional = {"hold_reason", "python_executable", "backend_port", "ui_port", "frontend",
                 "original_settings_sha256", "snapshot_archive_sha256", "local_reply", "local_patrol",
-                "native_group_onboarding", "doris", "supply_bridge", "alliance_onsale", "alliance_shortlink"}
+                "native_group_onboarding", "native_scrm", "doris", "supply_bridge", "alliance_onsale", "alliance_shortlink"}
     if not required <= deployment.keys() or set(deployment) - required - optional:
         raise ValueError("invalid main deployment settings")
     source = _absolute(deployment["source_directory"], directory=True)
@@ -171,8 +171,16 @@ def validate_config(config_file=None):
     if not isinstance(options, dict) or options.get("route") != route:
         raise ValueError("member source must match the original route")
     native = deployment.get("native_group_onboarding", False)
-    if type(native) is not bool or "native_groups" in options:
+    if type(native) is not bool or "native_groups" in options or "native_instance" in options:
         raise ValueError("native group onboarding must be explicitly enabled by the managed configuration")
+    if "native_scrm" in deployment:
+        if not native:
+            raise ValueError("native SCRM requires native group onboarding")
+        from wecom_members import native_scrm_options
+
+        options = native_scrm_options(options, deployment["native_scrm"], deployment.get("backend_port", USER_CONFIG["port"]))
+    elif native:
+        options = {**options, "native_groups": True, "cache_seconds": 0}
     alliance = deployment.get("alliance_onsale")
     if alliance is not None:
         if (not isinstance(alliance, dict) or set(alliance) != {"enabled", "refresh_seconds", "db_file"}
@@ -198,7 +206,7 @@ def validate_config(config_file=None):
     settings = replace(settings, wecom_group_mode="production" if production else "test", wecom_group_routes_file=str(routes_file),
         posting_account_id=route["account_id"], posting_binding_id=route["binding_id"], posting_group_id=route["group_id"])
     return {"settings": settings, "route": route, "start_at": start_at,
-            "native": native, "members_options": {**options, **({"native_groups": True, "cache_seconds": 0} if native else {})},
+            "native": native, "members_options": options,
             "hold_reason": hold_reason, "source_commit": deployment["source_commit"], "local_patrol": patrol,
             "doris_connection": doris.get("conn")}
 
@@ -212,9 +220,11 @@ def create_app(config_file=None, *, members_reader=None, group_directory=None, s
 
         members_reader = WeComMembers(config["members_options"])
     native = config["native"]
+    binding = config["members_options"]["route"]
     reader = (group_directory or members_reader.group_directory) if native else _route_reader(settings.wecom_group_routes_file, route)
     application = server.create_app(replace(settings, background_enabled=False), group_route_reader=reader,
-                                    posting_roster_reader=members_reader, native_groups=native)
+                                    posting_roster_reader=members_reader, native_groups=native,
+                                    native_binding=binding if "native_instance" in config["members_options"] else None)
     service = application.extensions["trade_service"]
     manager = application.extensions["workbench_bridge"]
     if config.get("doris_connection"):
@@ -247,15 +257,15 @@ def create_app(config_file=None, *, members_reader=None, group_directory=None, s
         if isinstance(event, dict) and event.get("type") == SCRM_HANDOFF_PROBE:
             return None
         if native:
-            if (not isinstance(event, dict) or any(event.get(field) != route[field] for field in ROUTE_FIELDS[:-1])
+            if (not isinstance(event, dict) or any(event.get(field) != binding[field] for field in ROUTE_FIELDS[:-1])
                     or not valid_id(event.get("group_id")) or not event["group_id"].startswith("R:")):
                 raise PermissionError("inbound event is outside the managed binding")
             if event.get("type") == SCRM_ONBOARDING_PROBE:
                 return None
             if (event.get("type") != "wechat.message" or event.get("direction") != "in"
                     or event.get("conversation_id") != event["group_id"] or not valid_id(event.get("message_id"))
-                    or event.get("event_id") != wecom_event_id(route["binding_id"], route["account_id"],
-                                                              event["group_id"], event["message_id"])
+                    or event.get("event_id") != wecom_event_id(binding["binding_id"], binding["account_id"],
+                                                               event["group_id"], event["message_id"])
                     or type(event.get("occurred_at")) is not int or not 0 < event["occurred_at"] <= time.time() + 5):
                 raise PermissionError("native onboarding requires exact original inbound evidence")
             return None

@@ -32,7 +32,7 @@ KINDS = frozenset({"demand", "publication", "batch", "issue", "action"})
 
 
 def create_app(settings: Settings | None = None, *, service=None, autoloop=None, dispatcher=None, notifications=None,
-               group_route_reader=None, posting_roster_reader=None, native_groups=False) -> Flask:
+               group_route_reader=None, posting_roster_reader=None, native_groups=False, native_binding=None) -> Flask:
     """Dependency injection keeps acceptance independent of customer systems."""
     settings = settings or Settings.from_env()
     api_key = read_secret(settings.api_key_file)
@@ -75,7 +75,7 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
         posting_classifier = PostingTextClassifier(endpoint(settings.model_url, settings.model_key_file), settings.model_name)
         service = TradeService(store, backend, messenger, recognizer, settings, posting_classifier=posting_classifier,
                                group_route_reader=group_route_reader, posting_roster_reader=posting_roster_reader,
-                               native_groups=native_groups)
+                               native_groups=native_groups, native_binding=native_binding)
     if autoloop is None and settings.autoloop_url:
         autoloop = AutoloopClient(settings.autoloop_url, settings.autoloop_source_key_file,
                                   settings.autoloop_owner_key_file, timeout_seconds=settings.request_timeout_seconds)

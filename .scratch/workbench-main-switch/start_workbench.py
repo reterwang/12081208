@@ -71,12 +71,19 @@ def commands(path, config, python):
     return backend, ui
 
 
-def child_environment(source):
+def child_environment(source, config=None):
     environment = {name: value for name, value in os.environ.items()
                    if not name.upper().startswith(("TRADE_", "WORKBENCH_", "AUTOLOOP_", "FLASK_"))
                    and name.upper() not in {"PYTHONPATH", "PYTHONHOME"}}
     environment.update(PYTHONPATH=str(source), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1",
                        FLASK_SKIP_DOTENV="1", NO_PROXY="127.0.0.1,localhost")
+    if config is not None:
+        original = json.loads(Path(config["original_settings_file"]).read_text(encoding="utf-8-sig"))
+        directory = Path(original["environment"]["TRADE_DATA_DIR"])
+        if not directory.is_absolute() or not all((directory / name).is_file() for name in
+                                                  ("trade.sqlite3", "workbench-management.sqlite3")):
+            raise ValueError("the absolute original workbench data directory is required")
+        environment["TRADE_DATA_DIR"] = str(directory)
     return environment
 
 
@@ -85,7 +92,7 @@ def start(filename, timeout):
     backend, ui = commands(path, config, python)
     if any(port_open(port) for port in (config["backend_port"], config["ui_port"])):
         raise ValueError("a workbench port is already occupied; no existing process was changed")
-    environment = child_environment(source)
+    environment = child_environment(source, config)
     checked = subprocess.run([*backend, "--check"], cwd=source, env=environment, stdin=subprocess.DEVNULL,
                              creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0, check=False)
     if checked.returncode:

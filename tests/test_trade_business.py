@@ -1,6 +1,7 @@
 """Offline acceptance cases for the trade engine and durable state."""
 import copy
 import json
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -540,6 +541,27 @@ class TradeBusinessTests(unittest.TestCase):
         self.service.run({})
         self.assertEqual("黑色", self.store.get("demand", demand["id"])["filters"]["color"])
         self.assertTrue(any(item["reason"] == "stale_before_manual_correction" for item in self.store.list("issue")))
+
+    def test_inventory_refresh_releases_write_lock_before_remote_calls(self):
+        calls = []
+
+        def probe(name, original):
+            def checked(*args, **kwargs):
+                connection = sqlite3.connect(self.path, timeout=0.1)
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.rollback()
+                finally:
+                    connection.close()
+                calls.append(name)
+                return original(*args, **kwargs)
+            return checked
+
+        self.backend.query_goods = probe("query", self.backend.query_goods)
+        self.backend.result_link = probe("link", self.backend.result_link)
+        demand = self.buy()
+        self.assertEqual("checked", self.store.get("match_check", demand["id"])["status"])
+        self.assertEqual(["query", "link"], calls)
 
     def test_manual_decision_is_returned_when_followup_dependency_is_unavailable(self):
         demand = self.buy()

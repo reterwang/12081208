@@ -321,7 +321,7 @@ class WeComNewSeller:
 
     def _local_attempt(self, row):
         key = row["id"]
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             actions, reason = self._prepare(key)
             started = self.trade.clock()
             expires = min(row["gate"]["window_ends_at"], int(started + 60))
@@ -337,7 +337,7 @@ class WeComNewSeller:
                                     "steps": self._steps(row["gate"]["reply_plan"], reason), "never_called": True})
             return
         result = self.local.submit(actions, expires)
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             parent = self._save_result(key, result)
             identity = {field: parent[field] for field in ("route", "merchant_id", "trigger")}
             for name, step in result["steps"].items():
@@ -352,7 +352,7 @@ class WeComNewSeller:
         for saved in self.store.list(self.kind):
             if saved["status"] != "ready":
                 continue
-            with self.store.transaction():
+            with self.trade._catalog_transaction():
                 row = self.store.get(self.kind, saved["id"])
                 if row["status"] != "ready":
                     continue

@@ -239,7 +239,7 @@ class WeComGroupArrivalPush:
             if row["status"] not in ("ready", "waiting"):
                 continue
             request = None
-            with self.store.transaction():
+            with self.trade._catalog_transaction():
                 current = self.store.get(self.kind, row["id"])
                 if current["status"] not in ("ready", "waiting"):
                     continue

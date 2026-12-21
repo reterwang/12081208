@@ -50,7 +50,7 @@ class GroupProductEvidence:
         coordinates = self.posts.batch_coordinates(batch)
         if coordinates is None:
             return handled
-        with self.store.transaction():
+        with self.posts.trade._catalog_transaction():
             for event in batch["events"]:
                 posting = event["content"].get("wecom_posting")
                 if not isinstance(posting, dict) or posting.get("quote_status") != "linked" or event["content"].get("media"):
@@ -209,7 +209,7 @@ class GroupProductEvidence:
                 pass
             else:
                 snapshot, error = self._snapshot(raw, key, original)
-        with self.store.transaction():
+        with self.posts.trade._catalog_transaction():
             if self.posts.get(event_id) is None:
                 raise KeyError(event_id)
             row = self.store.get(self.read_kind, event_id) or {}

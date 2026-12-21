@@ -1,5 +1,6 @@
 """Offline intake and side-effect boundaries of the WeCom group whitelist."""
 from dataclasses import replace
+import sqlite3
 
 import pytest
 
@@ -17,6 +18,17 @@ OTHER_BINDING = {**ROUTE, "binding_id": "other-binding"}
 OTHER_GROUP = {**ROUTE, "account_id": "other-receiver", "binding_id": "other-group-binding", "group_id": "R:other-group"}
 MANUAL_PATH = "/api/workbench/bridge/group-sends"
 IGNORED = "wecom_group_not_active"
+
+
+def test_catalog_validation_probe_does_not_require_store_initialization():
+    from types import SimpleNamespace
+    from middle_platform.wecom_group_whitelist import WeComGroupWhitelist, route_key
+
+    probe = object.__new__(WeComGroupWhitelist)
+    probe.mode = "test"
+    probe.reader = lambda: [{"route": ROUTE, "name": "合成群"}]
+    probe.store = SimpleNamespace(scope=ROUTE["scope"])
+    assert probe._catalog()[route_key(ROUTE)]["route"] == ROUTE
 
 
 class WhitelistHarness(PatrolHarness):
@@ -105,6 +117,115 @@ def test_intake_requires_exact_active_route_and_denied_replay_stays_denied(tmp_p
     assert harness.intake(fresh)["batch_id"]
     harness.run()
     assert [[item["message_id"] for item in messages] for messages, _context in harness.recognizer.calls] == [[fresh["event_id"]]]
+
+
+def test_trusted_group_catalog_is_read_before_sqlite_write_transaction(tmp_path):
+    harness = WhitelistHarness(tmp_path)
+    harness.select("production")
+    connection = harness.store.connect()
+    try:
+        connection.execute("CREATE TABLE catalog_lock_probe (value INTEGER NOT NULL)")
+        connection.commit()
+    finally:
+        connection.close()
+
+    attempts = []
+
+    def read_catalog():
+        connection = harness.store.connect()
+        connection.execute("PRAGMA busy_timeout=100")
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("INSERT INTO catalog_lock_probe VALUES (1)")
+            connection.rollback()
+            attempts.append(True)
+        except sqlite3.OperationalError:
+            attempts.append(False)
+            connection.rollback()
+        finally:
+            connection.close()
+        return harness.routes
+
+    harness.trade.group_whitelist.reader = read_catalog
+    event = harness.legacy("目录读取不应占用工作台写锁")
+    receipt = harness.intake(event)
+
+    assert receipt["batch_id"]
+    assert attempts and all(attempts)
+
+
+def test_workbench_state_reads_trusted_catalog_before_sqlite_write_transaction(tmp_path):
+    harness = WhitelistHarness(tmp_path)
+    harness.select("production")
+    connection = harness.store.connect()
+    try:
+        connection.execute("CREATE TABLE catalog_state_lock_probe (value INTEGER NOT NULL)")
+        connection.commit()
+    finally:
+        connection.close()
+
+    attempts = []
+
+    def read_catalog():
+        connection = harness.store.connect()
+        connection.execute("PRAGMA busy_timeout=100")
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("INSERT INTO catalog_state_lock_probe VALUES (1)")
+            connection.rollback()
+            attempts.append(True)
+        except sqlite3.OperationalError:
+            attempts.append(False)
+            connection.rollback()
+        finally:
+            connection.close()
+        return harness.routes
+
+    harness.trade.group_whitelist.reader = read_catalog
+    state = harness.trade.state()
+
+    assert state["scope"] == harness.settings.scope
+    assert attempts and all(attempts)
+
+
+def test_first_reply_start_reads_trusted_catalog_before_sqlite_write_transaction(tmp_path):
+    harness = WhitelistHarness(tmp_path)
+    harness.select("production")
+    event_id = "purchase-for-lock-probe"
+    harness.store.put(harness.trade.group_rules.decision_kind, event_id, {
+        **ROUTE,
+        "state": "matched",
+        "first_reply_gate": {"in_window": False, "activation_id": None, "enabled": False, "offline": False},
+    }, expected_version=0)
+    connection = harness.store.connect()
+    try:
+        connection.execute("CREATE TABLE catalog_reply_lock_probe (value INTEGER NOT NULL)")
+        connection.commit()
+    finally:
+        connection.close()
+
+    attempts = []
+
+    def read_catalog():
+        connection = harness.store.connect()
+        connection.execute("PRAGMA busy_timeout=100")
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("INSERT INTO catalog_reply_lock_probe VALUES (1)")
+            connection.rollback()
+            attempts.append(True)
+        except sqlite3.OperationalError:
+            attempts.append(False)
+            connection.rollback()
+        finally:
+            connection.close()
+        return harness.routes
+
+    harness.trade.group_whitelist.reader = read_catalog
+    harness.trade.group_replies._start(event_id)
+
+    assert harness.store.get(harness.trade.group_replies.kind, event_id)
+    assert attempts and all(attempts)
 
 
 def test_intake_toggle_blocks_ingress_and_retires_waiting_batches_without_affecting_other_groups(tmp_path):

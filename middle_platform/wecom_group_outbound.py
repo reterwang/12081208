@@ -180,11 +180,15 @@ class WeComExecChannel:
 class WeComGroupOutbound:
     kind = "wecom_group_native_outbound"
 
-    def __init__(self, store, clock, channel=None, source_current=None):
+    def __init__(self, store, clock, channel=None, source_current=None, transaction_context=None):
         if channel is not None and not isinstance(channel, (OfflineWeComChannel, WeComExecChannel)):
             raise ValueError("native outbound requires an explicit offline or Weiling loopback channel")
         self.store, self.clock, self.channel = store, clock, channel
         self.source_current = source_current
+        service = getattr(source_current, "__self__", None)
+        factory = getattr(type(service), "_catalog_transaction", None)
+        inferred_context = factory.__get__(service, type(service)) if callable(factory) else None
+        self.transaction_context = transaction_context or inferred_context or store.transaction
 
     def native_action(self, *, key, route, quote, text, merchant=None, sender=None, mention=False, member_only=False,
                       mention_only=False):
@@ -267,7 +271,7 @@ class WeComGroupOutbound:
         channel call (status ``not_sent``), so recoverable failures such as an
         expired short-link cookie do not permanently consume the send slot.
         """
-        with self.store.transaction():
+        with self.transaction_context():
             prior = self.store.get(self.kind, key)
             if prior is not None:
                 if not retry_not_sent or prior.get("status") != "not_sent":
@@ -284,13 +288,13 @@ class WeComGroupOutbound:
         if isinstance(self.channel, WeComExecChannel):
             return self._attempt_live(key, identity, prepare, verify, timings)
         if identity.get("track_call_boundary") is True:
-            with self.store.transaction():
+            with self.transaction_context():
                 entry = self.store.get(self.kind, key)
                 action, reason = self._prepare_action(key, identity, prepare)
                 if action is None:
                     return self._not_called(key, entry, reason)
                 self.store.put(self.kind, key, {**entry, "call_started_at": self.clock()})
-        with self.store.transaction():
+        with self.transaction_context():
             entry = self.store.get(self.kind, key)
             action, reason = self._prepare_action(key, identity, prepare)
             if action is None:

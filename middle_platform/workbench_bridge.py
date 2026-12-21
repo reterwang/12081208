@@ -868,8 +868,9 @@ def register_workbench_bridge(application, service, settings, require, body, run
         with run_lock:
             if manager.group_sends is None:
                 return jsonify(UNAVAILABLE)
-            return jsonify(manager.group_sends.snapshot(operator,
-                route_allowed=lambda route: manager.service.group_whitelist.permit(route, sending=True)))
+            with manager.service.group_whitelist.catalog_context():
+                return jsonify(manager.group_sends.snapshot(operator,
+                    route_allowed=lambda route: manager.service.group_whitelist.permit(route, sending=True)))
 
     @application.post(PREFIX + "/group-sends")
     @require("operator")
@@ -879,8 +880,9 @@ def register_workbench_bridge(application, service, settings, require, body, run
         with run_lock:
             if manager.group_sends is None:
                 raise IntegrationUnavailable("manual WeCom group submission is not configured")
-            return jsonify(manager.group_sends.submit(payload, operator,
-                route_allowed=lambda route: manager.service.group_whitelist.permit(route, sending=True)))
+            with manager.service.group_whitelist.catalog_context():
+                return jsonify(manager.group_sends.submit(payload, operator,
+                    route_allowed=lambda route: manager.service.group_whitelist.permit(route, sending=True)))
 
     @application.post(PREFIX + "/simulation/scenes")
     @require("operator")

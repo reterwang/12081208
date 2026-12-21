@@ -190,54 +190,54 @@ class WorkbenchTradeService(TradeService):
         day = datetime.fromtimestamp(self.clock(), BEIJING).date().isoformat()
         grouped = {}
         queued = []
-        with self.store.transaction():
-            for demand in self.store.list("demand"):
-                if not self._entity_group_current(demand, sending=True):
+        for demand in self.store.list("demand"):
+            if not self._entity_group_current(demand, sending=True):
+                continue
+            group = self.runtime.demand_group(demand)
+            if not group and (demand.get("group_id") or not self.runtime.group_allowed("")):
+                continue
+            if (demand["state"] != "active" or demand.get("human_paused") or demand.get("pending_notification")
+                    or self._has_unresolved_message(demand["id"]) or self._pending_input(demand["merchant_id"])):
+                continue
+            pending = demand.get("pending_since")
+            if pending is None or pending + self.settings.aggregate_seconds > self.clock():
+                continue
+            if self._refresh(demand, initial=False, reply_group_id=group) is not True:
+                continue
+            demand = self.store.get("demand", demand["id"])
+            if (demand["state"] != "active" or demand.get("human_paused")
+                    or demand.get("quota", {}).get(day, 0) >= self.settings.followup_daily_limit
+                    or demand["unanswered"] >= self.settings.unanswered_limit):
+                continue
+            result = self.store.get("result", demand.get("result_id", ""))
+            tokens = [item["token"] for item in demand["current_matches"].values() if item["token"] not in demand["notified_tokens"]]
+            if not result or not tokens:
+                continue
+            private = ""
+            if self.group_whitelist.managed and self._group_related(demand):
+                if group != demand["group_id"]:
                     continue
-                group = self.runtime.demand_group(demand)
-                if not group and (demand.get("group_id") or not self.runtime.group_allowed("")):
-                    continue
-                if (demand["state"] != "active" or demand.get("human_paused") or demand.get("pending_notification")
-                        or self._has_unresolved_message(demand["id"]) or self._pending_input(demand["merchant_id"])):
-                    continue
-                pending = demand.get("pending_since")
-                if pending is None or pending + self.settings.aggregate_seconds > self.clock():
-                    continue
-                if self._refresh(demand, initial=False, reply_group_id=group) is not True:
-                    continue
-                demand = self.store.get("demand", demand["id"])
-                if (demand["state"] != "active" or demand.get("human_paused")
-                        or demand.get("quota", {}).get(day, 0) >= self.settings.followup_daily_limit
-                        or demand["unanswered"] >= self.settings.unanswered_limit):
-                    continue
-                result = self.store.get("result", demand.get("result_id", ""))
-                tokens = [item["token"] for item in demand["current_matches"].values() if item["token"] not in demand["notified_tokens"]]
-                if not result or not tokens:
-                    continue
-                private = ""
-                if self.group_whitelist.managed and self._group_related(demand):
-                    if group != demand["group_id"]:
-                        continue
-                else:
-                    try:
-                        private = self.backend.can_private_message(demand["merchant_id"])
-                    except IntegrationUnavailable:
-                        pass
-                channel = private if isinstance(private, str) and private else group or demand["conversation_id"]
-                grouped.setdefault((demand["merchant_id"], channel, group), []).append((demand, result, tokens))
-            for (merchant, channel, group), items in grouped.items():
-                key = "followup:" + stable_id(merchant, channel, group, self.runtime.policy()["version"],
-                    day, [(demand["id"], tokens, self._summary(demand, result, reply_group_id=group if channel == group else ""))
-                          for demand, result, tokens in items])
+            else:
+                try:
+                    private = self.backend.can_private_message(demand["merchant_id"])
+                except IntegrationUnavailable:
+                    pass
+            channel = private if isinstance(private, str) and private else group or demand["conversation_id"]
+            grouped.setdefault((demand["merchant_id"], channel, group), []).append((demand, result, tokens))
+        for (merchant, channel, group), items in grouped.items():
+            key = "followup:" + stable_id(merchant, channel, group, self.runtime.policy()["version"],
+                day, [(demand["id"], tokens, self._summary(demand, result, reply_group_id=group if channel == group else ""))
+                      for demand, result, tokens in items])
+            prior = self.store.action(key)
+            while prior and prior["state"] == "cancelled" and prior["outcome"].get("reason") == "queued_message_reassessment":
+                key = "followup:" + stable_id(key, "queued_message_reassessment")
                 prior = self.store.action(key)
-                while prior and prior["state"] == "cancelled" and prior["outcome"].get("reason") == "queued_message_reassessment":
-                    key = "followup:" + stable_id(key, "queued_message_reassessment")
-                    prior = self.store.action(key)
-                if prior:
-                    continue
+            if prior:
+                continue
+            with self._catalog_transaction():
                 action = self._queue_followup(key, items, day, channel, group_id=group)
-                if action is not None:
-                    queued.append(action)
+            if action is not None:
+                queued.append(action)
         return queued
 
     def _reassess_messages(self):

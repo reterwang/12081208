@@ -236,7 +236,7 @@ class GroupProductPosts:
                     continue
                 verified.append((event, posting, slots, products))
 
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             for event, posting, slots, products in sorted(verified, key=lambda item: item[0]["occurred_at"]):
                 event_id = event["event_id"]
                 for slot in slots:
@@ -315,7 +315,7 @@ class GroupProductPosts:
                 result = {"status": "checking", "source": "supply_check",
                           "checked_at": self.trade.clock(), "reason": type(error).__name__,
                           "doris_uid": None, "products": []}
-            with self.store.transaction():
+            with self.trade._catalog_transaction():
                 current = self.store.get(self.kind, post["event_id"])
                 if not current or current["_version"] != post["_version"] or not self.current(current):
                     continue
@@ -331,7 +331,7 @@ class GroupProductPosts:
 
     def list(self):
         if self.trade.group_whitelist.managed:
-            with self.store.transaction():
+            with self.trade._catalog_transaction():
                 coordinates = self._coordinates() if self.test_route else None
                 return sorted(({**post, **self.evidence.view(post), "wecom_group_current": self.current(post)}
                                for post in self.store.list(self.kind)
@@ -341,7 +341,7 @@ class GroupProductPosts:
         coordinates = self._coordinates()
         if coordinates is None:
             return []
-        with self.store.transaction():
+        with self.trade._catalog_transaction():
             return sorted(({**post, **self.evidence.view(post)} for post in self.store.list(self.kind)
                            if all(post.get(key) == value for key, value in coordinates.items())),
                           key=lambda post: (post["occurred_at"], post["event_id"]), reverse=True)

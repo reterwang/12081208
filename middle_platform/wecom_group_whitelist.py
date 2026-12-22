@@ -175,7 +175,7 @@ class WeComGroupWhitelist:
                 replies[key] = max(epoch["started_at"], saved["updated_at"])
         return {**saved, "toggles": toggles, "sale_activations": sales, "demand_reply_enabled_at": replies}
 
-    def _write(self, saved, selections, entries, *, actor=None, toggles=None, reviewed=False):
+    def _write(self, saved, selections, entries, *, actor=None, toggles=None, catalogs=None, reviewed=False):
         migrating = bool(saved and "sale_activations" not in saved)
         if migrating:
             saved = self._legacy_switches(saved)
@@ -201,6 +201,9 @@ class WeComGroupWhitelist:
             revoked.difference_update(entries)
         toggles = {key: dict(value) for key, value in (toggles if toggles is not None else old_toggles).items()
                    if key in selections}
+        old_catalogs = (saved or {}).get("catalogs", {})
+        catalogs = {key: value for key, value in (catalogs if catalogs is not None else old_catalogs).items()
+                    if key in selections}
         old_sales = (saved or {}).get("sale_activations", {})
         old_replies = (saved or {}).get("demand_reply_enabled_at", {})
         epochs, sales, replies = {}, {}, {}
@@ -228,6 +231,7 @@ class WeComGroupWhitelist:
             if switches["demand_reply"]:
                 replies[key] = old_replies[key] if same_epoch and key in old_replies else self.clock()
         if (not migrating and previous == selections and (saved or {}).get("epochs", {}) == epochs and old_toggles == toggles
+                and old_catalogs == catalogs
                 and sales == old_sales and replies == old_replies
                 and known == (saved or {}).get("known", {})
                 and revoked == set((saved or {}).get("revoked", ()))):
@@ -235,6 +239,8 @@ class WeComGroupWhitelist:
         state = {"selections": selections, "epochs": epochs, "toggles": toggles, "known": known,
                  "revoked": sorted(revoked), "sale_activations": sales,
                  "demand_reply_enabled_at": replies}
+        if catalogs:
+            state["catalogs"] = catalogs
         saved = self.store.put(WHITELIST_KIND, "current", state, expected_version=self._version(saved))
         version = self._version(saved)
         self.store.audit(f"wecom-group-whitelist:{version}", "wecom_group_whitelist_changed", "", WHITELIST_KIND,
@@ -264,10 +270,12 @@ class WeComGroupWhitelist:
             return {**unavailable_whitelist(self.mode, version), **extra}
         epochs = saved["epochs"] if saved else {}
         toggles = saved.get("toggles", {}) if saved else {}
+        catalogs = saved.get("catalogs", {}) if saved else {}
         return {"available": True, "mode": self.mode, "version": version, **extra,
                 "route_revision": self._revision(entries), "routes": [
                     {**entry, "category": selections.get(key, "off"), "active": key in epochs,
                      **toggles.get(key, SWITCHES),
+                     **({"catalog_group_id": catalogs[key]} if key in catalogs else {}),
                      **({"status": "confirmation_required"} if key in selections and key not in epochs else {})}
                     for key, entry in entries.items()]}
 
@@ -379,7 +387,7 @@ class WeComGroupWhitelist:
                 return "off"
             return saved["selections"].get(key, "off")
 
-    def _review(self, payload, entries, saved):
+    def _review(self, payload, entries, saved, available_catalogs):
         if not isinstance(payload, dict) or payload.keys() != SAVE_FIELDS:
             raise ValueError("invalid WeCom group whitelist fields")
         expected_version, revision, rows = payload["expected_version"], payload["route_revision"], payload["selections"]
@@ -392,9 +400,10 @@ class WeComGroupWhitelist:
             raise TradeConflict("WeCom group whitelist or trusted routes changed after review")
         selections = {}
         toggles = dict((saved or {}).get("toggles", {}))
+        catalogs = dict((saved or {}).get("catalogs", {}))
         for row in rows:
             if (not isinstance(row, dict) or not {"route", "category"} <= row.keys()
-                    or row.keys() - {"route", "category"} - SWITCHES.keys()):
+                    or row.keys() - {"route", "category", "catalog_group_id"} - SWITCHES.keys()):
                 raise ValueError("invalid WeCom group whitelist selection")
             if not _route_valid(row["route"], self.store.scope) or row["category"] not in CATEGORIES:
                 raise ValueError("invalid WeCom group whitelist selection")
@@ -408,21 +417,31 @@ class WeComGroupWhitelist:
             selections[key] = row["category"]
             prior = toggles.get(key, SWITCHES)
             toggles[key] = {field: row.get(field, prior[field]) for field in SWITCHES}
+            if "catalog_group_id" in row:
+                catalog_group_id = row["catalog_group_id"]
+                if catalog_group_id != "" and not _valid_id(catalog_group_id):
+                    raise ValueError("invalid WeCom group catalog mapping")
+                if not catalog_group_id:
+                    catalogs.pop(key, None)
+                elif row["category"] != "off" and catalog_group_id != catalogs.get(key):
+                    if catalog_group_id not in available_catalogs:
+                        raise TradeConflict("所选货盘已不可用，请刷新后重新选择")
+                    catalogs[key] = catalog_group_id
         if selections.keys() != entries.keys():
             raise ValueError("review and select a category for every trusted WeCom group route")
         selections = {key: category for key, category in {**(saved or {}).get("selections", {}), **selections}.items()
                       if category != "off"}
-        return selections, toggles
+        return selections, toggles, catalogs
 
-    def save(self, payload, actor):
+    def save(self, payload, actor, *, available_catalogs=()):
         entries = self._catalog()
         with self.store.transaction():
             entries, saved = self._current(entries)
             try:
-                selections, toggles = self._review(payload, entries, saved)
+                selections, toggles, catalogs = self._review(payload, entries, saved, available_catalogs)
             except (IntegrationUnavailable, PermissionError, TradeConflict, ValueError) as error:
                 rejected = error
             else:
                 return self._view(entries, self._write(saved, selections, entries, actor=actor, toggles=toggles,
-                                                       reviewed=True))
+                                                       catalogs=catalogs, reviewed=True))
         raise rejected

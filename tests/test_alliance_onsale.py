@@ -7,7 +7,7 @@ from functools import partial
 
 import pytest
 
-from middle_platform.alliance_onsale import (AllianceOnsalePool, extract_commodity,
+from middle_platform.alliance_onsale import (AllianceOnsalePool, catalog_routes, extract_commodity,
                                              MODEL_BATCH_SIZE, MODEL_EXTRACT_PROMPT)
 from middle_platform.alliance_specs import structured_specs
 from middle_platform.contracts import IntegrationUnavailable
@@ -20,6 +20,28 @@ from tests.test_trade_business import Clock
 
 GROUP_ID = "fixture-main-group"
 TEST_GROUP_ID = "fixture-test-group"
+
+
+def test_catalog_routes_honors_explicit_group_mapping_without_name_fallback():
+    groups = {
+        "g-qilin": {"group_id": "g-qilin", "group_name": QILIN_GROUP_NAME, "group_binding": "b1"},
+        "g-kunpeng": {"group_id": "g-kunpeng", "group_name": "侠客联盟鲲鹏贸易群", "group_binding": "b2"},
+        "g-jinli": {"group_id": "g-jinli", "group_name": "侠客联盟锦鲤贸易群", "group_binding": "b3"},
+    }
+    directory = {"available": True, "routes": [
+        {"route": {"group_id": "R:test"}, "name": "222测试群", "active": True, "catalog_group_id": "g-qilin"},
+        {"route": {"group_id": "R:override"}, "name": "侠客联盟鲲鹏贸易群", "active": True,
+         "catalog_group_id": "g-qilin"},
+        {"route": {"group_id": "R:missing"}, "name": QILIN_GROUP_NAME, "active": True,
+         "catalog_group_id": "g-removed"},
+        {"route": {"group_id": "R:kunpeng"}, "name": "侠客联盟鲲鹏贸易群", "active": True},
+        {"route": {"group_id": "R:jinli"}, "name": "侠客联盟锦鲤贸易群", "active": True},
+        {"route": {"group_id": "R:off"}, "name": "未启用", "active": False, "catalog_group_id": "g-qilin"},
+    ]}
+    resolved = {entry["route"]["group_id"]: (entry["trade_group"] or {}).get("group_id")
+                for entry in catalog_routes(directory, groups)}
+    assert resolved == {"R:test": "g-qilin", "R:override": "g-qilin", "R:missing": None,
+                        "R:kunpeng": None, "R:jinli": "g-jinli"}
 
 
 def row(commodity_id="2001", seller_uid="77", price=280000, title="iPhone 15 Pro 256G 黑色 靓机", text="",

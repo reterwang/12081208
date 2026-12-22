@@ -164,15 +164,23 @@ def _timestamp(value):
     return stamp if math.isfinite(stamp) else None
 
 
-def catalog_routes(directory, pool):
+def catalog_routes(directory, trade_groups):
     """Map trusted chat routes to business IDs; neither a name nor an ID grants access."""
     if not directory.get("available"):
         return []
     names = Counter(entry["name"] for entry in directory["routes"])
-    groups = {group["group_name"]: group for group in pool.trade_groups().values()}
-    return [{"route": entry["route"], "name": entry["name"],
-             "trade_group": groups.get(entry["name"]) if names[entry["name"]] == 1 else None}
-            for entry in directory["routes"] if entry["active"]]
+    by_name = {group["group_name"]: group for group in trade_groups.values()}
+    routes = []
+    for entry in directory["routes"]:
+        if not entry["active"]:
+            continue
+        selected = entry.get("catalog_group_id")
+        if selected:
+            group = trade_groups.get(selected)
+        else:
+            group = by_name.get(entry["name"]) if names[entry["name"]] == 1 else None
+        routes.append({"route": entry["route"], "name": entry["name"], "trade_group": group})
+    return routes
 
 
 class AllianceOnsalePool:

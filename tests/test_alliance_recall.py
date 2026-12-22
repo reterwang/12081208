@@ -175,6 +175,22 @@ def test_check_matches_and_stores_recommendation(tmp_path):
     assert again["checked_at"] == record["checked_at"] and len(harness.model_calls) == 1
 
 
+def test_check_uses_explicit_catalog_mapping_for_named_test_group(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    harness.service.group_whitelist.snapshot.return_value = {
+        "available": True, "routes": [
+            {"route": dict(ROUTE), "active": True, "name": "222测试群", "catalog_group_id": "eligible"}]}
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"])
+    record = harness.recall.check(demand, ROUTE)
+    assert record["state"] == "matched"
+    assert record["trade_group"]["group_id"] == "eligible"
+    assert [item["id"] for item in record["candidates"]] == ["2001"]
+    harness.service.group_whitelist.snapshot.return_value["routes"][0]["catalog_group_id"] = ""
+    cleared = harness.recall.check(demand, ROUTE)
+    assert cleared["state"] == "unavailable" and not cleared["candidates"] and not cleared["trade_group"]
+
+
 @pytest.mark.parametrize("model,limit", [("deepseek-flash", 4096), ("other-model", 1024)])
 def test_recommendation_options_are_specific_to_deepseek_flash(tmp_path, caplog, model, limit):
     caplog.set_level(logging.INFO, logger="middle_platform.alliance_recall.recommendation")

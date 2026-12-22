@@ -8,7 +8,7 @@ import pytest
 from middle_platform.config import Settings
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.store import TradeConflict, TradeStore
-from middle_platform.wecom_group_whitelist import (MAX_CATALOG_BYTES, WeComGroupWhitelist,
+from middle_platform.wecom_group_whitelist import (MAX_CATALOG_BYTES, WHITELIST_KIND, WeComGroupWhitelist,
     route_key, wecom_group_route_file_reader)
 from middle_platform.workbench_api import create_app
 from tests.test_workbench_end_to_end import connected
@@ -74,6 +74,60 @@ def test_whitelist_requires_an_explicit_category_and_exact_route_for_each_mode(p
     assert test_mode.permit(test) and test_mode.epoch(test)
     assert not test_mode.permit(test, sending=True) and test_mode.permit(production)
     assert not policies.store.actions()
+
+
+def test_group_catalog_mapping_is_revisioned_preserved_and_clearable(policies):
+    whitelist = policies.production
+    production, test = [entry["route"] for entry in policies.catalog[:2]]
+    snapshot = whitelist.snapshot()
+    draft = submission(snapshot, {production["group_id"]: "production", test["group_id"]: "test"})
+    selected = next(row for row in draft["selections"] if row["route"] == test)
+    selected["catalog_group_id"] = "catalog-qilin"
+
+    saved = whitelist.save(draft, "synthetic-admin", available_catalogs={"catalog-qilin"})
+    assert {row["route"]["group_id"]: row["catalog_group_id"] for row in saved["routes"] if "catalog_group_id" in row} == {
+        "R:test": "catalog-qilin"}
+    epoch = whitelist.epoch(test)
+    assert policies.registry().snapshot() == saved
+    assert whitelist.save(submission(saved), "synthetic-admin") == saved
+
+    clear = submission(saved)
+    next(row for row in clear["selections"] if row["route"] == test)["catalog_group_id"] = ""
+    cleared = whitelist.save(clear, "synthetic-admin")
+    assert cleared["version"] == saved["version"] + 1 and whitelist.epoch(test) == epoch
+    assert all("catalog_group_id" not in row for row in cleared["routes"])
+    assert "catalogs" not in policies.store.get(WHITELIST_KIND, "current")
+    assert not whitelist.permit(test, sending=True, purpose="demand_reply")
+    assert not whitelist.permit(test, sending=True, purpose="sale_announcement")
+
+    for invalid in (123, None, "invalid catalog", "a" * 513):
+        rejected = submission(cleared)
+        next(row for row in rejected["selections"] if row["route"] == test)["catalog_group_id"] = invalid
+        with pytest.raises(ValueError):
+            whitelist.save(rejected, "synthetic-admin")
+    assert whitelist.snapshot() == cleared
+
+
+def test_remapping_preserves_group_activations_and_removal_discards_mapping(policies):
+    whitelist = policies.production
+    route = policies.catalog[1]["route"]
+    draft = submission(whitelist.snapshot(), {route["group_id"]: "test"})
+    row = next(row for row in draft["selections"] if row["route"] == route)
+    row.update(demand_reply=True, sale_announcement=True, catalog_group_id="first")
+    saved = whitelist.save(draft, "admin", available_catalogs={"first"})
+    before = policies.store.get(WHITELIST_KIND, "current")
+    draft["expected_version"] = saved["version"]
+    row["catalog_group_id"] = "second"
+    mapped = whitelist.save(draft, "admin", available_catalogs={"second"})
+    after = policies.store.get(WHITELIST_KIND, "current")
+    for field in ("epochs", "toggles", "sale_activations", "demand_reply_enabled_at"):
+        assert after[field] == before[field]
+    whitelist.activate_sale(route, False, mapped["version"], "admin")
+    current = whitelist.snapshot()
+    assert next(entry for entry in current["routes"] if entry["route"] == route)["catalog_group_id"] == "second"
+    removed = whitelist.save(submission(current, {route["group_id"]: "off"}), "admin")
+    restored = whitelist.save(submission(removed, {route["group_id"]: "test"}), "admin")
+    assert all("catalog_group_id" not in entry for entry in restored["routes"])
 
 
 def test_permission_checks_read_one_fresh_catalog_per_decision(policies):

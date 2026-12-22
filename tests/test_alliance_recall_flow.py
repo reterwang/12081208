@@ -159,10 +159,26 @@ def test_unverified_route_never_borrows_first_groups_inventory(flow, conflict):
     flow.post.assert_not_called()
 
 
-def test_route_remapped_before_dispatch_cannot_send_previous_recommendation(flow):
+def test_mapped_catalog_scopes_products_and_collection_but_quotes_original_chat(flow):
+    flow.service.group_whitelist.snapshot.return_value["routes"][0].update(name="222测试群", catalog_group_id="other")
+    flow.doris.external("101", "苹果17 256G", seller="77", price=100000)
+    flow.doris.external("102", "苹果17 256G", seller="99")
+    record = flow.check()
+    assert [item["id"] for item in record["candidates"]] == ["102"]
+    assert flow.recall.send_due() == 1
+    path, payload = flow.post.call_args_list[0].args
+    assert path == "/collection/save" and payload["groupId"] == "other"
+    assert payload["selection"]["itemIds"] == ["102"]
+    action, = flow.actions
+    assert action["route"] == ROUTE and action["quote"]["event_id"] == record["source_event_id"]
+    assert action["text"].endswith(flow.link)
+
+
+@pytest.mark.parametrize("change", [{"name": "其他贸易群"}, {"catalog_group_id": "other"}])
+def test_route_remapped_before_dispatch_cannot_send_previous_recommendation(flow, change):
     flow.doris.external("101", "苹果17 256G")
     assert flow.check()["state"] == "matched"
-    flow.service.group_whitelist.snapshot.return_value["routes"][0]["name"] = "其他贸易群"
+    flow.service.group_whitelist.snapshot.return_value["routes"][0].update(change)
     flow.recall.send_due()
     assert not flow.actions
     flow.post.assert_not_called()

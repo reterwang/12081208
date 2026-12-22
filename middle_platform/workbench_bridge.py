@@ -543,9 +543,10 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         """Paged read-only listing of the parsed Doris on-sale mirror."""
         alliance = getattr(self.service, "alliance_recall", None)
         pool = getattr(alliance, "pool", None)
-        routes = catalog_routes(self.service.group_whitelist.snapshot(), pool) if pool is not None else []
+        routes = catalog_routes(self.service.group_whitelist.snapshot(), pool.trade_groups()) if pool is not None else []
         choices = [{"group_id": entry["route"]["group_id"], "name": entry["name"],
-                    "trade_group_id": (entry["trade_group"] or {}).get("group_id")} for entry in routes]
+                    "trade_group_id": (entry["trade_group"] or {}).get("group_id"),
+                    "trade_group_name": (entry["trade_group"] or {}).get("group_name")} for entry in routes]
         if group_id is None and len(choices) == 1:
             group_id = choices[0]["group_id"]
         selected = next((row for row in choices if row["group_id"] == group_id), None)
@@ -556,9 +557,9 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             return {**result, "available": False, "complete": False, "observed_at": None,
                     "refreshed_at": None, "total_rows": 0, "rows": [], "limit": limit, "offset": offset,
                     "truncated": False, "source": ALLIANCE_SOURCE, "dataset_id": ALLIANCE_DATASET_ID,
-                    "last_error": "未匹配唯一有效贸易群，请核实群名和绑定" if selected else "请选择已授权的群"}
+                    "last_error": "未匹配唯一有效贸易群，请核实推荐货盘、群名和绑定" if selected else "请选择已授权的群"}
         return {**result, **pool.list_rows(limit=limit, offset=offset, group_id=selected["trade_group_id"],
-                                          group_names=(selected["name"],), active_only=True)}
+                                          group_names=(selected["trade_group_name"],), active_only=True)}
 
 
 def register_workbench_bridge(application, service, settings, require, body, run_lock, queue_notifications):

@@ -488,7 +488,7 @@ class AllianceDemandRecall:
         if self.pool is None:
             return None
         whitelist = self.service.group_whitelist
-        group = next((entry["trade_group"] for entry in catalog_routes(whitelist.snapshot(), self.pool)
+        group = next((entry["trade_group"] for entry in catalog_routes(whitelist.snapshot(), self.pool.trade_groups())
                       if entry["route"] == route), None)
         epoch = whitelist.epoch(route) if group else None
         return {**group, "epoch_id": epoch["id"]} if epoch else None

@@ -90,7 +90,7 @@ class RecallFlow(Harness):
         assert all(call.args == ("/collection/link", {"collectionId": "812"}) for call in calls[1:])
         assert self.recall.record(record["demand_id"])["collection"]["item_ids"] == identifiers
         action, = self.actions
-        assert action["quote"]["event_id"] == record["source_event_id"] and action["mention_member_ids"] == ["buyer"]
+        assert action["quote"]["event_id"] == record["source_event_id"] and action["mention_member_ids"] == []
         assert action["text"] == record["text"] + self.link and f"找到 {len(identifiers)} 台" in action["text"]
 
 
@@ -548,13 +548,13 @@ def test_first_send_requires_live_publication_and_membership_and_times_each_step
         merchant_for=lambda route, member: "buyer")
     flow.recall = AllianceDemandRecall(flow.service, flow.pool, outbound=flow.recall.outbound)
     assert flow.recall.send_due() == 1
-    assert transport.call_count == 2
+    assert transport.call_count == 1
     queries = [call.args[0] for call in flow.doris.query.call_args_list]
     assert len(queries) == 3 and "UNION ALL" in queries[0]
     assert GROUP_TABLE in queries[1] and MEMBER_TABLE in queries[2]
     timings = flow.store.list(TRACE_KIND)[0]["timings"]
     assert {"product_sql_ms", "member_sql_ms", "collection_create_ms", "shortlink_ms", "quote_ms",
-            "mention_ms", "dispatch_check_ms"} <= timings.keys()
+            "dispatch_check_ms"} <= timings.keys()
     assert "final_check_ms" not in timings
 
 
@@ -738,18 +738,18 @@ def test_scheduled_orders_keep_their_own_collection_quote_and_mention(flow, bloc
             assert fast_done.wait(5)
             assert flow.store.get(REPLY_KIND, "fast")["status"] == "submitted"
             assert flow.store.get(REPLY_KIND, "slow") is None
-            assert [command for command, data in commands] == [11068, 11069]
+            assert [command for command, data in commands] == [11068]
             assert commands[0][1]["message_id"] == "msg-fast" and commands[0][1]["text"].endswith(flow.link + "9802")
         finally:
             release.set()
     assert not recall._pending and recall.schedule_due() == 0
     assert recall.endpoint.request.call_count == 2 and flow.post.call_count == 4
-    assert [command for command, data in commands] == [11068, 11069, 11068, 11069]
+    assert [command for command, data in commands] == [11068, 11068]
     for index, buyer in enumerate(("fast", "slow")):
         model, item = orders[buyer]
         record = recall.record(buyer)
-        quote, mention = commands[2 * index][1], commands[2 * index + 1][1]
+        quote = commands[index][1]
         assert record["collection"]["item_ids"] == [item] and record["filters"]["model"] == model
-        assert quote["message_id"] == "msg-" + buyer and mention["at_list"] == [buyer]
+        assert quote["message_id"] == "msg-" + buyer
         assert model in quote["text"] and quote["text"] == record["text"] + flow.link + "9" + item
-        assert flow.store.get(REPLY_KIND, buyer)["steps"] == {"quote": "submitted", "mention": "submitted"}
+        assert flow.store.get(REPLY_KIND, buyer)["steps"] == {"quote": "submitted"}

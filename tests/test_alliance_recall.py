@@ -5,6 +5,7 @@ import logging
 import re
 import threading
 import time
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
@@ -705,10 +706,28 @@ def test_send_due_submits_once_per_condition_version(tmp_path):
     plan = harness.store.get(REPLY_KIND, "demand-1")
     assert plan["status"] == "submitted"
     action = harness.service.group_replies.outbound.channel.calls[-1]
-    assert action["operation"] == "native_mention_and_quote"
+    assert action["operation"] == "native_quote"
+    assert action["mention_member_ids"] == []
     assert action["text"] == harness.recall.record("demand-1")["text"] + harness.link
     assert harness.service.backend.product_link.call_count == 1
     assert harness.recall.send_due() == 0
+
+
+def test_dispatch_verification_uses_one_scoped_group_catalog(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    event = harness.source_event()
+    demand = harness.demand(event["event_id"])
+    record = harness.recall.check(demand, ROUTE)
+    entries = []
+
+    @contextmanager
+    def catalog_context():
+        entries.append(True)
+        yield
+
+    harness.service.group_whitelist.catalog_context = catalog_context
+    harness.recall._verify_dispatch(record)
+    assert len(entries) == 1
 
 
 def test_send_due_passes_recommendation_order_into_collection(tmp_path):

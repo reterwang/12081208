@@ -59,7 +59,7 @@ class PatrolHarness:
             "nickname": "同名", "current": True, "verified": True} for sender, membership in self.members.items()]}
 
     def capabilities(self, route):
-        return {"route": dict(ROUTE), "operations": ["native_mention_and_quote"]}
+        return {"route": dict(ROUTE), "operations": ["native_mention_and_quote", "native_quote"]}
 
     def native_roster(self, route):
         proof = self.roster(route)

@@ -26,7 +26,7 @@ from .alliance_onsale import catalog_routes
 from .alliance_specs import BRAND_PATTERN, COLOR_PATTERN
 from .contracts import IntegrationUnavailable, filter_branches, validate_filters
 from .inbound import is_wecom_recovery
-from .purchase_guidance import REASK, adjustment_locked, alternative, clarification, short_answer, validate_reply
+from .purchase_guidance import REASK, adjustment_locked, alternative, clarification, locked_fields, short_answer, validate_reply
 from .wecom_group_outbound import WeComExecChannel, outbound_key
 from .wecom_group_rules import BEIJING, _minutes, route_key
 
@@ -570,17 +570,28 @@ class AllianceDemandRecall:
     def _nearby_evidence(self, filters, result, group, turn=None, *, only=None, grade_id=None, request="", token=""):
         if not filters.get("model") and filters.get("category") != "tablet":
             return {}
-        if not only and result["candidates"] and filters.get("condition") and (not turn or purchase_turns.can_ask(turn, "condition")):
+        if (turn and not only and filters.get("color") and result.get("complete")
+                and re.search(r"(?:其他|别的|别种)颜色.{0,6}(?:问我|问一下|先问)", request)):
+            change = self._nearby_evidence(filters, result, group, turn, only="color", request=request)
+            if change:
+                return change
+        if (not only and result["candidates"] and filters.get("condition")
+                and "condition" not in (set((turn or {}).get("locked_fields", ())) | locked_fields(request))
+                and (not turn or purchase_turns.can_ask(turn, "condition"))):
             candidates = result["candidates"]
             if turn:
                 candidates = [item for item in candidates if item["id"] == grade_id]
             change = alternative("condition", filters["condition"], candidates, result.get("listing_texts", {}))
             if change:
                 return change
+        change_sets = []
+        locked = set((turn or {}).get("locked_fields", ())) | locked_fields(request)
         for field in ("condition", "price_max", "battery_min", "color", "capacity", "year"):
             if turn and field == "condition":
                 continue
             if only and field != only:
+                continue
+            if field in locked:
                 continue
             if field not in filters or turn and not purchase_turns.can_ask(turn, field):
                 continue
@@ -592,7 +603,6 @@ class AllianceDemandRecall:
             except (IntegrationUnavailable, ValueError, TypeError):
                 continue
             if (nearby.get("observed_at") != result["observed_at"] or not nearby.get("available", nearby.get("complete"))
-                    or turn and not nearby.get("complete")
                     or not (nearby.get("complete") or nearby.get("stats", {}).get("missing_evidence"))):
                 continue
             candidates = nearby.get("candidates", [])
@@ -607,13 +617,52 @@ class AllianceDemandRecall:
                     return {}
                 approved = {item["id"] for item in check["selected"]}
                 candidates = [item for item in candidates if item["id"] in approved]
-            change = alternative(field, filters[field], candidates, listings)
-            if change:
-                return change
-        return {}
+            changes = [alternative(field, filters[field], [item], listings) for item in candidates]
+            changes = [change for change in changes if change]
+            if changes:
+                change_sets.append((changes, candidates, listings))
+        if not change_sets:
+            return {}
+        return self._choose_adjustment(filters, change_sets, request)
+
+    def _choose_adjustment(self, filters, change_sets, request):
+        choices = []
+        for changes, candidates, listings in change_sets:
+            for change in changes:
+                matching = [item for item in candidates
+                            if alternative(change["field"], filters[change["field"]], [item], listings).get("target") == change["target"]]
+                choices.append((change, matching, listings))
+        unique = list({(change["field"], change["target"]): (change, candidates, listings)
+                       for change, candidates, listings in choices}.values())
+        if len(unique) < 2 or not (self.endpoint and self.model):
+            return unique[0][0] if unique else {}
+        evidence = []
+        for change, matching, listings in unique:
+            evidence.append({"field": change["field"], "value": change["value"], "question": change["question"],
+                             "listings": [{"title": listings.get(item["id"], (item.get("title", ""), ""))[0],
+                                           "description": listings.get(item["id"], (item.get("title", ""), ""))[1],
+                                           "price": item.get("price"), "specs": item.get("specs", {})}
+                                          for item in matching[:4]]})
+        try:
+            result = self.endpoint.request("POST", "/chat/completions", {
+                "model": self.model,
+                "messages": [{"role": "system", "content": "根据买家原话、已确认条件和真实货盘证据，从可核实的调整项中选择最值得先问的一项。只返回 JSON：{\\\"index\\\":整数}。不得发明候选或更改值。硬性条件不选。"},
+                             {"role": "user", "content": json.dumps({"request_text": request, "filters": filters,
+                                                                          "verified_options": evidence}, ensure_ascii=False)}],
+                "stream": False, **self._model_options(256),
+            })
+            parsed, failure = _recommendation_response(result, {})
+            index = parsed.get("index") if not failure else None
+            if type(index) is int and 0 <= index < len(unique):
+                return unique[index][0]
+        except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+            pass
+        return unique[0][0]
 
     def _adjustment_question(self, filters, result, status, request, state, group):
-        if adjustment_locked(request):
+        locked = locked_fields(request)
+        adjustable = set(filters) & {"condition", "price_max", "battery_min", "color", "capacity", "year"} - locked
+        if adjustment_locked(request) and (not locked or not adjustable):
             return {"field": "locked", "question": "我会按你说的条件来，不改要求。"}
         if status.get("complete", result.get("complete")) and status.get("observed_at") == result["observed_at"]:
             change = self._nearby_evidence(filters, result, group)
@@ -624,8 +673,10 @@ class AllianceDemandRecall:
         for field, question in (("price_max", "如果同款略超预算，单台最多能接受多少？"),
                                 ("battery_min", "电池要求能稍微放宽吗？最低接受多少？"),
                                 ("condition", "成色上能接受哪些使用痕迹？")):
-            if field in filters:
+            if field in filters and field not in locked:
                 return {"field": "flexibility", "question": question}
+        if locked:
+            return {"field": "locked", "question": "我会按你明确限定的条件来，不改这几项要求。"}
         return {"field": "flexibility", "question": "预算、颜色、容量、成色等条件还有哪些其他可接受范围？"}
 
     @classmethod
@@ -946,7 +997,8 @@ class AllianceDemandRecall:
                             text = _tablet_differences(selected, candidates) + text
                         elif turn:
                             text = _phone_differences(selected, candidates, validated) + text
-                        if (turn and not turn["locked"] and result["complete"] and status.get("complete")
+                        if (turn and not turn["locked"] and "color" not in turn.get("locked_fields", ())
+                                and result["complete"] and status.get("complete")
                                 and observed == status.get("observed_at") and "color" in validated
                                 and re.search(r"(?:其他|别的|别种)颜色.{0,6}(?:问我|问一下|先问)", request_text)):
                             guidance = self._nearby_evidence(validated, result, group, turn, only="color",
@@ -965,7 +1017,7 @@ class AllianceDemandRecall:
                     guidance = None
                     if not turn:
                         guidance = self._adjustment_question(validated, result, status, request, state, group)
-                    elif (state != "partial" and not turn["locked"] and status.get("complete") and result["complete"]
+                    elif (not turn["locked"] and status.get("complete") and result["available"]
                           and status.get("observed_at") == observed):
                         guidance = self._nearby_evidence(validated, result, group, turn,
                                                          grade_id=(recommendation or {}).get("condition_alternative"),

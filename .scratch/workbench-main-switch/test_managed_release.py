@@ -94,7 +94,7 @@ def test_already_current_does_not_stage_stop_or_save(tmp_path, monkeypatch, grou
     scrm.configure.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["callback", "identity", "environment", "unmanaged", None])
+@pytest.mark.parametrize("failure", ["callback", "callback_url", "not_shared", "identity", "environment", "unmanaged", None])
 def test_paired_release_requires_managed_scrm_environment(tmp_path, monkeypatch, failure):
     instance = tmp_path / "multi-account" / "instances" / "fixture" / "scrm-18083"
     (instance / "state").mkdir(parents=True)
@@ -102,8 +102,11 @@ def test_paired_release_requires_managed_scrm_environment(tmp_path, monkeypatch,
     for path in (database, instance / "state" / "runtime-client.json", tmp_path / "local-test.env",
                  tmp_path / "multi-account" / "registry.db"):
         path.touch()
+    if failure != "not_shared":
+        (instance / "shared-v0.json").write_text("{}")
     scrm = SimpleNamespace(port=18083, binding=BINDING, directory=instance, database=database, receipt={"callback_pid": 17})
     environment = {"SCRM_MANAGED_INSTANCE": "0" if failure == "unmanaged" else "1", "SCRM_BINDING_ID": "binding",
+                   "CALLBACK_URL": "http://127.0.0.1:18083/wecom" if failure == "callback_url" else "http://127.0.0.1:18079/wecom",
                    "SCRM_WELING_USER_ID": "wrong" if failure == "identity" else "operator", "SCRM_LISTEN_PORT": "18083",
                    "SCRM_BASE_DIR": str(instance), "SCRM_DB_PATH": str(database),
                    "SCRM_ENV_FILE": str(tmp_path / "local-test.env"),
@@ -119,7 +122,7 @@ def test_paired_release_requires_managed_scrm_environment(tmp_path, monkeypatch,
         assert release.verify_dependencies(scrm, process) == tmp_path
 
 
-@pytest.mark.parametrize("failure", [None, "startup", "handoff", "workbench", "busy", "unidentified_owner"])
+@pytest.mark.parametrize("failure", [None, "startup", "handoff", "workbench", "busy", "unidentified_owner", "callback_changed"])
 def test_paired_release_only_restarts_bound_instance_and_restores_safe_failures(tmp_path, monkeypatch, failure):
     prior, target = tmp_path / "previous", tmp_path / "candidate"
     config = tmp_path / "config.json"
@@ -129,22 +132,32 @@ def test_paired_release_only_restarts_bound_instance_and_restores_safe_failures(
                     original={}, disk={}, manual=0, receipt={"commit": "d" * 40, "callback_pid": 21})
     manager = Mock()
     manager._operable_account.return_value = {"channel": "wecom", "listen_port": 18083, "base_dir": str(tmp_path),
-        "weling_user_id": "operator", "instance_id": "instance", "principal_id": "principal"}
+        "weling_user_id": "operator", "instance_id": "instance", "principal_id": "principal", "client_id": "3",
+        "listen_host": "127.0.0.1", "endpoint": "loopback"}
     manager.check_weling_ready.return_value = {"ready": True, "client_id": 3}
+    manager._scrm_command.side_effect = lambda: [sys.executable, str(manager.install_dir / "wecom_customer_service_demo.py")]
     launched = []
 
-    def launch(binding):
-        assert binding == "binding" and release.os.environ["SCRM_ENV_FILE"] == str(tmp_path / "local-test.env")
+    def launch(principal, binding, command, *, callback_url):
+        assert principal == "principal" and binding == "binding"
+        assert release.os.environ["SCRM_ENV_FILE"] == str(tmp_path / "local-test.env")
+        assert callback_url == "http://127.0.0.1:18079/wecom"
+        assert command == [sys.executable, str(manager.install_dir / "wecom_customer_service_demo.py")]
         launched.append(manager.install_dir.parent)
         if failure == "startup" and launched == [target]:
             raise RuntimeError("startup failed")
         return {"healthy": True, "pid": 55}
 
-    manager.start_scrm.side_effect = launch
+    manager.runtime.start.side_effect = launch
     monkeypatch.setitem(sys.modules, "scrm_account_manager", SimpleNamespace(USER_CONFIG={}, AccountManager=lambda *_: manager))
     monkeypatch.setattr(release, "verify_scrm_target", Mock())
     monkeypatch.setattr(release, "verify_dependencies", Mock(return_value=tmp_path))
-    monkeypatch.setattr(release, "listener", Mock(return_value=Mock(pid=55, create_time=lambda: 19, exe=lambda: sys.executable)))
+    def listener(port):
+        if port == 18079:
+            return SimpleNamespace(pid=22 if failure == "callback_changed" else 21)
+        return Mock(pid=55, create_time=lambda: 19, exe=lambda: sys.executable)
+
+    monkeypatch.setattr(release, "listener", listener)
     monkeypatch.setattr(release, "git", lambda root, *args: b"d" * 40 if args[0] == "rev-parse" else b"")
     monkeypatch.setattr(release, "snapshot", Mock())
     monkeypatch.setattr(release, "wait_idle", Mock())
@@ -176,12 +189,14 @@ def test_paired_release_only_restarts_bound_instance_and_restores_safe_failures(
         assert restored["workbench_commit"] == PREVIOUS["source_commit"] and restored["scrm_commit"] == "d" * 40
     elif failure:
         assert not launched
-        if failure == "busy":
+        if failure in ("busy", "callback_changed"):
             manager.runtime.stop.assert_not_called()
     else:
         assert launched == [target]
         assert release.read_json(tmp_path / "manifest.json")["scrm_repository"] == str(target)
     manager.stop.assert_not_called()
+    manager.start_scrm.assert_not_called()
+    manager.shared_router.assert_not_called()
 
 
 def test_launcher_uses_only_original_database_directory(tmp_path, monkeypatch):

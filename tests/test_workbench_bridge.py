@@ -197,6 +197,35 @@ def test_signup_timer_restores_after_connected_backend_restart(tmp_path, monkeyp
     assert not restored._tag_timer.is_alive()
 
 
+def test_bridge_probe_requires_operator_and_never_builds_snapshot(bridge, monkeypatch):
+    headers = {"X-Workbench-Probe": "1"}
+    assert bridge.client.get(PREFIX + "/state", headers=headers).status_code == 401
+    bridge.login()
+    manager = bridge.application.extensions["workbench_bridge"]
+    monkeypatch.setattr(manager, "snapshot", lambda operator: pytest.fail("probe loaded business data"))
+    response = bridge.client.get(PREFIX + "/state", headers=headers)
+    assert response.status_code == 200 and response.json == {"ok": True}
+    assert response.cache_control.no_store
+
+
+def test_snapshot_reuses_records_for_messages_directory_and_delivery(bridge, monkeypatch):
+    bridge.login()
+    bridge.buy()
+    manager = bridge.application.extensions["workbench_bridge"]
+    manager.management.put("directory_name", "group:g1", {"name": "运营群"})
+    notification = bridge.store.queue("notify:one", "notification", "one", {"text": "提醒"})
+    batches = Mock(wraps=bridge.store.list)
+    actions = Mock(wraps=bridge.store.actions)
+    monkeypatch.setattr(bridge.store, "list", batches)
+    monkeypatch.setattr(bridge.store, "actions", actions)
+    snapshot = bridge.state()
+    assert sum(call.args == ("batch",) for call in batches.call_args_list) == 1
+    actions.assert_called_once_with()
+    assert snapshot["directory"]["groups"][0]["name"] == "运营群"
+    assert {row["direction"] for row in snapshot["messages"]} == {"in", "out"}
+    assert notification in snapshot["notification_delivery"]
+
+
 def test_bridge_reuses_source_data_and_worker_without_creating_a_simulation(bridge):
     bridge.login()
     receipt = bridge.ingest()

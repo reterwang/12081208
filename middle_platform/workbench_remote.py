@@ -23,6 +23,7 @@ from .workbench_group_send import UNAVAILABLE
 
 BRIDGE_PREFIX = "/api/workbench/bridge"
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024
 REQUEST_FAILED = "middle platform request failed; inspect external state before retrying a write"
 
 
@@ -131,13 +132,15 @@ class WorkbenchRemoteRuntime:
         request_headers = {"Accept": "application/json", **(headers or {})}
         if encoded is not None:
             request_headers["Content-Type"] = "application/json"
+        snapshot = method == "GET" and path in {BRIDGE_PREFIX + "/state", BRIDGE_PREFIX + "/export"}
+        limit = MAX_SNAPSHOT_BYTES if snapshot else MAX_RESPONSE_BYTES
         try:
             request = urllib.request.Request(self.base_url + path, data=encoded, method=method, headers=request_headers)
             with self._opener.open(request, timeout=self.timeout) as response:
                 status = response.getcode()
                 if not 200 <= status < 300:
                     raise _RemoteStatus(status)
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
+                raw = response.read(limit + 1)
         except urllib.error.HTTPError as error:
             status = error.code
             problem = None
@@ -156,7 +159,7 @@ class WorkbenchRemoteRuntime:
             raise _RemoteStatus(status) from None
         except (OSError, urllib.error.URLError, ValueError, http.client.HTTPException):
             raise IntegrationUnavailable(REQUEST_FAILED) from None
-        if len(raw) > MAX_RESPONSE_BYTES:
+        if len(raw) > limit:
             raise IntegrationUnavailable("middle platform response exceeds the allowed size")
         try:
             result = json.loads(raw.decode("utf-8"), parse_constant=_invalid_constant)
@@ -220,7 +223,7 @@ class WorkbenchRemoteRuntime:
     def _request(self, method, path, payload=None, *, headers=None, object_path=False):
         with self.lock:
             if path != "/state" and not self._bridge_ready:
-                self._authenticated("GET", "/state")
+                self._authenticated("GET", "/state", headers={"X-Workbench-Probe": "1"})
                 self._bridge_ready = True
             result = self._authenticated(method, path, payload, headers=headers, object_path=object_path)
             if path == "/state":

@@ -107,7 +107,7 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
         store.audit("workbench:" + uuid.uuid4().hex, name, group, subject, "authenticated_operator",
                     {"operator": operator, "synthetic": self.synthetic, "run_id": self.run_id, **data})
 
-    def _directory(self):
+    def _directory(self, batches=None):
         if self.synthetic:
             value = copy.deepcopy(DIRECTORY)
             permissions = self.sandbox.snapshot()["permissions"]
@@ -118,7 +118,9 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
                 merchant["groups"] = permissions.get(merchant["id"], [])
         else:
             accounts, groups, merchants = {}, {}, {}
-            for batch in self.store.list("batch"):
+            if batches is None:
+                batches = self.store.list("batch")
+            for batch in batches:
                 for event in batch["events"]:
                     group, account = event.get("group_id", ""), event.get("account_id", "")
                     if account:
@@ -140,12 +142,10 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             for group in groups.values():
                 group["account_id"] = group["account_ids"][0] if len(group["account_ids"]) == 1 else ""
             value = {"accounts": list(accounts.values()), "groups": list(groups.values()), "merchants": list(merchants.values())}
+        names = {entry["id"]: entry["name"] for entry in self.management.list("directory_name")}
         for collection, kind in (("accounts", "account"), ("groups", "group"), ("merchants", "merchant")):
             for item in value[collection]:
-                name = self.management.get("directory_name", kind + ":" + item["id"])
-                item.update(synthetic=self.synthetic)
-                if name:
-                    item["name"] = name["name"]
+                item.update(synthetic=self.synthetic, name=names.get(kind + ":" + item["id"], item["name"]))
         for account in value["accounts"]:
             account["group_ids"] = [group["id"] for group in value["groups"] if account["id"] in group.get("account_ids", [])]
             account["status"] = "simulation" if self.synthetic else "observed"
@@ -451,7 +451,9 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
     def snapshot(self, operator):
         with self.lock, self.source.lock if self.synthetic else nullcontext():
             require_operator(operator)
-            batches = self.store.list("batch")
+            state = self.service.state()
+            batches = state["batches"]
+            actions = state["actions"]
             account_index = {}
             for batch in batches:
                 for event in batch["events"]:
@@ -461,7 +463,6 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             policy_values = self.policy()["values"]
             controls = self.management.list("control")
             alliance = getattr(self.service, "alliance_recall", None)
-            state = self.service.state()
             for collection in ("demands", "publications", "issues", "batches", "actions"):
                 enriched = []
                 for item in state[collection]:
@@ -486,7 +487,7 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
                     "account_id": self._account(payload.get("group_id", ""), account_index), "conversation_id": payload["conversation_id"], "direction": "out", "at": entry["at"],
                     "synthetic": True, "receipt": entry["receipt"], "receiver_visible": False})
             if not self.synthetic:
-                for action in self.store.actions():
+                for action in actions:
                     if action["kind"] != "message" or action["state"] not in {"submitted", "unknown", "confirmed"}:
                         continue
                     messages.append({"id": action["action_key"], "text": action["payload"].get("text", ""), "sender_id": "automation", "direction": "out",
@@ -514,7 +515,7 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
                 readiness.update(model_requests=self.source.evidence.count(), model_request_budget=self.source.evidence.maximum,
                                  text_model=self.service.settings.model_name, vision_model=self.service.settings.vision_model_name,
                                  receiver_visible=False, real_platform_calls=0, real_wechat_calls=0, real_feishu_calls=0)
-            directory = self._directory()
+            directory = self._directory(batches)
             for group in directory["groups"]:
                 blocked_by = self._blocked(group["id"], policy_values, controls, account_index)
                 group.update(blocked_by=blocked_by, effective_paused=bool(blocked_by))
@@ -526,7 +527,7 @@ class MiddlePlatformWorkbench(WorkbenchRuntime):
             return {**state, "mode": self.mode, "synthetic": self.synthetic, "run_id": self.run_id, "now": self.clock(), "operator": operator,
                 "directory": directory, "results": self.store.list("result"), "permissions": catalog.get("permissions", {}), "messages": sorted(messages, key=lambda item: (item["at"], item["id"])),
                 "products": [self._product(item) for item in catalog.get("products", [])], "evidence": evidence, "notifications": sorted(notifications, key=lambda item: item["at"], reverse=True),
-                "notification_delivery": [item for item in self.store.actions() if item["kind"] == "notification"], "policies": self.policy(), "controls": controls,
+                "notification_delivery": [item for item in actions if item["kind"] == "notification"], "policies": self.policy(), "controls": controls,
                 "scenarios": copy.deepcopy(SCENARIOS) if self.synthetic else [], "runs": self.management.list("run"), "readiness": readiness,
                 "orchestrator": self.orchestrator(), "connection": {"mode": self.mode, "component": "trade-middle-platform", "shared_store": True,
                     "scope": self.store.scope, "sandbox": self.synthetic},
@@ -594,6 +595,8 @@ def register_workbench_bridge(application, service, settings, require, body, run
     @application.get(PREFIX + "/state")
     @require("operator")
     def bridge_state():
+        if request.headers.get("X-Workbench-Probe") == "1":
+            return jsonify(ok=True), 200, {"Cache-Control": "no-store"}
         return jsonify(manager.snapshot(actor()))
 
     @application.get(PREFIX + "/matters/<kind>/<identifier>")

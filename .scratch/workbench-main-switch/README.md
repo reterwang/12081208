@@ -72,7 +72,7 @@ python -B -X utf8 .scratch/workbench-main-switch/managed_release.py --manifest C
 ```
 
 - 双端配对只适用于已经原生接入的 `18083`，沿用 `18079` 回调进程。先分别核对两端合并和部署授权；清单中的 `scrm_repository`、`scrm_receipt` 仍指向**当前运行实例**，两个 `*_commit` 是目标完整提交。用现有 SCRM 解释器在上述命令中追加 `--scrm-source <另一份干净的 SCRM main 检出绝对路径>` 预检；确认后以相同参数追加 `--apply`。两份 SCRM 源码路径均须保留；该流程不修改或切换现有 Git 工作树。不得直接运行 SCRM 子脚本。
-- 配对发布在持有同一把发布锁时检查账号、运行目录、管理器版本、原库与交接队列。只停止核实过的绑定子进程，用账号管理器 `start_scrm` 启动并核验无正文 `scrm.handoff.probe` 后再切工作台。以新发布目录 `manifest.json` 为后续入口。失败时先核实工作台已回退、队列空闲和进程归属，再通过管理器恢复原版，使用 `restored-manifest.json`；归属不明时停下人工复核，不覆盖业务库。
+- 配对发布在持有同一把发布锁时检查账号、运行目录、管理器版本、原库与交接队列。先确认原进程使用已登记的共享回调 `http://127.0.0.1:18079/wecom`；启停前复查回调 PID 和绑定。只通过账号管理器的 `runtime.stop/start` 更换绑定子进程，不调用会另起共享回调的 `start_scrm`。核验无正文 `scrm.handoff.probe` 后再切工作台。以新发布目录 `manifest.json` 为后续入口。失败时先核实工作台已回退、队列空闲和进程归属，再通过相同入口恢复原版，使用 `restored-manifest.json`；归属不明时停下人工复核，不覆盖业务库。
 - 发布前在独立解释器进程设置 `Q13_WECOM_SCRM_SOURCE_DIR` 指向配套源码的 `scrm106` 子目录，运行 `python -B -m pytest -q .scratch/stability-startup/test_pair.py`。只用合成回调和进程内工作台，不走真实网络。不要与载入内置 SCRM 的测试混用同一解释器。
 
 - 默认只预检：临时解包目标 Git 快照，校验现有回执、文件、服务、原库和绑定，读取原生群和已授权群的成员，内存演练授权变化，运行前后端 `--check` 后清理临时目录。`preflight_only` 不等于发布成功；`idle` 仅为当时的观察，`matches_tracking_main` 仅比较本地远端跟踪引用。未选群不增加权限，现有开关、启用时间、撤销状态不应变化。

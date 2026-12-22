@@ -241,9 +241,16 @@ class Scrm:
         self.verify(enabled)
 
 
+def shared_callback(scrm):
+    port = USER_CONFIG["callback_port"]
+    require(listener(port).pid == scrm.receipt["callback_pid"], "shared callback owner changed")
+    return f"http://127.0.0.1:{port}/wecom"
+
+
 def verify_dependencies(scrm, process):
-    require(listener(USER_CONFIG["callback_port"]).pid == scrm.receipt["callback_pid"], "shared callback owner changed")
     environment = process.environ()
+    require(environment.get("CALLBACK_URL") == shared_callback(scrm) and (scrm.directory / "shared-v0.json").is_file(),
+            "SCRM is not using the managed shared callback")
     expected = {"SCRM_MANAGED_INSTANCE": "1", "SCRM_BINDING_ID": scrm.binding["binding_id"],
                 "SCRM_WELING_USER_ID": scrm.binding["account_id"], "SCRM_LISTEN_PORT": str(scrm.port)}
     require(all(environment.get(key) == value for key, value in expected.items()), "unmanaged SCRM process or wrong binding")
@@ -309,9 +316,16 @@ def paired_scrm(previous, target, manifest, options, directory, database):
     binding = previous.binding["binding_id"]
     manager = account_manager.AccountManager(target / "scrm106", accounts)
     account = manager._operable_account(binding)
-    require(account["channel"] == "wecom" and account["listen_port"] == previous.port
-            and absolute(account["base_dir"]) == previous.directory and account["weling_user_id"] == previous.binding["account_id"]
-            and account["instance_id"] == options["native_instance"]["instance_id"], "account manager target changed")
+    expected = {"channel": "wecom", "listen_host": "127.0.0.1", "listen_port": previous.port,
+                "weling_user_id": previous.binding["account_id"], "endpoint": options["endpoint"],
+                "instance_id": options["native_instance"]["instance_id"], "principal_id": account["principal_id"]}
+
+    def check_account(current):
+        require(all(current[key] == value for key, value in expected.items())
+                and absolute(current["base_dir"]) == previous.directory
+                and int(current["client_id"]) == int(options["client_id"]), "account manager target changed")
+
+    check_account(account)
     ready = manager.check_weling_ready(binding)
     require(ready.get("ready") and int(ready["client_id"]) == int(options["client_id"]), "SCRM live client changed")
     snapshot(previous.database, directory / "scrm-before.db")
@@ -322,13 +336,19 @@ def paired_scrm(previous, target, manifest, options, directory, database):
         wait_idle(database, current, previous.timeout)
         current.verify(True, check_handoff=current is previous)
         check_idle(database, current.database, current.counts())
+        shared_callback(previous)
+        check_account(manager._operable_account(binding))
         manager.runtime.stop(account["principal_id"], binding, expected_executable=sys.executable)
         require(not port_open(previous.port), "SCRM listener still occupied")
 
     def launch(root, commit, prefix):
         manager.install_dir = root / "scrm106"
+        check_account(manager._operable_account(binding))
+        command = manager._scrm_command()
+        require(command == [sys.executable, str(manager.install_dir / "wecom_customer_service_demo.py")],
+                "unexpected SCRM child command")
         with scrm_environment(accounts):
-            started = manager.start_scrm(binding)
+            started = manager.runtime.start(account["principal_id"], binding, command, callback_url=shared_callback(previous))
         child = listener(previous.port)
         require(started.get("healthy") and child.pid == started["pid"], "account manager did not start the intended SCRM")
         receipt = directory / (prefix + "-scrm.json")

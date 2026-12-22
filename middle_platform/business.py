@@ -139,23 +139,24 @@ class TradeService:
     def wecom_onboarding_probe(self, probe):
         if not self.group_whitelist.native:
             raise IntegrationUnavailable("native group onboarding is not configured")
-        route = _coordinates(probe)
-        sender, occurred = probe.get("sender_id"), probe.get("occurred_at")
-        if (set(probe) != set(route) | {"type", "sender_id", "occurred_at"} or not valid_id(sender)
-                or not all(valid_id(value) for value in route.values()) or route["scope"] != self.store.scope
-                or not route["group_id"].startswith("R:") or type(occurred) is not int
-                or not 0 < occurred <= self.clock() + 5):
-            raise ValueError("invalid native onboarding verification")
-        epoch = self.group_whitelist.epoch(route, intake=True)
-        if not epoch:
-            return {**probe, "status": "not_active", "epoch": None}
-        if (occurred <= max(self.native_started_at, epoch["started_at"])
-                or self.clock() - occurred > NATIVE_MAX_INTAKE_DELAY):
-            return {**probe, "status": "outside_activation", "epoch": None}
-        role = self.posting.roster.effective_role(route, sender, occurred)
-        if role == "review":
-            self.native_handoff.pop(route["group_id"], None)
-        return {**probe, "status": role, "epoch": epoch["id"]}
+        with self._catalog_transaction():
+            route = _coordinates(probe)
+            sender, occurred = probe.get("sender_id"), probe.get("occurred_at")
+            if (set(probe) != set(route) | {"type", "sender_id", "occurred_at"} or not valid_id(sender)
+                    or not all(valid_id(value) for value in route.values()) or route["scope"] != self.store.scope
+                    or not route["group_id"].startswith("R:") or type(occurred) is not int
+                    or not 0 < occurred <= self.clock() + 5):
+                raise ValueError("invalid native onboarding verification")
+            epoch = self.group_whitelist.epoch(route, intake=True)
+            if not epoch:
+                return {**probe, "status": "not_active", "epoch": None}
+            if (occurred <= max(self.native_started_at, epoch["started_at"])
+                    or self.clock() - occurred > NATIVE_MAX_INTAKE_DELAY):
+                return {**probe, "status": "outside_activation", "epoch": None}
+            role = self.posting.roster.effective_role(route, sender, occurred)
+            if role == "review":
+                self.native_handoff.pop(route["group_id"], None)
+            return {**probe, "status": role, "epoch": epoch["id"]}
 
     def wecom_trade_groups(self):
         if self.alliance_recall is not None and self.alliance_recall.pool is not None:

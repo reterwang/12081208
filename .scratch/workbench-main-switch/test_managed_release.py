@@ -122,19 +122,21 @@ def test_paired_release_requires_managed_scrm_environment(tmp_path, monkeypatch,
         assert release.verify_dependencies(scrm, process) == tmp_path
 
 
-@pytest.mark.parametrize("failure", [None, "startup", "handoff", "workbench", "busy", "unidentified_owner", "callback_changed"])
+@pytest.mark.parametrize("failure", [None, "startup", "handoff", "workbench", "busy", "unidentified_owner",
+                                     "callback_changed", "late_release", "drain_error", "stop_incomplete", "new_owner"])
 def test_paired_release_only_restarts_bound_instance_and_restores_safe_failures(tmp_path, monkeypatch, failure):
     prior, target = tmp_path / "previous", tmp_path / "candidate"
     config = tmp_path / "config.json"
     config.write_text("{}")
     (tmp_path / "deployment.json").write_text(json.dumps(PREVIOUS))
     previous = Mock(root=prior, directory=tmp_path, binding=BINDING, config=config, port=18083, timeout=15,
-                    original={}, disk={}, manual=0, receipt={"commit": "d" * 40, "callback_pid": 21})
+                    original={}, disk={}, manual=0, receipt={"commit": "d" * 40, "callback_pid": 21, "pid": 55})
     manager = Mock()
     manager._operable_account.return_value = {"channel": "wecom", "listen_port": 18083, "base_dir": str(tmp_path),
         "weling_user_id": "operator", "instance_id": "instance", "principal_id": "principal", "client_id": "3",
         "listen_host": "127.0.0.1", "endpoint": "loopback"}
     manager.check_weling_ready.return_value = {"ready": True, "client_id": 3}
+    manager.runtime.stop.return_value = {"alive": failure == "stop_incomplete"}
     manager._scrm_command.side_effect = lambda: [sys.executable, str(manager.install_dir / "wecom_customer_service_demo.py")]
     launched = []
 
@@ -158,16 +160,28 @@ def test_paired_release_only_restarts_bound_instance_and_restores_safe_failures(
         return Mock(pid=55, create_time=lambda: 19, exe=lambda: sys.executable)
 
     monkeypatch.setattr(release, "listener", listener)
+    foreign = SimpleNamespace(pid=99, laddr=SimpleNamespace(ip="127.0.0.1"))
+    monkeypatch.setattr(release, "listeners", Mock(side_effect=[[foreign], []]) if failure == "new_owner" else lambda port: [])
     monkeypatch.setattr(release, "git", lambda root, *args: b"d" * 40 if args[0] == "rev-parse" else b"")
     monkeypatch.setattr(release, "snapshot", Mock())
     monkeypatch.setattr(release, "wait_idle", Mock())
     monkeypatch.setattr(release, "check_idle", Mock(side_effect=release.ReleaseBlocked("busy") if failure == "busy" else None))
-    monkeypatch.setattr(release, "port_open", lambda port: failure == "unidentified_owner")
+    observations = []
+
+    def port_open(port):
+        observations.append(port)
+        if failure == "drain_error" and len(observations) == 1:
+            raise OSError("temporary port check error")
+        return failure == "unidentified_owner" or failure == "late_release" and len(observations) <= 2
+
+    monkeypatch.setattr(release, "port_open", port_open)
+    monkeypatch.setattr(release, "time", SimpleNamespace(monotonic=lambda: len(observations) * 2, sleep=Mock()))
     def verify(enabled, *, check_handoff=True):
         if failure == "handoff" and check_handoff and launched[-1] == target:
             raise release.ReleaseBlocked("handoff unavailable")
 
-    monkeypatch.setattr(release, "Scrm", Mock(return_value=Mock(original={}, disk={}, manual=0, verify=verify)))
+    monkeypatch.setattr(release, "Scrm", Mock(return_value=Mock(original={}, disk={}, manual=0, verify=verify,
+                                                             receipt={"pid": 55})))
     monkeypatch.delenv("SCRM_ENV_FILE", raising=False)
     options = {"endpoint": "loopback", "native_instance": {"instance_id": "instance"}, "client_id": 3}
 
@@ -177,8 +191,8 @@ def test_paired_release_only_restarts_bound_instance_and_restores_safe_failures(
             if failure == "workbench":
                 raise RuntimeError("workbench failed")
 
-    if failure:
-        with pytest.raises(RuntimeError):
+    if failure and failure != "late_release":
+        with pytest.raises((RuntimeError, OSError)):
             deploy()
     else:
         deploy()
@@ -187,16 +201,41 @@ def test_paired_release_only_restarts_bound_instance_and_restores_safe_failures(
         assert launched == [target, prior]
         restored = release.read_json(tmp_path / "restored-manifest.json")
         assert restored["workbench_commit"] == PREVIOUS["source_commit"] and restored["scrm_commit"] == "d" * 40
-    elif failure:
+    elif failure == "drain_error":
+        assert launched == [prior]
+        assert release.read_json(tmp_path / "restored-manifest.json")["scrm_commit"] == "d" * 40
+    elif failure in ("busy", "callback_changed", "unidentified_owner", "stop_incomplete", "new_owner"):
         assert not launched
         if failure in ("busy", "callback_changed"):
             manager.runtime.stop.assert_not_called()
     else:
         assert launched == [target]
+        if failure == "late_release":
+            assert observations == [18083, 18083, 18083]
+            manager.runtime.stop.assert_called_once()
         assert release.read_json(tmp_path / "manifest.json")["scrm_repository"] == str(target)
     manager.stop.assert_not_called()
     manager.start_scrm.assert_not_called()
     manager.shared_router.assert_not_called()
+
+
+def test_drain_waits_only_for_verified_listener_and_never_takes_over_another(monkeypatch):
+    local = SimpleNamespace(ip="127.0.0.1")
+    prior = SimpleNamespace(pid=55, laddr=local)
+    other = SimpleNamespace(pid=56, laddr=local)
+    monkeypatch.setattr(release, "listeners", Mock(side_effect=[[prior], [other]]))
+    monkeypatch.setattr(release, "port_open", Mock(return_value=False))
+    with pytest.raises(release.ReleaseBlocked, match="owner changed"):
+        release.wait_port_release(18083, 55, 5)
+    release.port_open.assert_not_called()
+
+
+def test_git_failure_identifies_component_and_command_without_private_stderr(monkeypatch):
+    error = release.subprocess.CalledProcessError(128, ["git"], stderr=b"private detail")
+    monkeypatch.setattr(release.subprocess, "run", Mock(side_effect=error))
+    with pytest.raises(release.ReleaseBlocked, match="workbench git ls-remote") as failed:
+        release.git(release.ROOT, "ls-remote", "origin", "refs/heads/main")
+    assert "private detail" not in str(failed.value)
 
 
 def test_launcher_uses_only_original_database_directory(tmp_path, monkeypatch):

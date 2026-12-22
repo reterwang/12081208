@@ -12,7 +12,7 @@ from typing import Any
 
 from . import purchase_turns
 from .alliance_onsale import catalog_routes
-from .alliance_recall import _mentioned_assistant, has_mention
+from .alliance_recall import _mentioned_assistant, has_mention, purchase_request_text
 from .contracts import (IntegrationUnavailable, MissingTradeBackend, exact_match, normalize_filters, query_goods_options,
                         validate_filters, validate_snapshot)
 from .group_product_csv import GroupTestInventory
@@ -974,7 +974,8 @@ class TradeService:
             return None, {}
         if guard["order"] <= dialog["order"]:
             return guard, {}
-        previous = purchase_turns.resume(self.store, dialog, demand)
+        guard["recognition_started_at"] = batch["recognition_started_at"]
+        previous = purchase_turns.resume(self.store, dialog, demand, guard)
         guard.update(demand_id=demand["id"], condition_version=demand["condition_version"],
                      snapshot=stable_id(previous), paused=bool(demand.get("human_paused")))
         return guard, {} if guard["paused"] else previous
@@ -998,8 +999,8 @@ class TradeService:
         previous = {}
         if prior:
             dialog = self.store.get(purchase_turns.DIALOG, guard["id"])
-            previous = purchase_turns.resume(self.store, dialog, prior)
-        text = "\n".join(item["content"].get("text", "") for item in batch["events"]
+            previous = purchase_turns.resume(self.store, dialog, prior, guard)
+        text = "\n".join(purchase_request_text(item["content"]) for item in batch["events"]
                          if item["event_id"] in intake.get("request_message_ids", [guard["source"]]))
         purchase_turns.advance(self.store, guard, demand, previous, decision, text)
 

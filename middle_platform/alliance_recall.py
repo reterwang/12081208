@@ -23,6 +23,7 @@ from datetime import datetime
 
 from . import purchase_turns
 from .alliance_onsale import catalog_routes
+from .alliance_specs import BRAND_PATTERN, COLOR_PATTERN
 from .contracts import IntegrationUnavailable, filter_branches, validate_filters
 from .inbound import is_wecom_recovery
 from .purchase_guidance import REASK, adjustment_locked, alternative, clarification, short_answer, validate_reply
@@ -32,7 +33,7 @@ from .wecom_group_rules import BEIJING, _minutes, route_key
 
 CHECK_KIND = "wecom_group_alliance_check"
 REPLY_KIND = purchase_turns.REPLY_KIND
-TRACE_KIND = "wecom_group_alliance_trace"
+TRACE_KIND = purchase_turns.TRACE_KIND
 RULE_VERSION = "structured-publication-group-v4"
 VERIFY_REPLY_TEXT = "这批货里有些条件还没核实，暂时无法核实有没有合适的。稍后请重新 @小助手 发完整求购。"
 SYSTEM_REPLY_TEXT = "查询服务暂时不可用，这次没查成。稍后请重新 @小助手 发完整求购。"
@@ -45,8 +46,12 @@ CLARIFY_REPLY_TEXT = "这条求购还有条件没核准。麻烦重新 @小助�
 GUIDE_REPLY_TEXT = "我主要帮同行找二手手机和平板。要查货请重新 @小助手 发完整求购，把品牌、机型和关键条件说清楚。"
 MODEL_HINT = "如机型有误，请重新 @小助手 发送完整求购。"
 
-ASSISTANT_MENTION_NAMES = ("侠客联盟-AI小助手",)
+ASSISTANT_MENTION_NAMES = ("侠客联盟AI助手", "侠客联盟-AI小助手")
 MENTION_TOKEN = re.compile(r"@([^\s@，。.!！?？、:：]+)")
+_ASSISTANT_DISPLAY = re.compile(r"@(" + "|".join(map(re.escape, ASSISTANT_MENTION_NAMES)) + r")([^@\r\n\u2005]*)")
+_DISPLAY_NOTE = re.compile(r"(?:（[^）]*）|\([^)]*\)|【[^】]*】|\[[^\]]*\])+")
+_ATTACHED_REQUEST = re.compile(rf"(?:{BRAND_PATTERN}|{COLOR_PATTERN.pattern}|[a-z\d]|请|麻烦|再|给我|帮我|我要|我想|"
+                               r"求|要|找|看|收|买|预算|电池|容量|只要|颜色|换|改|成色|不要|不收|取消)", re.I)
 QUOTE_MESSAGE_PREFIX = "[引用消息] "
 QUOTE_MESSAGE_SEPARATOR = "\n------\n"
 
@@ -162,28 +167,67 @@ def has_mention(content):
     return bool(isinstance(mentions, list) and mentions or MENTION_TOKEN.search(content.get("text", "")))
 
 
+def purchase_message_text(content):
+    """Keep the stable @ name for model input, never rewrite the original event or quote."""
+    text = content.get("text", "")
+    mentions = content.get("mentions")
+    nicknames = [entry["nickname"] for entry in mentions if isinstance(entry, dict)
+                 and isinstance(entry.get("nickname"), str)] if isinstance(mentions, list) else []
+
+    def shorten(match):
+        name, tail = match.groups()
+        if text.startswith("\u2005", match.end()):
+            return "@" + name
+        nickname = max((value for value in nicknames if len(value) > len(name)
+                        and match[0].startswith("@" + value)), key=len, default="")
+        if nickname:
+            tail = match[0][len(nickname) + 1:]
+        else:
+            if note := _DISPLAY_NOTE.match(tail):
+                tail = tail[note.end():]
+            if not _ATTACHED_REQUEST.match(tail):
+                tail = re.sub(r"^[^\s，,。:：!！?？]+(?=\s)", "", tail)
+        if tail and not tail[0].isspace():
+            tail = " " + tail
+        return "@" + name + tail
+
+    return _ASSISTANT_DISPLAY.sub(shorten, text)
+
+
+def purchase_request_text(content):
+    return MENTION_TOKEN.sub(" ", purchase_message_text(content)).strip(" ，,:：。!！\t\u2005\n")
+
+
 def _mentioned_assistant(route, content):
     """True only when the inbound message explicitly @s the assistant account."""
     account = str((route or {}).get("account_id") or "")
     content = content or {}
     text = content.get("text")
-    if isinstance(text, str) and text.startswith(QUOTE_MESSAGE_PREFIX):
+    quoted = isinstance(text, str) and text.startswith(QUOTE_MESSAGE_PREFIX)
+    if quoted:
         _quoted, separator, text = text.partition(QUOTE_MESSAGE_SEPARATOR)
         if not separator or not MENTION_TOKEN.search(text):
             return False
     mentions = content.get("mentions")
     if isinstance(mentions, list) and mentions:
+        identified = False
         for entry in mentions:
             user_id = entry.get("user_id") if isinstance(entry, dict) else entry
-            if account and str(user_id or "") == account:
-                return True
-        return False
+            if user_id in (None, ""):
+                continue
+            identified = True
+            if account and str(user_id) == account:
+                nickname = entry.get("nickname") if isinstance(entry, dict) else None
+                return (not quoted or bool(_ASSISTANT_DISPLAY.search(text)) or account in MENTION_TOKEN.findall(text)
+                        or bool(isinstance(nickname, str) and nickname and "@" + nickname in text))
+        if identified:
+            return False
     if not isinstance(text, str):
         return False
     for token in MENTION_TOKEN.findall(text):
         if account and token == account:
             return True
-        if token in ASSISTANT_MENTION_NAMES:
+        if token.startswith(ASSISTANT_MENTION_NAMES):
             return True
     return False
 
@@ -432,7 +476,7 @@ class AllianceDemandRecall:
     @staticmethod
     def _ranking_request_text(source, batch):
         """Only include follow-ups used by recognition for this exact mention."""
-        text = source["content"].get("text", "")
+        text = purchase_message_text(source["content"])
         intake = (batch.get("recognition") or {}).get("purchase_intake") or {}
         identifiers = intake.get("request_message_ids") or []
         if not identifiers or identifiers[0] != source["event_id"]:
@@ -667,7 +711,7 @@ class AllianceDemandRecall:
         if (not isinstance(text, str) or "------" in text or "引用" in text or "://" in text
                 or not isinstance(posting, dict) or posting.get("quote_status", "none") != "none"):
             return finish(REASK if guidance and not continuing else fallback, "fixed_fallback", "source_precondition")
-        request = MENTION_TOKEN.sub(" ", text).strip()
+        request = purchase_request_text(content)
         reply_intake = intake
         assume_apple_numeric_model = False
         if kind == "clarify" and not guidance:
@@ -701,8 +745,12 @@ class AllianceDemandRecall:
         if informational:
             prompt += "已经有一笔求购，这条未确认修改。只简短说明能帮查本群手机和平板，原条件保留。不提问，不要求商户回复。"
         elif continuing:
-            prompt += ("本次可承接上次的条件。只问一个关键问题，提示再 @小助手 只回复这一项，不要求重述需求。"
-                       "只依据 verified_guidance，不给出示例机型或其他数字，不保证有货。")
+            prompt += ("只改写 verified_guidance.question，问一个关键问题，只用一个问号。无需附带回复指引，系统会提示再 @小助手。"
+                       "不能要求重发完整需求、列举无关筛选条件或承诺库存。数字只用核实的选项、型号或建议值。")
+            if guidance.get("field") == "model" and not guidance.get("choices"):
+                prompt += "只了解想找的品牌或机型，不假定商户要改上一笔。"
+            elif guidance.get("field") == "brand_conflict":
+                prompt += "商户写的品牌与型号冲突，请点明这两个品牌和原型号，让商户选一个方向，不代替商户纠正。"
         else:
             prompt += "本次没有可承接的条件；请商户重新 @小助手，在新消息里说明求购条件。"
         if kind == "clarify":
@@ -752,7 +800,10 @@ class AllianceDemandRecall:
             if (failure in ("request_failed", "provider_error", "invalid_choices")
                     or attempt_diagnostic["finish_reason"] == "content_filter"):
                 break
-            messages = [{"role": "system", "content": prompt + f"上次校验未通过（{failure}），请严格按证据提问，只返回合法 JSON。"},
+            correction = {"invalid_turn_guidance": "不要附加第二个问题、库存判断或完整重发要求。",
+                          "unrelated_question": "不要举例或询问任何其他条件。",
+                          "missing_choices": "保留证据中的品牌和型号选项。"}.get(failure, "")
+            messages = [{"role": "system", "content": prompt + f"上次校验未通过（{failure}）。{correction}只返回合法 JSON。"},
                         messages[1]]
         return finish(fallback, fallback_source, failure)
 
@@ -793,7 +844,7 @@ class AllianceDemandRecall:
                 if not guidance or not purchase_turns.can_ask(turn, guidance["field"]):
                     return ""
                 question.update({key: value for key, value in guidance.items()
-                                 if key in {"field", "target", "value", "choices", "model_name"}})
+                                 if key in {"field", "target", "value", "choices", "model_name", "candidate_brand"}})
             return self._dynamic_purchase_reply(kind, payload.get("content") or {}, intake,
                                                 request_token=request_token, guidance=guidance, feedback=feedback,
                                                 continuing=bool(turn), informational=informational)
@@ -807,10 +858,17 @@ class AllianceDemandRecall:
             request = self._ranking_request_text(payload, batch or {})
             obstacle = turn.get("obstacle")
             guidance = {"budget_base": {"field": "budget_base", "question": "之前还没定预算，单台上限按多少算？"},
-                        "brand_conflict": {"field": "brand_conflict", "model_name": (intake.get("intent") or {}).get("model_name"),
-                                           "question": "红米和 Mate 系列对不上，你想找的是哪款？"},
                         "reference": {"field": "reference", "question": "你这次想改哪一项条件？"},
                         "choice": {"field": "choice", "question": "你说的具体是哪一个选项？"}}.get(obstacle)
+            if obstacle == "brand_conflict" and intake.get("intent"):
+                intent = intake["intent"]
+                stated = intent.get("stated_brand", "红米")
+                candidate = intent.get("candidate_brand", "华为")
+                name = intent["model_name"]
+                model = name.removeprefix(candidate).strip()
+                guidance = {"field": "brand_conflict", "model_name": name, "candidate_brand": candidate,
+                            "choices": [candidate, stated],
+                            "question": f"你想找的是{candidate} {model}，还是{stated}的其他型号？"}
             if not guidance:
                 guidance = clarification(intake, request, getattr(self.pool, "catalog", None)) or {
                     "field": "model", "question": "你想找的是哪个品牌或型号？"}
@@ -819,7 +877,7 @@ class AllianceDemandRecall:
                                 question="你选的是" + "还是".join(turn["choices"]) + "？")
             text = generate("clarify", guidance) or {
                 "budget_base": "之前没定预算，没法按加价计算，这次没改上限。",
-                "brand_conflict": "红米和 Mate 系列对不上，这次没法确定机型。",
+                "brand_conflict": "品牌和型号对不上，这次先不推货。",
                 "reference": "这次没能核实要改的条件，原要求保留。",
                 "choice": "暂时不能确定你选的是哪一款，先不推货。"}.get(obstacle, "机型还没核准，这次先不推货。")
         elif demand.get("clarify_requested") is True and (batch or {}).get("purchase_guard"):
@@ -1308,7 +1366,7 @@ class AllianceDemandRecall:
             delay = LINK_RETRY_DELAYS[failures] if trace.get("link_error") and failures < len(LINK_RETRY_DELAYS) else 30
             reply["retry_at"] = self.service.clock() + delay
         with self.store.transaction():
-            self.store.put(TRACE_KIND, f"{key}:{attempt.get('retries', 0):08d}", {**trace, **reply}, expected_version=0)
+            self.store.put(TRACE_KIND, purchase_turns.trace_key(key, attempt), {**trace, **reply}, expected_version=0)
             current = self.record(demand["id"])
             if current and current.get("source_event_id") == source_id:
                 self.store.put(REPLY_KIND, demand["id"], reply)

@@ -1,6 +1,7 @@
 """Source-bound WeCom product candidates, independent of inventory and delivery."""
 
 import re
+from itertools import batched
 
 from .group_product_evidence import GroupProductEvidence
 from .inbound import extract_source_links, select_source_references, source_message_evidence
@@ -84,6 +85,9 @@ class GroupProductPosts:
     def current(self, original):
         if not self.trade.group_whitelist.managed:
             return True
+        if self.trade.group_whitelist.native and (type(original.get("occurred_at")) not in (int, float)
+                                                 or original["occurred_at"] <= self.trade.native_started_at):
+            return False
         source = self.store.event_record(original.get("source_event_id", original["event_id"]))
         return bool(source and self.trade.wecom_source_current(source["payload"])
                     and (not self.trade.group_whitelist.native or self.trade._wecom_approved(source["payload"])))
@@ -236,7 +240,7 @@ class GroupProductPosts:
                     continue
                 verified.append((event, posting, slots, products))
 
-        with self.trade._catalog_transaction():
+        with self.trade._catalog_transaction(native_event=verified[0][0] if verified else None):
             for event, posting, slots, products in sorted(verified, key=lambda item: item[0]["occurred_at"]):
                 event_id = event["event_id"]
                 for slot in slots:
@@ -315,7 +319,7 @@ class GroupProductPosts:
                 result = {"status": "checking", "source": "supply_check",
                           "checked_at": self.trade.clock(), "reason": type(error).__name__,
                           "doris_uid": None, "products": []}
-            with self.trade._catalog_transaction():
+            with self.trade._catalog_transaction(native_event={**post, "scope": self.store.scope}):
                 current = self.store.get(self.kind, post["event_id"])
                 if not current or current["_version"] != post["_version"] or not self.current(current):
                     continue
@@ -329,11 +333,34 @@ class GroupProductPosts:
     def recheck(self, event_id, *, reader=None):
         return self.evidence.recheck(event_id, reader=reader)
 
+    def _native_list(self):
+        with self.trade.group_whitelist.catalog_context():
+            coordinates = self._coordinates() if self.test_route else None
+            groups = {}
+            for post in self.store.list(self.kind):
+                if self.test_route and (not coordinates or any(post.get(key) != value for key, value in coordinates.items())):
+                    continue
+                route = post["account_id"], post["binding_id"], post["group_id"]
+                groups.setdefault(route, []).append(post)
+            rows = []
+            for posts in groups.values():
+                latest = max(post["occurred_at"] for post in posts)
+                route = {key: posts[0][key] for key in ("account_id", "binding_id", "group_id")}
+                route["scope"] = self.store.scope
+                occurred = latest if latest > self.trade.native_started_at else None
+                with self.trade.posting.roster.membership_context(route, occurred):
+                    for chunk in batched(posts, 64):
+                        with self.store.transaction():
+                            rows.extend({**post, **self.evidence.view(post, include_current=True)} for post in chunk)
+        return sorted(rows, key=lambda post: (post["occurred_at"], post["event_id"]), reverse=True)
+
     def list(self):
+        if self.trade.group_whitelist.native:
+            return self._native_list()
         if self.trade.group_whitelist.managed:
             with self.trade._catalog_transaction():
                 coordinates = self._coordinates() if self.test_route else None
-                return sorted(({**post, **self.evidence.view(post), "wecom_group_current": self.current(post)}
+                return sorted(({**post, **self.evidence.view(post, include_current=True)}
                                for post in self.store.list(self.kind)
                                if not self.test_route or coordinates and all(post.get(field) == value
                                                                            for field, value in coordinates.items())),

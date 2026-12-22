@@ -6,6 +6,7 @@ import ipaddress
 import json
 import logging
 from pathlib import Path
+import sqlite3
 import threading
 import time
 
@@ -39,6 +40,8 @@ USER_CONFIG = {
     "multigroup_workers": 8,
     "multigroup_batch_limit": 20,
     "multigroup_lease_seconds": 1800,
+    "batch_busy_delay_seconds": 2,
+    "settlement_busy_retries": 3,
     "group_directory_cache_seconds": 2.0,
     "alliance_recommendation_model": DEEPSEEK_FLASH_MODEL,
     "alliance_workers": 8,
@@ -49,6 +52,10 @@ USER_CONFIG = {
 
 
 ALLIANCE_CONFIG_FIELDS = {"enabled", "refresh_seconds", "db_file"}
+
+
+def _database_busy(error):
+    return (getattr(error, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
 def alliance_settings(deployment, config_path):
@@ -283,31 +290,55 @@ class MultigroupSupplyRunner:
                 if row.get("active") and row.get("category") == "production"]
 
     def _process_claimed(self, batch, key, action):
-        service, store = self.service, self.store
         failure = None
         try:
-            service._process_batch(batch)
+            self.service._process_batch(batch)
+        except sqlite3.OperationalError as error:
+            if not _database_busy(error):
+                raise
+            failure = "sqlite_busy"
         except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError, PermissionError) as error:
             failure = type(error).__name__
+        retries = USER_CONFIG["settlement_busy_retries"]
+        while True:
+            try:
+                if not self._settle_claimed(batch, key, action, failure):
+                    return False
+                break
+            except sqlite3.OperationalError as error:
+                if not _database_busy(error) or retries <= 0:
+                    raise
+                retries -= 1
+                time.sleep(0.1)
+        if self._sale_worker is not None:
+            self._sale_wake.set()
+        if self.alliance is not None and batch.get("assistant_mentioned") is True:
+            self.alliance.schedule_due(batch_id=batch["id"])
+        return True
+
+    def _settle_claimed(self, batch, key, action, failure):
+        service, store = self.service, self.store
         with store.transaction():
             current = store.get("batch", batch["id"])
             if (not current or current.get("human_paused") or current.get("human_dismissed")
                     or service._work_key(current) != key or current["state"] == "cancelled"):
                 store.settle(key, "cancelled", {"reason": "batch_changed"}, token=action["lease_token"])
                 return False
+            if failure == "sqlite_busy":
+                if current["state"] == "processed":
+                    return store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"])
+                if (action["attempts"] == 1 and current["state"] == "processing"
+                        and current["_version"] == batch["_version"] and "recognition" not in current):
+                    if store.settle(key, "queued", {"reason": failure}, token=action["lease_token"]):
+                        store.reschedule(key, service.clock() + USER_CONFIG["batch_busy_delay_seconds"])
+                    return False
             if failure:
                 if store.settle(key, "blocked", {"reason": "doris_supply_processing_unavailable"},
                                 token=action["lease_token"]):
                     service._issue("batch", batch["id"], "doris_supply_processing_unavailable", failure, current)
                     store.put("batch", batch["id"], {**current, "state": "blocked"})
                 return False
-            if not store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"]):
-                return False
-        if self._sale_worker is not None:
-            self._sale_wake.set()
-        if self.alliance is not None and batch.get("assistant_mentioned") is True:
-            self.alliance.schedule_due(batch_id=batch["id"])
-        return True
+            return store.settle(key, "confirmed", {"processed": True}, token=action["lease_token"])
 
     def _submit_batches(self):
         capacity = self.workers if self.alliance is not None else self.limit

@@ -188,6 +188,54 @@ def test_workbench_state_reads_trusted_catalog_before_sqlite_write_transaction(t
     assert attempts and all(attempts)
 
 
+@pytest.mark.parametrize("routes", [(ROUTE,), (ROUTE, OTHER_GROUP)])
+def test_native_post_list_reads_members_once_outside_writer_and_refreshes_per_view(tmp_path, routes):
+    harness = WhitelistHarness(tmp_path)
+    harness.backend.approved.add(SELLER)
+    for entry in harness.routes:
+        entry.update(binding_revision="binding-v1", identity_revision="identity-v1")
+    reads = []
+
+    def read_members(route):
+        connection = harness.store.connect()
+        try:
+            connection.execute("PRAGMA busy_timeout=10")
+            connection.execute("BEGIN IMMEDIATE")
+            reads.append(route)
+        except sqlite3.OperationalError:
+            reads.append("writer held")
+        finally:
+            connection.close()
+        return {"route": route, "binding_revision": "binding-v1", "identity_revision": "identity-v1",
+                "members": [{**member, "joined_at": 1} for member in harness.roster(route)["members"]]}
+
+    service = harness.trade = TradeService(harness.store, harness.backend, harness.messenger, harness.recognizer,
+        harness.settings, clock=harness.clock, group_route_reader=lambda: harness.routes,
+        posting_roster_reader=read_members, native_groups=True)
+    harness.select("production", other_group="production" if OTHER_GROUP in routes else "off")
+    for route in routes:
+        epoch = service.group_whitelist.epoch(route)
+        for index in range(3):
+            event = harness.event(**route, wecom_onboarding_epoch=epoch["id"])
+            assert service.ingest(event).get("batch_id")
+            harness.store.put(service.group_product_posts.kind, event["event_id"], {
+                **event, "merchant_id": "business-" + SELLER, "slot_index": index})
+    reads.clear()
+    posts = service.state()["group_product_posts"]
+    assert len(reads) == len(routes) and all(route in reads for route in routes)
+    assert len(posts) == 3 * len(routes)
+    assert all(post["wecom_group_current"] == (post["group_id"] == GROUP) for post in posts)
+    del harness.members[SELLER]
+    reads.clear()
+    posts = service.state()["group_product_posts"]
+    assert len(reads) == len(routes) and all(route in reads for route in routes)
+    assert all(not post["wecom_group_current"] and post["recommendation"]["state"] == "excluded" for post in posts)
+    service.native_started_at = harness.clock()
+    reads.clear()
+    assert not any(post["wecom_group_current"] for post in service.group_product_posts.list())
+    assert not reads
+
+
 def test_first_reply_start_reads_trusted_catalog_before_sqlite_write_transaction(tmp_path):
     harness = WhitelistHarness(tmp_path)
     harness.select("production")

@@ -75,9 +75,10 @@ def test_non_doris_commands_keep_original_switches(tmp_path, local, doris, entry
         config["local_reply"] = {"enabled": local}
     if doris is not None:
         config["doris"] = {"enabled": doris}
-    backend, ui = start_workbench.commands(tmp_path / "deployment.json", config, "python")
-    assert backend[4] == str(tmp_path / entry)
-    assert ui[4] == str(tmp_path / "local_admin_ui.py")
+    path = tmp_path / "deployment.json"
+    backend, ui = start_workbench.commands(path, config, "python")
+    assert backend == ["python", "-u", "-B", "-X", "utf8", str(tmp_path / entry), "--config", str(path)]
+    assert ui == ["python", "-u", "-B", "-X", "utf8", str(tmp_path / "local_admin_ui.py"), "--config", str(path)]
 
 
 def test_explicit_doris_uses_the_installed_scripts_without_other_switches(tmp_path):
@@ -87,8 +88,8 @@ def test_explicit_doris_uses_the_installed_scripts_without_other_switches(tmp_pa
     config = {"local_reply": {"enabled": True}, "doris": {"enabled": True}}
     path = tmp_path / "deployment.json"
     backend, ui = start_workbench.commands(path, config, "python")
-    assert backend == ["python", "-B", "-X", "utf8", str(tmp_path / "excel_reply_backend.py"), "--config", str(path)]
-    assert ui[4] == str(tmp_path / "local_admin_ui.py")
+    assert backend == ["python", "-u", "-B", "-X", "utf8", str(tmp_path / "excel_reply_backend.py"), "--config", str(path)]
+    assert ui == ["python", "-u", "-B", "-X", "utf8", str(tmp_path / "local_admin_ui.py"), "--config", str(path)]
     assert config == {"local_reply": {"enabled": True}, "doris": {"enabled": True}}
 
 

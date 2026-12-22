@@ -669,3 +669,123 @@ def test_recover_only_internal_expired_leases_and_recheck_guard(alliance, runner
     assert store.action("external")["state"] == "executing"
     store.action_guard.assert_called_once()
     assert not runner._running
+
+
+def test_lock_before_recognition_releases_only_own_batch_and_bounds_retries(alliance, runner):
+    service, store = alliance.trade, alliance.store
+    batch_id = service.ingest(alliance.event("普通新消息", sender=BUYER))["batch_id"]
+    key = "process:" + batch_id
+    store.queue("external", "message", "subject", {})
+    store.action_guard = None
+    external = store.claim("external")
+    alliance.clock.advance(31)
+
+    def contend(batch):
+        writer, contender = store.connect(), store.connect()
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            contender.execute("PRAGMA busy_timeout=1")
+            contender.execute("BEGIN IMMEDIATE")
+        finally:
+            contender.close()
+            writer.close()
+
+    service._process_batch = Mock(side_effect=contend)
+    runner._submit_batches()
+    assert not runner._running[key].result(timeout=3)
+    action = store.action(key)
+    assert action["state"] == "queued" and not action["lease_token"] and action["due_at"] > alliance.clock()
+    runner._dispatch_batches()
+    assert not runner._running
+    alliance.clock.advance(10)
+    runner._submit_batches()
+    assert not runner._running[key].result(timeout=3)
+    assert store.action(key)["state"] == store.get("batch", batch_id)["state"] == "blocked"
+    assert len(store.list("issue")) == 1
+    alliance.clock.advance(1801)
+    runner._dispatch_batches()
+    assert not runner._running and service._process_batch.call_count == 2
+    assert store.action("external") == external
+    service.alliance_recall.schedule_due.assert_not_called()
+
+
+@pytest.mark.parametrize(("completed", "late_busy"), [(False, True), (True, False), (True, True)])
+def test_settlement_lock_never_repeats_progressed_business_work(alliance, runner, monkeypatch, completed, late_busy):
+    service, store = alliance.trade, alliance.store
+    batch_id = service.ingest(alliance.event("@侠客联盟-AI小助手 求购苹果17", sender=BUYER))["batch_id"]
+    key = "process:" + batch_id
+    alliance.clock.advance(5)
+    settle = store.settle
+    attempts = []
+
+    def busy():
+        error = sqlite3.OperationalError("database is locked")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise error
+
+    def settle_once(*args, **kwargs):
+        attempts.append(args[0])
+        if len(attempts) == 1:
+            busy()
+        return settle(*args, **kwargs)
+
+    def process(batch):
+        store.put("batch", batch_id, {**batch, "recognition": {"intents": []},
+                                      "state": "processed" if completed else "processing"})
+        if late_busy:
+            busy()
+
+    monkeypatch.setattr(store, "settle", settle_once)
+    service._process_batch = Mock(side_effect=process)
+    runner._submit_batches()
+    assert runner._running[key].result(timeout=3) is completed
+    assert store.action(key)["state"] == ("confirmed" if completed else "blocked")
+    assert store.get("batch", batch_id)["state"] == ("processed" if completed else "blocked")
+    assert attempts == [key, key]
+    runner._dispatch_batches()
+    service._process_batch.assert_called_once()
+    assert service.alliance_recall.schedule_due.call_args_list == ([call(batch_id=batch_id)] if completed else [])
+
+
+@pytest.mark.parametrize("change", ["paused", "reclaimed"])
+def test_busy_worker_cannot_resume_paused_or_reclaimed_batch(alliance, runner, change):
+    service, store = alliance.trade, alliance.store
+    batch_id = service.ingest(alliance.event("普通新消息", sender=BUYER))["batch_id"]
+    key = "process:" + batch_id
+    alliance.clock.advance(31)
+
+    def interrupt(batch):
+        if change == "paused":
+            store.put("batch", batch_id, {**batch, "human_paused": True})
+        else:
+            alliance.clock.advance(runner.lease_seconds + 1)
+            store.recover_batch_work()
+            assert store.claim(key)
+        error = sqlite3.OperationalError("database is locked")
+        error.sqlite_errorcode = sqlite3.SQLITE_LOCKED
+        raise error
+
+    service._process_batch = Mock(side_effect=interrupt)
+    runner._submit_batches()
+    assert not runner._running[key].result(timeout=5)
+    action = store.action(key)
+    if change == "paused":
+        assert action["state"] == "cancelled" and store.get("batch", batch_id)["human_paused"]
+    else:
+        assert action["state"] == "executing" and action["attempts"] == 2 and action["lease_token"]
+    assert not store.list("issue")
+    service.alliance_recall.schedule_due.assert_not_called()
+
+
+def test_non_lock_database_error_is_not_retried_as_contention(alliance, runner):
+    service = alliance.trade
+    batch_id = service.ingest(alliance.event("普通新消息", sender=BUYER))["batch_id"]
+    alliance.clock.advance(31)
+    error = sqlite3.OperationalError("disk I/O error")
+    error.sqlite_errorcode = sqlite3.SQLITE_IOERR
+    service._process_batch = Mock(side_effect=error)
+    runner._submit_batches()
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        runner._running["process:" + batch_id].result(timeout=5)
+    service._process_batch.assert_called_once()
+    service.alliance_recall.schedule_due.assert_not_called()

@@ -50,7 +50,11 @@ class GroupProductEvidence:
         coordinates = self.posts.batch_coordinates(batch)
         if coordinates is None:
             return handled
-        with self.posts.trade._catalog_transaction():
+        linked = next((event for event in batch["events"] if isinstance(event["content"].get("wecom_posting"), dict)
+                       and event["content"]["wecom_posting"].get("quote_status") == "linked"), None)
+        if not linked:
+            return handled
+        with self.posts.trade._catalog_transaction(native_event=linked):
             for event in batch["events"]:
                 posting = event["content"].get("wecom_posting")
                 if not isinstance(posting, dict) or posting.get("quote_status") != "linked" or event["content"].get("media"):
@@ -209,7 +213,7 @@ class GroupProductEvidence:
                 pass
             else:
                 snapshot, error = self._snapshot(raw, key, original)
-        with self.posts.trade._catalog_transaction():
+        with self.posts.trade._catalog_transaction(native_event={**original, "scope": self.store.scope}):
             if self.posts.get(event_id) is None:
                 raise KeyError(event_id)
             row = self.store.get(self.read_kind, event_id) or {}
@@ -293,14 +297,18 @@ class GroupProductEvidence:
         self.posts.trade.message_supplies._reconcile_claims(
             original.get("source_event_id", original["event_id"]))
 
-    def view(self, original):
+    def view(self, original, *, include_current=False):
         recommendation = self.store.get(self.recommendation_kind, original["event_id"])
         sale = self.store.get(self.sale_kind, original["event_id"])
         if recommendation is None or sale is None:
             recommendation, sale = self._states(original)
-        if not self.posts.current(original):
+        current = self.posts.current(original)
+        if not current:
             recommendation = {**recommendation, "state": "excluded",
                               "reasons": ["wecom_group_not_active", *recommendation["reasons"]]}
         metadata = {"id", "_version", "created_at", "updated_at"}
-        return {role: {key: value for key, value in item.items() if key not in metadata}
+        view = {role: {key: value for key, value in item.items() if key not in metadata}
                 for role, item in (("recommendation", recommendation), ("first_sale", sale))}
+        if include_current:
+            view["wecom_group_current"] = current
+        return view

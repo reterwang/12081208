@@ -1,4 +1,4 @@
-"""Ground single-turn purchase questions in catalog and listing evidence."""
+"""Ground purchase questions in catalog and current listing evidence."""
 
 import math
 import re
@@ -13,7 +13,7 @@ _FOLDABLES = {"华为": r"Mate\s*X|Pocket|Pura\s*X|nova\s*Flip", "三星": r"Z\s
               "OPPO": r"Find\s*N", "vivo": r"X\s*(?:Fold|Flip)"}
 _GRADE_ORDER = {"充新": 0, "靓机": 1, "小靓": 2, "小花靓": 3, "小花": 4, "大花": 5}
 _FAULTS = re.compile(r"无法|不开机|不能开机|不充电|主板故障|变形|彩斑|黑斑|漏液|外碎|屏碎|摄像异常|进水|配件机|报废")
-_LOCKED = re.compile(r"只要|限于|必须|只收|非.+不可|不要|不接受|一分不加|不加价|不考虑|不能超过|不超预算|预算不变|不议价")
+_LOCKED = re.compile(r"只要|限于|必须|只收|只看|非.+不可|不要|不接受|一分不加|不加价|不考虑|不(?:能)?超过|不超预算|预算不变|不议价|不(?:能)?低于|封顶|硬性")
 _BUY_PREFIX = re.compile(r"^(?:请|麻烦)?(?:我|给我|帮我)?想?(?:求购|求|收|找|要|买|需要|谁有|有没有)\s*(?:[一两\d]*台|一个|个)?\s*")
 
 
@@ -54,7 +54,7 @@ def clarification(intake, request, catalog):
     brands = [value for value in brands if value]
     if not brand and len(brands) > 1:
         brands.sort(key=lambda value: {"苹果": 0, "小米": 1}.get(value, 2))
-        return {"field": "brand", "choices": brands[:2],
+        return {"field": "brand", "choices": brands[:2], "model_name": name,
                 "question": f"你说的{name or '这款'}是{brands[0]}、{brands[1]}，还是其他品牌？"}
     models = [_label(entry.get("model")) for entry in candidates if not brand or entry.get("brand") == brand]
     foldable = re.search(r"折[叠迭]", request) and not intent.get("catalog_model_id")
@@ -126,10 +126,12 @@ def alternative(field, original, candidates, listings):
             display = value + "款" if field == "year" else value
             question = f"同款有{display}的，能考虑吗？"
             if field == "condition" and original in _GRADE_ORDER:
+                if value not in title + description or re.search(r"(?:不是|非|不算|达不到|不够)\s*" + re.escape(value), title + description):
+                    continue
                 distance = abs(_GRADE_ORDER[value] - _GRADE_ORDER[original])
         else:
             continue
-        options.append((distance, {"field": field, "value": display, "question": question}))
+        options.append((distance, {"field": field, "value": display, "target": value, "question": question}))
     return min(options, key=lambda option: option[0])[1] if options else {}
 
 
@@ -137,7 +139,15 @@ def adjustment_locked(request):
     return bool(_LOCKED.search(request))
 
 
-def validate_reply(reply, evidence, kind, request):
+def short_answer(evidence):
+    value = evidence.get("value")
+    if value:
+        return f"再 @小助手 回「{value}可以」就行。"
+    label = {"brand": "品牌", "model": "型号", "budget_base": "预算上限", "brand_conflict": "正确的品牌或型号"}
+    return "再 @小助手 补一下" + label.get(evidence.get("field"), "这一项") + "就行。"
+
+
+def validate_reply(reply, evidence, kind, request, *, continuing=False, informational=False):
     if not isinstance(reply, str) or not reply.strip():
         return None, "missing_reply"
     text = re.sub(r"@\s*(?:侠客联盟-AI)?小助手", "@小助手", reply.strip())
@@ -167,7 +177,27 @@ def validate_reply(reply, evidence, kind, request):
         return None, "unverified_alternative"
     if evidence.get("field") == "locked" and re.search(r"调整|放宽|提高|加价|接受|考虑|能到|可到|预算|容量|成色", text):
         return None, "conflicts_with_hard_condition"
-    if "@小助手" not in text:
+    if informational:
+        if (re.search(r"[?？@]|请|麻烦|回复|再发|补充|告诉|多少|哪|什么|是否|考虑|确认一下|说下|吗|呢|库存|有货|无货|没货|现货|\d", text)
+                or not re.search(r"求购|找货|查货|手机|平板", text)):
+            return None, "unexpected_prompt"
+        return text, None
+    if continuing:
+        if (re.search(r"完整|一次说清|全部条件|重发|重新发|发全|写全|保证|现货|没货|无货|有货|售罄|库存", text)
+                or len(re.findall("[?？]", text)) > 1):
+            return None, "invalid_turn_guidance"
+        topic = evidence.get("field")
+        for field, pattern in (("price_max", r"预算|价格|加价|多少钱"), ("battery_min", r"电池|电效"),
+                               ("color", r"颜色|换色"), ("condition", r"成色|机况"), ("capacity", r"容量|内存")):
+            if topic != field and not (topic == "budget_base" and field == "price_max") and re.search(pattern, text):
+                return None, "unrelated_question"
+        if topic == "color" and any(color in text and color not in evidence["value"] for color in COLORS.values()):
+            return None, "unverified_alternative"
+        if not re.search(r"[?？]|哪|什么|是否|多少|能否|考虑|接受|确认|补充|说下|说一下", text):
+            return None, "missing_question"
+        if "@小助手" not in text:
+            text = text.rstrip("，, ") + ("" if text.endswith(("。", "？", "！", "?", "!")) else "。") + short_answer(evidence)
+    elif "@小助手" not in text:
         text = text.rstrip("，, ") + ("" if text.endswith(("。", "？", "！", "?", "!")) else "。") + REASK
     else:
         if not re.search(r"再|重新|重发|新消息|另发", text):

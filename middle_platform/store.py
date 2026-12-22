@@ -206,12 +206,17 @@ class TradeStore:
         """List due internal batches by priority. Claim still checks the current action guard."""
         with self.transaction() as connection:
             rows = connection.execute(
-                "SELECT action.action_key, batch.id, COALESCE(json_extract(batch.body, '$.assistant_mentioned'), 0) AS priority "
+                "WITH pending AS (SELECT action.action_key, action.state, action.due_at, batch.id, "
+                "COALESCE(json_extract(batch.body, '$.assistant_mentioned'), 0) AS priority, "
+                "row_number() OVER (PARTITION BY coalesce(json_extract(batch.body,'$.purchase_stream'), batch.id) "
+                "ORDER BY batch.rowid) AS position "
                 "FROM trade_actions AS action JOIN trade_entities AS batch ON batch.scope=action.scope "
                 "AND batch.kind='batch' AND batch.id=json_extract(action.payload, '$.batch_id') "
-                "WHERE action.scope=? AND action.state='queued' AND action.due_at<=? AND action.kind='batch_work' "
+                "WHERE action.scope=? AND action.state IN ('queued','executing') AND action.kind='batch_work' "
+                "AND NOT coalesce(json_extract(batch.body, '$.human_paused'),0) "
                 "AND json_extract(batch.body, '$.state') IN ('waiting','processing') "
-                "ORDER BY priority DESC, action.due_at, action.action_key", (self.scope, self.clock())).fetchall()
+                ") SELECT * FROM pending WHERE position=1 AND state='queued' AND due_at<=? "
+                "ORDER BY priority DESC, due_at, action_key", (self.scope, self.clock())).fetchall()
         return [(row["action_key"], row["id"], bool(row["priority"])) for row in rows]
 
     def recover_batch_work(self, *, startup=False, running=()) -> None:

@@ -94,6 +94,14 @@ def _normalized(value):
     return re.sub(r"[\s\-_/（）()【】\[\],，。:：+]", "", str(value or "")).casefold()
 
 
+def _verified_sample(title, description):
+    text = _normalized(f"{title} {description}")
+    sample = r"(?:样机|展示机)"
+    if not re.search(sample, text) or re.search(rf"(?:非|不[是属]?|无|没有|排除|类似|堪比|拒绝).{{0,4}}{sample}|{sample}(?:壳|屏|配件|模式|系统)", text):
+        return None
+    return 1
+
+
 def _compact(value):
     return re.sub(r"\s+", "", str(value or "")).casefold()
 
@@ -214,6 +222,7 @@ class AllianceOnsalePool:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(str(self.db_path), timeout=30)) as connection:
             connection.row_factory = sqlite3.Row
+            connection.create_function("verified_sample", 2, _verified_sample, deterministic=True)
             if not self._schema_ready:
                 with connection:
                     connection.execute("PRAGMA journal_mode=WAL")
@@ -624,7 +633,7 @@ class AllianceOnsalePool:
             connection.commit()
         return self.status()
 
-    def _predicates(self, filters):
+    def _predicates(self, filters, browse=None):
         try:
             branches = filter_branches(filters)
         except (ValueError, TypeError):
@@ -639,11 +648,11 @@ class AllianceOnsalePool:
                 if not identity or identity in identities:
                     raise IntegrationUnavailable("alliance recall requires distinct unambiguous models and brands")
                 identities.add(identity)
-            predicates.append(self._branch_predicate(branch, identity, category))
+            predicates.append(self._branch_predicate(branch, identity, category, browse))
         return predicates
 
     @staticmethod
-    def _branch_predicate(branch, identity, category):
+    def _branch_predicate(branch, identity, category, browse=None):
         """SQLite's NULL result means at least one requirement lacks evidence and none contradict it."""
         filters = dict(branch)
         clauses, parameters, matched = [], [], {}
@@ -657,6 +666,19 @@ class AllianceOnsalePool:
             filters.pop("model")
             if filters.pop("brand", None):
                 matched["brand"] = True
+        elif category == "phone" and "brand" in filters:
+            clauses.append("length(trim(spec_model)) > 0")
+        if browse:
+            series = browse.get("series")
+            if series:
+                patterns = {"foldable": ("matex%", "purax%", "pocket%", "novaflip%"),
+                            "mate": ("mate%",), "pura": ("pura%",), "nova": ("nova%",)}
+                if series not in patterns or branch.get("brand") != "华为" or category != "phone":
+                    raise IntegrationUnavailable("unsupported phone series")
+                clauses.append("(" + " OR ".join("replace(lower(spec_model),' ','') LIKE ?" for _ in patterns[series]) + ")")
+                parameters.extend(patterns[series])
+            if browse.get("sample"):
+                clauses.append("verified_sample(title, raw_text)")
         choices = dict(filters.pop("options", {}))
         for key, value in filters.items():
             if key not in SPEC_FILTER_FIELDS:
@@ -713,11 +735,11 @@ class AllianceOnsalePool:
                 "source": row["source"], "specs": specs, "matched_fields": fields,
                 **{name: row[name] for name in row.keys() if name.startswith("seller_")}}
 
-    def matches(self, filters, *, limit=20, active_only=False, group_id=None):
+    def matches(self, filters, *, limit=20, active_only=False, group_id=None, browse=None):
         """Take up to limit listings per distinct model from the same published snapshot."""
         if type(active_only) is not bool or type(limit) is not int or limit <= 0:
             raise ValueError("invalid alliance recall query options")
-        predicates = self._predicates(filters)
+        predicates = self._predicates(filters, browse)
         if active_only and not group_id:
             raise IntegrationUnavailable("无法核实求购所在贸易群")
         eligibility = ACTIVE_ITEM if active_only else VISIBLE_ITEM
@@ -740,9 +762,14 @@ class AllianceOnsalePool:
                     targets = [int(Decimal(str(target)) * 100)] if target is not None else []
                     where = f"WHERE {scope} AND ({eligibility} AND ({predicate}))"
                     parameters = [*base, *values]
+                    diversity = ""
+                    if len(predicates) == 1 and (not filters.get("model") or not filters.get("capacity")):
+                        partition = "spec_model" if not filters.get("model") else "spec_capacity"
+                        diversity = (f"row_number() OVER (PARTITION BY {partition} ORDER BY price_fen,commodity_id), "
+                                     if not target else "")
                     rows = connection.execute(
                         f"SELECT *, {preference} AS preferred, {distance} AS price_distance FROM items {where} "
-                        "ORDER BY price_distance, preferred DESC, price_fen, commodity_id LIMIT ?",
+                        f"ORDER BY price_distance, preferred DESC, {diversity}price_fen, commodity_id LIMIT ?",
                         [*conditions, *targets, *parameters, limit])
                     for row in rows:
                         records[row["commodity_id"]] = (row, matched, index)
@@ -772,13 +799,13 @@ class AllianceOnsalePool:
                                        for identifier, (row, _, _) in records.items()}
         return result
 
-    def revalidate(self, filters, item_ids, *, observed_at, group_id, model_indices=None):
+    def revalidate(self, filters, item_ids, *, observed_at, group_id, model_indices=None, browse=None):
         """Verify selected items against the same mirror generation and their assigned models."""
         if (not group_id or not isinstance(item_ids, (list, tuple)) or not item_ids
                 or not all(isinstance(value, str) and value for value in item_ids)
                 or len(set(item_ids)) != len(item_ids) or type(observed_at) not in (int, float)):
             return False
-        predicates = self._predicates(filters)
+        predicates = self._predicates(filters, browse)
         if model_indices is not None and (
                 not isinstance(model_indices, (list, tuple)) or len(model_indices) != len(item_ids)
                 or any(type(index) is not int or not 0 <= index < len(predicates) for index in model_indices)):

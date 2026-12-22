@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from . import purchase_turns
 from .alliance_onsale import catalog_routes
 from .alliance_recall import _mentioned_assistant, has_mention
 from .contracts import (IntegrationUnavailable, MissingTradeBackend, exact_match, normalize_filters, query_goods_options,
@@ -22,7 +23,7 @@ from .posting_compliance import (GroupPostingCompliance, INTAKE_REPLY_REVIEW, IS
                                  posting_verdict, valid_id, wecom_event_id)
 from .posting_publication import PostingPublication
 from .posting_roster import PostingRoster
-from .recognition import CatalogTradeRecognizer, complete_purchase_message
+from .recognition import CatalogPurchaseTradeRecognizer, complete_purchase_message
 from .sale_announcements import SaleAnnouncements, has_sale_link
 from .sale_configuration import SaleConfiguration
 from .store import TradeConflict, TradeStore, encode
@@ -386,6 +387,8 @@ class TradeService:
                 batch["last_ingested_at"] = received_at
                 if mentioned:
                     batch["assistant_mentioned"] = True
+                    if isinstance(self.recognizer, CatalogPurchaseTradeRecognizer):
+                        batch["purchase_stream"] = stable_id(_coordinates(event), epoch, event["sender_id"])
                 if batch.get("assistant_mentioned"):
                     fast = mentioned and len(batch["events"]) == 1 and complete_purchase_message(event["content"])
                     quiet_seconds = min(quiet_seconds, ALLIANCE_COMPLETE_PURCHASE_SECONDS if fast else ALLIANCE_MENTION_SECONDS)
@@ -648,7 +651,7 @@ class TradeService:
         if "recognition" not in batch:
             context = {"merchant_id": merchant, "group_id": batch["group_id"], "conversation_id": batch["conversation_id"], "sender_id": batch["sender_id"],
                        "publication_links_required": self.settings.publication_links_required or self.group_product_posts.handles(batch)}
-            if self.alliance_recall is None or type(self.recognizer) is not CatalogTradeRecognizer:
+            if self.alliance_recall is None or not isinstance(self.recognizer, CatalogPurchaseTradeRecognizer):
                 context.update(demands=[item for item in self.store.list("demand") if item["merchant_id"] == merchant],
                                publications=[item for item in self.store.list("publication") if item["merchant_id"] == merchant],
                                clarifications=[item for item in self.store.list("clarification") if item["merchant_id"] == merchant and item["state"] == "waiting"])
@@ -658,6 +661,12 @@ class TradeService:
                         if item["event_id"] not in claims and item["event_id"] not in patrol_violations]
             if self.alliance_recall is not None:
                 batch["recognition_started_at"] = self.clock()
+                if batch.get("purchase_stream") and (self._assistant_source(batch) in {item["message_id"] for item in messages}):
+                    with self._catalog_transaction():
+                        guard, previous = self._purchase_context(batch)
+                        if guard:
+                            batch["purchase_guard"] = guard
+                            context["purchase_dialog"] = previous
             recognition = self.recognizer.recognize(messages, context)
             if self.alliance_recall is not None:
                 batch["recognition_finished_at"] = self.clock()
@@ -680,7 +689,7 @@ class TradeService:
             with self._catalog_transaction():
                 if not self._same_batch_version(batch):
                     return
-                if source:
+                if source and (not batch.get("purchase_guard") or self._turn_current(batch)):
                     self._fallback_demand(batch, source, mode=fallback_mode, model_name=fallback_model)
                 self._issue("batch", batch["id"], "purchase_conditions_need_review", "求购条件未能完整用于查货，请核对原文和识别依据", batch)
                 self.store.put("batch", batch["id"], {**batch, "state": "blocked"})
@@ -694,7 +703,8 @@ class TradeService:
             with self._catalog_transaction():
                 if not self._same_batch_version(batch):
                     return
-                self._fallback_demand(batch, source, mode="guide")
+                if not batch.get("purchase_guard") or self._turn_current(batch):
+                    self._fallback_demand(batch, source, mode="guide")
         direct_seller = self.message_supplies.handles(batch)
         defer_arrivals = direct_seller and self.group_arrival_push.local is not None
         admitted = (self.group_product_posts.collect(batch, member, defer_arrivals=True) if defer_arrivals
@@ -830,6 +840,20 @@ class TradeService:
         if name == "sell" and self.group_product_posts.handles(batch):
             return
         filters = self._filters(intent.get("filters", {}))
+        if batch.get("purchase_guard") and name in {"buy", "cancel"}:
+            if not self._turn_current(batch):
+                return
+            guard = batch["purchase_guard"]
+            decision = batch["recognition"]["purchase_intake"].get("turn", {})
+            if intent.get("demand_id"):
+                raise ValueError("only the workbench may bind a purchase turn")
+            intent = {**intent, "source_message_ids": [guard["source"]]}
+            if decision.get("action", "new") != "new":
+                if not guard.get("demand_id"):
+                    raise ValueError("missing current purchase")
+                intent["demand_id"] = guard["demand_id"]
+            elif name == "cancel":
+                raise ValueError("missing cancellation target")
         if name == "buy":
             self._validate_buy_source_condition(filters, batch)
             return self._buy(intent, filters, batch, key)
@@ -909,6 +933,66 @@ class TradeService:
                 return event["event_id"]
         return None
 
+    def _purchase_context(self, batch):
+        source = self._assistant_source(batch)
+        event = next((item for item in batch["events"] if item["event_id"] == source), None)
+        if not event or not self.group_work_current(batch):
+            return None, {}
+        route = _coordinates(event)
+        content = event["content"]
+        if (not all(route.values()) or not self.group_whitelist.demand_reply_current(route, event["occurred_at"])
+                or not self.wecom_source_current(event, expected_epoch=batch["wecom_epoch"])
+                or (content.get("wecom_posting") or {}).get("quote_status", "none") != "none"
+                or "------" in content.get("text", "") or has_sale_link(event)):
+            return None, {}
+        identifier = stable_id(self.store.scope, route, batch["wecom_epoch"], batch["sender_id"], batch["merchant_id"],
+                               self.group_whitelist.demand_reply_enabled_at(route))
+        dialog = self.store.get(purchase_turns.DIALOG, identifier) or {}
+        with self.store.transaction() as connection:
+            ordinal = connection.execute("SELECT rowid FROM trade_events WHERE scope=? AND event_key=?",
+                                         (self.store.scope, source)).fetchone()[0]
+        guard = {"id": identifier, "source": source, "order": [event["occurred_at"], ordinal],
+                 "reply_key": purchase_turns.reply_key(route, source), "version": dialog.get("_version", 0)}
+        demand = self.store.get("demand", dialog["demand_id"]) if dialog.get("demand_id") else None
+        if not demand or demand["state"] in TERMINAL:
+            return guard, {}
+        turn = demand.get("purchase_turn", {})
+        if (turn.get("dialog_id") != identifier or turn.get("source") != dialog["source"]
+                or demand.get("merchant_id") != batch["merchant_id"] or demand.get("group_id") != batch["group_id"]
+                or not self._same_group_work(batch, self._source_batch(demand) or {})
+                or not self.group_rules.permits_demand_update(demand, batch)):
+            return None, {}
+        if guard["order"] <= dialog["order"]:
+            return guard, {}
+        previous = purchase_turns.resume(self.store, dialog, demand)
+        guard.update(demand_id=demand["id"], condition_version=demand["condition_version"],
+                     snapshot=stable_id(previous), paused=bool(demand.get("human_paused")))
+        return guard, {} if guard["paused"] else previous
+
+    def _turn_current(self, batch):
+        guard, _previous = self._purchase_context(batch)
+        if guard and guard == batch["purchase_guard"]:
+            dialog = self.store.get(purchase_turns.DIALOG, guard["id"]) or {}
+            if (not guard.get("paused") and guard["order"] > dialog.get("order", [])
+                    and self._batch_native_identity_current(batch, batch["merchant_id"])):
+                return True
+        self._issue("batch", batch["id"], "stale_purchase_turn", "求购会话或来源已变化，本次仅保留识别证据", batch)
+        return False
+
+    def _remember_turn(self, batch, demand, prior=None):
+        guard = batch.get("purchase_guard")
+        if not guard:
+            return
+        intake = batch["recognition"]["purchase_intake"]
+        decision = intake.get("turn", {})
+        previous = {}
+        if prior:
+            dialog = self.store.get(purchase_turns.DIALOG, guard["id"])
+            previous = purchase_turns.resume(self.store, dialog, prior)
+        text = "\n".join(item["content"].get("text", "") for item in batch["events"]
+                         if item["event_id"] in intake.get("request_message_ids", [guard["source"]]))
+        purchase_turns.advance(self.store, guard, demand, previous, decision, text)
+
     @staticmethod
     def _purchase_fallback(intake: dict, *, alliance=False) -> tuple[str, str]:
         """Map an unresolved purchase intake to a bounded fallback reply mode.
@@ -941,7 +1025,17 @@ class TradeService:
     def _fallback_demand(self, batch: dict, source_event_id: str, *, mode: str, model_name: str = "") -> dict:
         """Reserve a demand-shaped fallback reply that the alliance recall can send."""
         key = "fallback:" + batch["id"]
+        intake = batch.get("recognition", {}).get("purchase_intake") or {}
+        guard = batch.get("purchase_guard")
+        decision = intake.get("turn")
+        if guard and decision and decision["action"] != "new":
+            intent = {"intent": "revise", "demand_id": guard["demand_id"], "source_message_ids": [source_event_id]}
+            current = self.store.get("demand", guard["demand_id"])
+            self._change_demand(intent, decision.get("known", current["filters"]), batch, key)
+            return self.store.get("demand", guard["demand_id"])
         filters = {"model": model_name} if mode == "nomatch" else {}
+        if guard and decision:
+            filters = decision.get("known", {})
         flag = {"clarify": "clarify_requested", "guide": "guide_reply", "system_unavailable": "system_unavailable"}.get(mode)
         flags = {flag: True} if flag else {}
         demand = self.store.put("demand", stable_id(key), {
@@ -955,6 +1049,8 @@ class TradeService:
             "source_batch_ids": [batch["id"]], "last_batch_id": batch["id"],
             "last_buyer_at": self.clock(), **flags})
         self.store.audit(key, "demand_created", batch["group_id"], demand["id"], "fallback_reply")
+        if guard and decision:
+            self._remember_turn(batch, demand)
         return demand
 
     def _buy(self, intent: dict, filters: dict, batch: dict, key: str) -> dict | None:
@@ -974,7 +1070,7 @@ class TradeService:
                 raise ValueError("ended demand requires a new explicit request")
             quantity = self._quantity(intent.get("quantity"))
             known_filters = normalize_filters(demand["filters"])
-            if (any(known_filters.get(field) != value for field, value in filters.items())
+            if (batch.get("purchase_guard") or any(known_filters.get(field) != value for field, value in filters.items())
                     or quantity is not None and quantity != demand.get("quantity")):
                 return self._change_demand({**intent, "intent": "revise"}, filters, batch, key,
                                            rule_source=source, rule_owned=owned)
@@ -1024,6 +1120,7 @@ class TradeService:
             self.group_rules.register(source, demand)
         elif owned:
             self.group_rules.record_unverified_purchase(owned, demand)
+        self._remember_turn(batch, demand)
         if not demand.get("human_paused"):
             return {"demand": demand, "initial": True, "request_key": key,
                     "conversation": batch["conversation_id"], "reply_group_id": batch["group_id"]}
@@ -1041,12 +1138,13 @@ class TradeService:
 
     def _target_demand(self, intent: dict, batch: dict) -> dict:
         self._verify_demand_actor(batch)
-        candidates = [item for item in self.store.list("demand") if item["merchant_id"] == batch["merchant_id"]]
         identifier = intent.get("demand_id")
         if identifier:
-            candidates = [item for item in candidates if item["id"] == identifier]
+            item = self.store.get("demand", identifier) if isinstance(identifier, str) else None
+            candidates = [item] if item and item["merchant_id"] == batch["merchant_id"] else []
         else:
-            candidates = [item for item in candidates if item["state"] not in TERMINAL]
+            candidates = [item for item in self.store.list("demand") if item["merchant_id"] == batch["merchant_id"]
+                          and item["state"] not in TERMINAL]
             target = intent.get("target_filters", intent.get("filters", {}) if intent.get("intent") in {"cancel", "complete", "partial"} else {})
             if target:
                 target = self._filters(target)
@@ -1083,7 +1181,7 @@ class TradeService:
                 changes.update(completed_quantity=total, state="completed" if total == demand["quantity"] else "active")
                 self.store.audit(key + ":feedback", "buyer_partial_feedback", demand["group_id"], demand["id"], "buyer_feedback", {"quantity": completed})
         else:
-            if not filters and intent.get("quantity") is None:
+            if not filters and intent.get("quantity") is None and not batch.get("purchase_guard"):
                 raise ValueError("revision has no explicit changes")
             prior_filters = dict(demand["filters"])
             if "model_options" in filters:
@@ -1091,7 +1189,12 @@ class TradeService:
                 prior_filters.pop("model", None)
             elif "model" in filters:
                 prior_filters.pop("model_options", None)
-            merged = self._filters({**prior_filters, **filters})
+            if batch.get("purchase_guard"):
+                merged = self._filters(filters)
+                changes.update(clarify_requested=batch["recognition"]["purchase_intake"]["status"] == "needs_review",
+                               guide_reply=False, system_unavailable=False, group_rule_source=None)
+            else:
+                merged = self._filters({**prior_filters, **filters})
             changes.update(filters=merged, condition_version=demand["condition_version"] + 1,
                            state="active", current_matches={}, notified_tokens=[], pending_since=None)
             if intent.get("quantity") is not None:
@@ -1105,13 +1208,15 @@ class TradeService:
             self.store.put("demand", demand["id"], {**demand, "collected_update": changes["collected_update"]})
             return
         changes.update(self.group_rules.purchase_fields(rule_source, rule_owned))
+        prior = demand
         demand = self.store.put("demand", demand["id"], {**demand, **changes})
         if rule_source is not None:
             self.group_rules.register(rule_source, demand)
         elif rule_owned:
             self.group_rules.record_unverified_purchase(rule_owned, demand)
         self.store.audit(key, "demand_" + demand["state"], demand["group_id"], demand["id"], "buyer_request")
-        if demand["state"] == "active" and not demand.get("human_paused"):
+        self._remember_turn(batch, demand, prior)
+        if demand["state"] == "active" and not demand.get("human_paused") and not demand.get("clarify_requested"):
             return {"demand": demand, "initial": True, "request_key": key,
                     "conversation": batch["conversation_id"], "reply_group_id": batch["group_id"]}
 

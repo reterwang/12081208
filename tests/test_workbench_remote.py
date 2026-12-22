@@ -12,9 +12,10 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+import middle_platform.workbench_remote as workbench_remote
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.store import TradeConflict
-from middle_platform.workbench_remote import BRIDGE_PREFIX, MAX_RESPONSE_BYTES, WorkbenchRemoteRuntime
+from middle_platform.workbench_remote import BRIDGE_PREFIX, WorkbenchRemoteRuntime
 
 
 ADMIN = {"id": "local-admin", "name": "本地管理员", "role": "admin"}
@@ -321,8 +322,32 @@ def test_invalid_write_response_is_not_retried(runtime, platform, body):
     assert platform.logins == 1
 
 
-def test_response_read_is_bounded_and_not_retried(runtime, platform):
-    platform.respond("POST", BRIDGE_PREFIX + "/controls", 200, b" " * (MAX_RESPONSE_BYTES + 1))
+def test_whitelist_probes_once_without_requesting_a_business_snapshot(runtime, platform):
+    runtime.wecom_group_whitelist(OPERATOR)
+    runtime.wecom_group_whitelist(OPERATOR)
+    probes = bridge_requests(platform, "/state")
+    assert len(probes) == 1 and probes[0]["headers"]["X-Workbench-Probe"] == "1"
+    assert probes[0]["headers"]["Cookie"] == "bridge_session=session-1"
+    assert runtime.snapshot(OPERATOR)["demands"] == []
+    assert "X-Workbench-Probe" not in bridge_requests(platform, "/state")[-1]["headers"]
+
+
+@pytest.mark.parametrize("path", ["/state", "/export"])
+def test_snapshot_reads_have_a_separate_hard_limit(runtime, platform, monkeypatch, path):
+    assert workbench_remote.MAX_SNAPSHOT_BYTES >= 70_000_000 > workbench_remote.MAX_RESPONSE_BYTES
+    monkeypatch.setattr(workbench_remote, "MAX_RESPONSE_BYTES", 512)
+    monkeypatch.setattr(workbench_remote, "MAX_SNAPSHOT_BYTES", 1024)
+    for size in (1024, 1025):
+        platform.respond("GET", BRIDGE_PREFIX + path, 200, b'{"records":[]}'.ljust(size))
+    read = runtime.export if path == "/export" else lambda: runtime.snapshot(OPERATOR)
+    assert read()["records"] == []
+    with pytest.raises(IntegrationUnavailable, match="allowed size"):
+        read()
+
+
+def test_response_read_is_bounded_and_not_retried(runtime, platform, monkeypatch):
+    monkeypatch.setattr(workbench_remote, "MAX_RESPONSE_BYTES", 512)
+    platform.respond("POST", BRIDGE_PREFIX + "/controls", 200, b" " * 513)
     with pytest.raises(IntegrationUnavailable, match="allowed size"):
         runtime.control({"paused": True}, ADMIN)
     assert len(bridge_requests(platform, "/controls")) == 1

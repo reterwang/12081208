@@ -3,7 +3,7 @@
 For each active group purchase, match its structured conditions against the
 mirrored mini-program on-sale pool restricted to the original publication
 group and its current merchants, ask the model to rank eligible items, and
-drive one group reply (native quote plus mention) under the per-group demand reply
+drive one native quoted group reply under the per-group demand reply
 switch. Before sending, the selected products become an alliance collection in
 recommendation order and the reply carries the issued collection short link;
 the collection identifier is cached on the check record so retries reuse the
@@ -18,7 +18,7 @@ import re
 import threading
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime
 
 from . import purchase_turns
@@ -1334,6 +1334,14 @@ class AllianceDemandRecall:
         return ordered
 
     def _verify_dispatch(self, record):
+        catalog_context = getattr(self.service.group_whitelist, "catalog_context", None)
+        context = catalog_context() if callable(catalog_context) else None
+        if context is None or not hasattr(context, "__enter__"):
+            context = nullcontext()
+        with context:
+            return self._verify_dispatch_scoped(record)
+
+    def _verify_dispatch_scoped(self, record):
         demand = self.store.get("demand", record["demand_id"])
         current = self.record(record["demand_id"])
         route = record["route"]
@@ -1432,7 +1440,7 @@ class AllianceDemandRecall:
             trace["feedback"] = record["feedback"]
         action, reason = self.outbound.native_action(
             key=key, route=record["route"], quote={**source, "text": source["content"].get("text")},
-            text=text, merchant=demand["merchant_id"], sender=source["sender_id"], mention=True)
+            text=text, merchant=demand["merchant_id"], sender=source["sender_id"])
         if action is None:
             return None, reason
         if self._send_gate(record, demand):

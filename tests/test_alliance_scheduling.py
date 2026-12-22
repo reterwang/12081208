@@ -532,7 +532,7 @@ def test_twenty_mentions_drain_through_polling_while_one_check_is_slow(alliance,
         action = actions[event["event_id"]]
         assert action["quote"] == {"event_id": event["event_id"], "message_id": event["message_id"],
                                    "sender_id": event["sender_id"], "text": event["content"]["text"]}
-        assert action["mention_member_ids"] == [event["sender_id"]]
+        assert action["mention_member_ids"] == []
         assert model in action["text"]
         assert action["action_key"] == reply["action_key"]
 

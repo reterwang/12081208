@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 import hashlib
 import http.cookiejar
@@ -27,7 +27,7 @@ from state_backup import file_digest, quick_check, read_json, readonly
 from wecom_members import WeComMembers, native_scrm_options
 
 
-USER_CONFIG = {"manifest": "", "timeout": 60, "apply": False}
+USER_CONFIG = {"manifest": "", "timeout": 60, "apply": False, "scrm_source": "", "callback_port": 18079}
 ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
@@ -176,6 +176,7 @@ class Scrm:
         self.root = absolute(manifest["scrm_repository"])
         self.receipt = read_json(absolute(manifest["scrm_receipt"]))
         self.directory = absolute(options["runtime_state_file"]).parent.parent
+        self.binding = options["route"]
         self.config = self.directory / "customer_service_config.json"
         self.database = absolute(self.directory / "customer_service.db")
         self.verify_owner()
@@ -206,6 +207,8 @@ class Scrm:
                 int((self.directory / "state" / "scrm.pid").read_text()) == process.pid, "SCRM receipt or owner changed")
         require(git(self.root, "rev-parse", "HEAD").decode().strip() == self.receipt["commit"] and
                 not git(self.root, "status", "--porcelain", "--untracked-files=no"), "SCRM checkout differs from receipt")
+        if "callback_pid" in self.receipt:
+            verify_dependencies(self, process)
 
     def api(self, path, payload=None):
         return request(self.port, path, self.timeout, payload=payload)
@@ -216,8 +219,11 @@ class Scrm:
                 "unexpected SCRM handoff settings")
         return status["counts"]
 
-    def verify(self, enabled):
+    def verify(self, enabled, *, check_handoff=True):
         self.verify_owner()
+        if enabled and check_handoff and getattr(self, "receipt", {}).get("verify_handoff") is True:
+            require(self.api("/api/middle-platform/status?probe=handoff").get("native_handoff_ready") is True,
+                    "native handoff authentication or runtime unavailable")
         public = self.api("/api/config")
         require(type(enabled) is bool and settings(public) == {**self.original, NATIVE: enabled}, "SCRM live settings changed")
         disk = read_json(self.config)
@@ -233,6 +239,128 @@ class Scrm:
         require(public.get("dashboard_config_password_configured") is False, "SCRM requires administrator input")
         self.api("/api/config", {**self.original, NATIVE: enabled})
         self.verify(enabled)
+
+
+def verify_dependencies(scrm, process):
+    require(listener(USER_CONFIG["callback_port"]).pid == scrm.receipt["callback_pid"], "shared callback owner changed")
+    environment = process.environ()
+    expected = {"SCRM_MANAGED_INSTANCE": "1", "SCRM_BINDING_ID": scrm.binding["binding_id"],
+                "SCRM_WELING_USER_ID": scrm.binding["account_id"], "SCRM_LISTEN_PORT": str(scrm.port)}
+    require(all(environment.get(key) == value for key, value in expected.items()), "unmanaged SCRM process or wrong binding")
+    accounts = scrm.directory.parents[3]
+    paths = {"SCRM_BASE_DIR": scrm.directory, "SCRM_DB_PATH": scrm.database,
+             "SCRM_CLIENT_STATE_FILE": scrm.directory / "state" / "runtime-client.json",
+             "SCRM_ENV_FILE": accounts / "local-test.env"}
+    require(all(absolute(environment.get(key, "")) == absolute(path) for key, path in paths.items()),
+            "SCRM managed runtime paths changed")
+    require(absolute(accounts / "multi-account" / "registry.db").is_file(), "SCRM registry missing")
+    return accounts
+
+
+def verify_scrm_target(scrm, target, commit):
+    require(scrm.port == 18083 and scrm.native and "callback_pid" in scrm.receipt,
+            "paired replacement requires the managed native 18083 instance")
+    require(target != scrm.root and (target / "scrm106" / "wecom_customer_service_demo.py").is_file(),
+            "a separate verified SCRM source checkout is required")
+    require(git(scrm.root, "remote", "get-url", "origin") == git(target, "remote", "get-url", "origin")
+            and git(target, "rev-parse", "HEAD").decode().strip() == commit
+            and not git(target, "status", "--porcelain")
+            and git(target, "ls-remote", "--exit-code", "origin", "refs/heads/main").decode().split()
+            == [commit, "refs/heads/main"], "paired SCRM source must match verified remote main")
+    for name in ("scrm_account_manager.py", "scrm_instance_runtime.py", "scrm_multi_tenant_runtime.py"):
+        require(file_digest(target / "scrm106" / name) == file_digest(scrm.root / "scrm106" / name),
+                "account manager changed; use a separately reviewed manager upgrade")
+    for name in ("wecom_customer_service_demo.py", "scrm_middle_platform.py"):
+        path = target / "scrm106" / name
+        compile(path.read_bytes(), str(path), "exec")
+
+
+@contextmanager
+def scrm_environment(accounts):
+    settings = {"SCRM_EXISTING_ACCOUNT_DIR": str(accounts), "SCRM_ENV_FILE": str(accounts / "local-test.env")}
+    before = {key: os.environ.get(key) for key in settings}
+    try:
+        os.environ.update(settings)
+        yield
+    finally:
+        for key, value in before.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+@contextmanager
+def paired_scrm(previous, target, manifest, options, directory, database):
+    previous.verify(True)
+    verify_scrm_target(previous, target, manifest["scrm_commit"])
+    process = listener(previous.port)
+    accounts = verify_dependencies(previous, process)
+    require(absolute(process.exe()) == absolute(sys.executable), "use the existing SCRM interpreter")
+    sys.path.insert(0, str(target / "scrm106"))
+    try:
+        with scrm_environment(accounts):
+            import scrm_account_manager as account_manager
+    finally:
+        sys.path.pop(0)
+
+    account_manager.USER_CONFIG.update(shared_weling_endpoint=options["endpoint"], default_scrm_port=18082,
+                                       scrm_listen_host="127.0.0.1")
+    binding = previous.binding["binding_id"]
+    manager = account_manager.AccountManager(target / "scrm106", accounts)
+    account = manager._operable_account(binding)
+    require(account["channel"] == "wecom" and account["listen_port"] == previous.port
+            and absolute(account["base_dir"]) == previous.directory and account["weling_user_id"] == previous.binding["account_id"]
+            and account["instance_id"] == options["native_instance"]["instance_id"], "account manager target changed")
+    ready = manager.check_weling_ready(binding)
+    require(ready.get("ready") and int(ready["client_id"]) == int(options["client_id"]), "SCRM live client changed")
+    snapshot(previous.database, directory / "scrm-before.db")
+    snapshot(accounts / "multi-account" / "registry.db", directory / "registry-before.db")
+    shutil.copyfile(previous.config, directory / "scrm-before.json")
+
+    def stop_instance(current):
+        wait_idle(database, current, previous.timeout)
+        current.verify(True, check_handoff=current is previous)
+        check_idle(database, current.database, current.counts())
+        manager.runtime.stop(account["principal_id"], binding, expected_executable=sys.executable)
+        require(not port_open(previous.port), "SCRM listener still occupied")
+
+    def launch(root, commit, prefix):
+        manager.install_dir = root / "scrm106"
+        with scrm_environment(accounts):
+            started = manager.start_scrm(binding)
+        child = listener(previous.port)
+        require(started.get("healthy") and child.pid == started["pid"], "account manager did not start the intended SCRM")
+        receipt = directory / (prefix + "-scrm.json")
+        atomic(receipt, json.dumps({"commit": commit, "pid": child.pid, "started_at": child.create_time(),
+                                   "verify_handoff": prefix == "target" or previous.receipt.get("verify_handoff", False),
+                                   "port": previous.port, "callback_pid": previous.receipt["callback_pid"]}).encode())
+        paired = {**manifest, "scrm_repository": str(root), "scrm_receipt": str(receipt), "scrm_commit": commit}
+        live = Scrm(paired, options, previous.timeout)
+        require(live.original == previous.original and live.disk == previous.disk and live.manual == previous.manual,
+                "SCRM configuration or handoff backlog changed during startup")
+        return live, paired
+
+    old = read_json(absolute(manifest["runtime"]) / "deployment.json")
+    stop_instance(previous)
+    current = None
+    try:
+        current, paired = launch(target, manifest["scrm_commit"], "target")
+        current.verify(True)
+        atomic(directory / "manifest.json", json.dumps(paired).encode())
+        yield current
+    except BaseException:
+        require(read_json(absolute(manifest["runtime"]) / "deployment.json") == old,
+                "workbench rollback incomplete; reconcile both owners before changing SCRM")
+        if current is not None:
+            stop_instance(current)
+        require(not port_open(previous.port), "SCRM listener changed; reconcile before rollback")
+        require(git(previous.root, "rev-parse", "HEAD").decode().strip() == previous.receipt["commit"]
+                and not git(previous.root, "status", "--porcelain", "--untracked-files=no"), "prior SCRM source changed")
+        restored, prior = launch(previous.root, previous.receipt["commit"], "restored")
+        atomic(directory / "restored-manifest.json", json.dumps({**prior, "workbench_commit": old["source_commit"]}).encode())
+        restored.verify(True)
+        raise
 
 
 def stage_release(directory, current, manifest):
@@ -454,7 +582,7 @@ def switch(runtime, old, stage, candidate, scrm, paths, scope, before, target, t
         raise
 
 
-def release(manifest, timeout, *, apply):
+def release(manifest, timeout, *, apply, scrm_source=""):
     require(5 <= timeout <= 300, "timeout must be between 5 and 300 seconds")
     require(set(manifest) == {"version", "runtime", "workbench_commit", "scrm_commit", "scrm_repository",
                               "scrm_receipt", "native_scrm"}, "unexpected or missing release manifest fields")
@@ -471,9 +599,14 @@ def release(manifest, timeout, *, apply):
     options = native_scrm_options(current["members_options"], manifest["native_scrm"], current["backend_port"])
     require(options["route"]["scope"] == scope, "scope mismatch")
     scrm = Scrm(manifest, options, timeout)
-    plan = actions(manifest, current, scrm.receipt["commit"], scrm.native)
+    target_source = absolute(scrm_source) if scrm_source else None
+    if target_source:
+        verify_scrm_target(scrm, target_source, manifest["scrm_commit"])
+    plan = actions(manifest, current, manifest["scrm_commit"] if target_source else scrm.receipt["commit"], scrm.native)
+    if target_source:
+        plan["scrm_code"] = "replace"
     change_workbench = plan["workbench"] != "skip"
-    needs_change = change_workbench or not scrm.native
+    needs_change = change_workbench or not scrm.native or target_source is not None
     owners(runtime, current)
     check_installed(runtime, current)
     health(timeout)
@@ -500,9 +633,13 @@ def release(manifest, timeout, *, apply):
                 idle = False
             print(json.dumps({**report, "status": "preflight_only", "idle": idle}))
             return
-        atomic(directory / "manifest.json", json.dumps(manifest).encode())
+        if not target_source:
+            atomic(directory / "manifest.json", json.dumps(manifest).encode())
         print(json.dumps({**report, "status": "prepared", "release": directory.name}), flush=True)
-        switch(runtime, current, stage, candidate, scrm, paths, scope, before, target, timeout, change_workbench)
+        pairing = (paired_scrm(scrm, target_source, manifest, options, directory, paths[0])
+                   if target_source else nullcontext(scrm))
+        with pairing as live:
+            switch(runtime, current, stage, candidate, live, paths, scope, before, target, timeout, change_workbench)
         atomic(directory / "receipt.json", json.dumps({**report, "status": "verified"}).encode())
         print(json.dumps({**report, "status": "verified"}))
 
@@ -510,12 +647,13 @@ def release(manifest, timeout, *, apply):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", default=USER_CONFIG["manifest"], help="absolute private JSON path or - for stdin")
+    parser.add_argument("--scrm-source", default=USER_CONFIG["scrm_source"], help="verified replacement SCRM main checkout")
     parser.add_argument("--timeout", type=int, default=USER_CONFIG["timeout"])
     parser.add_argument("--apply", action="store_true", default=USER_CONFIG["apply"])
     options = parser.parse_args()
     try:
         manifest = json.load(sys.stdin) if options.manifest == "-" else read_json(absolute(options.manifest))
-        release(manifest, options.timeout, apply=options.apply)
+        release(manifest, options.timeout, apply=options.apply, scrm_source=options.scrm_source)
     except ReleaseBlocked as error:
         parser.exit(1, str(error) + "\n")
     except Exception as error:

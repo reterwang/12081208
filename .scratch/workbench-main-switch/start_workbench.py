@@ -66,8 +66,8 @@ def commands(path, config, python):
         missing = [name for name in required if not path.with_name(name).is_file()]
         if missing:
             raise ValueError("missing Doris runtime scripts: " + ", ".join(missing))
-    backend = [str(python), "-B", "-X", "utf8", str(path.with_name(entry)), "--config", str(path)]
-    ui = [str(python), "-B", "-X", "utf8", str(path.with_name("local_admin_ui.py")), "--config", str(path)]
+    backend = [str(python), "-u", "-B", "-X", "utf8", str(path.with_name(entry)), "--config", str(path)]
+    ui = [str(python), "-u", "-B", "-X", "utf8", str(path.with_name("local_admin_ui.py")), "--config", str(path)]
     return backend, ui
 
 

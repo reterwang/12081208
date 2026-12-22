@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
+from threading import local
 
 from .contracts import IntegrationUnavailable
 from .store import TradeConflict, encode
@@ -34,6 +36,7 @@ class PostingRoster:
         self.trade = trade
         self.store = trade.store
         self.reader = reader
+        self._local = local()
 
     @property
     def configured(self):
@@ -102,10 +105,33 @@ class PostingRoster:
         return ["wecom", route["scope"], route["account_id"], route["binding_id"]]
 
     def _native_members(self, route, revision, identity=None):
+        snapshot = getattr(self._local, "snapshot", None)
+        if snapshot is not None:
+            return snapshot.get((_digest(route), revision, identity))
         try:
             return self._proof(route, self.reader(dict(route)), revision, identity)
         except Exception:
             return None
+
+    @contextmanager
+    def membership_context(self, route, occurred_at):
+        """Fetch member proofs outside the writer lock; never cache employee decisions."""
+        if getattr(self._local, "snapshot", None) is not None:
+            yield
+            return
+        snapshot = {}
+        epoch = self.trade.group_whitelist.epoch(route, intake=True)
+        if epoch and type(occurred_at) in (int, float) and occurred_at > epoch["started_at"]:
+            revision, identity = epoch["binding_revision"], epoch.get("identity_revision")
+            current = self._native_members(route, revision, identity)
+            snapshot[(_digest(route), revision, identity)] = current
+            for group, members in self._legacy_groups(route, revision, identity, [(route, current)]):
+                snapshot[(_digest(group), revision, identity)] = members
+        self._local.snapshot = snapshot
+        try:
+            yield
+        finally:
+            del self._local.snapshot
 
     def _global_saved(self, route, revision, identity):
         coordinates = self._coordinates(route)

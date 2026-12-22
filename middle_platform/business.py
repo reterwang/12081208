@@ -6,7 +6,7 @@ import json
 import math
 import re
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -114,14 +114,18 @@ class TradeService:
         return bool(row.get("group_id") or isinstance(conversation, str) and conversation.startswith("R:"))
 
     @contextmanager
-    def _catalog_transaction(self):
+    def _catalog_transaction(self, *, native_event=None, fresh=False):
         catalog_context = getattr(self.group_whitelist, "catalog_context", None)
         if catalog_context is None:
             with self.store.transaction():
                 yield
             return
-        with catalog_context():
-            with self.store.transaction():
+        with catalog_context(fresh=True) if fresh else catalog_context():
+            membership = nullcontext()
+            if (native_event and self.group_whitelist.native and native_event.get("group_id")
+                    and native_event.get("sender_id") and not is_wecom_recovery(native_event)):
+                membership = self.posting.roster.membership_context(_coordinates(native_event), native_event.get("occurred_at"))
+            with membership, self.store.transaction():
                 yield
 
     def _input_epoch(self, event):
@@ -139,14 +143,17 @@ class TradeService:
     def wecom_onboarding_probe(self, probe):
         if not self.group_whitelist.native:
             raise IntegrationUnavailable("native group onboarding is not configured")
-        with self._catalog_transaction():
-            route = _coordinates(probe)
-            sender, occurred = probe.get("sender_id"), probe.get("occurred_at")
-            if (set(probe) != set(route) | {"type", "sender_id", "occurred_at"} or not valid_id(sender)
-                    or not all(valid_id(value) for value in route.values()) or route["scope"] != self.store.scope
-                    or not route["group_id"].startswith("R:") or type(occurred) is not int
-                    or not 0 < occurred <= self.clock() + 5):
-                raise ValueError("invalid native onboarding verification")
+        route = _coordinates(probe)
+        sender, occurred = probe.get("sender_id"), probe.get("occurred_at")
+        if (set(probe) != set(route) | {"type", "sender_id", "occurred_at"} or not valid_id(sender)
+                or not all(valid_id(value) for value in route.values()) or route["scope"] != self.store.scope
+                or not route["group_id"].startswith("R:") or type(occurred) is not int
+                or not 0 < occurred <= self.clock() + 5):
+            raise ValueError("invalid native onboarding verification")
+        eligible = occurred > self.native_started_at and self.clock() - occurred <= NATIVE_MAX_INTAKE_DELAY
+        with self._catalog_transaction(native_event=probe if eligible else None, fresh=True):
+            if self.group_whitelist._catalog() is None:
+                return {**probe, "status": "directory_unavailable", "epoch": None}
             epoch = self.group_whitelist.epoch(route, intake=True)
             if not epoch:
                 return {**probe, "status": "not_active", "epoch": None}
@@ -200,7 +207,7 @@ class TradeService:
             return True
         if sending and self.group_whitelist.mode != "production":
             return False
-        with self._catalog_transaction():
+        with self._catalog_transaction(native_event=event if sending else None, fresh=sending):
             epoch = self._input_epoch(event)
             if epoch is None or expected_epoch is not None and epoch != expected_epoch:
                 return False
@@ -299,7 +306,7 @@ class TradeService:
         self._validate_event(event)
         original = {field: value for field, value in event.items() if field != "delivery_mode"}
         recovered = is_wecom_recovery(event)
-        with self._catalog_transaction():
+        with self._catalog_transaction(native_event=event, fresh=True):
             prior = self.store.event_record(event["event_id"])
             if prior:
                 previously_saved = {field: value for field, value in prior["payload"].items() if field != "delivery_mode"}
@@ -309,6 +316,8 @@ class TradeService:
                     raise TradeConflict("event identity was reused with different content")
                 return {**prior["result"], "duplicate": True}
             group_work = self.group_whitelist.managed and event["type"] != "catalog.changed" and self._group_related(event)
+            if group_work and self.group_whitelist.native and self.group_whitelist._catalog() is None:
+                raise IntegrationUnavailable("native group directory temporarily unavailable")
             epoch = self._input_epoch(event) if group_work else None
             if epoch and self.group_whitelist.native and self.clock() - event["occurred_at"] > NATIVE_MAX_INTAKE_DELAY:
                 epoch = None
@@ -673,7 +682,7 @@ class TradeService:
                 batch["recognition_finished_at"] = self.clock()
             if not isinstance(recognition, dict) or not isinstance(recognition.get("intents"), list):
                 raise ValueError("recognition must contain intents")
-            with self._catalog_transaction():
+            with self._catalog_transaction(native_event=batch["events"][0]):
                 if not self._same_batch_version(batch):
                     return
                 if not self.group_work_current(batch):
@@ -687,7 +696,7 @@ class TradeService:
         if intake.get("status") == "needs_review":
             fallback_mode, fallback_model = self._purchase_fallback(intake, alliance=self.alliance_recall is not None)
             source = self._assistant_source(batch) if fallback_mode else None
-            with self._catalog_transaction():
+            with self._catalog_transaction(native_event=batch["events"][0]):
                 if not self._same_batch_version(batch):
                     return
                 if source and (not batch.get("purchase_guard") or self._turn_current(batch)):
@@ -739,7 +748,7 @@ class TradeService:
         for index, intent in enumerate(batch["recognition"]["intents"]):
             key = f"intent:{batch['id']}:{batch.get('recognition_revision', 0)}:{index}"
             refresh = None
-            with self._catalog_transaction():
+            with self._catalog_transaction(native_event=batch["events"][0]):
                 if not self._same_batch_version(batch):
                     return
                 if not self.group_work_current(batch):

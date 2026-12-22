@@ -721,13 +721,13 @@ def test_dispatch_verification_uses_one_scoped_group_catalog(tmp_path):
     entries = []
 
     @contextmanager
-    def catalog_context():
-        entries.append(True)
+    def catalog_context(*, fresh=False):
+        entries.append(fresh)
         yield
 
     harness.service.group_whitelist.catalog_context = catalog_context
     harness.recall._verify_dispatch(record)
-    assert len(entries) == 1
+    assert entries == [True]
 
 
 def test_send_due_passes_recommendation_order_into_collection(tmp_path):

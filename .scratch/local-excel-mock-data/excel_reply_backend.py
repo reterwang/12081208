@@ -7,10 +7,12 @@ import json
 import logging
 from pathlib import Path
 import threading
+import time
 
 import local_reply_backend
 from main_backend import _absolute, doris_settings
 from middle_platform import server
+from middle_platform.alliance_echo import PurchaseEchoMonitor
 from middle_platform.alliance_shortlink import AllianceShortlinkClient
 from middle_platform.alliance_weiling import alliance_outbound
 from middle_platform.alliance_onsale import AllianceOnsalePool
@@ -37,6 +39,7 @@ USER_CONFIG = {
     "multigroup_workers": 8,
     "multigroup_batch_limit": 20,
     "multigroup_lease_seconds": 1800,
+    "group_directory_cache_seconds": 2.0,
     "alliance_recommendation_model": DEEPSEEK_FLASH_MODEL,
     "alliance_workers": 8,
     "alliance_send_workers": 4,
@@ -202,6 +205,7 @@ class MultigroupSupplyRunner:
         self._running = {}
         self._maintenance = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="trade-maintenance")
         self._maintenance_job = None
+        self.echo_monitor = None
 
     @property
     def store(self):
@@ -308,16 +312,21 @@ class MultigroupSupplyRunner:
     def _submit_batches(self):
         capacity = self.workers if self.alliance is not None else self.limit
         reserve = int(self.alliance is not None and capacity > 1)
-        self.store.recover_batch_work(running=self._running)
         if len(self._running) >= capacity:
             return
+        self.store.recover_batch_work(running=self._running)
         submitted = 0
-        for key, batch_id, priority in self.store.pending_batch_work():
+        for key, batch_id, priority in self.store.pending_batch_work(started_after=self.service.native_started_at):
             if submitted >= self.limit or len(self._running) >= capacity - (0 if priority else reserve):
                 break
+            if not priority and self.alliance is not None and self._batch_wake.is_set():
+                with self._deadline_lock:
+                    if any(deadline <= self.service.clock() for deadline in self._batch_deadlines.values()):
+                        break
             if key in self._running:
                 continue
-            with self.store.transaction():
+            started = time.monotonic()
+            with self.service._catalog_transaction():
                 batch = self.store.get("batch", batch_id)
                 if (not batch or batch["state"] not in {"waiting", "processing"} or batch.get("human_paused")
                         or self.service._work_key(batch) != key or not self.eligible(batch)):
@@ -325,6 +334,8 @@ class MultigroupSupplyRunner:
                 action = self.store.claim(key, lease_seconds=self.lease_seconds)
                 if not action:
                     continue
+                if priority:
+                    batch["claim_ms"] = round(1000 * (time.monotonic() - started))
                 batch = self.store.put("batch", batch_id, {**batch, "state": "processing"})
             self._running[key] = self._executor.submit(self._process_claimed, batch, key, action)
             if self.alliance is not None:
@@ -368,6 +379,11 @@ class MultigroupSupplyRunner:
                 server.LOGGER.exception("Doris multigroup supply polling failed; no replay was attempted")
 
     def _maintain(self):
+        if self.echo_monitor is not None:
+            try:
+                self.echo_monitor.reconcile(self.service.clock())
+            except Exception as error:
+                server.LOGGER.warning("Purchase echo check unavailable: %s", type(error).__name__)
         self.service.group_product_posts.maintain()
         if self.service.clock() >= self.next_repair_at:
             for group_id in self._managed_production_groups():
@@ -410,13 +426,16 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
     if type(purchase_arrival_enabled) is not bool:
         raise ValueError("local purchase arrival requires an explicit boolean")
     group_directory = None
+    directory_reader = None
     if members_reader is None:
         from wecom_members import WeComMembers
 
         reader = WeComMembers(config["members_options"])
         members_reader = lambda route: reader(route, force_refresh=True)
         if config["native"]:
-            group_directory = reader.group_directory
+            directory_reader = WeComMembers({"group_directory_cache_seconds": USER_CONFIG["group_directory_cache_seconds"],
+                                            **config["members_options"]})
+            group_directory = directory_reader.group_directory
     deployment = json.loads(Path(filename).read_text(encoding="utf-8-sig"))
     alliance = alliance_settings(deployment, filename)
     shortlink = shortlink_settings(deployment)
@@ -424,6 +443,9 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
                                                  group_directory=group_directory,
                                                  recognizer=recognizer, start_worker=False)
     service = application.extensions["trade_service"]
+    if directory_reader is not None:
+        service.group_whitelist.refresh_reader = lambda: directory_reader.group_directory(force_refresh=True)
+        application.extensions["native_readers"] = {"directory": directory_reader, "members": reader}
     manager = application.extensions["workbench_bridge"]
     previous_backend = service.backend
     backend = object.__new__(DorisIdentityBackend)
@@ -455,7 +477,7 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
             return None
         return fallback or {**config["route"], "group_id": group_id}
 
-    def directory_reader(group_id):
+    def supply_directory(group_id):
         try:
             route = group_route(group_id)
             if not route:
@@ -466,7 +488,7 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
             return {}
 
     bridge = SupplyBridge(service.store, service.clock, aes_key_hex=doris["aes_key"],
-        member_reader=backend.member_rows, directory_reader=directory_reader)
+        member_reader=backend.member_rows, directory_reader=supply_directory)
     backend.supply_backend = DorisSupplyBackend(client, bridge, service.clock,
         catalog=getattr(service.recognizer, "catalog", None), whitelist=service.group_whitelist,
         shortlink=shortlink.get("client"))
@@ -510,6 +532,10 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
                                     limit=USER_CONFIG["multigroup_batch_limit"],
                                     lease_seconds=USER_CONFIG["multigroup_lease_seconds"])
     service.run = runner.run
+    if outbound is not None and config["members_options"].get("native_instance"):
+        options = config["members_options"]
+        database = Path(options["runtime_state_file"]).parent.parent / "customer_service.db"
+        runner.echo_monitor = PurchaseEchoMonitor(service.store, database, options["route"], service.posting.started_at)
     runner.recover_stale()
     previous_guard = service.store.action_guard
 
@@ -535,6 +561,7 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
         if request.path == "/healthz" and response.status_code == 200 and response.is_json:
             response.set_data(application.json.dumps({**response.get_json(),
                 "local_doris_source": application.extensions["local_doris_source"],
+                "native_reads": {name: source.metrics() for name, source in application.extensions.get("native_readers", {}).items()},
                 "alliance_onsale": service.alliance_recall.status() if service.alliance_recall else {"enabled": False},
                 "alliance_shortlink": application.extensions["alliance_shortlink"]}))
         return response

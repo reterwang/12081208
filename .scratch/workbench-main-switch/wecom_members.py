@@ -32,6 +32,7 @@ USER_CONFIG = {
     "max_members": 1000,
     "max_groups": 256,
     "native_groups": False,
+    "group_directory_cache_seconds": 0.0,
     "timeout": 5,
     "min_join_time": 946684800,
     "read": False,
@@ -295,6 +296,12 @@ class WeComMembers:
         self.native_groups, self.max_groups = settings["native_groups"], settings["max_groups"]
         if type(self.native_groups) is not bool or type(self.max_groups) is not int or not 1 <= self.max_groups <= 256:
             raise ValueError("invalid native group directory configuration")
+        self.group_directory_cache_seconds = settings["group_directory_cache_seconds"]
+        if (isinstance(self.group_directory_cache_seconds, bool)
+                or not isinstance(self.group_directory_cache_seconds, (int, float))
+                or not math.isfinite(self.group_directory_cache_seconds)
+                or not 0 <= self.group_directory_cache_seconds <= 10):
+            raise ValueError("native group directory cache must be between 0 and 10 seconds")
         self.cache_seconds, self.timeout = settings["cache_seconds"], settings["timeout"]
         if (isinstance(self.cache_seconds, bool) or not isinstance(self.cache_seconds, (int, float))
                 or not math.isfinite(self.cache_seconds) or not 0 <= self.cache_seconds <= 10
@@ -320,7 +327,13 @@ class WeComMembers:
         self.clock, self.monotonic = clock, monotonic
         self._lock = threading.Lock()
         self._cache = None
+        self._group_directory_cache = None
         self._live_client_cache = None
+        self._metrics = {"directory_reads": 0, "directory_hits": 0, "directory_ms": 0,
+                         "roster_reads": 0, "roster_ms": 0, "lock_wait_ms": 0, "errors": 0}
+
+    def metrics(self):
+        return dict(self._metrics)
 
     def _registration(self):
         lookup = {"scrm_port": self.native_instance["listen_port"]} if self.native_instance else {}
@@ -374,9 +387,9 @@ class WeComMembers:
         probed = probe_live_clients(self.endpoint, self.route["account_id"], self.timeout,
                                     max_client_id=self.max_client_id, workers=self.probe_workers,
                                     post=self.post)
-        self._live_client_cache = (self.monotonic(), probed)
         if probed is None:
             raise MembersUnavailable("native account is not in the live V0 directory")
+        self._live_client_cache = (self.monotonic(), probed)
         return probed
 
     def _command(self, command_type, data):
@@ -502,12 +515,22 @@ class WeComMembers:
             raise MembersUnavailable("native group count is invalid")
         return rows, more, metadata
 
-    def group_directory(self):
+    def group_directory(self, *, force_refresh=False):
         if not self.native_groups:
             raise MembersUnavailable("native group directory is not configured")
+        waiting = time.monotonic()
         with self._lock:
+            started = time.monotonic()
+            self._metrics["lock_wait_ms"] += round((started - waiting) * 1000)
             try:
                 before = self._binding()
+                if (not force_refresh and self._group_directory_cache is not None
+                        and self._group_directory_cache[1] == before
+                        and 0 <= self.monotonic() - self._group_directory_cache[0] < self.group_directory_cache_seconds):
+                    self._metrics["directory_hits"] += 1
+                    return deepcopy(self._group_directory_cache[2])
+                self._group_directory_cache = None
+                self._metrics["directory_reads"] += 1
                 self._verify_account()
                 catalog, pagination = {}, None
                 page_num = 1
@@ -537,24 +560,33 @@ class WeComMembers:
                 self._verify_account()
                 if self._binding() != before:
                     raise MembersUnavailable("native groups or binding changed during directory read")
-                return list(catalog.values())
-            except MembersUnavailable:
-                raise
-            except Exception:
+                entries = list(catalog.values())
+                self._group_directory_cache = (self.monotonic(), before, deepcopy(entries))
+                return entries
+            except Exception as error:
+                self._metrics["errors"] += 1
+                self._group_directory_cache = self._live_client_cache = None
+                if isinstance(error, MembersUnavailable):
+                    raise
                 raise MembersUnavailable("native group directory is unavailable") from None
+            finally:
+                self._metrics["directory_ms"] += round((time.monotonic() - started) * 1000)
 
     def __call__(self, route, *, force_refresh=False):
         return self.read(route, force_refresh=force_refresh)
 
     def read(self, route, *, force_refresh=False):
+        waiting = time.monotonic()
         with self._lock:
+            started = time.monotonic()
+            self._metrics["lock_wait_ms"] += round((started - waiting) * 1000)
             try:
                 if (not isinstance(route, dict) or route.keys() != ROUTE_FIELDS
                         or any(route[field] != self.route[field] for field in ROUTE_FIELDS - {"group_id"})
                         or not _identifier(route["group_id"]) or not route["group_id"].startswith("R:")
                         or len(route["group_id"]) <= 2 or not self.native_groups and route != self.route):
                     raise MembersUnavailable("native roster route is not authorized")
-                if force_refresh:
+                if force_refresh and not self.native_instance:
                     self._live_client_cache = None
                 before = self._binding()
                 if self._cache is not None and not force_refresh:
@@ -562,6 +594,7 @@ class WeComMembers:
                     if cached_binding == before and cached["route"] == route and 0 <= self.monotonic() - cached_at < self.cache_seconds:
                         return deepcopy(cached)
                 self._cache = None
+                self._metrics["roster_reads"] += 1
                 self._verify_account()
                 members = self._members(route)
                 self._verify_account()
@@ -574,10 +607,13 @@ class WeComMembers:
                     self._cache = (self.monotonic(), before, deepcopy(result))
                 return result
             except Exception as exc:
-                self._cache = None
+                self._metrics["errors"] += 1
+                self._cache = self._live_client_cache = self._group_directory_cache = None
                 if isinstance(exc, MembersUnavailable):
                     raise
                 raise MembersUnavailable("current native roster is unavailable") from None
+            finally:
+                self._metrics["roster_ms"] += round((time.monotonic() - started) * 1000)
 
 
 def main(argv=None):

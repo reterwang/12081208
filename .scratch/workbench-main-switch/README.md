@@ -51,7 +51,7 @@ JSON 货盘用于模拟小程序查询，固定指纹且每次读取复核。样
 
 ### 已有部署的重复发布
 
-不要重新运行上一版按提交号命名的一次性升级脚本。`managed_release.py` 面向 Windows 上已有的本机管理员工作台和独立源码 SCRM，要求运行工具的 Python 已安装 `psutil`，工作台子进程仍用原部署的解释器。SCRM 代码由独立仓库交付；当前提交、工作树、进程和启动回执均与目标匹配才跳过，版本不一致则在停机前要求先独立发布。不切 SCRM 分支、不重启 SCRM 或回调、不清空旧名单。
+不要重新运行上一版按提交号命名的一次性升级脚本。`managed_release.py` 面向 Windows 上已有的本机管理员工作台和独立源码 SCRM，要求运行工具的 Python 已安装 `psutil`，工作台子进程仍用原部署的解释器。默认不重启 SCRM；当前提交、工作树、进程和启动回执均与目标匹配才跳过。需要同时更新两边时，按下述配对流程执行。不切 SCRM 分支、不重启共享回调、不清空旧名单。
 
 每次在仓库外准备一份私有 JSON。下列字段是示例，提交必须替换为完整已审核 SHA；`scrm_receipt` 是实际进程的启动回执（`commit`、`port`、`pid`、`started_at` 为进程创建的 Unix 时间秒）。实例重启后不能复用旧回执。不要在清单中加入凭据。
 
@@ -70,6 +70,10 @@ JSON 货盘用于模拟小程序查询，固定指纹且每次读取复核。样
 ```powershell
 python -B -X utf8 .scratch/workbench-main-switch/managed_release.py --manifest C:/example/private/release.json
 ```
+
+- 双端配对只适用于已经原生接入的 `18083`，沿用 `18079` 回调进程。先分别核对两端合并和部署授权；清单中的 `scrm_repository`、`scrm_receipt` 仍指向**当前运行实例**，两个 `*_commit` 是目标完整提交。用现有 SCRM 解释器在上述命令中追加 `--scrm-source <另一份干净的 SCRM main 检出绝对路径>` 预检；确认后以相同参数追加 `--apply`。两份 SCRM 源码路径均须保留；该流程不修改或切换现有 Git 工作树。不得直接运行 SCRM 子脚本。
+- 配对发布在持有同一把发布锁时检查账号、运行目录、管理器版本、原库与交接队列。只停止核实过的绑定子进程，用账号管理器 `start_scrm` 启动并核验无正文 `scrm.handoff.probe` 后再切工作台。以新发布目录 `manifest.json` 为后续入口。失败时先核实工作台已回退、队列空闲和进程归属，再通过管理器恢复原版，使用 `restored-manifest.json`；归属不明时停下人工复核，不覆盖业务库。
+- 发布前在独立解释器进程设置 `Q13_WECOM_SCRM_SOURCE_DIR` 指向配套源码的 `scrm106` 子目录，运行 `python -B -m pytest -q .scratch/stability-startup/test_pair.py`。只用合成回调和进程内工作台，不走真实网络。不要与载入内置 SCRM 的测试混用同一解释器。
 
 - 默认只预检：临时解包目标 Git 快照，校验现有回执、文件、服务、原库和绑定，读取原生群和已授权群的成员，内存演练授权变化，运行前后端 `--check` 后清理临时目录。`preflight_only` 不等于发布成功；`idle` 仅为当时的观察，`matches_tracking_main` 仅比较本地远端跟踪引用。未选群不增加权限，现有开关、启用时间、撤销状态不应变化。
 - 另获部署授权、协调停止人工改配置后，使用已核对的干净 `origin/main` 检出和对应提交，在同一命令后加 `--apply`。实际执行会重新读取远端 `main`，拒绝并发发布；`--timeout` 默认 60 秒，空闲窗口内才切换。两端均已到位返回 `already_current`，不重复保存或重启。发布进程仅管理固定工作台端口，原 `TRADE_DATA_DIR` 必须是绝对路径且两库均在。

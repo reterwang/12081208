@@ -1,5 +1,6 @@
 """Offline alliance intake, priority and source selection checks."""
 from dataclasses import replace
+import sqlite3
 from pathlib import Path
 from threading import Condition, Event
 from unittest.mock import Mock, call
@@ -9,6 +10,7 @@ import pytest
 from middle_platform.alliance_recall import REPLY_KIND, AllianceDemandRecall
 from middle_platform.inbound import WECOM_RECOVERY_MODE
 from middle_platform.recognition import CatalogTradeRecognizer
+from middle_platform.store import TradeConflict
 from tests.test_alliance_recall import GROUP, Pool
 from tests.test_catalog_purchase_trade import ScriptedModel, catalog, tool_call
 from tests.test_group_posting_compliance import forbid_network
@@ -391,6 +393,58 @@ def test_poll_dispatches_by_deadline_and_leaves_maintenance_on_its_own_clock(all
     runner.poll(4)
     assert activities == [("batch", 2), ("maintain", 4), ("batch", 5)]
     assert not runner._batch_deadlines
+
+
+def test_claim_reads_directory_once_without_a_sqlite_writer_and_rechecks_pause(alliance, runner):
+    receipt = alliance.trade.ingest(alliance.event("@侠客联盟-AI小助手 求购苹果17", sender=BUYER))
+    alliance.clock.advance(5)
+    reads = []
+
+    def read_catalog():
+        connection = alliance.store.connect()
+        try:
+            connection.execute("PRAGMA busy_timeout=50")
+            connection.execute("BEGIN IMMEDIATE")
+            connection.rollback()
+            reads.append(True)
+        except sqlite3.OperationalError:
+            reads.append(False)
+        finally:
+            connection.close()
+        batch = alliance.store.get("batch", receipt["batch_id"])
+        alliance.store.put("batch", receipt["batch_id"], {**batch, "human_paused": True})
+        return alliance.routes
+
+    alliance.trade.group_whitelist.reader = read_catalog
+    runner._submit_batches()
+    assert reads == [True]
+    assert not runner._running
+    assert alliance.store.action("process:" + receipt["batch_id"])["state"] == "queued"
+
+
+def test_native_dispatch_leaves_pre_restart_queue_untouched(alliance, runner):
+    previous = alliance.trade.ingest(alliance.event("@侠客联盟-AI小助手 求购苹果17", sender=BUYER))
+    alliance.clock.advance(6)
+    boundary = alliance.clock()
+    alliance.clock.advance(1)
+    fresh = alliance.trade.ingest(alliance.event("@侠客联盟-AI小助手 求购苹果16", sender=BUYER))
+    alliance.clock.advance(6)
+    assert previous["batch_id"] != fresh["batch_id"]
+    assert alliance.store.pending_batch_work(started_after=boundary) == [
+        ("process:" + fresh["batch_id"], fresh["batch_id"], True)]
+    assert alliance.store.action("process:" + previous["batch_id"])["state"] == "queued"
+
+
+def test_send_and_admin_review_do_not_trust_short_lived_directory(alliance):
+    whitelist = alliance.trade.group_whitelist
+    previous = whitelist.snapshot()
+    whitelist.refresh_reader = Mock(return_value=[])
+    assert not whitelist.permit(ROUTE, sending=True, purpose="demand_reply")
+    assert whitelist.refresh_reader.call_count == 1
+    with pytest.raises(TradeConflict):
+        whitelist.save({"selections": [], "expected_version": previous["version"],
+                        "route_revision": previous["route_revision"]}, "tester")
+    assert whitelist.refresh_reader.call_count == 2
 
 
 @pytest.mark.parametrize("outcome", ["recognized", "needs_review", "error", "resumed", "dismissed"])

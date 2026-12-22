@@ -46,6 +46,10 @@ class ReleaseBlocked(RuntimeError):
     pass
 
 
+class ListenerChanged(ReleaseBlocked):
+    pass
+
+
 def require(ok, message):
     if not ok:
         raise ReleaseBlocked(message)
@@ -58,8 +62,12 @@ def absolute(value):
 
 
 def git(repository, *args):
-    return subprocess.run(["git", "-C", str(repository), *args], capture_output=True, check=True, timeout=60,
-                          env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}).stdout
+    try:
+        return subprocess.run(["git", "-C", str(repository), *args], capture_output=True, check=True, timeout=60,
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}).stdout
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        component = "workbench" if repository == ROOT else "SCRM"
+        raise ReleaseBlocked(f"{component} git {args[0]} failed: {type(error).__name__}") from error
 
 
 def actions(manifest, current, scrm_commit, native):
@@ -90,15 +98,31 @@ def request(port, path, timeout, *, payload=None, client=None):
         return response.read() if path == "/ui" else json.load(response)
 
 
-def listener(port):
+def listeners(port):
     try:
         import psutil
     except ImportError:
         raise ReleaseBlocked("the release interpreter requires psutil") from None
+    return [row for row in psutil.net_connections("tcp") if row.status == "LISTEN" and row.laddr.port == port]
 
-    rows = [row for row in psutil.net_connections("tcp") if row.status == "LISTEN" and row.laddr.port == port]
+
+def listener(port):
+    rows = listeners(port)
     require(len(rows) == 1 and rows[0].laddr.ip == "127.0.0.1", f"unverified listener on {port}")
+    import psutil
     return psutil.Process(rows[0].pid)
+
+
+def wait_port_release(port, owner_pid, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        rows = listeners(port)
+        if rows and (len(rows) != 1 or rows[0].pid != owner_pid or rows[0].laddr.ip != "127.0.0.1"):
+            raise ListenerChanged(f"listener owner changed on {port}; reconcile before resuming")
+        if not rows and not port_open(port):
+            return
+        require(time.monotonic() < deadline, f"prior listener still occupied on {port}")
+        time.sleep(0.1)
 
 
 def owners(runtime, config):
@@ -119,10 +143,11 @@ def owners(runtime, config):
 
 
 def stop(verified):
-    for child, parent in verified.values():
+    for name, (child, parent) in verified.items():
         child.terminate()
         child.wait(timeout=10)
         parent.wait(timeout=10)
+        wait_port_release(PORTS[name][0], child.pid, 10)
 
 
 def atomic(path, content):
@@ -338,8 +363,8 @@ def paired_scrm(previous, target, manifest, options, directory, database):
         check_idle(database, current.database, current.counts())
         shared_callback(previous)
         check_account(manager._operable_account(binding))
-        manager.runtime.stop(account["principal_id"], binding, expected_executable=sys.executable)
-        require(not port_open(previous.port), "SCRM listener still occupied")
+        result = manager.runtime.stop(account["principal_id"], binding, expected_executable=sys.executable)
+        require(result.get("alive") is False, "SCRM stop incomplete; reconcile managed account before resuming")
 
     def launch(root, commit, prefix):
         manager.install_dir = root / "scrm106"
@@ -365,16 +390,20 @@ def paired_scrm(previous, target, manifest, options, directory, database):
     stop_instance(previous)
     current = None
     try:
+        wait_port_release(previous.port, previous.receipt["pid"], previous.timeout)
         current, paired = launch(target, manifest["scrm_commit"], "target")
         current.verify(True)
         atomic(directory / "manifest.json", json.dumps(paired).encode())
         yield current
+    except ListenerChanged:
+        raise
     except BaseException:
         require(read_json(absolute(manifest["runtime"]) / "deployment.json") == old,
                 "workbench rollback incomplete; reconcile both owners before changing SCRM")
         if current is not None:
             stop_instance(current)
-        require(not port_open(previous.port), "SCRM listener changed; reconcile before rollback")
+            wait_port_release(previous.port, current.receipt["pid"], previous.timeout)
+        require(not listeners(previous.port) and not port_open(previous.port), "SCRM listener changed; reconcile before rollback")
         require(git(previous.root, "rev-parse", "HEAD").decode().strip() == previous.receipt["commit"]
                 and not git(previous.root, "status", "--porcelain", "--untracked-files=no"), "prior SCRM source changed")
         restored, prior = launch(previous.root, previous.receipt["commit"], "restored")

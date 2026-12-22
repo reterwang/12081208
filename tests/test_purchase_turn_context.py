@@ -16,7 +16,7 @@ from middle_platform.doris_supply import EXTERNAL_VIEW, DorisSupplyBackend
 from middle_platform.phone_catalog import PhoneCatalog
 from middle_platform.recognition import CatalogTradeRecognizer
 from middle_platform.wecom_group_outbound import WeComGroupOutbound
-from tests.test_alliance_recall import QILIN_GROUP_NAME, completion
+from tests.test_alliance_recall import QILIN_GROUP_NAME, completion as model_completion
 from tests.test_alliance_recall_flow import SyntheticDoris
 from tests.test_catalog_purchase_trade import ScriptedModel, tool_call
 from tests.test_group_posting_compliance import forbid_network
@@ -96,7 +96,7 @@ class Conversation(WhitelistHarness):
         if self.demand["state"] == "cancelled":
             return self.demand
         assert self.pool.refresh()["available"]
-        self.recall.endpoint = ScriptedModel(*(completion(json.dumps(reply)) for reply in
+        self.recall.endpoint = ScriptedModel(*(model_completion(json.dumps(reply)) for reply in
             (list(replies) or [{"selected": selected}, {"reply": "无法核验9999999"}, {"reply": "无法核验9999999"}])))
         record = self.recall.check(self.demand, ROUTE)
         if send:
@@ -521,14 +521,47 @@ def test_same_stream_queued_by_ingress_order_and_manual_change_during_recognitio
     assert not chat.recall.send_due()
 
 
-def test_explicit_hard_limit_and_unverified_coverage_never_suggest_a_price(chat):
+def test_explicit_hard_limit_stays_locked_but_partial_listing_can_support_a_price_question(chat):
     chat.doris.external("101", "iPhone 15 Pro 256G", price=520000)
     first = chat.ask("15Pro 256G 预算不能超过5000", buy("15Pro", capacity="256G", price_max=5000))
     assert not first["purchase_question"] and "5200" not in first["text"]
     chat.doris.external("102", "iPhone 15 Pro", price=450000)
     partial = chat.ask("再帮我找15Pro 256G 预算5000以内", buy("15Pro", capacity="256G", price_max=5000))
     assert partial["state"] == "partial" and "无法核实" in partial["text"]
-    assert not partial["purchase_question"] and not chat.post.called
+    assert partial["purchase_question"]["field"] == "price_max"
+    assert partial["purchase_question"]["target"] == 5200
+    assert not chat.post.called
+
+
+def test_field_locks_only_block_changes_to_that_field(chat):
+    from middle_platform.purchase_guidance import locked_fields
+
+    assert locked_fields("只要白色，预算1000以内") == {"color"}
+    assert locked_fields("预算不能超过5000") == {"price_max"}
+    assert locked_fields("只要白色，预算不能超过5000") == {"color", "price_max"}
+
+
+def test_recommendation_can_select_a_supported_nonfirst_adjustment(chat):
+    chat.doris.external("101", "iPhone 15 Pro 256G 蓝色", price=360000)
+    chat.doris.external("102", "iPhone 15 Pro 256G 白色", price=520000)
+    result = chat.ask("15Pro 256G 白色 5000以内，其他颜色先问我", buy("15Pro", capacity="256G", color="白色", price_max=5000),
+                      replies=[{"selected": [0]}, {"index": 1}, {"reply": "同款还有蓝色的，颜色能考虑吗？"}])
+    assert result["purchase_question"]["field"] == "color"
+    assert result["purchase_question"]["target"] == "蓝色"
+    assert "蓝色" in result["text"]
+
+
+@pytest.mark.parametrize("request_text,expected", [
+    ("15Pro 256G 只要白色 5000以内", "price_max"),
+    ("15Pro 256G 白色 预算不能超过5000", "color"),
+])
+def test_hard_limit_on_one_field_keeps_other_evidence_based_adjustments(chat, request_text, expected):
+    chat.doris.external("101", "iPhone 15 Pro 256G 蓝色", price=360000)
+    chat.doris.external("102", "iPhone 15 Pro 256G 白色", price=520000)
+    result = chat.ask(request_text, buy("15Pro", capacity="256G", color="白色", price_max=5000), replies=[
+        {"selected": [0]}, {"index": 0}, {"reply": "能考虑这个调整吗？"}])
+    assert result["purchase_question"]["field"] == expected
+    assert not chat.post.called
 
 
 def test_brand_choice_retains_explicit_grade_and_capacity_across_two_questions(chat):

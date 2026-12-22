@@ -14,6 +14,13 @@ _FOLDABLES = {"华为": r"Mate\s*X|Pocket|Pura\s*X|nova\s*Flip", "三星": r"Z\s
 _GRADE_ORDER = {"充新": 0, "靓机": 1, "小靓": 2, "小花靓": 3, "小花": 4, "大花": 5}
 _FAULTS = re.compile(r"无法|不开机|不能开机|不充电|主板故障|变形|彩斑|黑斑|漏液|外碎|屏碎|摄像异常|进水|配件机|报废")
 _LOCKED = re.compile(r"只要|限于|必须|只收|只看|非.+不可|不要|不接受|一分不加|不加价|不考虑|不(?:能)?超过|不超预算|预算不变|不议价|不(?:能)?低于|封顶|硬性")
+_LOCK_PATTERNS = {
+    "color": re.compile(r"(?:只要|只收|只看|必须是|不要|不接受|不考虑)\s*(?:其他|别的|换)?\s*(?:白|黑|蓝|金|银|粉|紫|绿|灰|红|黄|橙|原色|沙漠色|钛金属)[色款]?|(?:只要|只收|只看)\s*(?:原色|颜色不变)"),
+    "price_max": re.compile(r"(?:预算|价格|价位|单台|最高|封顶).{0,10}(?:不能超过|不超过|不超|最多|上限|不加|不能加)|(?:不能超过|不超过|不超|封顶|不加价).{0,8}(?:预算|价格|\d{3,6})"),
+    "battery_min": re.compile(r"(?:电池|电效).{0,10}(?:只要|至少|最低|不低于|必须|不接受|不考虑|不能低于)|(?:只要|必须|至少|不低于).{0,8}\d{2,3}\s*(?:电|%)"),
+    "condition": re.compile(r"(?:成色|机况).{0,10}(?:只要|必须|不接受|不考虑|不能低于|不低于)|(?:只要|必须).{0,8}(?:靓机|充新|小靓|小花靓)"),
+    "capacity": re.compile(r"(?:容量|内存).{0,10}(?:只要|必须|不能|不接受|不考虑)|(?:只要|必须).{0,8}\d{2,4}\s*[Gg]"),
+}
 _BUY_PREFIX = re.compile(r"^(?:请|麻烦)?(?:我|给我|帮我)?想?(?:求购|求|收|找|要|买|需要|谁有|有没有)\s*(?:[一两\d]*台|一个|个)?\s*")
 
 
@@ -137,6 +144,11 @@ def alternative(field, original, candidates, listings):
 
 def adjustment_locked(request):
     return bool(_LOCKED.search(request))
+
+
+def locked_fields(request):
+    """Return only purchase constraints explicitly marked as non-negotiable."""
+    return {field for field, pattern in _LOCK_PATTERNS.items() if pattern.search(request)}
 
 
 def short_answer(evidence):

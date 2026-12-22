@@ -1,6 +1,6 @@
 """Bounded purchase conversations, tied to verified sources and quote receipts."""
 
-from .purchase_guidance import adjustment_locked
+from .purchase_guidance import locked_fields
 from .wecom_group_outbound import WeComGroupOutbound, outbound_key
 from .wecom_group_whitelist import route_key
 
@@ -71,7 +71,8 @@ def resume(store, dialog, demand, guard):
                 identity = {"unresolved_identity": question}
     return {"filters": demand["filters"], "history": history, "questions": questions, "pending": pending,
             **identity,
-            "unresolved": bool(demand.get("clarify_requested")), "locked": turn["locked"],
+            "unresolved": bool(demand.get("clarify_requested")), "locked": bool(turn.get("locked")),
+            "locked_fields": list(turn.get("locked_fields", ())),
             "obstacle": turn.get("obstacle"), "browse": turn.get("browse"), "cheap_first": turn.get("cheap_first", False)}
 
 
@@ -103,8 +104,13 @@ def advance(store, guard, demand, previous, decision, text):
     old = previous.get("filters", {})
     changed = sorted(key for key in old.keys() | demand["filters"].keys() if old.get(key) != demand["filters"].get(key))
     questions = previous.get("questions", [])
+    locks = set(previous.get("locked_fields", ()))
+    locks.update(locked_fields(text))
+    for field in tuple(locks):
+        if field in demand["filters"] and old.get(field) != demand["filters"].get(field):
+            locks.discard(field)
     turn = {"dialog_id": guard["id"], "source": guard["source"], "action": action, "changed": changed,
-            "questions": questions, "locked": bool(previous.get("locked") or adjustment_locked(text)),
+            "questions": questions, "locked": bool(previous.get("locked")), "locked_fields": sorted(locks),
             "stop_asking": bool(decision.get("stop_asking") or action in ("reject", "repeat", "cancel")
                                 or questions and not changed and action != "new" and not decision.get("choices")),
             "cheap_first": bool(previous.get("cheap_first") or decision.get("cheap_first"))}

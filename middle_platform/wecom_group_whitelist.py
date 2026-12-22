@@ -88,6 +88,7 @@ class WeComGroupWhitelist:
         self.native = native
         self.native_binding = dict(native_binding) if native_binding else None
         self._catalog_local = local()
+        self.refresh_reader = None
         if self.managed:
             entries = self._catalog()
             with self.store.transaction():
@@ -97,14 +98,14 @@ class WeComGroupWhitelist:
     def managed(self):
         return self.mode in MANAGED_MODES
 
-    def _catalog(self):
+    def _catalog(self, *, fresh=False):
         if not self.managed or self.reader is None:
             return None
         scoped = getattr(getattr(self, "_catalog_local", None), "entries", _CATALOG_NOT_FETCHED)
-        if scoped is not _CATALOG_NOT_FETCHED:
+        if scoped is not _CATALOG_NOT_FETCHED and (not fresh or getattr(self._catalog_local, "fresh", False)):
             return scoped
         try:
-            candidates = self.reader()
+            candidates = self.refresh_reader() if fresh and self.refresh_reader else self.reader()
         except Exception:
             return None
         if not isinstance(candidates, list) or len(candidates) > MAX_ROUTES:
@@ -132,18 +133,21 @@ class WeComGroupWhitelist:
         return dict(sorted(entries.items()))
 
     @contextmanager
-    def catalog_context(self):
+    def catalog_context(self, *, fresh=False):
         """Read the trusted catalog before a business transaction starts."""
         previous = getattr(self._catalog_local, "entries", _CATALOG_NOT_FETCHED)
-        if previous is not _CATALOG_NOT_FETCHED:
+        previous_fresh = getattr(self._catalog_local, "fresh", False)
+        if previous is not _CATALOG_NOT_FETCHED and (not fresh or previous_fresh):
             yield previous
             return
-        entries = self._catalog()
+        entries = self._catalog(fresh=fresh)
         self._catalog_local.entries = entries
+        self._catalog_local.fresh = fresh or self.refresh_reader is None
         try:
             yield entries
         finally:
-            del self._catalog_local.entries
+            self._catalog_local.fresh = previous_fresh
+            self._catalog_local.entries = previous
 
     def _revision(self, entries):
         return _digest([self.mode, entries])
@@ -290,10 +294,10 @@ class WeComGroupWhitelist:
             entries, _saved = self._current(entries)
             return {key: entry["route"] for key, entry in (entries or {}).items()}
 
-    def _authorized(self, route):
+    def _authorized(self, route, *, fresh=False):
         if not self.managed or not _route_valid(route, self.store.scope):
             return None, None
-        entries = self._catalog()
+        entries = self._catalog(fresh=fresh)
         with self.store.transaction():
             entries, saved = self._current(entries)
             key = route_key(route)
@@ -310,7 +314,7 @@ class WeComGroupWhitelist:
     def permit(self, route, *, sending=False, purpose=None):
         if not self.managed:
             return True
-        saved, key = self._authorized(route)
+        saved, key = self._authorized(route, fresh=sending)
         if not saved:
             return False
         toggles = saved["toggles"][key]
@@ -344,7 +348,7 @@ class WeComGroupWhitelist:
     def activate_sale(self, route, enabled, expected_version, actor):
         if type(enabled) is not bool:
             raise ValueError("启停请求无效")
-        entries = self._catalog()
+        entries = self._catalog(fresh=True)
         with self.store.transaction():
             entries, saved = self._current(entries)
             key = route_key(route) if _route_valid(route, self.store.scope) else None
@@ -434,7 +438,7 @@ class WeComGroupWhitelist:
         return selections, toggles, catalogs
 
     def save(self, payload, actor, *, available_catalogs=()):
-        entries = self._catalog()
+        entries = self._catalog(fresh=True)
         with self.store.transaction():
             entries, saved = self._current(entries)
             try:

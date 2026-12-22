@@ -145,7 +145,7 @@ class WeComMembersTests(unittest.TestCase):
             return {"code": 200, "type": 11038, "client": 1, "data": {"total_page": 2, "total": len(rooms),
                 "page_num": page, "page_size": size, "room_list": [] if incomplete and page == 2 else rooms[(page-1)*size:page*size]}}
 
-        reader = self.reader(native_groups=True)
+        reader = self.reader(native_groups=True, group_directory_cache_seconds=2)
         reader.post = post
         directory = reader.group_directory()
         assert [row["member_count"] for row in directory] == [3, None, 12]
@@ -154,11 +154,17 @@ class WeComMembersTests(unittest.TestCase):
         assert len({row["identity_revision"] for row in directory}) == 1
         assert all(row["route"]["account_id"] == ROUTE["account_id"] for row in directory)
         assert calls == [11035, 11035, 11038, 11038, 11035]
+        self.assertEqual(reader.group_directory(), directory)
+        self.assertEqual(calls, [11035, 11035, 11038, 11038, 11035])
+        self.registered["version"] += 1
+        refreshed = reader.group_directory()
+        self.assertEqual(calls[5:], [11035, 11038, 11038, 11035])
         assert reader(ROUTE)["binding_revision"] == route_revision(ROUTE)
-        assert reader(ROUTE)["binding_revision"] == directory[0]["binding_revision"]
+        assert reader(ROUTE)["binding_revision"] == refreshed[0]["binding_revision"]
         assert reader(ROUTE)["identity_revision"] == identity_revision(ROUTE)
-        assert reader(ROUTE)["identity_revision"] == directory[0]["identity_revision"]
+        assert reader(ROUTE)["identity_revision"] == refreshed[0]["identity_revision"]
         incomplete = True
+        self.monotonic += reader.group_directory_cache_seconds
         with self.assertRaises(MembersUnavailable):
             reader.group_directory()
         incomplete = False
@@ -168,8 +174,38 @@ class WeComMembersTests(unittest.TestCase):
         self.state["weling_user_id"] = ROUTE["account_id"]
         self.registered["version"] += 1
         updated = reader.group_directory()[0]
-        assert updated["binding_revision"] == directory[0]["binding_revision"]
-        assert updated["identity_revision"] == directory[0]["identity_revision"]
+        assert updated["binding_revision"] == refreshed[0]["binding_revision"]
+        assert updated["identity_revision"] == refreshed[0]["identity_revision"]
+
+    def test_native_group_directory_force_refresh_bypasses_short_cache(self):
+        room = {"conversation_id": ROUTE["group_id"], "room_name": "First"}
+        reader = self.directory_reader([{"has_more": False, "room_list": [room]}], group_directory_cache_seconds=2)
+        reader.group_directory()[0]["name"] = "Tampered"
+        room["room_name"] = "Changed"
+        self.assertEqual(reader.group_directory()[0]["name"], "First")
+        self.assertEqual(reader.group_directory(force_refresh=True)[0]["name"], "Changed")
+        self.assertEqual(reader.metrics()["directory_reads"], 2)
+        self.assertEqual(reader.metrics()["directory_hits"], 1)
+        self.state["online"] = False
+        with self.assertRaises(MembersUnavailable):
+            reader.group_directory()
+        self.state["online"] = True
+        room["room_name"] = "Recovered"
+        self.assertEqual(reader.group_directory()[0]["name"], "Recovered")
+
+    def test_managed_member_refresh_rechecks_profile_and_roster_without_rescanning_clients(self):
+        self.options["runtime_state_file"] = self.options["registry_db"].parent / "state" / "runtime-client.json"
+        self.registered["base_dir"] = str(self.options["registry_db"].parent)
+        reader = self.reader(native_groups=True, native_instance={"listen_port": 18083,
+                             "instance_id": self.registered["instance_id"]})
+        reader.registry_reader = lambda *args, **kwargs: deepcopy(self.registered)
+        reader(ROUTE, force_refresh=True)
+        self.provider.commands.clear()
+        reader(ROUTE, force_refresh=True)
+        self.assertEqual([entry["type"] for entry in self.provider.commands], [11035, 11040, 11040, 11035])
+        self.state["client_id"] = "2"
+        with self.assertRaises(MembersUnavailable):
+            reader(ROUTE, force_refresh=True)
 
     def directory_reader(self, pages, **options):
         def post(endpoint, payload, timeout):

@@ -622,6 +622,8 @@ class AllianceDemandRecall:
     @staticmethod
     def _timings(batch, source):
         timings = {}
+        if type(batch.get("claim_ms")) is int:
+            timings["claim_ms"] = batch["claim_ms"]
         for field, start, end in (
             ("ingress_ms", (source.get("payload") or {}).get("occurred_at"), source.get("created_at")),
             ("merge_ms", batch.get("last_ingested_at"), batch.get("quiet_at")),
@@ -1252,7 +1254,11 @@ class AllianceDemandRecall:
         def prepare():
             trace["started_at"] = self.service.clock()
             trace["retry"] = bool((self.store.get(self.outbound.kind, key) or {}).get("retries"))
-            return self._prepare(record, demand, key, trace, failures)
+            preparing = time.monotonic()
+            try:
+                return self._prepare(record, demand, key, trace, failures)
+            finally:
+                timings["prepare_ms"] = max(0, _elapsed(preparing) - timings["link_ms"])
 
         def verify():
             nonlocal quote_checked
@@ -1335,7 +1341,7 @@ class AllianceDemandRecall:
 
     def _verify_dispatch(self, record):
         catalog_context = getattr(self.service.group_whitelist, "catalog_context", None)
-        context = catalog_context() if callable(catalog_context) else None
+        context = catalog_context(fresh=True) if callable(catalog_context) else None
         if context is None or not hasattr(context, "__enter__"):
             context = nullcontext()
         with context:

@@ -520,6 +520,7 @@ def test_native_directory_roster_and_ingress_use_operating_binding_only(deployme
     before = [path.read_bytes() for path in files]
     now = int(time.time())
     live_client = 2
+    writers = []
 
     def post(endpoint, payload, timeout):
         assert payload["client"] == 2
@@ -530,6 +531,14 @@ def test_native_directory_roster_and_ingress_use_operating_binding_only(deployme
             return {"data": {**page, "has_more": False, "room_list": [
                 {"conversation_id": group, "nickname": group} for group in ("R:new", "R:off")]}}
         assert payload["type"] == 11040 and page["conversation_id"] == route["group_id"]
+        connection = sqlite3.connect(deployment["directory"] / "trade.sqlite3", timeout=0.05)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            writers.append(True)
+        except sqlite3.OperationalError:
+            writers.append(False)
+        finally:
+            connection.close()
         return {"data": {**page, "has_more": False, "member_list": [
             {"conversation_id": route["group_id"], "user_id": "buyer", "join_time": now - 100}]}}
 
@@ -559,6 +568,7 @@ def test_native_directory_roster_and_ingress_use_operating_binding_only(deployme
     assert client.post("/api/events", json={**event, "event_id": wrong_id}, headers=headers).status_code == 403
     response = client.post("/api/events", json=event, headers=headers)
     assert response.status_code == 202 and service.store.get("batch", response.json["batch_id"])["group_id"] == "R:new"
+    assert writers and all(writers)
     assert not whitelist.permit(route, sending=True, purpose="demand_reply")
     reader = wecom_members.WeComMembers(config["members_options"])
     with pytest.raises(wecom_members.MembersUnavailable):
@@ -838,7 +848,7 @@ def test_workbench_native_second_group_via_scrm(deployment, tmp_path, monkeypatc
     unavailable = upstream.get(whitelist_path).json
     assert not unavailable["available"] and len(unavailable["pending_routes"]) == 3
     assert submit("421", second) == (200, b"ok")
-    assert receipts[-1]["status"] == "not_active" and not case.deliver_once()
+    assert receipts[-1]["status"] == "directory_unavailable" and not case.deliver_once()
     directory_failed = False
     assert service.group_whitelist.epoch(original) == original_epoch
     withdrawn = next(row for row in rows if row["route"] == second)

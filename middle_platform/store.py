@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -202,9 +202,11 @@ class TradeStore:
                 "ORDER BY batch.created_at,batch.rowid", (self.scope, self.clock(), subject)).fetchall()
         return [{**json.loads(row["body"]), "id": row["id"]} for row in rows]
 
-    def pending_batch_work(self) -> list[tuple[str, str, bool]]:
+    def pending_batch_work(self, *, started_after=None) -> list[tuple[str, str, bool]]:
         """List due internal batches by priority. Claim still checks the current action guard."""
-        with self.transaction() as connection:
+        active = getattr(self._local, "connection", None)
+        with nullcontext(active) if active is not None else closing(self.connect()) as connection:
+            connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 "WITH pending AS (SELECT action.action_key, action.state, action.due_at, batch.id, "
                 "COALESCE(json_extract(batch.body, '$.assistant_mentioned'), 0) AS priority, "
@@ -213,10 +215,11 @@ class TradeStore:
                 "FROM trade_actions AS action JOIN trade_entities AS batch ON batch.scope=action.scope "
                 "AND batch.kind='batch' AND batch.id=json_extract(action.payload, '$.batch_id') "
                 "WHERE action.scope=? AND action.state IN ('queued','executing') AND action.kind='batch_work' "
+                "AND (? IS NULL OR batch.created_at>?) "
                 "AND NOT coalesce(json_extract(batch.body, '$.human_paused'),0) "
                 "AND json_extract(batch.body, '$.state') IN ('waiting','processing') "
                 ") SELECT * FROM pending WHERE position=1 AND state='queued' AND due_at<=? "
-                "ORDER BY priority DESC, due_at, action_key", (self.scope, self.clock())).fetchall()
+                "ORDER BY priority DESC, due_at, action_key", (self.scope, started_after, started_after, self.clock())).fetchall()
         return [(row["action_key"], row["id"], bool(row["priority"])) for row in rows]
 
     def recover_batch_work(self, *, startup=False, running=()) -> None:

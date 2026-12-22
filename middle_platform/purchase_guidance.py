@@ -150,7 +150,7 @@ def short_answer(evidence):
 def validate_reply(reply, evidence, kind, request, *, continuing=False, informational=False):
     if not isinstance(reply, str) or not reply.strip():
         return None, "missing_reply"
-    text = re.sub(r"@\s*(?:侠客联盟-AI)?小助手", "@小助手", reply.strip())
+    text = re.sub(r"@\s*(?:侠客联盟AI助手|(?:侠客联盟-AI)?小助手)", "@小助手", reply.strip())
     if (len(text) > 300 or any(not char.isprintable() and char not in "\r\n" for char in text)
             or re.search(r"://|www\.|@|\d{7,}|加微信|私聊|已下单|保证有货", text.replace("@小助手", ""), re.I)):
         return None, "unsafe_or_invalid_reply"
@@ -159,6 +159,10 @@ def validate_reply(reply, evidence, kind, request, *, continuing=False, informat
     if choices and sum(re.sub(r"\s", "", choice).casefold().replace("iphone", "苹果") in compact
                        for choice in choices) < min(len(choices), 2):
         return None, "missing_choices"
+    if evidence.get("field") == "brand_conflict":
+        model = evidence["model_name"].removeprefix(evidence["candidate_brand"])
+        if re.sub(r"\s", "", model).casefold().replace("iphone", "苹果") not in compact:
+            return None, "missing_choices"
     number_source = (" ".join([request, *choices]) if kind in ("guide", "clarify") else evidence.get("value", ""))
     numbers = r"\d+(?:\.\d+)?"
     if not set(re.findall(numbers, text)).issubset(re.findall(numbers, number_source)):

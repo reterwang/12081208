@@ -13,7 +13,8 @@ from copy import deepcopy
 from decimal import Decimal
 from typing import Callable
 
-from .alliance_recall import ASSISTANT_MENTION_NAMES, MENTION_TOKEN, _mentioned_assistant, has_mention
+from .alliance_recall import (ASSISTANT_MENTION_NAMES, MENTION_TOKEN, _mentioned_assistant, has_mention,
+                              purchase_message_text, purchase_request_text)
 from .alliance_specs import (APPLE_SHORT, BRAND_PATTERN, CAPACITY, CHANNEL, COLOR_PATTERN, LOCATION, MEMORY_LABEL,
                              MEMORY_PAIR, NON_MODEL_SUFFIX, PHONE, STORAGE, _colors, _original, normalized_choice,
                              without_gifts)
@@ -223,7 +224,7 @@ def complete_purchase_message(content):
     if (not text or len(text) > 256 or content.get("media") or not isinstance(mentions, list) or len(mentions) > 1
             or not isinstance(posting, dict) or posting.get("quote_status", "none") != "none"):
         return False
-    request = unicodedata.normalize("NFKC", text).strip().casefold()
+    request = unicodedata.normalize("NFKC", purchase_message_text(content)).strip().casefold()
     request = MENTION_TOKEN.sub("", request, count=1).lstrip(" ,:\t").rstrip(" 。!?")
     if (not re.match(r"(?:请|麻烦)?(?:我|给我|帮我)?想?(?:求购|求|找|收|买|需要|要|谁有|有没有|准单求)", request)
             or re.search(r"[\r\n@]|://|出售|出货|不要|不收|不买|取消|等一下|稍后|待补", request)
@@ -959,7 +960,7 @@ def _unresolved_identity(item):
         candidate["model_id"] != selected for candidate in item.get("model_candidates", [])))
 
 
-_BUY_START = r"(?:(?:请|麻烦)?(?:再|给我|帮我|我想|我)?(?:帮我|给我)?(?:求购|求|想收|收|找找|找|要|看看|看|有没有|来))?\s*(?:[一两几\d]*台|一个|个|些)?\s*"
+_BUY_START = r"(?:(?:请|麻烦)?(?:再|给我|帮我|我想|我)?(?:帮我|给我)?(?:求购|求|想收|收|找找|找|要|看看|看|有没有|来))?\s*(?:[一两几\d]*台|[一几]?个|一些|些)?\s*"
 _BROWSE = re.compile(_BUY_START + rf"({BRAND_PATTERN})\s*(?:的)?(折叠屏?|Mate|Pura|nova)?(?:手机|机子|机)?(?:的)?(样机|展示机)?"
                      r"(?:[，, ]*(?:预算|单价|价格)?(\d{3,5})(?:元|块)?(?:以内|以下))?[呢吗呀？?。]*", re.I)
 _CLEAR = {"颜色": ("color",), "容量": ("capacity",), "运存": ("memory",), "成色": ("condition",),
@@ -1047,14 +1048,14 @@ def _known_conditions(request, identity):
 
 
 def _choice_identity(text, dialog, catalog):
-    pending = dialog.get("pending", {})
+    pending = dialog.get("pending") or dialog.get("unresolved_identity", {})
     brand = dialog["filters"].get("brand", "")
     word = re.sub(r"^(?:就|要|选|只看|看|找)+|的$", "", text)
     if pending.get("field") in {"brand", "choice"} and pending.get("model_name") and word in pending.get("choices", []):
         brand, word = word, pending.get("model_name", "")
         if word == "十三":
             word = "13"
-    elif pending.get("field") == "brand_conflict" and word == "华为":
+    elif pending.get("field") == "brand_conflict" and word == pending.get("candidate_brand", "华为"):
         brand, word = word, pending.get("model_name", "")
     elif not (dialog["unresolved"] or dialog.get("browse")):
         return None
@@ -1217,6 +1218,13 @@ class CatalogPurchaseTradeRecognizer:
                     PURCHASE_LOGGER.info("purchase_recognition %s", json.dumps(rounds, ensure_ascii=False, separators=(",", ":")))
             return {"intents": intents or [], "purchase_intake": {**evidence, "status": status, **details}}
 
+        def brand_conflict(stated, candidate, name, known=None):
+            intent = {"model_name": name, "stated_brand": stated, "candidate_brand": candidate}
+            decision = {"action": "new", "obstacle": "brand_conflict", "known": known or {}}
+            if dialog and dialog.get("obstacle") == "brand_conflict" and dialog.get("pending", {}).get("model_name") == name:
+                decision["action"] = "repeat"
+            return result("needs_review", reason="model_unresolved", intent=intent, turn=decision)
+
         if not isinstance(messages, list) or not messages:
             return result("needs_review", reason="invalid_text_batch")
         if len(messages) > 20:
@@ -1233,7 +1241,8 @@ class CatalogPurchaseTradeRecognizer:
         texts = [{"text": message["text"]} for message in messages[anchor:end]]
         request = ""
         if anchor is not None:
-            request = "\n".join(MENTION_TOKEN.sub(" ", message["text"]).strip(" ，,:：。!！\t\u2005\n") for message in texts).strip()
+            texts[0]["text"] = purchase_message_text(messages[anchor])
+            request = "\n".join(purchase_request_text(message) for message in messages[anchor:end]).strip()
             dialog = context.get("purchase_dialog")
             if dialog is not None and len(texts) > 1:
                 evidence["request_message_ids"] = [message["message_id"] for message in messages[anchor:end]]
@@ -1253,14 +1262,14 @@ class CatalogPurchaseTradeRecognizer:
                     repeated = dialog.get("obstacle") == "brand" and dialog.get("filters") == ambiguity["filters"]
                     return result("needs_review", reason="model_unresolved", intent=ambiguity, turn={
                         "action": "repeat" if repeated else "new", "known": ambiguity["filters"], "obstacle": "brand"})
-                conflict = re.fullmatch(_BUY_START + r"(红米|Redmi)\s*(Mate\s*\d{2}(?:\s*Pro)?)", request, re.I)
+                conflict = re.fullmatch(_BUY_START + r"(?:红米|Redmi)\s*的?\s*(Mate\s*\d{2}(?:\s*Pro)?)[呢吗呀？?。]*", request, re.I)
                 if conflict:
-                    name = conflict[2]
-                    action = "repeat" if dialog.get("obstacle") == "brand_conflict" else "new"
-                    return result("needs_review", reason="model_unresolved", intent={"model_name": name},
-                                  turn={"action": action, "obstacle": "brand_conflict"})
+                    return brand_conflict("红米", "华为", conflict[1])
                 browse = _browse_request(request)
-                if browse and not (dialog.get("unresolved") and dialog.get("pending", {}).get("field") in {"brand", "brand_conflict", "choice"}):
+                identity = dialog.get("pending") or dialog.get("unresolved_identity", {})
+                brand_answer = (dialog.get("unresolved") and identity.get("field") in {
+                    "brand", "brand_conflict", "choice"} and re.fullmatch(rf"(?:{BRAND_PATTERN})的?", request, re.I))
+                if browse and not brand_answer:
                     filters, scope = browse
                     decision = {"action": "new", "browse": scope}
                     if dialog and dialog["filters"] == filters and dialog.get("browse") == scope:
@@ -1284,10 +1293,12 @@ class CatalogPurchaseTradeRecognizer:
         if dialog and not purchase["intents"]:
             plain = re.sub(r"\s", "", request).strip("。?!，,？")
             action = purchase.get("action")
-            if not action and (_SHORT_CONFIRM.fullmatch(plain) or _END.fullmatch(plain) or _RELATIVE.fullmatch(plain)
-                               or _CAPACITY_ONLY.fullmatch(plain) or re.fullmatch(rf"(?:{COLOR_PATTERN.pattern})(?:可以|发来|的呢)", plain)
-                               or re.fullmatch(r"(?:预算|电池|电效)\d+(?:以上|以内|以下)?|(?:颜色|成色|容量|预算|电池)不限", plain)
-                               or dialog["pending"] and re.fullmatch(r"(?:苹果|华为|小米|[Xx][56])的?", plain)):
+            if action in (None, "unclear") and (
+                    _SHORT_CONFIRM.fullmatch(plain) or _END.fullmatch(plain) or _RELATIVE.fullmatch(plain)
+                    or _CAPACITY_ONLY.fullmatch(plain) or re.fullmatch(rf"(?:只要|要|换成)?(?:{COLOR_PATTERN.pattern})(?:可以|发来|的呢|的)?", plain)
+                    or re.fullmatch(r"(?:预算|电池|电效)\d+(?:以上|以内|以下)?|(?:颜色|成色|容量|预算|电池)不限", plain)
+                    or (dialog["pending"] or dialog.get("unresolved_identity"))
+                    and re.fullmatch(rf"(?:{BRAND_PATTERN}|[Xx][56])的?", plain, re.I)):
                 action = "update"
             if action:
                 try:
@@ -1338,6 +1349,17 @@ class CatalogPurchaseTradeRecognizer:
             filters["model_options"] = choices
         if not tablet and "model_options" not in raw_intent and _unresolved_identity(raw_intent):
             return result("needs_review", reason="model_unresolved")
+        if dialog is not None and direct and not tablet and "model_options" not in raw_intent:
+            declared = re.match(_BUY_START + rf"({BRAND_PATTERN})", request, re.I)
+            if declared:
+                stated = normalized_choice("brand", declared[1])
+                candidate = normalized_choice("brand", filters["brand"])
+                if stated != candidate and not explicit_brand_in_text(stated, filters["model"]):
+                    try:
+                        known = validate_filters(_known_conditions(request, filters))
+                    except ValueError:
+                        return result("needs_review", reason="unsupported_conditions")
+                    return brand_conflict(stated, filters["brand"], filters["model"], known)
         if raw_intent.get("catalog_model_id") in company_ids and (not tablet or re.search(r"\d", filters["model"])):
             filters["model_id"] = raw_intent["catalog_model_id"]
         try:

@@ -8,12 +8,14 @@ from unittest.mock import Mock
 import pytest
 
 from middle_platform.alliance_onsale import AllianceOnsalePool
-from middle_platform.alliance_recall import REPLY_KIND, AllianceDemandRecall
+from middle_platform.alliance_recall import (REPLY_KIND, TRACE_KIND, AllianceDemandRecall, _mentioned_assistant,
+                                             purchase_request_text)
 from middle_platform.alliance_shortlink import AllianceShortlinkClient
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.doris_supply import EXTERNAL_VIEW, DorisSupplyBackend
 from middle_platform.phone_catalog import PhoneCatalog
 from middle_platform.recognition import CatalogTradeRecognizer
+from middle_platform.wecom_group_outbound import WeComGroupOutbound
 from tests.test_alliance_recall import QILIN_GROUP_NAME, completion
 from tests.test_alliance_recall_flow import SyntheticDoris
 from tests.test_catalog_purchase_trade import ScriptedModel, tool_call
@@ -22,7 +24,7 @@ from tests.test_trade_group_patrol import BUYER, ROUTE, STAFF
 from tests.test_wecom_whitelist_enforcement import WhitelistHarness
 
 
-MODELS = {"15Pro": ("苹果", "iPhone 15 Pro"), "17PM": ("苹果", "iPhone 17 Pro Max"),
+MODELS = {"15Pro": ("苹果", "iPhone 15 Pro"), "16 Pro": ("苹果", "iPhone 16 Pro"), "17PM": ("苹果", "iPhone 17 Pro Max"),
           "15Plus": ("苹果", "iPhone 15 Plus"), "魅族15Plus": ("魅族", "魅族 15 Plus"),
           "13": ("苹果", "iPhone 13"), "小米13": ("小米", "小米 13"),
           "Mate80": ("华为", "华为 Mate 80"), "Mate X6": ("华为", "华为 Mate X6"),
@@ -44,6 +46,10 @@ def follow(action="update"):
 
 
 class Conversation(WhitelistHarness):
+    assistant = "侠客联盟-AI小助手"
+    separator = " "
+    structured = False
+
     def __init__(self, path, database):
         super().__init__(path)
         self.routes[0]["name"] = QILIN_GROUP_NAME
@@ -74,7 +80,9 @@ class Conversation(WhitelistHarness):
 
     def process(self, text, responses, *, sender=BUYER, mention=True):
         self.clock.advance(2)
-        self.event_sent = self.event(("@侠客联盟-AI小助手 " if mention else "") + text, sender=sender)
+        self.event_sent = self.event(("@" + self.assistant + self.separator if mention else "") + text, sender=sender)
+        if mention and self.structured:
+            self.event_sent["content"]["mentions"] = [{"user_id": ROUTE["account_id"], "nickname": self.assistant}]
         receipt = self.trade.ingest(self.event_sent)
         self.clock.advance(6)
         self.recognition = self.trade.recognizer.endpoint = ScriptedModel(*responses)
@@ -104,6 +112,112 @@ class Conversation(WhitelistHarness):
 def chat(tmp_path):
     with closing(sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)) as database:
         yield Conversation(tmp_path, database)
+
+
+@pytest.mark.parametrize("assistant,separator,structured", [
+    ("侠客联盟-AI小助手（锦鲤、鲲鹏暂未开放）", "\u2005", True),
+    ("侠客联盟AI助手", " ", False),
+    ("侠客联盟AI助手（值班、手机，平板）", " ", False),
+    ("侠客联盟AI助手【华为，512G 只要黑色】", "\u2005", False),
+    ("侠客联盟AI助手 二组、夜班 预算8000", " ", True),
+    ("侠客联盟AI助手-新备注", " ", False),
+    ("侠客联盟AI助手夜班", " ", False),
+    ("侠客联盟AI助手（临时值班、手机）", "", False),
+    ("侠客联盟AI助手临时值班", "\u2005", False),
+    ("侠客联盟AI助手", "", False),
+])
+def test_assistant_prefix_keeps_purchase_text_and_original_quote(chat, assistant, separator, structured):
+    chat.assistant, chat.separator, chat.structured = assistant, separator, structured
+    chat.doris.external("101", "iPhone 16 Pro 256G 白色", price=400000)
+    first = chat.ask("我要苹果16 Pro 256G的", buy("16 Pro", capacity="256G"))
+    assert first["state"] == "matched" and first["assistant_mentioned"]
+    assert chat.channel.calls[-1]["quote"]["text"] == "@" + assistant + separator + "我要苹果16 Pro 256G的"
+    for endpoint in (chat.recognition, chat.recall.endpoint):
+        payload = json.loads(endpoint.requests[0]["messages"][1]["content"])
+        assert "我要苹果16 Pro 256G的" in str(payload)
+        assert not any(label in str(payload) for label in ("鲲鹏", "值班", "夜班", "新备注", "只要黑色"))
+    second = chat.ask("512的呢", follow("unclear"))
+    assert second["filters"] == {**first["filters"], "capacity": "512G"}
+    assert second["demand_id"] == first["demand_id"]
+
+
+@pytest.mark.parametrize("text,mentions", [
+    ("侠客联盟AI助手 帮我找货", []), ("@其他侠客联盟AI助手 帮我找货", []),
+    ("@侠客联盟AI助手（轮班） 帮我找货", [{"user_id": "another"}]),
+    ("@侠客联盟AI助手 帮我找货", ["all"]),
+    ("[引用消息] @侠客联盟AI助手（轮班） 求购\n------\n收到", [ROUTE["account_id"]]),
+    ("[引用消息] @侠客联盟AI助手 求购\n------\n@其他人 看到没", []),
+])
+def test_assistant_prefix_does_not_bypass_mention_scope(text, mentions):
+    assert not _mentioned_assistant(ROUTE, {"text": text, "mentions": mentions})
+
+
+def test_assistant_prefix_works_with_incomplete_display_metadata():
+    text = "@侠客联盟AI助手【备注可改】\u2005帮我找几台华为手机"
+    assert _mentioned_assistant(ROUTE, {"text": text, "mentions": [{"nickname": "旧备注"}]})
+    assert _mentioned_assistant(ROUTE, {"text": "[引用消息] 原帖\n------\n" + text})
+    assert not _mentioned_assistant(ROUTE, {"text": "[引用消息] " + text + "\n------\n@其他人 谢谢",
+                                            "mentions": [{"user_id": ROUTE["account_id"]}]})
+
+
+@pytest.mark.parametrize("suffix,body", [
+    ("", "苹果16 Pro 256G"), ("（值班，临时）-夜班 ", "帮我找货"), ("(A、B)【临时】", "512的呢"),
+    ("【备注】\u2005", "要蓝色的"), (" 最新值班、只看平板\u2005", "预算4000以内"),
+    ("：", "我要华为的折叠机"), ("（新备注）", "Mate 80 256G"), ("", "只要白色的"),
+])
+def test_note_boundaries_do_not_remove_attached_model_or_conditions(suffix, body):
+    assert purchase_request_text({"text": "@侠客联盟AI助手" + suffix + body}) == body
+
+
+def test_interleaved_buyers_keep_their_own_conditions_when_note_changes(chat):
+    chat.backend.approved.add("seller")
+    chat.assistant = "侠客联盟AI助手（轮班、晚班）"
+    chat.separator = "\u2005"
+    first = chat.process("我要苹果16 Pro 256G的", buy("16 Pro", capacity="256G"))
+    other = chat.process("求华为Mate80 512G", buy("Mate80", capacity="512G"), sender="seller")
+    chat.assistant = "侠客联盟AI助手（新批次）"
+    white = chat.process("只要白色的", follow("unclear"))
+    cheap = chat.process("预算4000以内", follow("unclear"), sender="seller")
+    assert white["id"] == first["id"] != other["id"] == cheap["id"]
+    assert white["filters"] == {**first["filters"], "color": "白色"}
+    assert cheap["filters"] == {**other["filters"], "price_max": 4000}
+
+
+def test_group_purchase_sequence_with_changing_assistant_note(chat):
+    chat.assistant = "侠客联盟-AI小助手（锦鲤、鲲鹏暂未开放）"
+    chat.separator, chat.structured = "\u2005", True
+    chat.doris.external("101", "iPhone 16 Pro 256G 白色", price=400000)
+    chat.doris.external("102", "iPhone 16 Pro 512G 白色", price=410000)
+    chat.doris.external("103", "华为 Mate 80 256G")
+    chat.doris.external("104", "华为 Mate X6 512G 样机")
+    first = chat.ask("我要苹果16 Pro 256G的", buy("16 Pro", capacity="256G"))
+    chat.clock.advance(2555)
+    white = chat.ask("只要白色的", follow())
+    assert white["filters"] == {**first["filters"], "color": "白色"}
+    budget = chat.ask("预算4000以内", follow())
+    assert budget["filters"] == {**white["filters"], "price_max": 4000}
+    chat.assistant = "侠客联盟AI助手（暂停、请勿加价）"
+    storage = chat.ask("512的呢", follow("unclear"))
+    assert storage["filters"] == {**budget["filters"], "capacity": "512G"}
+    assert storage["state"] == "empty" and storage["demand_id"] == first["demand_id"]
+    raised = chat.ask("预算再加200", follow())
+    assert raised["filters"] == {**storage["filters"], "price_max": 4200} and raised["state"] == "matched"
+    clear = chat.ask("颜色不限", follow())
+    assert clear["filters"] == {key: value for key, value in raised["filters"].items() if key != "color"}
+    guide = chat.ask("帮我找货", [], replies=[{"reply": "想找哪个品牌或型号？"}])
+    assert guide["state"] == "clarify" and not guide["filters"] and guide["demand_id"] != first["demand_id"]
+    assert "型号" in guide["text"] and "@小助手" in guide["text"] and guide["feedback"]["source"] == "model_repaired"
+    assert json.loads(chat.recall.endpoint.requests[0]["messages"][1]["content"])["request_text"] == "帮我找货"
+    conflict = chat.ask("帮我找红米mate 80", [], replies=[{"reply": "是找华为 Mate 80，还是找红米的其他型号？"}])
+    assert conflict["state"] == "clarify" and not conflict["candidates"] and "红米" in conflict["text"]
+    assert conflict["feedback"]["source"] == "model_repaired" and conflict["demand_id"] != guide["demand_id"]
+    broad = chat.ask("帮我找几台华为手机", [], selected=(0, 1))
+    assert broad["filters"] == {"brand": "华为"} and broad["demand_id"] != conflict["demand_id"]
+    assert broad["state"] == "matched" and {item["id"] for item in broad["candidates"]} == {"103", "104"}
+    apple = chat.ask("给我找一些苹果的机子", [], selected=(0, 1))
+    assert apple["filters"] == {"brand": "苹果"} and apple["state"] == "matched"
+    foldable = chat.ask("我要华为的折叠机", [])
+    assert [item["id"] for item in foldable["candidates"]] == ["104"]
 
 
 def test_result_then_adjustments_do_not_invent_budget_or_repeat_event(chat):
@@ -269,6 +383,58 @@ def test_unknown_quote_never_resends_or_implies_acceptance(chat):
     assert not next_turn["purchase_question"] and len(chat.channel.calls) == 2
 
 
+@pytest.mark.parametrize("case", ["confirmed", "different_source", "different_question", "different_version",
+                                  "different_route", "sent_after_answer", "no_proof"])
+def test_only_verified_previous_quote_can_ground_explicit_acceptance(chat, case):
+    chat.channel.respond = lambda action: None
+    chat.doris.external("101", "iPhone 15 Pro 256G 橙色")
+    first = chat.ask("15Pro 256G 白色", buy("15Pro", capacity="256G", color="白色"))
+    key = chat.reply["action_key"]
+    attempt = chat.store.get(WeComGroupOutbound.kind, key)
+    chat.store.put(WeComGroupOutbound.kind, key, {**attempt, "steps": {"quote": "unknown"}})
+    trace, = chat.store.list(TRACE_KIND)
+    trace["local_echo"] = {"proof": "local_echo_confirmed", "message_id": "32", "sent_at": int(chat.clock()),
+                           "received_at": int(chat.clock()), "source_to_echo_ms": 6000}
+    if case == "different_source":
+        trace["source_event_id"] = "another"
+    elif case == "different_question":
+        trace["question"] = {**trace["question"], "target": "黑色"}
+    elif case == "different_version":
+        trace["condition_version"] += 1
+    elif case == "different_route":
+        trace["route"]["group_id"] = "R:other"
+    elif case == "sent_after_answer":
+        trace["local_echo"]["sent_at"] += 5
+    elif case == "no_proof":
+        trace["local_echo"].pop("proof")
+    chat.store.put(TRACE_KIND, trace["id"], trace)
+    chat.restart()
+    chat.attach()
+    assert not chat.recall.send_due() and not chat.post.called
+    assert chat.store.get("demand", first["demand_id"])["filters"]["color"] == "白色"
+    chat.channel.respond = None
+    current = chat.ask("可以", follow("accept"))
+    assert current["filters"]["color"] == ("橙色" if case == "confirmed" else "白色")
+    assert chat.post.called == (case == "confirmed")
+    assert chat.store.get(WeComGroupOutbound.kind, key)["status"] == "unknown"
+    assert len(chat.channel.calls) == 2 and not chat.recall.send_due()
+
+
+def test_explicit_brand_mismatch_cannot_be_overridden_by_model(chat):
+    chat.doris.external("101", "华为 Mate 80 256G")
+    corrected_filters = {"brand": "华为", "model": "华为 Mate 80", "capacity": "256G"}
+    proposed = {"intent": "buy", "brand_source": "catalog", "model_name": "Mate80",
+                "catalog_model_id": "Mate80", "filters": corrected_filters}
+    result = chat.ask("帮我找小米的Mate80 256G", [tool_call("lookup_phone_models", {"query": "Mate80"}),
+                      tool_call("finish", {"intents": [proposed]})], replies=[
+                      {"reply": "找哪个品牌？"}, {"reply": "你要华为 Mate80，还是小米的其他型号？"}])
+    assert result["state"] == "clarify" and not chat.post.called and not result["candidates"]
+    assert "小米" in result["text"] and "Mate80" in result["text"] and "红米" not in result["text"]
+    assert result["feedback"]["source"] == "model_repaired"
+    corrected = chat.ask("华为的", follow())
+    assert corrected["filters"] == corrected_filters and corrected["state"] == "matched"
+
+
 def test_late_check_manual_edit_and_changed_authorization_cannot_replay(chat):
     first = chat.ask("15Pro 256G 白色", buy("15Pro", capacity="256G", color="白色"), send=False)
     previous = chat.demand
@@ -316,6 +482,20 @@ def test_catalog_conflict_is_corrected_by_brand_and_no_duplicate_question(chat):
     assert no_scope["state"] == "clarify" and chat.reply["question_count"] == 1
     again = chat.ask("求购", [])
     assert no_scope["demand_id"] == again["demand_id"] and not again["purchase_question"]
+
+
+def test_explicit_brand_resolves_original_model_before_delayed_echo(chat):
+    chat.assistant = "侠客联盟AI助手（值班、临时）"
+    chat.doris.external("101", "华为 Mate 80 256G")
+    chat.doris.external("102", "华为 Mate X6 512G")
+    chat.channel.respond = lambda action: None
+    conflict = chat.ask("帮我找红米mate 80", [])
+    assert chat.reply["status"] == "unknown" and not chat.post.called
+    chat.channel.respond = None
+    corrected = chat.ask("华为的", follow())
+    assert corrected["demand_id"] == conflict["demand_id"]
+    assert corrected["filters"] == {"brand": "华为", "model": "华为 Mate 80"}
+    assert [item["id"] for item in corrected["candidates"]] == ["101"]
 
 
 def test_same_stream_queued_by_ingress_order_and_manual_change_during_recognition(chat):

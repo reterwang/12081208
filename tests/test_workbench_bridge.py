@@ -3,6 +3,7 @@ import copy
 import socket
 import time
 import urllib.request
+from unittest.mock import Mock
 
 import pytest
 
@@ -740,6 +741,56 @@ def test_alliance_onsale_lists_decoded_pool_rows(bridge):
     assert payload["rows"][0]["extracted"]["model"] == "iPhone 15 Pro"
     assert payload["rows"][0]["seller_group_name"] == "侠客联盟麒麟贸易群"
     assert FakePool.calls == [(1000, 0, "catalog-a", ("侠客联盟麒麟贸易群",), True)]
+
+
+def test_alliance_onsale_uses_explicit_test_group_catalog_mapping(bridge):
+    bridge.service.alliance_recall = Mock()
+    pool = bridge.service.alliance_recall.pool
+    pool.trade_groups.return_value = {
+        "catalog-qilin": {"group_id": "catalog-qilin", "group_name": "侠客联盟麒麟贸易群", "group_binding": "b1"},
+        "catalog-kunpeng": {"group_id": "catalog-kunpeng", "group_name": "侠客联盟鲲鹏贸易群", "group_binding": "b2"},
+    }
+    pool.list_rows.return_value = {"available": True, "rows": [{"seller_group_name": "侠客联盟麒麟贸易群"}]}
+    route = {"scope": bridge.service.store.scope, "account_id": "fixture", "binding_id": "binding",
+             "group_id": "R:test"}
+    entries = [
+        {"route": route, "name": "222测试群", "binding_revision": "v1"},
+        {"route": {**route, "group_id": "R:kunpeng"}, "name": "侠客联盟鲲鹏贸易群", "binding_revision": "v1"},
+    ]
+    bridge.service.group_whitelist = WeComGroupWhitelist(bridge.store, bridge.clock, "production", lambda: entries,
+                                                         native=True)
+    bridge.login()
+    path = PREFIX + "/wecom-group-whitelist"
+    initial = bridge.client.get(path).json
+    assert all(row["catalog_group_id"] == "" for row in initial["routes"])
+    payload = {
+        "expected_version": initial["version"], "route_revision": initial["route_revision"],
+        "selections": [
+            {"route": route, "category": "test", "catalog_group_id": "unknown"},
+            {"route": entries[1]["route"], "category": "production"},
+        ]}
+    assert bridge.client.put(path, headers=bridge.csrf, json=payload).status_code == 409
+    payload["selections"][0]["catalog_group_id"] = "catalog-qilin"
+    saved = bridge.client.put(path, headers=bridge.csrf, json=payload)
+    assert saved.status_code == 200, saved.text
+    configured = bridge.client.get(path).json
+    assert saved.json == configured
+    rows = {row["route"]["group_id"]: row for row in configured["routes"]}
+    assert rows["R:test"]["catalog_group_id"] == "catalog-qilin"
+    assert rows["R:test"]["trade_group_id"] == "catalog-qilin"
+    assert rows["R:kunpeng"]["catalog_group_id"] == ""
+    assert rows["R:kunpeng"]["trade_group_id"] == "catalog-kunpeng"
+    assert {catalog["id"]: catalog["name"] for catalog in configured["catalogs"]} == {
+        "catalog-qilin": "侠客联盟麒麟贸易群", "catalog-kunpeng": "侠客联盟鲲鹏贸易群"}
+
+    response = bridge.client.get(PREFIX + "/alliance-onsale?group_id=R:test")
+    assert response.status_code == 200, response.text
+    payload = response.json
+    assert payload["rows"][0]["seller_group_name"] == "侠客联盟麒麟贸易群"
+    selected = next(group for group in payload["groups"] if group["group_id"] == "R:test")
+    assert selected["name"] == "222测试群" and selected["trade_group_name"] == "侠客联盟麒麟贸易群"
+    pool.list_rows.assert_called_once_with(limit=1000, offset=0, group_id="catalog-qilin",
+                                           group_names=("侠客联盟麒麟贸易群",), active_only=True)
 
 
 def test_alliance_onsale_rejects_invalid_query_arguments(bridge):

@@ -156,11 +156,24 @@ class TradeService:
             self.native_handoff.pop(route["group_id"], None)
         return {**probe, "status": role, "epoch": epoch["id"]}
 
-    def wecom_group_status(self, snapshot):
+    def wecom_trade_groups(self):
         if self.alliance_recall is not None and self.alliance_recall.pool is not None:
+            return self.alliance_recall.pool.trade_groups()
+        return None
+
+    def wecom_group_status(self, snapshot, *, trade_groups=None):
+        if not snapshot.get("available"):
+            return snapshot
+        if trade_groups is None:
+            trade_groups = self.wecom_trade_groups()
+        if trade_groups is not None:
+            snapshot["catalogs"] = sorted(
+                ({"id": group["group_id"], "name": group["group_name"]} for group in trade_groups.values()),
+                key=lambda group: (group["name"], group["id"]))
             mapped = {entry["route"]["group_id"]: (entry["trade_group"] or {}).get("group_id")
-                      for entry in catalog_routes(snapshot, self.alliance_recall.pool)}
+                      for entry in catalog_routes(snapshot, trade_groups)}
             for row in snapshot["routes"]:
+                row.setdefault("catalog_group_id", "")
                 if row["active"]:
                     row["trade_group_id"] = mapped.get(row["route"]["group_id"])
         if not snapshot.get("native"):

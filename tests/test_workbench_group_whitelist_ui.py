@@ -2,8 +2,8 @@ from pathlib import Path
 from subprocess import run as run_command
 
 
-def test_group_whitelist_uses_explicit_scoped_revisioned_confirmation():
-    script = r"""
+def run_whitelist_script(scenario):
+    setup = r"""
 import assert from 'node:assert/strict';
 import {renderAdminPage, handleAdminAction} from './middle_platform/web/workbench/admin.js';
 
@@ -46,7 +46,14 @@ const read = () => action('admin-group-whitelist-read');
 const confirm = () => action('admin-group-whitelist-confirm');
 const select = (route, value) => action('admin-input', {dataset: {draft: 'group-whitelist', routeKey: routeKey(route)}, value});
 const toggle = (route, name, checked) => action('admin-input', {type: 'checkbox', name, checked, dataset: {draft: 'group-whitelist', routeKey: routeKey(route)}});
+"""
+    result = run_command(["node", "--input-type=module", "-"], input=setup + scenario, encoding="utf-8",
+                         capture_output=True, cwd=Path(__file__).resolve().parents[1], timeout=15)
+    assert result.returncode == 0, result.stderr
 
+
+def test_group_whitelist_uses_explicit_scoped_revisioned_confirmation():
+    run_whitelist_script(r"""
 assert.match(render(), /企微群白名单.*巡查员工名单/s);
 assert.match(panel(), /尚未读取群白名单/);
 assert.equal(calls.length, 0);
@@ -231,7 +238,73 @@ mismatch = true;
 await action('admin-catalog-open', {dataset: {groupId: 'R:next'}});
 assert.match(modal.body, /货盘与所选群不一致/);
 assert.doesNotMatch(modal.body, /本群商品/);
-"""
-    result = run_command(["node", "--input-type=module", "-"], input=script, encoding="utf-8", capture_output=True,
-                         cwd=Path(__file__).resolve().parents[1], timeout=15)
-    assert result.returncode == 0, result.stderr
+""")
+
+
+def test_group_whitelist_catalog_selector_saves_and_clears():
+    run_whitelist_script(r"""
+snapshot = {...snapshot, native: true, catalogs: [
+  {id: 'g-qilin', name: '侠客联盟麒麟贸易群'}, {id: 'g-kunpeng', name: '侠客联盟鲲鹏贸易群'},
+], routes: [{...snapshot.routes[0], name: '222测试群', demand_reply: true}, snapshot.routes[2]]};
+const choose = (route, value) => action('admin-input', {name: 'catalog_group_id', value,
+  dataset: {draft: 'group-whitelist', routeKey: routeKey(route)}});
+await read();
+await action('admin-group-whitelist-picker');
+assert.match(panel(), /推荐货盘.*name="catalog_group_id".*value="" selected>自动匹配（按群名）/s);
+assert.equal((panel().match(/name="catalog_group_id"/g) || []).length, 1);
+await choose(offRoute, 'g-kunpeng');
+await choose(unapproved, 'g-qilin');
+await choose(testRoute, 'not-in-mirror');
+await confirm();
+assert.equal(modal, undefined);
+
+await choose(testRoute, 'g-qilin');
+assert.match(panel(), /货盘：侠客联盟麒麟贸易群/);
+assert.match(panel(), /1 个路由的分组尚未保存/);
+await confirm();
+assert.match(modal.body, /222测试群.*货盘：自动匹配.*货盘：侠客联盟麒麟贸易群/s);
+const stale = modal;
+await choose(testRoute, 'g-kunpeng');
+await assert.rejects(stale.onSubmit(), /分组或会话已变化/);
+await choose(testRoute, 'g-qilin');
+await confirm();
+await modal.onSubmit();
+assert.deepEqual(calls.at(-1).body.selections[0], {route: testRoute, category: 'test', intake: true, outbound: false,
+  sale_announcement: false, demand_reply: true, catalog_group_id: 'g-qilin'});
+assert.equal(calls.at(-1).body.selections[1].catalog_group_id, '');
+await read();
+assert.match(panel(), /value="g-qilin" selected>侠客联盟麒麟贸易群/);
+assert.match(panel(), /未修改分组/);
+
+snapshot = {...snapshot, catalogs: []};
+await read();
+assert.match(panel(), /value="g-qilin" selected>货盘不可用（g-qilin）/);
+await choose(testRoute, '');
+await confirm();
+await modal.onSubmit();
+assert.equal(calls.at(-1).body.selections[0].catalog_group_id, '');
+assert.match(panel(), /已核实群分组保存结果/);
+snapshot = {...snapshot, catalogs: [{id: 'g-kunpeng', name: '侠客联盟鲲鹏贸易群'}]};
+ctx.session = {...adminSession, role: 'operator'};
+await read();
+assert.match(panel(), /name="catalog_group_id"[^>]* disabled>.*value="" selected>自动匹配/s);
+await choose(testRoute, 'g-kunpeng');
+await confirm();
+assert.equal(modal, null);
+""")
+
+
+def test_alliance_catalog_checks_the_mapped_name_and_id_instead_of_the_chat_name():
+    run_whitelist_script(r"""
+const group = {group_id: testRoute.group_id, name: '222测试群', trade_group_id: 'g-qilin', trade_group_name: '麒麟贸易群'};
+const item = {id: '100', seller_group_id: 'g-qilin', seller_group_name: '麒麟贸易群', title: '测试商品', price_fen: 100};
+ctx.api = async () => ({enabled: true, available: true, group_id: group.group_id, groups: [group], rows: [item], total_rows: 1});
+const view = () => action('admin-catalog-open', {dataset: {groupId: group.group_id}});
+await view();
+assert.match(modal.subtitle, /222测试群 · 货盘：麒麟贸易群 · g-qilin/);
+assert.match(modal.body, /测试商品/);
+item.seller_group_name = '222测试群';
+await view();
+assert.match(modal.body, /货盘与所选群不一致/);
+assert.doesNotMatch(modal.body, /测试商品/);
+""")

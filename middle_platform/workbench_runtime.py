@@ -890,7 +890,10 @@ class WorkbenchRuntime:
         return self.service.wecom_group_status(self.service.group_whitelist.snapshot())
 
     def save_wecom_group_whitelist(self, payload, operator):
-        return self.service.wecom_group_status(self.service.group_whitelist.save(payload, require_operator(operator, admin=True)))
+        actor = require_operator(operator, admin=True)
+        trade_groups = self.service.wecom_trade_groups()
+        saved = self.service.group_whitelist.save(payload, actor, available_catalogs=trade_groups or ())
+        return self.service.wecom_group_status(saved, trade_groups=trade_groups)
 
     def wecom_global_employees(self, operator):
         require_operator(operator)

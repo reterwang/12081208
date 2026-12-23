@@ -513,6 +513,31 @@ def test_multi_model_options_apply_all_common_fields_and_rank_condition_only(tmp
     assert not source.revalidate(filters, ["0", "2"], observed_at=result["observed_at"])
 
 
+@pytest.mark.parametrize("brand,family,variant,other", [
+    ("苹果", "iPad mini", "iPad mini6", "iPad Air 6"),
+    ("苹果", "iPad Air", "iPad Air 5", "iPad mini5"),
+    ("苹果", "iPad Pro", "iPad Pro 11", "iPad 11"),
+    ("华为", "MatePad Pro", "MatePad Pro 11", "MatePad Air 11"),
+    ("荣耀", "MagicPad", "MagicPad 2", "MatePad 2"),
+])
+def test_tablet_family_limits_versions_and_rechecks_filters(tmp_path, brand, family, variant, other):
+    listings = [row("101", title=f"{variant} 128G Wi-Fi 2024款"),
+                row("102", title=f"{other} 128G Wi-Fi 2024款"),
+                row("103", title=f"{variant} 256G Wi-Fi 2024款"),
+                row("104", title=f"{variant} 128G 插卡版 2024款"),
+                row("105", title=f"{variant} 128G Wi-Fi 2023款")]
+    source = pool(tmp_path, QueuedClient([listings, [], [member()]]))
+    source.refresh()
+    filters = {"brand": brand, "category": "tablet", "model": family, "capacity": "128G",
+               "year": "2024", "network": "wifi"}
+    result = source.matches(filters, group_id=GROUP_ID, active_only=True)
+    assert [item["id"] for item in result["candidates"]] == ["101"]
+    scope = {"group_id": GROUP_ID, "observed_at": result["observed_at"]}
+    assert source.revalidate(filters, ["101"], **scope)
+    assert not source.revalidate(filters, ["102"], **scope)
+    assert not source.revalidate({**filters, "model_id": "42"}, ["101"], **scope)
+
+
 def test_multi_model_limit_is_per_model_in_one_snapshot(tmp_path, monkeypatch):
     rows = [row(str(index), title="苹果 13 256G", price=100000 + index) for index in range(25)]
     rows.extend([row("mid", title="iPhone 14 256G", price=200000),

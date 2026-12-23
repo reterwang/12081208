@@ -18,6 +18,10 @@ _NETWORK = re.compile(r"无线局域网(?:版)?\s*(?:\+|和)\s*蜂窝(?:网络)?
 _FAMILY = re.compile(r"ipad|mate\s*pad|magic\s*pad|galaxy\s*tab|(?<![a-z])pad|平板")
 _VERSION = re.compile(r"pro|max|air|mini|plus|ultra|se|lite|柔光版|标准版|青春版|典藏版|性能版|旗舰版|[amsxytz]?\d{1,2}[astx]?(?!\d)")
 _NAMES = {"ipad": "iPad", "matepad": "MatePad", "magicpad": "MagicPad", "galaxytab": "Galaxy Tab"}
+_SERIES = {"苹果": ("iPad mini", "iPad Air", "iPad Pro"),
+           "华为": ("MatePad Pro", "MatePad Air", "MatePad mini", "MatePad SE", "MatePad"),
+           "荣耀": ("MagicPad",), "三星": ("Galaxy Tab S", "Galaxy Tab A", "Galaxy Tab"),
+           "oppo": ("oppo Pad Air", "oppo Pad Pro"), "vivo": ("vivo Pad Air", "vivo Pad Pro")}
 _CAPACITY = re.compile(r"(?<![\d.])(?:32|64|128|256|512|1024|2048|4096)(?![\d.a-z]|\s*(?:元|块|以内|以下|左右|以上|台|毫安))", re.I)
 _PRICE_CONTEXT = re.compile(r"(?:预算|价格?|报价|最高|最低|至多|最多|不超过|不高于|不低于|以内|以下|左右|¥)\s*[:：]?\s*$", re.I)
 
@@ -54,6 +58,35 @@ def tablet_model_name(text):
     return re.sub(r"[\s()（）]+", " ", source).strip()
 
 
+def tablet_series(brand, model):
+    return model if model in _SERIES.get(brand, ()) else None
+
+
+def tablet_generation_series(request, filters):
+    model = filters.get("model", "")
+    if not filters.get("brand") or not re.fullmatch(r"(?:\w+ Pad|MagicPad|MatePad|Galaxy Tab) [AS]?\d{1,2}", model):
+        return False
+    generation = model.rsplit(" ", 1)[1].casefold()
+    return bool(re.search(r"(?:平板|pad|tab)\s*" + generation + r"\s*系列", tablet_text(request)))
+
+
+def in_tablet_series(model, series):
+    if not model:
+        return None
+    name = model.replace(" ", "").casefold()
+    root = series.replace(" ", "").casefold()
+    if not name.startswith(root):
+        return False
+    tail = name[len(root):]
+    if root[-1].isdigit():
+        return bool(re.fullmatch(r"(?:pro(?:max)?|max|plus|ultra|lite|se)?(?:柔光版|标准版|性能版|典藏版)?", tail))
+    if series == "MatePad":
+        tail = re.sub(r"^(?:pro|air|mini|se)", "", tail)
+    elif series == "Galaxy Tab":
+        tail = re.sub(r"^[as]", "", tail)
+    return bool(re.fullmatch(r"(?:[am]?\d{1,2}[st]?)?(?:plus|ultra|lite|max|柔光版|标准版|性能版|典藏版)?", tail))
+
+
 def _model(source, brand):
     marker = _FAMILY.search(source)
     if not marker:
@@ -64,7 +97,10 @@ def _model(source, brand):
         return _model(tail, brand)
     versions = []
     while tail:
-        if re.match(r"(?:\d{1,2}\s*(?:g?\s*[+➕]|台|个|成新|\.\d)|\d{3,}|[45]g版)", tail):
+        if re.match(r"(?:\d{1,2}\s*(?:g?\s*[+➕]|台|个|成新|\.\d|[gt]b?(?![a-z]))|\d{3,}|(?:32|64)(?!\d))", tail):
+            break
+        if family == "Galaxy Tab" and not versions and re.match(r"[as](?![a-z\d])", tail):
+            versions.append(tail[0].upper())
             break
         version = _VERSION.match(tail)
         if not version:

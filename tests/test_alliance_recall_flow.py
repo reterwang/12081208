@@ -336,6 +336,22 @@ def test_per_model_decline_is_distinct_from_no_stock_and_malformed_ranking(flow)
     flow.assert_collection(record, ["402"])
 
 
+def test_tablet_family_recall_and_dispatch_share_scope_and_original_group(flow):
+    flow.doris.external("701", "iPad mini6 64G", price=135000)
+    flow.doris.external("702", "iPad mini 7 256G", price=200000)
+    flow.doris.external("703", "iPad Air 6 64G", price=110000)
+    flow.doris.external("704", "iPad mini 7 64G", price=110000, seller="99")
+    flow.doris.external("705", "iPhone 13 mini 64G", price=110000)
+    flow.doris.external("706", "iPad mini 5 64G", price=230000)
+    filters = {"brand": "苹果", "category": "tablet", "model": "iPad mini", "price_max": 2100}
+    record = flow.check("找一下 ipad mini 的机器，2100以内", filters, selected=(1, 0))
+    assert record["state"] == "matched" and record["filters"] == filters
+    assert [item["id"] for item in record["candidates"]] == ["701", "702"]
+    assert "mini6" in record["text"] and "mini7" in record["text"]
+    assert len(flow.model_calls) == 1
+    flow.assert_collection(record, ["702", "701"])
+
+
 @pytest.mark.parametrize("title,state,detail", [
     ("苹果13 512G", "empty", "暂时无货"),
     ("苹果13", "partial", "待核实"),
@@ -343,8 +359,14 @@ def test_per_model_decline_is_distinct_from_no_stock_and_malformed_ranking(flow)
 ])
 def test_multi_model_no_selection_replies_once_without_a_collection(flow, title, state, detail):
     flow.doris.external("501", title)
+    reply = {"empty": "本群这一批还没找到符合条件的。", "partial": "部分信息不全，暂时无法确认是否符合。",
+             "declined": "这批没挑到合适的推荐。"}[state]
+    if state == "declined":
+        flow.answers.append(completion('{"selected":[]}'))
+    flow.answers.append(completion(json.dumps({"reply": reply})))
     record = flow.check(filters=apple_models(), selected=[])
-    assert record["state"] == state and len(flow.model_calls) == int(state == "declined")
+    assert record["state"] == state and len(flow.model_calls) == 1 + int(state == "declined")
+    assert record["feedback"]["source"] == "model" and record["text"].endswith(reply)
     assert flow.recall.send_due() == 1 and flow.recall.send_due() == 0
     action, = flow.actions
     assert f"苹果 13 256G：{detail}" in action["text"]

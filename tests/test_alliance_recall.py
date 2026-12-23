@@ -176,6 +176,57 @@ def test_check_matches_and_stores_recommendation(tmp_path):
     assert again["checked_at"] == record["checked_at"] and len(harness.model_calls) == 1
 
 
+@pytest.mark.parametrize("state,reply", [
+    ("empty", "本群这批暂时没找到符合要求的，晚点可以再查。"),
+    ("partial", "有些商品资料还不全，目前还不能确认是否符合你的要求。"),
+    ("declined", "这批看下来暂时没挑到适合推荐的，先不勉强推给你。"),
+])
+def test_live_no_match_and_incomplete_match_use_dynamic_status_reply(tmp_path, state, reply):
+    candidates = [candidate(title="iPad mini 256G")] if state == "declined" else []
+    answers = [completion('{"selected":[]}')] if candidates else []
+    answers.append(completion(json.dumps({"reply": reply}, ensure_ascii=False)))
+    harness = Harness(tmp_path, candidates=candidates, complete=state != "partial", recommendation=answers, live=True)
+    event = harness.source_event(text="找一下 iPad mini 系列")
+    record = harness.recall.check(
+        harness.demand(event["event_id"], filters={"brand": "苹果", "category": "tablet", "model": "iPad mini"}), ROUTE)
+
+    assert record["state"] == state
+    assert len(harness.model_calls) == 1 + int(state == "declined")
+    assert harness.model_calls[-1]["response_format"]["json_schema"]["strict"] is True
+    payload = json.loads(harness.model_calls[-1]["messages"][1]["content"])
+    assert payload["purchase_status"] == state
+    assert payload["conditions"] == "苹果 iPad mini"
+    assert record["text"] == "苹果 iPad mini，" + reply
+    assert record["feedback"]["source"] == "model"
+    assert harness.recall.send_due() == 1
+    assert harness.recall.outbound.channel.calls[-1]["text"] == record["text"]
+    assert not harness.service.backend.product_link.called
+
+
+@pytest.mark.parametrize("state,bad", [
+    ("empty", "本群没找到符合的，隔壁有华为的现货。"),
+    ("empty", "暂时没找到符合的，预算加到3800行吗？"),
+    ("empty", "本群没找到符合的，换个颜色试试。"),
+    ("empty", "信息不全，还没核实。"),
+    ("partial", "商品信息不太全，本群没找到符合的。"),
+    ("partial", "信息还不全，已经没货了。"),
+    ("partial", "商品信息不全，麻烦再 @小助手 说下预算。"),
+    ("partial", "机况还不能确认，点这里 https://offline.invalid"),
+    ("declined", "这批没找到货，没有适合推荐的。"),
+    ("declined", "没有合适的推荐，试试黑色的。"),
+])
+def test_result_only_rejects_incorrect_stock_and_unverified_changes(tmp_path, state, bad):
+    candidates = [candidate()] if state == "declined" else []
+    answers = [completion('{"selected":[]}')] if candidates else []
+    answers.extend([completion(json.dumps({"reply": bad}))] * 2)
+    harness = Harness(tmp_path, candidates=candidates, complete=state != "partial", recommendation=answers)
+    record = harness.recall.check(harness.demand(harness.source_event()["event_id"]), ROUTE)
+    assert record["state"] == state and record["feedback"]["source"] == "contextual_fallback"
+    assert len(record["feedback"]["attempts"]) == 2
+    assert bad not in record["text"] and "15 Pro" in record["text"]
+    assert not re.search(r"[?？@]|货了|没货|无货|://|3800|黑色", record["text"])
+
+
 def test_check_uses_explicit_catalog_mapping_for_named_test_group(tmp_path):
     harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
     harness.service.group_whitelist.snapshot.return_value = {
@@ -1035,7 +1086,8 @@ def test_send_due_sends_no_match_reply(tmp_path):
     plan = harness.store.get(REPLY_KIND, "demand-1")
     assert plan["status"] == "submitted"
     action = harness.service.group_replies.outbound.channel.calls[-1]
-    assert action["text"] == "已按 15 Pro 256G，暂时没找到符合的。预算、颜色、容量、成色等条件还有哪些其他可接受范围？请重新 @小助手 发完整求购。"
+    assert action["text"] == "15 Pro 256G，本群这批暂时没找到符合的，晚点可以再查。"
+    assert record["feedback"]["source"] == "contextual_fallback"
     assert harness.service.backend.product_link.call_count == 0
     assert harness.recall.send_due() == 0
 

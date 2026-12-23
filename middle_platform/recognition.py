@@ -17,7 +17,7 @@ from .alliance_recall import (ASSISTANT_MENTION_NAMES, MENTION_TOKEN, _mentioned
                               purchase_message_text, purchase_request_text)
 from .alliance_specs import (APPLE_SHORT, BRAND_PATTERN, CAPACITY, CHANNEL, COLOR_PATTERN, LOCATION, MEMORY_LABEL,
                              MEMORY_PAIR, NON_MODEL_SUFFIX, PHONE, STORAGE, _colors, _original, normalized_choice,
-                             without_gifts)
+                             phone_series_models, without_gifts)
 from .contracts import (IntegrationUnavailable, JsonEndpoint, PurchaseInterpretationStopped,
                         filter_branches, validate_filters, validate_snapshot)
 from .inbound import extract_source_links
@@ -28,7 +28,7 @@ from .purchase import (PURCHASE_PROMPT, PURCHASE_RESULT_SCHEMA, PurchaseValidati
                        validate_catalog_evidence, validate_purchase)
 from .purchase_guidance import CONDITION_LABELS, direct_foldable_ambiguity
 from .seller import SELLER_PROMPT, SELLER_RESULT_SCHEMA, seller_result, validate_seller_evidence
-from .tablet_specs import TABLET_FIELDS, tablet_budget_text, tablet_capacity_text, tablet_scope
+from .tablet_specs import TABLET_FIELDS, tablet_budget_text, tablet_capacity_text, tablet_generation_series, tablet_scope
 
 
 INTENTS = frozenset({"buy", "revise", "cancel", "complete", "sell", "sold", "customer_service", "chat", "clarify"})
@@ -1102,6 +1102,11 @@ def _unresolved_identity(item):
 _BUY_START = r"(?:(?:请|麻烦)?(?:再|给我|帮我|我想|我)?(?:帮我|给我)?(?:求购|求|想收|收|找找|找|要|看看|看|有没有|来))?\s*(?:[一两几\d]*台|[一几]?个|一些|些)?\s*"
 _BROWSE = re.compile(_BUY_START + rf"({BRAND_PATTERN})\s*(?:的)?(折叠屏?|Mate|Pura|nova)?(?:手机|机子|机)?(?:的)?(样机|展示机)?"
                      r"(?:[，, ]*(?:预算|单价|价格)?(\d{3,5})(?:元|块)?(?:以内|以下))?[呢吗呀？?。]*", re.I)
+_PHONE_SERIES = re.compile(_BUY_START + rf"(?:一下\s*)?({BRAND_PATTERN})\s*的?\s*([a-z\d][a-z\d ]{{0,23}}?)\s*系列"
+                          r"\s*的?(?:手机|机子|机器|机)?(样机|展示机)?(.*?)[呢吗呀？?。]*", re.I)
+_SERIES_TERM = re.compile(rf"[ ，,、]+|{STORAGE}|{COLOR_PATTERN.pattern}|{_EXPLICIT_GRADE}|"
+                          r"(?:预算|单价|价格)?\d{3,5}(?:元|块)?(?:以内|以下)|(?:电池|电效)\d{2,3}%?以上|\d{2,3}电|"
+                          r"(?:32|64|128|256|512|1024|2048|4096)(?!\d)", re.I)
 _CLEAR = {"颜色": ("color",), "容量": ("capacity",), "运存": ("memory",), "成色": ("condition",),
           "价格": ("price_min", "price_max", "price_prefer"), "预算": ("price_min", "price_max", "price_prefer"),
           "电池": ("battery_min", "battery_max"), "年份": ("year",), "尺寸": ("screen_size",), "网络": ("network",)}
@@ -1139,7 +1144,22 @@ def _preferred_apple(request, lookup, evidence):
     return None
 
 
-def _browse_request(request):
+def _browse_request(request, catalog):
+    series_request = _PHONE_SERIES.fullmatch(request)
+    if series_request and series_request[1].casefold() != "iqoo":
+        brand = normalized_choice("brand", series_request[1])
+        family = series_request[2].strip()
+        terms = series_request[4].strip()
+        tokens = _SERIES_TERM.findall(terms)
+        if "".join(tokens) == terms and phone_series_models(catalog, brand, family):
+            terms = " ".join(token + "G" if token.isdecimal() else token for token in tokens)
+            try:
+                filters = validate_filters({"brand": brand, **_known_conditions(terms, {"brand": brand})})
+            except ValueError:
+                return None
+            if re.search(r"以内|以下", terms) and "price_max" not in filters:
+                return None
+            return filters, {"phone_series": family, "sample": bool(series_request[3])}
     match = _BROWSE.fullmatch(request)
     if not match or match[1].casefold() == "iqoo":
         return None
@@ -1205,7 +1225,7 @@ def _choice_identity(text, dialog, catalog):
             word = "13"
     elif pending.get("field") == "brand_conflict" and word == pending.get("candidate_brand", "华为"):
         brand, word = word, pending.get("model_name", "")
-    elif not (dialog["unresolved"] or dialog.get("browse")):
+    elif dialog["filters"].get("category") == "tablet" or not (dialog["unresolved"] or dialog.get("browse")):
         return None
     if not word or not re.search(r"\d|fold|flip|air|mini", word, re.I):
         return None
@@ -1274,10 +1294,12 @@ def _continue_request(action, request, dialog, catalog):
     elif identity := _choice_identity(text, dialog, catalog):
         changes = identity
         decision["action"] = "update"
-        if not (decision.get("browse") or {}).get("sample"):
+        if (decision.get("browse") or {}).get("sample"):
+            decision["browse"] = {"sample": True}
+        else:
             decision.pop("browse", None)
     elif (series := re.fullmatch(r"(?:只看|看|要)?(Mate|Pura|nova)(?:系列|的)?(?:呢)?", text, re.I)) and prior.get("brand") == "华为" and dialog.get("browse"):
-        decision.update(action="update", browse={**dialog["browse"], "series": series[1].casefold()})
+        decision.update(action="update", browse={"sample": dialog["browse"].get("sample", False), "series": series[1].casefold()})
         return decision, filters
     else:
         cleared = []
@@ -1430,7 +1452,7 @@ class CatalogPurchaseTradeRecognizer:
                 conflict = re.fullmatch(_BUY_START + r"(?:红米|Redmi)\s*的?\s*(Mate\s*\d{2}(?:\s*Pro)?)[呢吗呀？?。]*", request, re.I)
                 if conflict:
                     return brand_conflict("红米", "华为", conflict[1])
-                browse = _browse_request(request)
+                browse = _browse_request(request, self.catalog)
                 identity = dialog.get("pending") or dialog.get("unresolved_identity", {})
                 brand_answer = (dialog.get("unresolved") and identity.get("field") in {
                     "brand", "brand_conflict", "choice"} and re.fullmatch(rf"(?:{BRAND_PATTERN})的?", request, re.I))
@@ -1585,6 +1607,9 @@ class CatalogPurchaseTradeRecognizer:
             complete_restatement = _complete_request(request)
             if re.search(r"样机|展示机", request):
                 decision["browse"] = {"series": "", "sample": True}
+            if tablet and direct and tablet_generation_series(request, filters):
+                filters.pop("model_id", None)
+                decision.setdefault("browse", {})["tablet_series"] = filters["model"]
             if (dialog and not complete_restatement and not re.search(r"另[外找]|再帮我找|再来一|换一台|新求购", request)
                     and filters == dialog["filters"] and decision.get("browse") == dialog.get("browse")):
                 decision.update(action="repeat")
@@ -1601,7 +1626,8 @@ class CatalogPurchaseTradeRecognizer:
                 decision, intent["filters"] = continuation, merged
             if complete_restatement:
                 new_request = re.search(r"另[外找]|再帮我找|再来一|换一台|新求购", request)
-                decision["action"] = "repeat" if filters == dialog.get("filters", {}) and not new_request else "new"
+                same_scope = filters == dialog.get("filters", {}) and decision.get("browse") == dialog.get("browse")
+                decision["action"] = "repeat" if same_scope and not new_request else "new"
             evidence["turn"] = decision
         return result("recognized", intents=[intent])
 

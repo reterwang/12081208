@@ -4,7 +4,7 @@ import math
 import re
 import unicodedata
 
-from .alliance_specs import COLORS
+from .alliance_specs import BRAND_PATTERN, COLORS
 
 
 REASK = "请重新 @小助手 发完整求购。"
@@ -188,7 +188,27 @@ def short_answer(evidence):
     return "再 @小助手 补一下" + label.get(evidence.get("field"), "这一项") + "就行。"
 
 
-def validate_reply(reply, evidence, kind, request, *, continuing=False, informational=False):
+def _validate_result(text, kind):
+    if (len(text) > 100 or re.search(r"[?？@a-z]|能否|要不要|考虑|接受|吗|告诉|回复|重发|再发|补充|换个|加价|放宽|调整|"
+                                    r"通知|跟进|留意|盯着|到货|链接|合集|发货|保证|全网|市场|报价|元|块钱|台|折叠屏|"
+                                    r"预算|价格|价位|成色|电池|容量|颜色|型号|机型|屏幕|品牌|运存|维修|便宜|重新发|"
+                                    rf"{BRAND_PATTERN}", text, re.I) or any(color in text for color in COLORS.values())):
+        return None, "invalid_result_reply"
+    if re.search(r"有货|无货|没货|现货|库存|售罄|卖完|在售|在架|有符合|有合适|有匹配|可以推荐", text.replace("没有", "没")):
+        return None, "unverified_stock_status"
+    empty = re.search(r"(?:没|未|暂无)(?:有|能)?(?:找到|查到|搜到|碰到|匹配|符合|合适|满足|筛到)", text)
+    uncertain = re.search(r"无法|不能|不好|不确定|不清楚|还没|未能|暂未核实|不全|不够[齐全]|不完整|不齐|不足|缺失|待核实|没法|看不准", text)
+    declined = re.search(r"(?:没|未|暂无)(?:有|能)?(?:挑|选|筛|合适|适合|推荐)|不推荐|不太合适", text)
+    if kind == "partial":
+        valid = uncertain and not empty and re.search(r"信息|资料|核实|确认|核准|判断", text)
+    elif kind == "declined":
+        valid = declined and re.search(r"推荐|挑到|选到|筛到|不勉强推", text) and not re.search(r"没找到|没有符合|没查到|无法核实", text)
+    else:
+        valid = kind == "empty" and empty and not re.search(r"无法|信息不|资料不|不确定|待核实|不推荐", text)
+    return (text, None) if valid else (None, "unverified_stock_status")
+
+
+def validate_reply(reply, evidence, kind, request, *, continuing=False, informational=False, result_only=False):
     if not isinstance(reply, str) or not reply.strip():
         return None, "missing_reply"
     text = re.sub(r"@\s*(?:侠客联盟AI助手|(?:侠客联盟-AI)?小助手)", "@小助手", reply.strip())
@@ -208,6 +228,8 @@ def validate_reply(reply, evidence, kind, request, *, continuing=False, informat
     numbers = r"\d+(?:\.\d+)?"
     if not set(re.findall(numbers, text)).issubset(re.findall(numbers, number_source)):
         return None, "unverified_number"
+    if result_only:
+        return _validate_result(text, kind)
     if kind in ("partial", "declined") and re.search(r"没货|无货|没有货|没找到|卖完|售罄|有现货|有货", text):
         return None, "unverified_stock_status"
     if evidence.get("value"):

@@ -150,6 +150,29 @@ def model_identity(brand, model):
     return maker, name
 
 
+def phone_series_models(catalog, brand, series):
+    """Resolve an explicit series to canonical mirror names, never aliases or fuzzy hits."""
+    key = normalize_name(series).removeprefix("iphone") if brand == "苹果" else normalize_name(series)
+    if not brand or not key or key in {"其他", "数字"}:
+        return []
+    models = set()
+    for entry in getattr(catalog, "records", ()):
+        if entry.get("category", "phone") != "phone" or _brand(entry["brand"]) != brand:
+            continue
+        identity = model_identity(brand, entry["model"])
+        if not identity or identity[0] != brand:
+            continue
+        name = normalize_name(identity[1]).removeprefix("iphone")
+        label = normalize_name(entry["series"].split("·")[-1].removesuffix("系列")).removeprefix("iphone")
+        if key[-1].isdigit():
+            if not re.fullmatch(re.escape(key) + rf"(?:{VERSION}|rs非凡大师|非凡大师)?", name):
+                continue
+        elif label != key or not name.startswith(key):
+            continue
+        models.add(identity[1])
+    return sorted(models)
+
+
 def _evidenced_identity(title, text, extracted, stated_brands, verified):
     if OTHER_PRODUCTS.search(text) or extracted.get("ambiguous_model"):
         return None

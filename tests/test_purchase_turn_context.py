@@ -324,6 +324,99 @@ def test_alternative_after_restart_rechecks_listing_and_keeps_confirmed_conditio
     assert chat.reply["question_count"] == 1 and len(chat.store.list("demand")) == 1
 
 
+def test_named_phone_series_does_not_use_aliases_unrelated_catalog_entries_or_other_brands(chat):
+    catalog = PhoneCatalog({"records": [
+        {"category": category, "brand_id": brand, "brand": brand, "series": series, "series_id": series,
+         "model_id": model, "model": model, "attributes": {"小型号": ["Mate"]}}
+        for category, brand, series, model in [
+            ("phone", "华为", "华为·Mate系列", "华为 Mate 80"),
+            ("phone", "华为", "华为·Mate系列", "华为 Mate 70"),
+            ("phone", "华为", "华为·Mate X系列", "华为 Mate X6"),
+            ("phone", "华为", "华为·Pura系列", "华为 Pura 70"),
+            ("phone", "荣耀", "荣耀·Mate系列", "荣耀 Mate 80"),
+            ("tablet", "华为", "华为·Mate系列", "MatePad Pro 11"),
+        ]]}, "offline-series")
+    chat.pool.catalog = chat.trade.recognizer.catalog = catalog
+    for index, record in enumerate(catalog.records):
+        chat.doris.external(str(101 + index), record["model"] + " 256G 电池95", price=400000)
+    chat.doris.external("107", "华为 Mate 80 128G 电池95", price=350000)
+    chat.doris.external("108", "华为 Mate 80 256G 电池88", price=350000)
+    result = chat.ask("找华为 Mate 系列 5000以内 256 90电", [], selected=(0, 1))
+    assert result["filters"] == {"brand": "华为", "capacity": "256G", "price_max": 5000, "battery_min": 90}
+    assert [item["id"] for item in result["candidates"]] == ["101", "102"]
+    assert chat.post.call_args_list[0].args[1]["selection"]["itemIds"] == ["101", "102"]
+
+
+def test_iphone_series_only_expands_on_series_request_and_filters_followup(chat):
+    chat.doris.external("101", "苹果15 Pro 256G 白色", price=400000)
+    chat.doris.external("102", "iPhone 15 Plus 256G 白色", price=380000)
+    chat.doris.external("103", "iPhone 16 Pro 256G 白色", price=390000)
+    chat.doris.external("104", "iPhone 15 Plus 512G 白色", price=390000)
+    chat.doris.external("105", "iPhone 15 Pro 256G 白色", price=410000, seller="99")
+    chat.doris.external("106", "魅族15 Plus 256G 白色", price=200000)
+    chat.doris.external("107", "苹果15 Pro 256G 黑色", price=400000)
+    chat.doris.external("108", "苹果15 Pro 256G 白色", price=520000)
+    series = chat.ask("找一下 iPhone 15 系列的机器，256G 白色 5000以内", [], selected=(0, 1))
+    assert series["state"] == "matched" and not series["purchase_question"]
+    assert [item["id"] for item in series["candidates"]] == ["102", "101"]
+    assert "15 Plus" in series["text"] and "15 Pro" in series["text"]
+    assert chat.post.call_args_list[0].args[1]["selection"]["itemIds"] == ["102", "101"]
+    narrowed = chat.ask("预算3900以内", follow())
+    assert narrowed["demand_id"] == series["demand_id"] and narrowed["browse"] == series["browse"]
+    assert [item["id"] for item in narrowed["candidates"]] == ["102"]
+    exact = chat.ask("找15Pro 256G", buy("15Pro", capacity="256G"))
+    assert not exact["browse"] and {item["id"] for item in exact["candidates"]} == {"101", "107", "108"}
+
+
+@pytest.mark.parametrize("series,expected", [(True, {"101", "102"}), (False, {"101"})])
+def test_explicit_android_tablet_series_preserves_generation_and_exact_base(chat, series, expected):
+    chat.doris.external("101", "小米平板6 256G")
+    chat.doris.external("102", "小米 Pad 6 Pro 256G")
+    chat.doris.external("103", "小米 Pad 7 Pro 256G")
+    chat.doris.external("104", "小米 Pad 6 Pro 128G")
+    chat.doris.external("105", "小米 6 256G")
+    filters = {"category": "tablet", "brand": "小米", "model": "小米 Pad 6", "capacity": "256G"}
+    tablet = tool_call("finish", {"intents": [{"intent": "buy", "brand_source": "explicit", "filters": filters}]})
+    word = "系列" if series else ""
+    result = chat.ask(f"找小米平板6{word} 256G", [tablet], selected=list(range(len(expected))))
+    assert result["state"] == "matched" and result["filters"] == filters
+    assert {item["id"] for item in result["candidates"]} == expected
+    assert set(chat.post.call_args_list[0].args[1]["selection"]["itemIds"]) == expected
+
+
+def test_ipad_mini_exact_generation_keeps_capacity_and_filters_alternative(chat):
+    chat.doris.external("101", "iPad mini 6 64G", price=135000)
+    chat.doris.external("102", "iPad mini 7 64G", price=90000)
+    chat.doris.external("103", "iPad Air 6 64G", price=110000)
+    filters = {"category": "tablet", "brand": "苹果", "model": "iPad mini6", "capacity": "64G", "price_max": 1200}
+    tablet = tool_call("finish", {"intents": [{"intent": "buy", "brand_source": "explicit", "filters": filters}]})
+    first = chat.ask("找 iPad mini6 64G 1200以内", [tablet], replies=[{"reply": "预算能到1350元吗？"}])
+    assert first["state"] == "empty" and first["purchase_question"]["target"] == 1350
+    assert not chat.post.called and chat.reply["question_count"] == 1
+    accepted = chat.ask("可以", follow("accept"))
+    assert accepted["filters"] == {**filters, "price_max": 1350} and accepted["state"] == "matched"
+    assert chat.post.call_args_list[0].args[1]["selection"]["itemIds"] == ["101"]
+
+
+def test_ipad_mini_browse_no_stock_and_missing_listing_status_are_not_questions(chat):
+    filters = {"category": "tablet", "brand": "苹果", "model": "iPad mini"}
+    tablet = tool_call("finish", {"intents": [{"intent": "buy", "brand_source": "explicit", "filters": filters}]})
+    chat.doris.external("101", "iPad mini6 64G")
+    chat.doris.external("102", "iPad Air 6 64G")
+    first = chat.ask("找一下 ipad mini 的机器", [tablet])
+    assert first["state"] == "matched" and first["filters"] == filters
+    assert chat.post.call_args_list[0].args[1]["selection"]["itemIds"] == ["101"]
+    partial = chat.ask("2024款", follow(), replies=[{"reply": "目前无法确认是否符合你的要求。"}])
+    assert partial["state"] == "partial" and partial["feedback"]["source"] == "model"
+    assert partial["stats"]["missing_fields"] == ["year"] and "部分商品的年份还没核准" in partial["text"]
+    assert "目前无法确认" in partial["text"] and not partial["purchase_question"]
+    chat.doris.database.execute(f"UPDATE {EXTERNAL_VIEW} SET commodity_title='iPad Air 6 64G 2021款' WHERE commodity_id='101'")
+    result = chat.ask("再查一次", follow("continue"), replies=[{"reply": "本群这批暂时没找到符合要求的，晚点可以再查。"}])
+    assert result["state"] == "empty" and result["feedback"]["source"] == "model"
+    assert "2024款" in result["text"] and "本群这批" in result["text"] and "@" not in result["text"]
+    assert not result["purchase_question"] and chat.reply["question_count"] == 0 and chat.post.call_count == 2
+
+
 def test_brand_browsing_and_sample_do_not_mix_other_groups_or_devices(chat):
     chat.doris.external("101", "华为 Mate 80 256G")
     chat.doris.external("102", "华为 Mate 80 256G")
@@ -356,6 +449,17 @@ def test_two_different_questions_then_stop_but_keep_searching(chat):
         assert chat.reply["question_count"] == 2 and "？" not in result["text"] and "@小助手" not in result["text"]
     last = chat.ask("白色发来", follow())
     assert last["state"] == "matched" and last["filters"]["price_max"] == 5500
+
+
+def test_exhausted_question_limit_still_generates_a_status_without_another_question(chat):
+    chat.doris.external("101", "iPhone 15 Pro 256G 白色 电池90", price=520000)
+    chat.ask("15Pro 256G 白色 预算5000以内", buy("15Pro", capacity="256G", color="白色", price_max=5000))
+    chat.ask("预算5200以内，电池95以上", follow())
+    reply = "这批暂时没找到符合要求的，晚点可以再查。"
+    record = chat.ask("电池96以上", follow(), replies=[{"reply": "电池能再低一点吗？"}, {"reply": reply}])
+    assert record["state"] == "empty" and record["text"].endswith(reply)
+    assert not record["purchase_question"] and chat.reply["question_count"] == 2
+    assert record["feedback"]["source"] == "model" and not chat.post.called
 
 
 def test_new_demand_cancel_and_orphan_followup(chat):
@@ -730,8 +834,11 @@ def test_brand_choice_retains_explicit_grade_and_capacity_across_two_questions(c
 def test_grade_adjustment_requires_listing_and_model_evidence(chat, title, allow):
     chat.doris.external("101", "iPhone 15 Pro 256G " + title)
     result = chat.ask("15Pro 256G 靓机", buy("15Pro", capacity="256G", condition="靓机"), replies=[
-        {"selected": [], "condition_alternative": 0}, {"reply": "小花的能考虑吗？"}])
+        {"selected": [], "condition_alternative": 0}, {"reply": "小花的能考虑吗？"},
+        {"reply": "这批暂时没选到适合推荐的。"}])
     assert result["state"] == "declined" and not chat.post.called
+    assert len(result["feedback"]["attempts"]) == (1 if allow else 2)
+    assert result["feedback"]["source"] == ("model_repaired" if allow else "model")
     assert ("小花" in result["text"]) is allow and chat.reply["question_count"] == int(allow)
     if allow:
         assert chat.ask("小花可以", follow("accept"))["filters"]["condition"] == "小花"
@@ -770,8 +877,10 @@ def test_followup_does_not_change_the_input_gate_or_send_to_another_assistant(ch
 def test_inferred_grade_cannot_substitute_for_approval_of_battery_change(chat):
     chat.doris.external("101", "iPhone 15 Pro 256G 靓机 电池88", text="边框有明显使用痕迹")
     responses = buy("15Pro", capacity="256G", condition="靓机", price_max=5500, requirements={"battery_min": 89})
-    first = chat.ask("15Pro 256G 89电 5500靓机", responses, replies=[{"selected": []}])
+    first = chat.ask("15Pro 256G 89电 5500靓机", responses, replies=[
+        {"selected": []}, {"reply": "这批暂时没找到符合条件的，晚点可以再查。"}])
     assert first["state"] == "empty" and not first["purchase_question"] and not chat.post.called
+    assert first["feedback"]["source"] == "model" and "88%" not in first["text"]
     second = chat.ask("预算5600以内", follow(), replies=[{"selected": [0]}, {"reply": "电池88%可以考虑吗？"}])
     assert "88%" in second["text"] and second["filters"]["battery_min"] == 89 and not chat.post.called
     accepted = chat.ask("88%可以", follow("accept"))
@@ -803,7 +912,8 @@ def test_one_batch_supplement_is_a_single_turn_quoting_the_mention(chat):
     demand, = chat.store.list("demand")
     assert demand["filters"] == {**chat.demand["filters"], "battery_min": 95, "price_max": 5000}
     assert demand["condition_version"] == 2
-    chat.recall.check(demand, ROUTE)
+    chat.recall.endpoint = ScriptedModel(model_completion('{"reply":"暂时没找到符合要求的，稍后可以再查。"}'))
+    assert chat.recall.check(demand, ROUTE)["feedback"]["source"] == "model"
     assert chat.recall.send_due() == 1 and not chat.recall.send_due()
     assert chat.channel.calls[-1]["quote"]["event_id"] == mention["event_id"]
 

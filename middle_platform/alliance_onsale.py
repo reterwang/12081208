@@ -25,12 +25,12 @@ from pathlib import Path
 
 from .alliance_sku import load_listing_specs
 from .alliance_specs import (SPEC_TYPES, model_identity, normalized_choice,
-                             numeric_model_in_title, other_product, structured_specs, without_gifts)
+                             numeric_model_in_title, other_product, phone_series_models, structured_specs, without_gifts)
 from .contracts import IntegrationUnavailable, SPEC_FILTER_FIELDS, filter_branches
 from .doris_supply import (EXTERNAL_VIEW, INTERNAL_INDEX, OWN_UID_TABLE, STATE_TABLE,
                            clean_listing_text as _clean_text, listing_digest, listing_membership, trade_groups)
 from .pricing_text import matched_candidate, storage_pair
-from .tablet_specs import ACCESSORIES, TABLET_MARKER, tablet_scope
+from .tablet_specs import ACCESSORIES, TABLET_MARKER, in_tablet_series, tablet_scope, tablet_series
 
 
 SOURCE = "alliance_onsale"
@@ -223,6 +223,7 @@ class AllianceOnsalePool:
         with closing(sqlite3.connect(str(self.db_path), timeout=30)) as connection:
             connection.row_factory = sqlite3.Row
             connection.create_function("verified_sample", 2, _verified_sample, deterministic=True)
+            connection.create_function("in_tablet_series", 2, in_tablet_series, deterministic=True)
             if not self._schema_ready:
                 with connection:
                     connection.execute("PRAGMA journal_mode=WAL")
@@ -651,15 +652,23 @@ class AllianceOnsalePool:
             predicates.append(self._branch_predicate(branch, identity, category, browse))
         return predicates
 
-    @staticmethod
-    def _branch_predicate(branch, identity, category, browse=None):
+    def _branch_predicate(self, branch, identity, category, browse=None):
         """SQLite's NULL result means at least one requirement lacks evidence and none contradict it."""
         filters = dict(branch)
         clauses, parameters, matched = [], [], {}
         target = filters.pop("price_prefer", None)
         filters.pop("category", None)
         model_id = filters.pop("model_id", None)
-        if identity:
+        family = tablet_series(filters.get("brand"), filters.get("model")) if category == "tablet" else None
+        if (browse or {}).get("tablet_series"):
+            family = browse["tablet_series"]
+            if category != "tablet" or not filters.get("brand") or filters.get("model") != family or model_id:
+                raise IntegrationUnavailable("unverified tablet series")
+        if family and not model_id:
+            clauses.append("in_tablet_series(spec_model, ?)")
+            parameters.append(filters.pop("model"))
+            matched["series"] = True
+        elif identity:
             clauses.append("spec_brand = ? AND spec_model = ?")
             parameters.extend(identity)
             matched["model"] = True
@@ -669,6 +678,13 @@ class AllianceOnsalePool:
         elif category == "phone" and "brand" in filters:
             clauses.append("length(trim(spec_model)) > 0")
         if browse:
+            if browse.get("phone_series"):
+                models = phone_series_models(self.catalog, branch.get("brand"), browse["phone_series"])
+                if category != "phone" or identity or not models:
+                    raise IntegrationUnavailable("unverified phone series")
+                clauses.append(f"spec_model IN ({','.join('?' for _ in models)})")
+                parameters.extend(models)
+                matched["series"] = True
             series = browse.get("series")
             if series:
                 patterns = {"foldable": ("matex%", "purax%", "pocket%", "novaflip%"),
@@ -746,6 +762,7 @@ class AllianceOnsalePool:
         scope = "refreshed_at = ?"
         records = {}
         missing = set()
+        missing_fields = []
         model_complete = []
         try:
             with self._connect() as connection:
@@ -763,8 +780,9 @@ class AllianceOnsalePool:
                     where = f"WHERE {scope} AND ({eligibility} AND ({predicate}))"
                     parameters = [*base, *values]
                     diversity = ""
-                    if len(predicates) == 1 and (not filters.get("model") or not filters.get("capacity")):
-                        partition = "spec_model" if not filters.get("model") else "spec_capacity"
+                    by_model = not filters.get("model") or matched.get("series")
+                    if len(predicates) == 1 and (by_model or not filters.get("capacity")):
+                        partition = "spec_model" if by_model else "spec_capacity"
                         diversity = (f"row_number() OVER (PARTITION BY {partition} ORDER BY price_fen,commodity_id), "
                                      if not target else "")
                     rows = connection.execute(
@@ -775,11 +793,22 @@ class AllianceOnsalePool:
                         records[row["commodity_id"]] = (row, matched, index)
                     unknown = {row[0] for table in ("items", "conflicts") for row in connection.execute(
                         f"SELECT commodity_id FROM {table} {where} IS NULL", parameters)}
+                    if unknown and not records and len(predicates) == 1:
+                        spec_keys = {"battery": "battery_health", "series": "model"}
+                        fields = sorted({spec_keys.get(field, field) for field in matched} & SPEC_TYPES.keys())
+                        if fields:
+                            columns = ", ".join(f"MAX(spec_{field} IS NULL)" for field in fields)
+                            absent = connection.execute(
+                                f"SELECT {columns} FROM items WHERE {scope} AND ({eligibility}) AND ({predicate}) IS NULL",
+                                parameters).fetchone()
+                            missing_fields = [field for field, unknown_field in zip(fields, absent) if unknown_field]
                     model_complete.append(meta["complete"] and not unknown)
                     missing.update(unknown)
         except (sqlite3.Error, ValueError, OverflowError) as error:
             raise IntegrationUnavailable("alliance on-sale mirror is unavailable") from error
         stats = {"missing_evidence": len(missing)}
+        if missing_fields:
+            stats["missing_fields"] = missing_fields
         ordered = records.values()
         if len(predicates) > 1:
             stats["model_complete"] = model_complete

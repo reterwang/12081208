@@ -26,7 +26,7 @@ from .phone_catalog import (APPLE_SHORTHAND, PURCHASE_ALIASES, model_aliases, no
 from .pricing_text import RequestEvidence
 from .purchase import (PURCHASE_PROMPT, PURCHASE_RESULT_SCHEMA, PurchaseValidationError, explicit_brand_in_text,
                        validate_catalog_evidence, validate_purchase)
-from .purchase_guidance import direct_foldable_ambiguity
+from .purchase_guidance import CONDITION_LABELS, direct_foldable_ambiguity
 from .seller import SELLER_PROMPT, SELLER_RESULT_SCHEMA, seller_result, validate_seller_evidence
 from .tablet_specs import TABLET_FIELDS, tablet_budget_text, tablet_capacity_text, tablet_scope
 
@@ -114,6 +114,7 @@ GROUP_PURCHASE_PROMPT = PURCHASE_PROMPT + """
 卖货、单纯问价、闲聊、引用或转述他人的需求、没有可承接上下文的撤销或补充、多个独立求购或无法确定是否为求购，都不要生成求购。此时直接 finish {"intents":[]}，无需查目录；这条例外优先于前文要求恰好一项和先查目录的规则。
 同一批次只合并明显在说同一项新求购的条件，不能把无关消息里的参数拼入。同一采购接受两个或更多机型任选不属于多个独立求购，必须用一项buy的model_options保留所有可接受机型。准单求台14pro 14promax、求50台16pro/16pm、求100台苹果11 12 13 14 15均为并列任选，共享数量和后续条件，不能因为没有“或”字返回空。明确表达求购但机型查不清、条件不能表示时仍提交buy并保留model_name、候选或needs_review及reason，不可当非求购静默返回空。消息来源由后端绑定，只提交工具定义的字段。识别结果由后端复核，不会直接登记、查货盘或发送消息。"""
 GROUP_PURCHASE_PROMPT += """
+成色新点、外观好点、适合零售等是排序偏好，不是硬门槛；保留原话供推荐模型判断，可以填 preferences.condition=newer，不填 filters.condition、不要求量化、不因此标为 needs_review。只有明示的成色等级才按原词提交。
 群求购同时支持手机和平板。lookup_phone_models 是统一的只读识别工具，会优先核对公司机型和容量；接口空结果、不可用或候选不符时回退本地对应品类目录。已有预查可直接使用；复杂求购按需以原文的各机型片段分别调用。provider=local_catalog 表示本地目录候选，候选不是库存，不按返回顺序猜选。capacity 是存储、memory 是运存，只采纳原文有依据的值，成色不从接口推断。
 平板采用范围查询：预查或工具返回的 tablet_scope 是原文明示条件，优先于手机规则。把它原样放入 filters，再补原文明示的容量、颜色、预算等。不要从标准名添加年份、尺寸、网络或机型限定；不要求目录命中。年份字符串如2022，screen_size 用英寸数字字符串如11或12.5，network 为 wifi 或 cellular。iPad 表示苹果，MatePad 表示华为，用 explicit；只有安卓平板则用 unresolved 和 platform=android，不添加品牌。平板不填 version，机型后缀已在 model 中。只有能核对到工具提供的同款机型时才可附 catalog_model_id；无结果仍应按 tablet_scope 查货，不用猜机型。"""
 GROUP_PURCHASE_TOOLS = [_tool("lookup_phone_models", "按原文机型片段查公司识别候选及本地纠错证据，支持手机和平板，不查询库存。",
@@ -328,12 +329,19 @@ class ControlledRecognizer:
     def recognize_purchase(self, messages, catalog, context, *, request="", pricing=None, multi_model=False):
         if self.mode != "purchase" or catalog is None:
             raise IntegrationUnavailable("purchase recognition requires a configured phone catalog")
-        return self.recognize(messages, context, {"lookup_phone_models": catalog.lookup},
-                              purchase_request=request, pricing=pricing, multi_model=multi_model)
+        try:
+            return self.recognize(messages, context, {"lookup_phone_models": catalog.lookup},
+                                  purchase_request=request, pricing=pricing, multi_model=multi_model)
+        except (IntegrationUnavailable, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+            if self.rejected_intent is None:
+                raise
+            self.last_stop_reason = self.last_stop_reason or "condition_correction_failed"
+            return {"intents": [self.rejected_intent]}
 
     def recognize(self, messages: list[dict], context: dict, tools: dict[str, Callable] | None = None, *,
                   purchase_request="", pricing=None, multi_model=False) -> dict:
         """All tool calls share a fixed read scope and a finite model-call budget."""
+        self.rejected_intent = None
         self.last_response_metadata = []
         self.last_catalog_lookups = []
         self.last_stop_reason = None
@@ -403,6 +411,7 @@ class ControlledRecognizer:
         bounded_transport = isinstance(self.endpoint, JsonEndpoint) and _accepts_timeout(self.endpoint.request)
         seen = set()
         previous_failure = None
+        correction = {}
         for _attempt in range(self.max_calls):
             round_started = time.monotonic()
             remaining = None if deadline is None else deadline - round_started
@@ -411,6 +420,9 @@ class ControlledRecognizer:
                 raise IntegrationUnavailable("purchase recognition time limit reached")
             request = {"model": model, "messages": conversation, "tools": tool_spec, "tool_choice": "required",
                        "stream": False, "max_tokens": self.max_tokens}
+            correcting = bool(correction)
+            if correcting:
+                request["tools"] = [tool for tool in tool_spec if tool["function"]["name"] == "finish"]
             if group_purchase and model in ("deepseek-v4-flash", "deepseek-flash"):
                 request["thinking"] = {"type": "disabled"}
             tools_seen = []
@@ -484,6 +496,8 @@ class ControlledRecognizer:
                 name = function.get("name")
                 diagnostic = {"name": name if name in ("lookup_phone_models", "finish", "continue_purchase") else "invalid"}
                 tools_seen.append(diagnostic)
+                if correction and (name != "finish" or len(calls) != 1):
+                    raise PurchaseInterpretationStopped("expected exactly one corrected finish")
                 try:
                     arguments = json.loads(function.get("arguments", "{}"))
                     if not isinstance(arguments, dict):
@@ -496,11 +510,23 @@ class ControlledRecognizer:
                         if self.mode == "seller":
                             return validate_seller_evidence(arguments, received_lookups, messages)
                         if self.mode == "purchase":
-                            if self.allow_no_purchase and arguments == {"intents": []}:
+                            if self.allow_no_purchase and not correction and arguments == {"intents": []}:
                                 return arguments
                             original = "\n".join(str(message.get("text", "")) for message in messages)
                             if group_purchase:
-                                return _validate_group_finish(arguments, received_lookups, original, evidence)
+                                value = _validate_group_finish(arguments, received_lookups, original, evidence)
+                                item = value["intents"][0]
+                                if correction:
+                                    source_known, _, _ = _source_conditions(purchase_request, self.rejected_intent)
+                                    if not _corrected_purchase(self.rejected_intent, item, correction, source_known):
+                                        raise ValueError("correction did not preserve the original purchase")
+                                elif purchase_request and not multi_model and len(calls) == 1:
+                                    known, conflicts, obstacle = _source_conditions(purchase_request, item)
+                                    if conflicts and not obstacle and not item.get("needs_review"):
+                                        self.rejected_intent = item
+                                        correction = {field: known[field] for field in conflicts}
+                                        raise _condition_error(correction)
+                                return value
                             return validate_catalog_evidence(arguments, received_lookups, original)
                         return validate_intents(arguments)
                     if catalog_only:
@@ -548,6 +574,9 @@ class ControlledRecognizer:
                         raise ValueError("tool or arguments are outside the allowlist")
                     output = {"result": value}
                 except (ValueError, TypeError, KeyError, PermissionError, IntegrationUnavailable) as error:
+                    if correcting:
+                        diagnostic["validation_rules"] = ["condition_correction_failed"]
+                        raise PurchaseInterpretationStopped("invalid condition correction") from error
                     raw_arguments = function.get("arguments", "{}")
                     if group_purchase:
                         diagnostic["arguments_type"] = type(raw_arguments).__name__
@@ -682,6 +711,26 @@ def _proposed_specs(filters):
         if values:
             result[field] = {normalized_choice(field, value) for value in values}
     return result
+
+
+def _without_excluded_spec_mentions(request):
+    source = without_gifts(unicodedata.normalize("NFKC", request).casefold())
+    bare = r"(?:32|64|128|256|512|1024|2048|4096)"
+    spec = rf"(?:{COLOR_PATTERN.pattern}|{STORAGE}|{MEMORY_PAIR.pattern}|{bare}(?![\d.]|{NON_MODEL_SUFFIX}))"
+    negation = r"(?:不要|不收|不考虑|不接受|排除|不是|非|除了?)"
+    pattern = re.compile(
+        rf"{negation}\s*(?P<prefixed>{spec})(?=$|[\s,，。;!?、/])|"
+        rf"(?P<suffixed>{spec})\s*{negation}(?=$|[\s,，。;!?、/])")
+    excluded = set()
+    for match in pattern.finditer(source):
+        value = match["prefixed"] or match["suffixed"]
+        if re.fullmatch(COLOR_PATTERN.pattern, value):
+            excluded.add("color")
+        elif MEMORY_PAIR.fullmatch(value):
+            excluded.update(("capacity", "memory"))
+        else:
+            excluded.add("capacity")
+    return pattern.sub(" ", source), excluded
 
 
 def _preserves_purchase_conditions(request, filters):
@@ -935,6 +984,96 @@ def _purchase_filters(item):
     return filters
 
 
+_EXPLICIT_GRADE = r"(?:小花靓|小靓|充新|大花机?|小花机?|花机|靓机)"
+_SOFT_CONDITION = re.compile(r"(?:成色|外观|机况)(?:要|比较|尽量)?(?:好|新)(?:一?点|些)?|适合零售|零售用")
+_BOUND_PAIRS = {"price_min": "price_max", "price_max": "price_min",
+                "battery_min": "battery_max", "battery_max": "battery_min"}
+
+
+def _source_conditions(request, item):
+    """Compare one verified device with its own text, never with catalog attributes or history."""
+    filters = _purchase_filters(item)
+    tablet = filters.get("category") == "tablet"
+    source = re.sub("➕\ufe0f?", "+", unicodedata.normalize("NFKC", request).casefold())
+    if ("model_options" in item or "excluded" in filters or not source
+            or not tablet and (_unresolved_identity(item) or not _model_anchors(source, item))):
+        return {}, [], None
+    spec_source, excluded_specs = _without_excluded_spec_mentions(
+        tablet_capacity_text(source) if tablet else source)
+    specs = _stated_specs(spec_source, filters)
+    limits = _stated_limits(tablet_budget_text(source) if tablet else source)
+    obstacle = None
+    if specs is None:
+        obstacle = "specs"
+    elif excluded_specs:
+        obstacle = next(iter(excluded_specs)) if len(excluded_specs) == 1 else "specs"
+    if limits is None:
+        obstacle = "price_max" if _TOTAL_PRICE.search(source) else "constraints"
+    stated = {**(specs or {}), **(limits or {})}
+    proposed = {**_proposed_specs(filters), **_proposed_limits(filters)}
+    grades = re.findall(_EXPLICIT_GRADE, source)
+    if grades and re.search(rf"(?:不要|不收|不考虑|不接受|不是|非|排除)\s*{_EXPLICIT_GRADE}|{_EXPLICIT_GRADE}\s*不要", source):
+        obstacle = "condition"
+    elif (len(grades) == 1 and "condition" not in filters.get("options", {})
+          and not re.search(r"成色(?:不限|不挑|都行)|(?:以上|以下|优先|最好|或者?|/|、)" + _EXPLICIT_GRADE
+                            + "|" + _EXPLICIT_GRADE + r"(?:以上|以下|优先|或者?|/|、)", source)):
+        stated["condition"] = {grades[0]}
+        if "condition" in filters:
+            proposed["condition"] = {filters["condition"]}
+    known = {}
+    conflicts = []
+    for field, values in stated.items():
+        if len(values) != 1:
+            if field in {"color", "capacity"} and proposed.get(field) == values:
+                known.setdefault("options", {})[field] = sorted(values)
+            else:
+                obstacle = obstacle or field
+            continue
+        value = next(iter(values))
+        if field == "warranty_days_min" and float(value).is_integer():
+            value = int(value)
+        known[field] = value
+        opposite = _BOUND_PAIRS.get(field)
+        if (field in proposed and proposed[field] != values or field in item.get("unrestricted", [])
+                or opposite in proposed and opposite not in stated):
+            conflicts.append(field)
+    return known, sorted(conflicts), obstacle
+
+
+def _condition_error(correction):
+    errors = []
+    for field, value in correction.items():
+        path = "requirements/" if field in {"battery_min", "battery_max", "location", "original", "purchase_channel",
+                                             "warranty_days_min"} else "" if field == "memory" else "filters/"
+        errors.append({"path": f"/intents/0/{path}{field}", "rule": "source_conflict",
+                       "message": f"原文明示 {field}={value}，只纠正冲突字段，保留目录编号、品牌、型号及其他条件，直接重新提交 finish。"})
+    return PurchaseValidationError(errors)
+
+
+def _corrected_purchase(original, corrected, correction, source_known):
+    if (corrected.get("needs_review") or _unresolved_identity(corrected)
+            or any(corrected.get(field) != original.get(field) for field in ("catalog_model_id", "version", "quantity"))):
+        return False
+    expected = deepcopy(_purchase_filters(original))
+    for field, value in source_known.items():
+        if field == "options":
+            options = expected.setdefault("options", {})
+            for option_field, option_values in value.items():
+                if option_field not in expected and option_field not in options:
+                    options[option_field] = option_values
+            continue
+        if field not in expected:
+            expected[field] = value
+    for field, value in correction.items():
+        expected.get("options", {}).pop(field, None)
+        if field not in expected:
+            expected.pop(_BOUND_PAIRS.get(field), None)
+        expected[field] = value
+    if not expected.get("options"):
+        expected.pop("options", None)
+    return validate_filters(expected) == validate_filters(_purchase_filters(corrected))
+
+
 def _multiple_models(request):
     text = MEMORY_PAIR.sub(" ", unicodedata.normalize("NFKC", request).casefold())
     models = list(PHONE.finditer(text))
@@ -1048,7 +1187,7 @@ def _known_conditions(request, identity):
             fields.setdefault("options", {})[field] = sorted(values)
         else:
             raise ValueError("multiple memory values")
-    grades = re.findall(rf"小花靓|小靓|充新|{_GRADE}", request)
+    grades = re.findall(_EXPLICIT_GRADE, request)
     if len(grades) > 1 or grades and re.search(r"不要|不收|不接受|不是", request):
         raise ValueError("unclear condition")
     if grades:
@@ -1108,7 +1247,7 @@ def _continue_request(action, request, dialog, catalog):
         return {**decision, "action": "reject", "stop_asking": True}, None if dialog["unresolved"] else filters
     if _SHORT_CONFIRM.fullmatch(text) or (pending.get("target") is not None and text in {
             str(pending.get("value", "")) + ending for ending in ("可以", "行", "也行", "的可以")}):
-        if pending.get("field") not in {"price_max", "battery_min", "condition", "capacity", "color", "year"} or "target" not in pending:
+        if pending.get("field") not in {*CONDITION_LABELS, "year"} or "target" not in pending:
             if len(pending.get("choices", [])) > 1:
                 decision["choices"] = pending["choices"]
                 decision["model_name"] = pending.get("model_name")
@@ -1352,16 +1491,15 @@ class CatalogPurchaseTradeRecognizer:
                 return result("needs_review", reason="purchase_intent_unresolved")
             return result("no_draft")
         raw_intent = evidence["intent"] = purchase["intents"][0]
-        if raw_intent.get("needs_review"):
+        if recognizer.rejected_intent is not None and recognizer.rejected_intent is not raw_intent:
+            evidence["rejected_intent"] = recognizer.rejected_intent
+        if raw_intent.get("needs_review") and (not direct or multi_model or _unresolved_identity(raw_intent)):
             return result("needs_review", reason="unsupported_conditions")
         if not preference and re.search(
                 r"(?:如(?:果)?|要是|若(?:是)?|有)[^\n]*(?:能加|可(?:以)?加|愿意加价|加点)", request):
             return result("needs_review", reason="unsupported_conditions")
         if preference:
             evidence["preference_original"] = preference
-            grades = re.findall(_GRADE, basic_request)
-            if grades and raw_intent.get("filters", {}).get("condition") != grades[-1]:
-                return result("needs_review", reason="unsupported_conditions")
             request = basic_request
         filters = _purchase_filters(raw_intent)
         tablet = filters.get("category") == "tablet"
@@ -1398,13 +1536,30 @@ class CatalogPurchaseTradeRecognizer:
                     return brand_conflict(stated, filters["brand"], filters["model"], known)
         if raw_intent.get("catalog_model_id") in company_ids and (not tablet or re.search(r"\d", filters["model"])):
             filters["model_id"] = raw_intent["catalog_model_id"]
+        if "version" in raw_intent and not self._has_version(filters["model"], raw_intent["version"]):
+            return result("needs_review", reason="version_not_in_model")
         try:
+            if direct and not multi_model and "model_options" not in raw_intent:
+                known, conflicts, obstacle = _source_conditions(request, raw_intent)
+                if conflicts or obstacle or raw_intent.get("needs_review"):
+                    identity = {key: filters[key] for key in (TABLET_FIELDS | {"brand", "model", "model_id"}) & filters.keys()}
+                    known = validate_filters({**identity, **known})
+                    field = obstacle or (conflicts[0] if conflicts else "constraints")
+                    repeated = dialog and dialog.get("obstacle") == field and dialog.get("filters") == known
+                    return result("needs_review", reason="unsupported_conditions", turn={
+                        "action": "repeat" if repeated else "new", "known": known, "obstacle": field})
+                missing = known.keys() - filters.keys() - filters.get("options", {}).keys()
+                if missing:
+                    evidence["restored_fields"] = sorted(missing)
+                    filters.update({field: known[field] for field in missing})
+                if _SOFT_CONDITION.search(request) and not re.search(_EXPLICIT_GRADE, request):
+                    filters.pop("condition", None)
+            if preference and (grades := re.findall(_EXPLICIT_GRADE, request)) and filters.get("condition") != grades[-1]:
+                return result("needs_review", reason="unsupported_conditions")
             filters = validate_filters(_complete_spoken_budget(tablet_budget_text(unicodedata.normalize("NFKC", request).casefold())
                                                                if tablet else request, filters))
         except (ValueError, OverflowError):
             return result("needs_review", reason="unsupported_conditions")
-        if "version" in raw_intent and not self._has_version(filters["model"], raw_intent["version"]):
-            return result("needs_review", reason="version_not_in_model")
         if tablet:
             normalized_request = unicodedata.normalize("NFKC", request).casefold()
             if (not _preserves_purchase_conditions(tablet_capacity_text(normalized_request), filters)

@@ -122,6 +122,62 @@ def chat(tmp_path):
         yield Conversation(tmp_path, database)
 
 
+@pytest.mark.parametrize("preference", ["成色新点的", "成色好一点", "外观好点", "适合零售"])
+def test_omitted_color_and_soft_condition_reach_ranking_without_a_question(chat, preference):
+    chat.doris.external("101", "iPhone 15 Pro 256G 白色 靓机")
+    chat.doris.external("102", "iPhone 15 Pro 256G 黑色 靓机")
+    record = chat.ask(f"求购苹果 15 pro 256g 白色的 {preference}", buy("15Pro", capacity="256G"))
+    assert record["state"] == "matched" and not record["purchase_question"]
+    assert record["filters"] == {"brand": "苹果", "model": "15 Pro", "capacity": "256G", "color": "白色"}
+    ranking, = chat.recall.endpoint.requests
+    assert preference in json.loads(ranking["messages"][1]["content"])["request_text"]
+    assert chat.post.call_args_list[0].args[1]["selection"]["itemIds"] == ["101"]
+
+
+def test_unrepaired_color_only_asks_for_color_and_accepts_the_short_answer(chat):
+    chat.doris.external("101", "iPhone 15 Pro 256G 白色 靓机", price=350000)
+    responses = buy("15Pro", capacity="256G", color="黑色")
+    first = chat.ask("求购苹果15Pro 256G 白色 4000以内", [*responses, responses[-1]],
+                     replies=[{"reply": "品牌和型号再确认下？"}, {"reply": "颜色按白色找，对吗？"}])
+    assert first["state"] == "clarify" and first["purchase_question"]["field"] == "color"
+    assert first["text"] == "颜色按白色找，对吗？再 @小助手 回「白色可以」就行。"
+    assert not chat.post.called and chat.reply["question_count"] == 1
+    second = chat.ask("白色可以", follow("accept"))
+    assert second["state"] == "matched" and not second["purchase_question"]
+    assert second["filters"] == {"brand": "苹果", "model": "15 Pro", "capacity": "256G", "color": "白色", "price_max": 4000}
+    assert len(chat.store.list("demand")) == 1
+
+
+def test_ambiguous_budget_keeps_other_fields_until_the_budget_is_clarified(chat):
+    chat.doris.external("101", "iPhone 15 Pro 256G 白色 电池95", price=350000)
+    first = chat.ask("求购苹果15Pro 256G 白色 89电 预算4000以内，预算4500以内", buy("15Pro"),
+                     replies=[{"reply": "单台预算上限按多少元？"}])
+    assert first["state"] == "clarify" and first["purchase_question"] == {"field": "price_max"}
+    assert "型号" not in first["text"] and "预算上限" in first["text"] and not chat.post.called
+    assert first["filters"] == {"brand": "苹果", "model": "15 Pro", "capacity": "256G", "color": "白色", "battery_min": 89}
+    second = chat.ask("预算4200以内", follow())
+    assert second["state"] == "matched" and second["filters"] == {**first["filters"], "price_max": 4200}
+
+
+def test_wrong_battery_and_budget_clarifies_one_field_then_accepts_short_answer(chat):
+    chat.doris.external("101", "iPhone 15 Pro 256G 白色 电池95", price=350000)
+    wrong = buy("15Pro", capacity="256G", color="白色", price_max=4500,
+                requirements={"battery_min": 95})[-1]
+    responses = [buy("15Pro", capacity="256G")[0], wrong, wrong]
+    first = chat.ask("求购苹果15Pro 256G 白色 89电 4000以内", responses,
+                     replies=[{"reply": "电池下限按89%找，对吗？"}] * 3)
+
+    assert first["state"] == "clarify" and first["purchase_question"] == {
+        "field": "battery_min", "target": 89.0, "value": "89%"}
+    assert "电池下限" in first["text"] and "型号" not in first["text"] and not chat.post.called
+    assert first["filters"] == {"brand": "苹果", "model": "15 Pro", "capacity": "256G", "color": "白色",
+                                "battery_min": 89.0, "price_max": 4000.0}
+
+    second = chat.ask("89%可以", follow("accept"))
+
+    assert second["state"] == "matched" and second["filters"] == first["filters"]
+
+
 @pytest.mark.parametrize("assistant,separator,structured", [
     ("侠客联盟-AI小助手（锦鲤、鲲鹏暂未开放）", "\u2005", True),
     ("侠客联盟AI助手", " ", False),

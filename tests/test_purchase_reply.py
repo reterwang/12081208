@@ -4,12 +4,18 @@ import json
 
 import pytest
 
-from middle_platform.purchase_guidance import alternative
+from middle_platform.purchase_guidance import alternative, short_answer
 from tests.test_alliance_recall import Harness, Pool, ROUTE, candidate, completion
 
 
 def response(selected, **fields):
     return completion(json.dumps({"selected": selected, **fields}, ensure_ascii=False))
+
+
+@pytest.mark.parametrize("field,label", [("color", "颜色"), ("capacity", "容量"), ("battery_min", "电池下限"),
+                                         ("price_max", "预算上限")])
+def test_confirmed_condition_clarification_reasks_only_the_conflicting_field(field, label):
+    assert short_answer({"field": field}) == f"再 @小助手 补一下{label}就行。"
 
 
 def check(harness, filters, *, text="求购 iPhone 15 Pro 256G 白色 3000元以内"):

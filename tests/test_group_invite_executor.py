@@ -199,6 +199,35 @@ def test_missing_account_and_user_id_mark_failed():
     assert stats["invite_calls"] == 0
 
 
+def test_retired_rows_are_never_invited():
+    rows = [
+        main_row("r1", user_id="u1"),
+        main_row("r2", status="失败", user_id="u2"),
+        main_row("r3", user_id="u3"),
+    ]
+    rows[1]["fields"]["是否已退群"] = True
+    rows[2]["fields"]["是否已退群"] = True
+    shared = {"members": {(2, "R:123"): []}}
+    stats, main, _ = run(main_rows=rows, shared=shared)
+    assert stats["skipped_retired"] == 2
+    assert stats["invite_calls"] == 1
+    written = {record_id: changes for record_id, changes in main.updated}
+    assert "r2" not in written
+    assert "r3" not in written
+    assert written["r1"]["拉人状态"] == "已在群"
+
+
+def test_dry_run_reports_retired_skips():
+    rows = [main_row("r1", user_id="u1")]
+    rows[0]["fields"]["是否已退群"] = True
+    stats, main, shared = run(dry_run=True, main_rows=rows)
+    assert stats["candidates"] == 0
+    assert stats["skipped_retired"] == 1
+    assert len(stats["plan"]) == 0
+    assert shared["invites"] == []
+    assert main.updated == []
+
+
 def test_status_update_clears_reason_and_skips_noop():
     record = {"record_id": "r1", "fields": {"拉人状态": "失败", "拉人失败原因": "旧原因"}}
     record_id, changes = invite_status_update(record, "已在群", "", 1700000000000)

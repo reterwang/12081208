@@ -163,6 +163,20 @@ def test_direct_buy_never_loses_or_rewrites_explicit_conditions(catalog, source,
     assert result["purchase_intake"]["reason"] == "unsupported_conditions"
 
 
+def test_unsupported_conditions_on_existing_dialog_keep_a_continuable_turn(catalog):
+    source = "@侠客联盟AI助手 求购华为 Mate X6 256G 黑色"
+    intent = {"intent": "buy", "brand_source": "explicit", "catalog_model_id": "base",
+              "filters": {"brand": "华为", "model": "华为 Mate X6", "capacity": "512G", "color": "白色"}}
+    endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": "华为 Mate X6"}),
+                             tool_call("finish", {"intents": [intent]}))
+    dialog = {"filters": {"brand": "华为", "model": "华为 Mate X6", "capacity": "256G"},
+              "history": [], "questions": [], "pending": {}, "unresolved": False}
+    result = recognize(catalog, endpoint, [{"text": source}], {"purchase_dialog": dialog})
+    assert result["purchase_intake"]["reason"] == "unsupported_conditions"
+    assert result["purchase_intake"]["turn"] == {"action": "new", "known": {
+        "capacity": "256G", "color": "黑色"}, "obstacle": "model"}
+
+
 @pytest.mark.parametrize("source,color", [("只要黑的", "黑色"), ("要黑的", "黑色"), ("白的", "白色"),
                                           ("黑的就行", "黑色"), ("黑的就可以", "黑色")])
 def test_direct_buy_requires_spoken_handset_color(catalog, source, color):

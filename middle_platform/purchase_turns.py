@@ -111,8 +111,10 @@ def advance(store, guard, demand, previous, decision, text):
             locks.discard(field)
     turn = {"dialog_id": guard["id"], "source": guard["source"], "action": action, "changed": changed,
             "questions": questions, "locked": bool(previous.get("locked")), "locked_fields": sorted(locks),
-            "stop_asking": bool(decision.get("stop_asking") or action in ("reject", "repeat", "cancel")
-                                or questions and not changed and action != "new" and not decision.get("choices")),
+            "stop_asking": bool(decision.get("stop_asking") or action in ("reject", "cancel")
+                                or action == "repeat" and not questions
+                                or questions and not changed and action not in ("new", "repeat")
+                                and not decision.get("choices")),
             "cheap_first": bool(previous.get("cheap_first") or decision.get("cheap_first"))}
     if decision.get("browse"):
         turn["browse"] = decision["browse"]

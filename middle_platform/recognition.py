@@ -1217,15 +1217,23 @@ class CatalogPurchaseTradeRecognizer:
         def result(status, *, intents=None, **details):
             if dialog is not None and status == "needs_review" and "turn" not in details:
                 reason = details.get("reason")
-                if reason in {"model_unresolved", "model_option_unresolved", "purchase_intent_unresolved", "version_not_in_model"}:
+                if reason not in {"invalid_text_batch", "input_too_large", "recognition_unavailable"}:
                     raw = details.get("intent", {})
-                    brand = raw.get("filters", {}).get("brand")
+                    raw_filters = raw.get("filters", {}) if isinstance(raw, dict) else {}
+                    brand = raw_filters.get("brand") if isinstance(raw_filters, dict) else None
                     known = {"brand": brand} if brand and explicit_brand_in_text(brand, request) else {}
                     try:
-                        known.update(validate_filters(_known_conditions(request, raw.get("filters", {}))))
-                    except ValueError:
+                        known.update(validate_filters(_known_conditions(request, raw_filters)))
+                    except (ValueError, TypeError):
                         pass
-                    details["turn"] = {"action": "new", "known": known, "obstacle": "model"}
+                    model = raw_filters.get("model") if isinstance(raw_filters, dict) else None
+                    normalized_request = normalize_name(request)
+                    if isinstance(model, str) and model and normalize_name(model) in normalized_request:
+                        known["model"] = model
+                        if brand and explicit_brand_in_text(brand, request):
+                            known["brand"] = brand
+                    obstacle = "brand_conflict" if reason == "model_unresolved" and isinstance(raw, dict) and raw.get("stated_brand") else "model"
+                    details["turn"] = {"action": "new", "known": known, "obstacle": obstacle}
             if recognizer is not None:
                 evidence["lookups"] = [{field: lookup[field] for field in (
                     "query", "match_type", "total", "truncated", "brand_policy", "provider") if field in lookup}

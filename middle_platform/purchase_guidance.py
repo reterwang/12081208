@@ -151,11 +151,40 @@ def locked_fields(request):
     return {field for field, pattern in _LOCK_PATTERNS.items() if pattern.search(request)}
 
 
+CONDITION_LABELS = {"color": "颜色", "capacity": "容量", "memory": "运存", "condition": "成色",
+                    "price_min": "最低价", "price_max": "预算上限", "price_prefer": "目标价",
+                    "battery_min": "电池下限", "battery_max": "电池上限", "warranty_days_min": "保修天数下限",
+                    "location": "地区版本", "purchase_channel": "渠道", "original": "原装要求",
+                    "specs": "颜色和容量的搭配", "constraints": "没核准的条件"}
+
+
+def condition_question(field, filters):
+    label = CONDITION_LABELS.get(field)
+    if not label:
+        return {}
+    if field == "specs":
+        return {"field": field, "question": "这次想先看哪种颜色和容量的搭配？"}
+    if field == "constraints":
+        return {"field": field, "question": "机型记下了，其他要求里哪些是必须满足的？"}
+    target = filters.get(field)
+    if target is None:
+        return {"field": field, "question": f"这次的{label}怎么定？"}
+    if field == "original":
+        value = "全原" if target else "非原装"
+    elif type(target) in (int, float):
+        unit = "元" if field.startswith("price_") else "%" if field.startswith("battery_") else "天"
+        value = f"{target}{unit}" if not float(target).is_integer() else f"{int(target)}{unit}"
+    else:
+        value = target
+    return {"field": field, "target": target, "value": value, "question": f"{label}按{value}找，对吗？"}
+
+
 def short_answer(evidence):
     value = evidence.get("value")
     if value:
         return f"再 @小助手 回「{value}可以」就行。"
-    label = {"brand": "品牌", "model": "型号", "budget_base": "预算上限", "brand_conflict": "正确的品牌或型号"}
+    label = {**CONDITION_LABELS, "brand": "品牌", "model": "型号", "budget_base": "预算上限",
+             "brand_conflict": "正确的品牌或型号"}
     return "再 @小助手 补一下" + label.get(evidence.get("field"), "这一项") + "就行。"
 
 
@@ -183,7 +212,9 @@ def validate_reply(reply, evidence, kind, request, *, continuing=False, informat
         return None, "unverified_stock_status"
     if evidence.get("value"):
         value = evidence["value"].casefold()
-        if value.rstrip("元%") not in compact or re.search(r"无货|已售罄|最低价|有现货|没有货|在售|下单|保证|现货", text):
+        if value.rstrip("元%") not in compact or re.search(r"无货|已售罄|有现货|没有货|在售|下单|保证|现货", text):
+            return None, "unverified_alternative"
+        if "最低价" in text and evidence["field"] != "price_min":
             return None, "unverified_alternative"
         if evidence["field"] == "price_max" and ("%" in text or not re.search(r"元|块|预算|价|钱", text)):
             return None, "unverified_alternative"
@@ -203,11 +234,24 @@ def validate_reply(reply, evidence, kind, request, *, continuing=False, informat
                 or len(re.findall("[?？]", text)) > 1):
             return None, "invalid_turn_guidance"
         topic = evidence.get("field")
+        if kind == "clarify" and topic in CONDITION_LABELS and topic != "constraints":
+            if re.search(r"品牌|型号|机型|哪款", text):
+                return None, "unrelated_question"
+            if not evidence.get("value") and not re.search({
+                    "price_max": "预算|上限|最高", "price_min": "起价|最低|下限", "battery_min": "电池|电效",
+                    "battery_max": "电池|电效", "specs": "颜色.*容量|容量.*颜色"}.get(topic, CONDITION_LABELS[topic]), text):
+                return None, "unrelated_question"
+            if topic == "price_min" and re.search(r"上限|以内|以下|最高", text) or topic == "price_max" and re.search(r"下限|以上|最低", text):
+                return None, "unrelated_question"
+            if topic == "battery_min" and re.search(r"上限|以下|最高", text) or topic == "battery_max" and re.search(r"下限|以上|最低", text):
+                return None, "unrelated_question"
+        related = {"price_min": "price_max", "price_prefer": "price_max", "battery_max": "battery_min",
+                   "budget_base": "price_max", "memory": "capacity"}.get(topic, topic)
         for field, pattern in (("price_max", r"预算|价格|加价|多少钱"), ("battery_min", r"电池|电效"),
                                ("color", r"颜色|换色"), ("condition", r"成色|机况"), ("capacity", r"容量|内存")):
-            if topic != field and not (topic == "budget_base" and field == "price_max") and re.search(pattern, text):
+            if related != field and not (topic == "specs" and field in {"color", "capacity"}) and re.search(pattern, text):
                 return None, "unrelated_question"
-        if topic == "color" and any(color in text and color not in evidence["value"] for color in COLORS.values()):
+        if topic == "color" and any(color in text and color not in evidence.get("value", "") for color in COLORS.values()):
             return None, "unverified_alternative"
         if not re.search(r"[?？]|哪|什么|是否|多少|能否|考虑|接受|确认|补充|说下|说一下", text):
             return None, "missing_question"

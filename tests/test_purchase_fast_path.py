@@ -42,7 +42,7 @@ def apple_result(phones, detail, *, requirements=None, **filters):
               "filters": {"brand": "苹果", "model": "iPhone 16 Pro", **filters}}
     if requirements:
         intent["requirements"] = requirements
-    return group_result(phones, ScriptedModel(lookup("16pro"), finish(intent)), "找一台16pro " + detail)
+    return group_result(phones, ScriptedModel(lookup("16pro"), finish(intent), finish(intent)), "找一台16pro " + detail)
 
 
 @pytest.fixture
@@ -104,8 +104,9 @@ def test_memory_and_original_must_be_preserved_together(trade_phones, storage):
     intent = {"intent": "buy", "brand_source": "explicit", "model_name": "华为MateX6", "catalog_model_id": base["model"],
               "memory": "12G", "unrestricted": ["color"], "requirements": {"original": True}, "filters": base}
     for change in ({}, {"memory": "16G"}, {"requirements": {}}, {"filters": {**base, "price_max": 4800}}):
-        result = group_result(trade_phones, ScriptedModel(lookup("华为MateX6"), finish({**intent, **change})), phrase)
-        if change:
+        proposal = finish({**intent, **change})
+        result = group_result(trade_phones, ScriptedModel(lookup("华为MateX6"), proposal, proposal), phrase)
+        if "memory" in change or "filters" in change:
             assert not result["intents"]
         else:
             assert result["intents"][0]["filters"] == {**base, "memory": "12G", "original": True}
@@ -158,7 +159,8 @@ def test_generation_precheck_never_seeds_a_partial_set(trade_phones, phrase):
 def test_grade_after_bare_capacity_is_not_part_of_the_number(phones, detail):
     result = apple_result(phones, "256" + detail, capacity="256G", condition=detail)
     assert result["intents"][0]["filters"]["capacity"] == "256G"
-    assert not apple_result(phones, "256" + detail, condition=detail)["intents"]
+    restored = apple_result(phones, "256" + detail, condition=detail)
+    assert restored["intents"] == result["intents"]
 
 
 @pytest.mark.parametrize("detail,expected", [

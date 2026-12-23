@@ -25,6 +25,7 @@ def recognize(catalog, suffix, *, changes=None, requirements=None, needs_review=
         "needs_review": needs_review, "reason": suffix}
     intent["filters"] = {key: value for key, value in intent["filters"].items() if value is not None}
     endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": "16pm"}),
+        tool_call("finish", {"intents": [intent]}),
         tool_call("finish", {"intents": [intent]}))
     agent = CatalogPurchaseTradeRecognizer(endpoint, "offline", catalog, max_calls=3, max_tokens=512)
     result = agent.recognize([{"text": "@侠客联盟-AI小助手 " + source}], {})
@@ -45,12 +46,18 @@ def test_preferences_preserve_basic_conditions_and_original_input(catalog, suffi
     assert "不推算或提高预算" in endpoint.requests[0]["messages"][0]["content"]
 
 
-@pytest.mark.parametrize("changes,requirements", [({"price_max": 5700}, None),
-    ({"capacity": None}, None), ({"capacity": "256G"}, None), ({"color": "白色"}, None),
-    ({"condition": None}, None), ({"condition": "小花"}, None), ({}, {}), ({}, {"battery_min": 100})])
-def test_preferences_never_mask_changed_or_lost_hard_conditions(catalog, changes, requirements):
+@pytest.mark.parametrize("changes,requirements", [({"price_max": 5700}, None), ({"capacity": "256G"}, None),
+    ({"color": "白色"}, None), ({"condition": "小花"}, None), ({}, {"battery_min": 100})])
+def test_preferences_never_mask_changed_hard_conditions(catalog, changes, requirements):
     result, _, _ = recognize(catalog, "如白色和高电或100电能加", changes=changes, requirements=requirements)
-    assert result["purchase_intake"]["status"] == "needs_review"
+    assert not result["intents"] and result["purchase_intake"]["status"] == "needs_review"
+
+
+@pytest.mark.parametrize("changes,requirements", [({"capacity": None}, None), ({"condition": None}, None), ({}, {})])
+def test_restore_basic_request_without_enforcing_premium_preferences(catalog, changes, requirements):
+    result, _, _ = recognize(catalog, "如白色和高电或100电能加", changes=changes, requirements=requirements)
+    assert result["intents"][0]["filters"] == {"brand": "苹果", "model": "iPhone 16 Pro Max",
+        "capacity": "512G", "condition": "靓机", "price_max": 5500, "battery_min": 89}
 
 
 def test_omitted_bare_budget_is_completed_without_increase(catalog):

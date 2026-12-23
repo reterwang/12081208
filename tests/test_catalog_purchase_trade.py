@@ -95,6 +95,147 @@ def test_direct_assistant_request_can_finish_from_unique_catalog_evidence(catalo
     assert json.loads(evidence["content"])["result"] == catalog.lookup(query)
 
 
+@pytest.fixture
+def apple_catalog(catalog):
+    return PhoneCatalog({"records": [*catalog.records, {"brand_id": "苹果", "brand": "苹果", "series_id": "15",
+        "series": "15", "model_id": "129388", "model": "iPhone 15 Pro", "attributes": {}}]}, "catalog-digest")
+
+
+def test_explicit_source_color_is_restored_when_model_omits_it(apple_catalog):
+    intent = {"intent": "buy", "brand_source": "explicit", "catalog_model_id": "129388",
+              "model_name": "苹果 15 pro", "preferences": {"condition": "newer"},
+              "filters": {"brand": "苹果", "model": "iPhone 15 Pro", "capacity": "256G"}}
+    source = "@侠客联盟-AI小助手 求购苹果 15 pro 256g 白色的 成色新点的"
+    endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": "苹果 15 pro"}),
+                             tool_call("finish", {"intents": [intent]}))
+
+    result = recognize(apple_catalog, endpoint, [{"text": source}], {"account_id": "purchase-account"})
+
+    assert result["purchase_intake"]["status"] == "recognized"
+    assert result["intents"] == [{"intent": "buy", "filters": {
+        "brand": "苹果", "model": "15 Pro", "capacity": "256G", "color": "白色"}}]
+    assert result["purchase_intake"]["intent"] == intent
+    assert result["purchase_intake"]["restored_fields"] == ["color"]
+    assert len(endpoint.requests) == 2
+
+
+def test_model_condition_conflict_is_retried_with_the_exact_source_constraint(apple_catalog):
+    base = {"intent": "buy", "brand_source": "explicit", "catalog_model_id": "129388",
+            "model_name": "苹果 15 pro", "filters": {"brand": "苹果", "model": "iPhone 15 Pro", "capacity": "256G"}}
+    wrong = {**base, "filters": {**base["filters"], "color": "黑色"}}
+    correct = {**base, "filters": {**base["filters"], "color": "白色"}}
+    source = "@侠客联盟-AI小助手 求购苹果 15 pro 256g 白色的 成色新点的"
+    endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": "苹果 15 pro"}),
+                             tool_call("finish", {"intents": [wrong]}),
+                             tool_call("finish", {"intents": [correct]}))
+
+    result = recognize(apple_catalog, endpoint, [{"text": source}], {"account_id": "purchase-account"})
+
+    assert result["purchase_intake"]["status"] == "recognized"
+    assert result["intents"][0]["filters"]["color"] == "白色"
+    assert result["purchase_intake"]["rejected_intent"] == wrong
+    assert result["purchase_intake"]["intent"] == correct
+    assert len(endpoint.requests) == 3
+    retry = endpoint.requests[-1]
+    assert [tool["function"]["name"] for tool in retry["tools"]] == ["finish"]
+    error, = json.loads(retry["messages"][-1]["content"])["validation_errors"]
+    assert error["path"] == "/intents/0/filters/color" and error["rule"] == "source_conflict"
+    assert "白色" in error["message"]
+
+
+def test_explicit_budget_and_battery_are_restored_when_model_omits_them(apple_catalog):
+    intent = {"intent": "buy", "brand_source": "explicit", "catalog_model_id": "129388",
+              "model_name": "苹果 15 pro", "filters": {"brand": "苹果", "model": "iPhone 15 Pro",
+                                                               "capacity": "256G"}}
+    source = "@侠客联盟-AI小助手 求购苹果 15 pro 256g 89电 4000以内"
+    endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": "苹果 15 pro"}),
+                             tool_call("finish", {"intents": [intent]}))
+
+    result = recognize(apple_catalog, endpoint, [{"text": source}])
+
+    assert result["purchase_intake"]["status"] == "recognized"
+    assert result["intents"][0]["filters"] == {
+        "brand": "苹果", "model": "15 Pro", "capacity": "256G", "battery_min": 89, "price_max": 4000.0}
+
+
+@pytest.mark.parametrize("retry", ["repeat", "unavailable", "empty", "wrong_identity", "extra_condition", "lookup", "invalid"])
+def test_repeated_condition_conflict_keeps_the_exact_field_as_obstacle(apple_catalog, retry):
+    wrong = {"intent": "buy", "brand_source": "explicit", "catalog_model_id": "129388",
+             "model_name": "苹果 15 pro", "filters": {"brand": "苹果", "model": "iPhone 15 Pro",
+                                                              "capacity": "256G", "color": "黑色"}}
+    source = "@侠客联盟-AI小助手 求购苹果 15 pro 256g 白色"
+    corrected = {**wrong, "filters": {**wrong["filters"], "color": "白色"}}
+    response = {"repeat": tool_call("finish", {"intents": [wrong]}), "unavailable": IntegrationUnavailable("offline"),
+                "empty": tool_call("finish", {"intents": []}), "invalid": tool_call("finish", {"intents": [None]}),
+                "lookup": tool_call("lookup_phone_models", {"query": "苹果 15 pro"}),
+                "wrong_identity": tool_call("finish", {"intents": [{**corrected, "catalog_model_id": "apple-13"}]}),
+                "extra_condition": tool_call("finish", {"intents": [{**corrected, "requirements": {"original": True}}]})}
+    endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": "苹果 15 pro"}),
+                             tool_call("finish", {"intents": [wrong]}), response[retry])
+
+    result = CatalogPurchaseTradeRecognizer(endpoint, "offline", apple_catalog, max_calls=4, max_tokens=512).recognize(
+        [{"text": source}], {"purchase_dialog": {}})
+
+    assert not result["intents"] and result["purchase_intake"]["status"] == "needs_review"
+    assert len(endpoint.requests) == 3 and result["purchase_intake"]["intent"] == wrong
+    assert result["purchase_intake"]["turn"]["obstacle"] == "color"
+    assert result["purchase_intake"]["turn"]["known"] == {
+        "brand": "苹果", "model": "15 Pro", "capacity": "256G", "color": "白色"}
+
+
+def test_excluded_color_keeps_capacity_and_budget_for_field_level_clarification(apple_catalog):
+    intent = {"intent": "buy", "brand_source": "explicit", "catalog_model_id": "129388",
+              "model_name": "苹果 15 pro", "filters": {"brand": "苹果", "model": "iPhone 15 Pro",
+                                                               "capacity": "256G", "price_max": 4000}}
+    endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": "苹果 15 pro"}),
+                             tool_call("finish", {"intents": [intent]}))
+
+    result = recognize(apple_catalog, endpoint, [{"text": "@侠客联盟-AI小助手 求购苹果 15 pro 不要白色 256G 4000以内"}])
+
+    assert result["purchase_intake"]["status"] == "needs_review"
+    assert result["purchase_intake"]["turn"] == {"action": "new", "known": {
+        "brand": "苹果", "model": "15 Pro", "capacity": "256G", "price_max": 4000.0}, "obstacle": "color"}
+
+
+def test_multiple_wrong_numeric_fields_retry_once_then_preserve_source_values(apple_catalog):
+    wrong = {"intent": "buy", "brand_source": "explicit", "catalog_model_id": "129388",
+             "model_name": "苹果 15 pro", "filters": {"brand": "苹果", "model": "iPhone 15 Pro",
+                 "capacity": "256G", "color": "白色", "price_max": 4500}, "requirements": {"battery_min": 95}}
+    response = tool_call("finish", {"intents": [wrong]})
+    endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": "苹果 15 pro"}), response, response)
+
+    result = recognize(apple_catalog, endpoint, [{"text": "@侠客联盟-AI小助手 求购苹果 15 pro 256G 白色 89电 4000以内"}],
+                       {"purchase_dialog": {}})
+
+    assert result["purchase_intake"]["status"] == "needs_review"
+    assert result["purchase_intake"]["turn"]["obstacle"] == "battery_min", json.dumps(result["purchase_intake"], ensure_ascii=False)
+    assert result["purchase_intake"]["turn"]["known"] == {
+        "brand": "苹果", "model": "15 Pro", "capacity": "256G", "color": "白色",
+        "battery_min": 89.0, "price_max": 4000.0}
+    assert len(endpoint.requests) == 3
+    correction = json.loads(endpoint.requests[-1]["messages"][-1]["content"])["validation_errors"]
+    assert {error["path"] for error in correction} == {
+        "/intents/0/requirements/battery_min", "/intents/0/filters/price_max"}
+
+
+def test_conflict_correction_can_restore_another_explicitly_omitted_field(apple_catalog):
+    wrong = {"intent": "buy", "brand_source": "explicit", "catalog_model_id": "129388",
+             "model_name": "苹果 15 pro", "filters": {"brand": "苹果", "model": "iPhone 15 Pro",
+                 "capacity": "256G"}, "requirements": {"battery_min": 95}}
+    corrected = {**wrong, "filters": {**wrong["filters"], "color": "白色"},
+                 "requirements": {"battery_min": 89}}
+    endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": "苹果 15 pro"}),
+                             tool_call("finish", {"intents": [wrong]}),
+                             tool_call("finish", {"intents": [corrected]}))
+
+    result = recognize(apple_catalog, endpoint,
+                       [{"text": "@侠客联盟-AI小助手 求购苹果 15 pro 256G 白色 89电"}])
+
+    assert result["purchase_intake"]["status"] == "recognized"
+    assert result["intents"][0]["filters"] == {
+        "brand": "苹果", "model": "15 Pro", "capacity": "256G", "color": "白色", "battery_min": 89.0}
+
+
 @pytest.mark.parametrize("spec", ["256G 黑色", "256黑色", "256 GB，黑色"])
 def test_branded_purchase_with_color_and_storage_can_finish_in_one_call(catalog, spec):
     filters = {"brand": "苹果", "model": "iPhone 13 Pro", "capacity": "256G", "color": "黑色"}
@@ -140,7 +281,8 @@ def test_precheck_still_validates_model_identity_and_allows_correction(catalog):
 def _group_buy(catalog, messages, filters, **fields):
     intent = {"intent": "buy", "brand_source": "explicit", "catalog_model_id": "collector",
               "filters": {"brand": "华为", "model": COLLECTOR, **filters}, **fields}
-    endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": COLLECTOR}), tool_call("finish", {"intents": [intent]}))
+    finish = tool_call("finish", {"intents": [intent]})
+    endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": COLLECTOR}), finish, finish)
     result = recognize(catalog, endpoint, messages, {"account_id": "private-account"})
     assert "private-account" not in json.dumps(endpoint.requests)
     assert result["purchase_intake"]["intent"] == intent
@@ -148,13 +290,12 @@ def _group_buy(catalog, messages, filters, **fields):
 
 
 @pytest.mark.parametrize("source,filters,fields", [
-    ("256G", {}, {}), ("512GB", {"capacity": "256G"}, {}), ("1T", {}, {"unrestricted": ["capacity"]}),
-    ("黑色", {}, {}), ("白色", {"color": "银色"}, {}), ("黑色", {}, {"options": {"color": ["黑色", "白色"]}}),
-    ("12+256", {"capacity": "256G"}, {}), ("12GB+256GB", {"capacity": "256G"}, {"memory": "8G"}),
-    ("12+256", {}, {"memory": "12G"}), ("不要黑色", {"color": "黑色"}, {}), ("256G不要", {}, {}),
-    ("256", {}, {}), ("256白色", {"color": "白色"}, {}), ("容量：256", {"capacity": "128G"}, {}),
+    ("512GB", {"capacity": "256G"}, {}), ("1T", {}, {"unrestricted": ["capacity"]}),
+    ("白色", {"color": "银色"}, {}), ("黑色", {}, {"options": {"color": ["黑色", "白色"]}}),
+    ("12GB+256GB", {"capacity": "256G"}, {"memory": "8G"}), ("容量：256", {"capacity": "128G"}, {}),
+    ("不要黑色", {"color": "黑色"}, {}), ("256G不要", {}, {}),
     ("颜色不限", {"color": "黑色"}, {}), ("容量不限", {}, {"options": {"capacity": ["128G", "256G"]}}),
-    ("只要黑", {}, {}), ("运存8", {}, {}), ("黑白都行", {"color": "白色"}, {}),
+    ("黑白都行", {"color": "白色"}, {}), ("不要小花", {}, {}),
 ])
 def test_direct_buy_never_loses_or_rewrites_explicit_conditions(catalog, source, filters, fields):
     result = _group_buy(catalog, [{"text": f"@侠客联盟-AI小助手 求购{COLLECTOR} {source}"}], filters, **fields)
@@ -163,25 +304,40 @@ def test_direct_buy_never_loses_or_rewrites_explicit_conditions(catalog, source,
     assert result["purchase_intake"]["reason"] == "unsupported_conditions"
 
 
+@pytest.mark.parametrize("source,filters,fields,expected", [
+    ("256G", {}, {}, {"capacity": "256G"}), ("256", {}, {}, {"capacity": "256G"}),
+    ("黑色", {}, {}, {"color": "黑色"}), ("只要黑", {}, {}, {"color": "黑色"}),
+    ("12+256", {"capacity": "256G"}, {}, {"memory": "12G", "capacity": "256G"}),
+    ("12+256", {}, {"memory": "12G"}, {"memory": "12G", "capacity": "256G"}),
+    ("256白色", {"color": "白色"}, {}, {"capacity": "256G", "color": "白色"}),
+    ("运存8", {}, {}, {"memory": "8G"}), ("小花靓", {}, {}, {"condition": "小花靓"}),
+    ("价位3000-3500", {"price_max": 3500}, {}, {"price_min": 3000, "price_max": 3500}),
+])
+def test_direct_buy_restores_only_missing_unambiguous_constraints(catalog, source, filters, fields, expected):
+    result = _group_buy(catalog, [{"text": f"@侠客联盟-AI小助手 求购{COLLECTOR} {source}"}], filters, **fields)
+    assert result["intents"] == [{"intent": "buy", "filters": {"brand": "华为", "model": COLLECTOR, **expected}}]
+
+
 def test_unsupported_conditions_on_existing_dialog_keep_a_continuable_turn(catalog):
     source = "@侠客联盟AI助手 求购华为 Mate X6 256G 黑色"
     intent = {"intent": "buy", "brand_source": "explicit", "catalog_model_id": "base",
               "filters": {"brand": "华为", "model": "华为 Mate X6", "capacity": "512G", "color": "白色"}}
     endpoint = ScriptedModel(tool_call("lookup_phone_models", {"query": "华为 Mate X6"}),
+                             tool_call("finish", {"intents": [intent]}),
                              tool_call("finish", {"intents": [intent]}))
     dialog = {"filters": {"brand": "华为", "model": "华为 Mate X6", "capacity": "256G"},
               "history": [], "questions": [], "pending": {}, "unresolved": False}
     result = recognize(catalog, endpoint, [{"text": source}], {"purchase_dialog": dialog})
     assert result["purchase_intake"]["reason"] == "unsupported_conditions"
     assert result["purchase_intake"]["turn"] == {"action": "new", "known": {
-        "capacity": "256G", "color": "黑色"}, "obstacle": "model"}
+        "brand": "华为", "model": "华为 Mate X6", "capacity": "256G", "color": "黑色"}, "obstacle": "capacity"}
 
 
 @pytest.mark.parametrize("source,color", [("只要黑的", "黑色"), ("要黑的", "黑色"), ("白的", "白色"),
                                           ("黑的就行", "黑色"), ("黑的就可以", "黑色")])
 def test_direct_buy_requires_spoken_handset_color(catalog, source, color):
     messages = [{"text": f"@侠客联盟-AI小助手 求购{COLLECTOR} 256G {source}"}]
-    assert _group_buy(catalog, messages, {"capacity": "256G"})["purchase_intake"]["status"] == "needs_review"
+    assert _group_buy(catalog, messages, {"capacity": "256G"})["intents"][0]["filters"]["color"] == color
     result = _group_buy(catalog, messages, {"capacity": "256G", "color": color})
     assert result["intents"][0]["filters"]["color"] == color
 
@@ -249,7 +405,8 @@ def test_non_storage_numbers_do_not_create_a_capacity_requirement(detail):
 def test_direct_buy_uses_only_the_assistant_message_and_respects_structured_mentions(catalog):
     request = {"text": f"求购{COLLECTOR} 白色", "mentions": [{"user_id": "private-account"}]}
     unrelated = {"text": "之前那台是12+256，黑色"}
-    assert _group_buy(catalog, [unrelated, request], {})["purchase_intake"]["reason"] == "unsupported_conditions"
+    assert _group_buy(catalog, [unrelated, request], {})["intents"][0]["filters"] == {
+        "brand": "华为", "model": COLLECTOR, "color": "白色"}
     result = _group_buy(catalog, [unrelated, request], {"color": "白色"})
     assert result["intents"][0]["filters"] == {"brand": "华为", "model": COLLECTOR, "color": "白色"}
     for message in ({"text": request["text"]}, {"text": "@侠客联盟-AI小助手 " + request["text"], "mentions": ["other"]}):
@@ -295,7 +452,7 @@ def test_previous_purchase_does_not_turn_direct_chat_into_clarification(catalog)
                                               ("价格不能超过5000", "price_max", 5000)])
 def test_direct_buy_requires_exact_spoken_limit_with_capacity(catalog, detail, field, value):
     messages = [{"text": f"@侠客联盟-AI小助手 求购{COLLECTOR} 256G {detail}"}]
-    assert _group_buy(catalog, messages, {"capacity": "256G"})["purchase_intake"]["status"] == "needs_review"
+    assert _group_buy(catalog, messages, {"capacity": "256G"})["intents"][0]["filters"][field] == value
     for proposed, status in ((value - 1, "needs_review"), (value, "recognized")):
         filters = {"capacity": "256G"}
         extra = {}
@@ -322,7 +479,7 @@ def test_direct_buy_requires_stated_limits_even_after_a_followup(catalog, detail
 
 @pytest.mark.parametrize("detail,filters,requirements", [
     ("最高3500元", {"price_max": 4000}, {}), ("预算不限", {"price_max": 3000}, {}),
-    ("价位3000-3500", {"price_max": 3500}, {}),
+    ("价位3000-3500", {"price_max": 3600}, {}),
     ("电池90+", {}, {"battery_min": 80}), ("电池不限", {}, {"battery_min": 80}),
     ("只要国行", {}, {"location": "美版"}), ("不要美版", {}, {"location": "美版"}),
     ("只要原机", {}, {"original": False}), ("成色小花", {}, {"original": True}),

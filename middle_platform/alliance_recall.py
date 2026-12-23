@@ -26,7 +26,8 @@ from .alliance_onsale import CONDITION_TOKENS, catalog_routes
 from .alliance_specs import BRAND_PATTERN, COLOR_PATTERN
 from .contracts import IntegrationUnavailable, filter_branches, validate_filters
 from .inbound import is_wecom_recovery
-from .purchase_guidance import REASK, adjustment_locked, alternative, clarification, locked_fields, short_answer, validate_reply
+from .purchase_guidance import (REASK, adjustment_locked, alternative, clarification, condition_question,
+                                locked_fields, short_answer, validate_reply)
 from .wecom_group_outbound import WeComExecChannel, outbound_key
 from .wecom_group_rules import BEIJING, _minutes, route_key
 
@@ -988,6 +989,8 @@ class AllianceDemandRecall:
                             "choices": [candidate, stated],
                             "question": f"你想找的是{candidate} {model}，还是{stated}的其他型号？"}
             if not guidance:
+                guidance = condition_question(obstacle, demand["filters"])
+            if not guidance:
                 guidance = clarification(intake, request, getattr(self.pool, "catalog", None)) or {
                     "field": "model", "question": "你想找的是哪个品牌或型号？"}
             if obstacle == "choice" and turn.get("choices"):
@@ -997,7 +1000,7 @@ class AllianceDemandRecall:
                 "budget_base": "之前没定预算，没法按加价计算，这次没改上限。",
                 "brand_conflict": "品牌和型号对不上，这次先不推货。",
                 "reference": "这次没能核实要改的条件，原要求保留。",
-                "choice": "暂时不能确定你选的是哪一款，先不推货。"}.get(obstacle, "机型还没核准，这次先不推货。")
+                "choice": "暂时不能确定你选的是哪一款，先不推货。"}.get(obstacle, "这次还没核准全部条件，先不推货。")
         elif demand.get("clarify_requested") is True and (batch or {}).get("purchase_guard"):
             state = "clarify"
             text = ("这次没法核实你说的全部条件，先不推货。" if intake.get("reason") == "unsupported_conditions"

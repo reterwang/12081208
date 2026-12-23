@@ -83,7 +83,7 @@ def test_parse_pricing_text_fails_closed_on_ambiguous_conflicting_or_error(paylo
         assert pricing_text.matched_candidate("苹果 18 Pro 256G", result)[1] is None
 
 
-def test_unlisted_phone_uses_api_evidence_but_ignores_grade_and_explicit_capacity_wins(monkeypatch):
+def test_unlisted_phone_uses_api_identity_but_only_source_grade_and_capacity(monkeypatch):
     catalog = PhoneCatalog({"records": [{"brand_id": "x", "brand": "Apple", "series_id": "x", "series": "iPhone",
                                        "model_id": "old", "model": "iPhone 15 Pro", "attributes": {}}]}, "offline")
     endpoint = ScriptedModel(tool_call("finish", {"intents": [{"intent": "buy", "brand_source": "explicit",
@@ -93,7 +93,7 @@ def test_unlisted_phone_uses_api_evidence_but_ignores_grade_and_explicit_capacit
     result = CatalogPurchaseTradeRecognizer(endpoint, "offline", catalog, max_calls=3, max_tokens=512,
         pricing=provider).recognize([{"text": "@侠客联盟-AI小助手 找苹果 iPhone 18 Pro 512G 小花"}], {})
     assert result["intents"] == [{"intent": "buy", "filters": {"brand": "苹果", "model": "iPhone 18 Pro",
-                                                                   "capacity": "512G", "model_id": "90001"}}]
+        "capacity": "512G", "condition": "小花", "model_id": "90001"}}]
     assert "fineness" not in json.dumps(result)
 
 

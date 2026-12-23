@@ -971,6 +971,15 @@ _CAPACITY_ONLY = re.compile(r"(?:换成|改成|要|看|只看|容量)?(32|64|128
 _SHORT_CONFIRM = re.compile(r"(?:好[的啊]?|行[吧的]?|可以[的啊]?|同意|考虑|就这个|发来|发我|可以发来|要了|没问题)")
 _END = re.compile(r"(?:算了[,，]?)?(?:不用了|不找了|不收了|取消(?:求购)?|结束(?:求购)?|算了)")
 _DECLINE = re.compile(r"(?:不要|不用|不行|不考虑|不接受|不加|不改|还是原)")
+def _complete_request(text):
+    normalized = text.replace(" ", "")
+    anchored_model = re.search(rf"{BRAND_PATTERN}|[a-z]{{2,}}\d|\d(?:pm|pro|max|plus|air|fold|flip)", normalized, re.I)
+    details = re.search(rf"{STORAGE}|(?:32|64|128|256|512|1024|2048|4096)(?:g)?(?:白色|黑色|银色|灰色|蓝色|紫色|红色|绿色|粉色|金色)?", normalized, re.I)
+    return bool(anchored_model and details and text.strip()[:2] not in ("其他", "就刚", "还是"))
+
+
+def _allows_other_colors(text):
+    return bool(re.search(r"(?:其他|別的|别的)颜色(?:也|都)?(?:可以|行|没关系|无所谓)|颜色(?:不限|不挑|都行|随意)", text))
 
 
 def _preferred_apple(request, lookup, evidence):
@@ -1086,6 +1095,15 @@ def _continue_request(action, request, dialog, catalog):
         return {**decision, "action": "cancel"}, {}
     if action == "cancel" or not text or re.search(r"出售|出货|转卖|链接|报价单|://|引用|------", text):
         return blocked("reference")
+    if _allows_other_colors(text):
+        filters.pop("color", None)
+        filters.get("options", {}).pop("color", None)
+        if not filters.get("options"):
+            filters.pop("options", None)
+        decision["action"] = "update"
+        return decision, validate_filters(filters)
+    if _complete_request(text):
+        return {**decision, "action": "new"}, None
     if _DECLINE.search(re.sub("不要(?:超过|低于)", "", text)) or action == "reject" and re.fullmatch(r"(?:不|算了|就按原来|还是原条件|坚持原价)", text):
         return {**decision, "action": "reject", "stop_asking": True}, None if dialog["unresolved"] else filters
     if _SHORT_CONFIRM.fullmatch(text) or (pending.get("target") is not None and text in {
@@ -1307,9 +1325,19 @@ class CatalogPurchaseTradeRecognizer:
                     decision = {"action": "unclear", "obstacle": "reference", "browse": dialog.get("browse")}
                     filters = None
                 if filters is None:
-                    return result("needs_review", reason="recognition_unclear", turn=decision)
-                intent = {"intent": "cancel"} if decision["action"] == "cancel" else {"intent": "buy", "filters": filters}
-                return result("recognized", intents=[intent], turn=decision)
+                    if decision.get("action") == "new":
+                        purchase = recognizer.recognize_purchase(texts, self.catalog, {}, request=request if direct else "",
+                                                                 pricing=self.pricing, multi_model=multi_model)
+                        if not purchase["intents"]:
+                            return result("needs_review", reason="recognition_unclear", turn=decision)
+                    else:
+                        return result("needs_review", reason="recognition_unclear", turn=decision)
+                else:
+                    intent = {"intent": "cancel"} if decision["action"] == "cancel" else {"intent": "buy", "filters": filters}
+                    return result("recognized", intents=[intent], turn=decision)
+        if not purchase["intents"] and dialog and _complete_request(request):
+            purchase = recognizer.recognize_purchase(texts, self.catalog, {}, request=request if direct else "",
+                                                     pricing=self.pricing, multi_model=multi_model)
         if not purchase["intents"]:
             if any(re.match(r"\s*(?:准单求|求购|求(?:\d+)?台|高价补仓|长期不限量收|(?:帮我|给我)?找[一两\d]*台)", text)
                    for text in [request, *(message["text"] for message in texts)]):
@@ -1391,9 +1419,10 @@ class CatalogPurchaseTradeRecognizer:
             intent["quantity"] = raw_intent["quantity"]
         if dialog is not None:
             decision = {"action": "new"}
+            complete_restatement = _complete_request(request)
             if re.search(r"样机|展示机", request):
                 decision["browse"] = {"series": "", "sample": True}
-            if (dialog and not re.search(r"另[外找]|再帮我找|再来一|换一台|新求购", request)
+            if (dialog and not complete_restatement and not re.search(r"另[外找]|再帮我找|再来一|换一台|新求购", request)
                     and filters == dialog["filters"] and decision.get("browse") == dialog.get("browse")):
                 decision.update(action="repeat")
             if dialog and (dialog["unresolved"] or dialog.get("browse")) and re.fullmatch(
@@ -1407,6 +1436,9 @@ class CatalogPurchaseTradeRecognizer:
                     return result("needs_review", reason="recognition_unclear", turn={
                         "action": "unclear", "obstacle": "model", "browse": dialog.get("browse")})
                 decision, intent["filters"] = continuation, merged
+            if complete_restatement:
+                new_request = re.search(r"另[外找]|再帮我找|再来一|换一台|新求购", request)
+                decision["action"] = "repeat" if filters == dialog.get("filters", {}) and not new_request else "new"
             evidence["turn"] = decision
         return result("recognized", intents=[intent])
 

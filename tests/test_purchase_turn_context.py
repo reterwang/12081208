@@ -371,6 +371,45 @@ def test_apple_default_is_catalog_bound_and_respects_explicit_brand(chat, name, 
     assert record["state"] == "empty" and not record["purchase_question"]
 
 
+def test_iphone13_bad_ranking_keeps_only_verified_items_in_one_quoted_collection(chat):
+    for index in range(20):
+        capacity = "128G" if index % 2 else "256G"
+        chat.doris.external(str(100 + index), f"苹果 iPhone 13 {capacity}", price=100000 + index * 1000)
+    chat.doris.external("200", "苹果 iPhone 13 128G", seller="99")
+    chat.doris.external("201", "小米13 128G")
+    demand = chat.process("给我找苹果 13", buy("13"))
+    assert demand["purchase_turn"] and chat.pool.refresh()["available"]
+    chat.recall.endpoint = ScriptedModel(model_completion('{"selected": [}'), model_completion("not JSON"))
+    record = chat.recall.check(demand, ROUTE)
+    first, retry = chat.recall.endpoint.requests
+    assert first["response_format"] == retry["response_format"]
+    schema = first["response_format"]["json_schema"]["schema"]
+    assert schema["properties"]["selected"] == {"type": "array", "maxItems": 15,
+                                                 "items": {"type": "integer", "enum": list(range(20))}}
+    assert record["state"] == "matched" and record["recommendation"]["rule_fallback"]
+    assert {item["id"] for item in record["candidates"]} == {str(100 + index) for index in range(20)}
+    assert chat.recall.send_due() == 1 and chat.recall.send_due() == 0
+    assert chat.post.call_count == 2
+    collection = chat.post.call_args_list[0].args[1]
+    assert collection["selection"]["itemIds"] == [item["id"] for item in record["candidates"][:15]]
+    sent, = chat.channel.calls
+    assert sent["quote"]["event_id"] == chat.event_sent["event_id"]
+    assert "15 台" in sent["text"] and "#小程序://侠客汇/TEST" in sent["text"]
+
+
+def test_grade_turn_blocks_default_collection_when_ranking_fails(chat):
+    chat.doris.external("101", "苹果 iPhone 13 256G 小花")
+    record = chat.ask("13 256 靓机", buy("13", capacity="256G", condition="靓机"),
+                      replies=[{"selected": [1]}, {"selected": [True]}])
+    first, retry = chat.recall.endpoint.requests
+    schema = first["response_format"]["json_schema"]["schema"]
+    assert "condition_alternative" in schema["required"]
+    assert schema["properties"]["condition_alternative"]["anyOf"] == [{"type": "integer", "enum": [0]}, {"type": "null"}]
+    assert first["response_format"] == retry["response_format"]
+    assert record["state"] == "unavailable" and not record["recommendation"]
+    assert not chat.post.called and "#小程序" not in chat.channel.calls[-1]["text"]
+
+
 def test_no_confirmation_of_multiple_options_or_unverified_sample(chat):
     chat.doris.external("101", "华为 Mate X6 512G 靓机")
     first = chat.ask("华为折叠屏样机", [])

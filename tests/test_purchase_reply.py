@@ -142,7 +142,7 @@ def test_condition_alternative_chooses_nearest_grade():
 
 
 def test_empty_exact_grade_searches_nearest_alternative_without_recommending_it(tmp_path):
-    harness = Harness(tmp_path, candidates=[], complete=True)
+    harness = Harness(tmp_path, candidates=[], complete=True, recommendation=[completion('{"index":1}')])
     candidates = [
         {**candidate("rough", "iPhone 15 Pro 大花", 2800), "specs": {"condition": "大花"}},
         {**candidate("light-flower", "iPhone 15 Pro 小花靓", 2900), "specs": {"condition": "小花靓"}},
@@ -159,6 +159,10 @@ def test_empty_exact_grade_searches_nearest_alternative_without_recommending_it(
     filters = {"model": "iPhone 15 Pro", "condition": "靓机"}
     record = harness.recall.check(harness.demand(event["event_id"], filters=filters), ROUTE)
 
+    adjustment = harness.model_calls[0]
+    options = json.loads(adjustment["messages"][1]["content"])["verified_options"]
+    assert [option["value"] for option in options] == ["大花", "小花靓"]
+    assert all("response_format" not in call for call in harness.model_calls)
     assert record["state"] == "empty" and record["filters"] == filters
     assert "大花" not in record["text"] and "小花靓" in record["text"]
     assert record["candidates"] == [] and record["recommendation"] is None

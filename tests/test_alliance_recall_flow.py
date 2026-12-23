@@ -441,6 +441,8 @@ def test_15_pro_color_and_capacity_remain_mandatory_even_on_model_failure(flow, 
                                    "苹果15 Pro 黑色", "苹果15 Pro 256G 黑色 白色", "iPhone 15 Pro Max 256G 黑色")):
         flow.doris.external(str(index), title)
     flow.doris.internal("201", "iPhone 15 Pro 256G 黑色")
+    if status == "invalid_response":
+        flow.answers.append(completion(json.dumps({"selected": response})))
     record = flow.check("求购苹果15 Pro 256G 黑色", {"brand": "苹果", "model": "15 Pro", "capacity": "256G", "color": "黑色"},
                         selected=response)
     assert [item["id"] for item in record["candidates"]] == ["201"]

@@ -45,6 +45,14 @@ def follow(action="update"):
     return [tool_call("continue_purchase", {"action": action})]
 
 
+def complete_with_continue(name, *, action="unclear", **filters):
+    brand, model = MODELS[name]
+    return [tool_call("continue_purchase", {"action": action}),
+            tool_call("lookup_phone_models", {"query": name}),
+            tool_call("finish", {"intents": [{"intent": "buy", "brand_source": "catalog", "catalog_model_id": name,
+                "model_name": name, "filters": {"brand": brand, "model": model, **filters}}]})]
+
+
 class Conversation(WhitelistHarness):
     assistant = "侠客联盟-AI小助手"
     separator = " "
@@ -303,6 +311,53 @@ def test_new_demand_cancel_and_orphan_followup(chat):
     empty = tool_call("finish", {"intents": []})
     orphan = chat.ask("橙色发来", [empty, empty])
     assert orphan["state"] == "guide" and not orphan["filters"]
+
+
+@pytest.mark.parametrize("action", ["continue", "repeat", "update", "unclear"])
+def test_complete_restatement_overrides_model_continuation_and_rechecks_inventory(chat, action):
+    chat.doris.external("101", "iPhone 15 Pro 256G 白色", price=400000)
+    chat.doris.external("102", "iPhone 15 Pro 256G 白色", price=410000)
+    first = chat.ask("华为Mate80 512G", buy("Mate80", capacity="512G"))
+    result = chat.ask("求购15 Pro 256G白色1000以内", complete_with_continue("15Pro", action=action,
+                     capacity="256G", color="白色", price_max=1000), send=False)
+    assert result["demand_id"] != first["demand_id"]
+    assert result["filters"] == {"brand": "苹果", "model": "15 Pro", "capacity": "256G",
+                                  "color": "白色", "price_max": 1000}
+    assert result["state"] == "empty" and not result["candidates"]
+    assert chat.store.get("demand", first["demand_id"])["filters"] == {"brand": "华为", "model": "华为 Mate 80",
+                                                                           "capacity": "512G"}
+
+
+def test_complete_changed_request_replaces_old_conditions_but_short_edits_inherit(chat):
+    first = chat.ask("15Pro 256G白色5000以内", buy("15Pro", capacity="256G", color="白色", price_max=5000))
+    changed = chat.ask("另找15Pro 512G黑色3000以内", buy("15Pro", capacity="512G", color="黑色", price_max=3000), send=False)
+    assert changed["demand_id"] != first["demand_id"]
+    assert changed["filters"] == {"brand": "苹果", "model": "15 Pro", "capacity": "512G",
+                                   "color": "黑色", "price_max": 3000}
+    refined = chat.ask("预算3200以内", follow("unclear"), send=False)
+    assert refined["filters"] == {**changed["filters"], "price_max": 3200}
+    other_model = chat.ask("华为Mate X6 512G", buy("Mate X6", capacity="512G"), send=False)
+    assert other_model["demand_id"] != first["demand_id"]
+    assert other_model["filters"] == {"brand": "华为", "model": "华为 Mate X6", "capacity": "512G"}
+
+
+def test_complete_restatement_same_model_is_new_turn_not_repeat(chat):
+    original = chat.ask("求购15Pro 256G白色5000以内", buy("15Pro", capacity="256G", color="白色", price_max=5000))
+    repeated = chat.ask("求购15Pro 256G白色5000以内", buy("15Pro", capacity="256G", color="白色", price_max=5000), send=False)
+    assert repeated["demand_id"] == original["demand_id"]
+    assert chat.batch["recognition"]["purchase_intake"]["turn"]["action"] == "repeat"
+    assert not repeated["purchase_question"]
+
+
+def test_other_colors_allowed_clears_old_color_and_vague_reference_still_clarifies(chat):
+    first = chat.ask("15Pro 256G白色", buy("15Pro", capacity="256G", color="白色"))
+    flexible = chat.ask("其他颜色也可以", follow("unclear"), send=False)
+    assert flexible["demand_id"] == first["demand_id"]
+    assert flexible["filters"] == {"brand": "苹果", "model": "15 Pro", "capacity": "256G"}
+    vague = chat.ask("就刚才那个", follow("unclear"), replies=[{"reply": "是哪一款和什么条件？"},
+                                                                    {"reply": "告诉我想找的型号就行。"}])
+    assert vague["state"] == "clarify" and vague["demand_id"] == first["demand_id"]
+    assert not chat.post.called
 
 
 @pytest.mark.parametrize("name,description,fields", [

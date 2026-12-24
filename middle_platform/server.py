@@ -369,7 +369,7 @@ def configure_purchase_agent(service):
         service.alliance_recall, JsonEndpoint(settings.model_url, settings.model_key_file,
                                               timeout=settings.request_timeout_seconds), settings.model_name,
         AgentSessionStore(Path(settings.data_dir) / "purchase-agent.sqlite3"),
-        max_picks=4,
+        max_picks=1000,
         max_steps=min(12, settings.model_max_calls), max_tokens=settings.model_max_tokens,
         request_timeout_seconds=settings.request_timeout_seconds,
         company_parser=(PricingText(settings.purchase_internal_parse_key_file)

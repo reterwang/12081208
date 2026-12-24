@@ -73,7 +73,7 @@ PURCHASE_AGENT_PROMPT = """你是一个直接为二手手机、平板贸易群�
   找不到能证明全部硬要求的商品时，不推荐该商品；说明没找到或哪些未核实，不能悄悄放宽条件。
 - 花机通常指外观磨损、划痕、磕碰；屏漏液、屏出线、无法开机等是否仍算可接受，必须依据商户明确条件判断，
   不得把严重故障当作外观花机。不要推荐漏液、彩点、碎屏、仿屏、无法开机等严重问题机器，除非明确求购这类故障。大花不要用小花代替。
-- 一次最多推荐 max_picks 台。输出同行口吻的简洁中文，不承诺库存、最低价、成交或外部链接；
+- 符合条件的商品都可以推荐，不设推荐数量上限；不要为了凑数量放宽任何硬条件。输出同行口吻的简洁中文，不承诺库存、最低价、成交或外部链接；
   推荐、没找到、无法核实必须如实区分。推荐回复不要自带短链，系统会在末尾追加合集链接。
 - recommend 的 reply 只填“已找到”，展示内容由系统按核验结果生成。其他动作 reply 限60字以内，只用一句话陈述本次结果或未核实的条件。不要介绍其他在售款或规格，不报数量或价格，不追问、不要求重发、不承诺后续跟进。
 - no_match/partial 前必须检索库存，不能只查目录。没找到具体款时用型号简称、关键词复查，不能把检索无结果说成全群没货。通常检索2至4轮即可，重复相同查询没有意义。
@@ -350,7 +350,7 @@ def _schema(properties: dict, required: list[str], *, additional: bool = False) 
 
 TEXT = {"type": "string"}
 TEXT_ARRAY = {"type": "array", "items": {"type": "string"}}
-ITEM_IDS = {"type": "array", "items": {"type": "string"}, "maxItems": 25}
+ITEM_IDS = {"type": "array", "items": {"type": "string"}, "maxItems": 1000}
 EVIDENCE = _schema({
     "item_id": {"type": "string"},
     "quote": {"type": "string", "minLength": 1, "maxLength": 300},
@@ -378,16 +378,16 @@ SEARCH_PARAMS = _schema({
     "price_max": {"type": "number", "minimum": 0},
     "condition": TEXT,
     "purchase_channel": TEXT,
-    "limit": {"type": "integer", "minimum": 1, "maximum": 25},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
     "offset": {"type": "integer", "minimum": 0, "maximum": 20000},
 }, [])
 
 
 class PurchaseAgent:
     def __init__(self, recall, endpoint, model: str, session_store: AgentSessionStore, *, max_steps: int = 8,
-                 deadline_seconds: int = 60, max_tokens: int = 4096, max_picks: int = 4,
+                 deadline_seconds: int = 60, max_tokens: int = 4096, max_picks: int = 1000,
                  request_timeout_seconds: int = 25, company_parser: PricingText | None = None):
-        if not model or not 1 <= max_steps <= 20 or deadline_seconds < 1 or not 1 <= max_picks <= 25:
+        if not model or not 1 <= max_steps <= 20 or deadline_seconds < 1 or not 1 <= max_picks <= 1000:
             raise ValueError("invalid purchase agent configuration")
         self.recall, self.endpoint, self.model = recall, endpoint, model
         self.sessions, self.max_steps = session_store, max_steps
@@ -449,7 +449,7 @@ class PurchaseAgent:
             raise ValueError("search phrase is too long")
         limit = arguments.get("limit", 15)
         offset = arguments.get("offset", 0)
-        if type(limit) is not int or not 1 <= limit <= 25 or type(offset) is not int or not 0 <= offset <= 20000:
+        if type(limit) is not int or not 1 <= limit <= 1000 or type(offset) is not int or not 0 <= offset <= 20000:
             raise ValueError("invalid search pagination")
         with self._connect_readonly(self.pool) as connection:
             connection.execute("BEGIN")
@@ -846,7 +846,7 @@ class PurchaseAgent:
         try:
             response = run_tool_agent(
                 self.endpoint, self.model,
-                PURCHASE_AGENT_PROMPT + f"\n当前群名：{group['group_name']}。一次最多推荐 {self.max_picks} 台。",
+                PURCHASE_AGENT_PROMPT + f"\n当前群名：{group['group_name']}。符合条件的商品全部推荐，不限制数量。",
                 initial, tools, max_steps=self.max_steps,
                 deadline_seconds=self.deadline_seconds,
                 max_tokens=self.max_tokens, request_timeout_seconds=self.request_timeout_seconds)

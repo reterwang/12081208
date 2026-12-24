@@ -13,16 +13,15 @@ from tests.test_purchase_turn_context import chat
 from tests.test_trade_group_patrol import ROUTE
 
 
-def test_recommendation_reply_uses_only_selected_listing_titles_and_prices():
+def test_recommendation_reply_summarizes_count_and_price_range():
     reply = PurchaseAgent._recommendation_reply([
         {"title": "手机 华为 Mate X6 12G+512G 曜石黑", "price": 5200},
         {"title": "手机 华为 Mate X6 12G+256G 红色", "price": 5100},
     ])
 
-    assert "¥5200｜手机 华为 Mate X6 12G+512G 曜石黑" in reply
-    assert "¥5100｜手机 华为 Mate X6 12G+256G 红色" in reply
-    assert "电池" not in reply
-    assert "保修" not in reply
+    assert reply == "本群查到 2 台，当前在架价格约 ¥5100～¥5200，详情看下面合集。"
+    assert "Mate X6" not in reply
+    assert "曜石黑" not in reply
 
 
 def test_recommendation_reply_removes_link_and_separator_material():
@@ -30,18 +29,15 @@ def test_recommendation_reply_removes_link_and_separator_material():
         {"title": "iPhone 17 https://example.invalid/a ------ #小程序 256G", "price": 6000},
     ])
 
-    assert "https://" not in reply
-    assert "------" not in reply
-    assert "#小程序" not in reply
+    assert reply == "本群查到 1 台，当前在架价格约 ¥6000，详情看下面合集。"
 
 
-def test_recommendation_reply_prefers_listing_text_when_title_is_inconsistent():
+def test_recommendation_reply_does_not_expose_listing_title():
     reply = PurchaseAgent._recommendation_reply([
         {"title": "华为 Pura X 12+256G", "agent_display_title": "华为 Pura X View 12+256G 幻夜黑", "price": 4980},
     ])
 
-    assert "Pura X View" in reply
-    assert "Pura X 12+256G" not in reply
+    assert reply == "本群查到 1 台，当前在架价格约 ¥4980，详情看下面合集。"
 
 
 def test_recommendation_reply_limits_display_to_selected_short_records():
@@ -49,7 +45,7 @@ def test_recommendation_reply_limits_display_to_selected_short_records():
         {"title": f"iPhone 17 Pro {index}", "price": 5000 + index} for index in range(8)
     ])
 
-    assert len(reply) <= 450
+    assert reply == "本群查到 8 台，当前在架价格约 ¥5000～¥5007，详情看下面合集。"
 
 
 def requirement(field, *values, **extra):
@@ -131,7 +127,7 @@ def test_company_model_overrides_missing_local_before_or_after_lookup_and_surviv
     assert calls[-4]["result"]["resolution"] == response["resolution"]
     assert result["confirmed_devices"] == [company_model()]
     assert result["action"] == "recommend" and "我理解" not in result["reply"]
-    assert "华为 Mate X8" in result["reply"]
+    assert result["reply"] == "本群查到 1 台，当前在架价格约 ¥2800，详情看下面合集。"
     assert not chat.channel.calls and not chat.post.called
     assert not any(item["model_id"] == "1527242" for item in chat.catalog.records)
     restarted = configure_purchase_agent(chat.trade)
@@ -318,7 +314,7 @@ def test_agent_browses_by_explicit_constraints_without_inventing_a_model(chat, b
     assert chat.post.call_args_list[0].args[1]["selection"]["itemIds"] == ["101", "102"]
     assert "我理解" not in chat.channel.calls[0]["text"] and "#小程序" in chat.channel.calls[0]["text"]
     if category == "phone":
-        assert all(title in chat.channel.calls[0]["text"] for title in titles)
+        assert all(title not in chat.channel.calls[0]["text"] for title in titles)
     assert len(agent.endpoint.requests) == 3
 
 

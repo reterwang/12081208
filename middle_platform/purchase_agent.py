@@ -543,20 +543,12 @@ class PurchaseAgent:
 
     @staticmethod
     def _recommendation_reply(candidates: list[dict]) -> str:
-        lines = [f"本群查到 {len(candidates)} 台，按当前在架价列给你："]
-        for item in candidates:
-            title = re.sub(r"https?://\S+|------|#小程序\S*|@\S+|\d{7,}|\[[^\]]+\]\([^)]+\)", "", str(
-                item.get("agent_display_title") or item.get("title") or ""), flags=re.I).strip()
-            title = re.split(r"(?:内部编码|编号|秒杀价|同行价|电话|微信|联系我|[¥￥💰]|(?:出|价格|同行|售价)\s*\d{3,5})", title)[0]
-            title = re.sub(r"\s+", " ", title).strip(" ，。,")
-            title = re.sub(r"\s+\d{3,5}元?$", "", title).strip()
-            if len(title) > 72:
-                title = title[:71].rstrip() + "…"
-            if title:
-                lines.append(f"¥{item['price']:g}｜{title}")
-            else:
-                lines.append(f"¥{item['price']:g}｜详情见商品页")
-        return "\n".join(lines)[:450]
+        prices = [item["price"] for item in candidates if isinstance(item.get("price"), (int, float))]
+        if not prices:
+            return f"本群查到 {len(candidates)} 台，详情看下面合集。"
+        low, high = min(prices), max(prices)
+        price_text = f"¥{low:g}" if low == high else f"¥{low:g}～¥{high:g}"
+        return f"本群查到 {len(candidates)} 台，当前在架价格约 {price_text}，详情看下面合集。"
 
     def _submit(self, arguments: dict, *, group: dict, details: dict, holder: dict) -> dict:
         action = arguments.get("action")

@@ -21,6 +21,7 @@ from .group_product_posts import GroupProductPosts
 from .group_message_supplies import GroupMessageSupplies, SOURCE as MESSAGE_SUPPLY_SOURCE
 from .posting_compliance import (GroupPostingCompliance, INTAKE_REPLY_REVIEW, ISSUE_REASON, REMINDER_KIND,
                                  posting_verdict, valid_id, wecom_event_id)
+from .purchase_agent import queue_agent_result
 from .posting_publication import PostingPublication
 from .posting_roster import PostingRoster
 from .recognition import CatalogPurchaseTradeRecognizer, complete_purchase_message
@@ -669,6 +670,9 @@ class TradeService:
                 context["account_id"] = batch["events"][0].get("account_id")
             messages = [{"message_id": item["event_id"], **item["content"]} for item in batch["events"]
                         if item["event_id"] not in claims and item["event_id"] not in patrol_violations]
+            if (getattr(self, "purchase_agent", None) and self.alliance_recall and batch.get("assistant_mentioned")
+                    and self._run_purchase_agent(batch, messages)):
+                return
             if self.alliance_recall is not None:
                 batch["recognition_started_at"] = self.clock()
                 if batch.get("purchase_stream") and (self._assistant_source(batch) in {item["message_id"] for item in messages}):
@@ -929,6 +933,37 @@ class TradeService:
         if not identifiers:
             return {}
         return {"source_message_ids": list(dict.fromkeys(identifiers))}
+
+    def _run_purchase_agent(self, batch, messages):
+        batch["recognition_started_at"] = self.clock()
+        with self._catalog_transaction():
+            guard, _previous = self._purchase_context(batch)
+        if not guard or guard["source"] not in {item["message_id"] for item in messages}:
+            return False
+        route = _coordinates(batch["events"][0])
+        merchant = batch["merchant_id"]
+        batch["purchase_guard"] = guard
+        if not self._same_batch_version(batch) or not self._turn_current(batch):
+            return True
+        events = [{"message_id": event["event_id"], "content": event["content"], "occurred_at": event["occurred_at"]}
+                  for event in batch["events"] if event["event_id"] in {item["message_id"] for item in messages}]
+        result = self.purchase_agent.respond(events, {"route": route, "merchant_id": merchant,
+            "batch_id": batch["id"], "dialog_id": guard["id"]}, source_event_id=guard["source"])
+        if result["action"] == "ignore":
+            batch.pop("purchase_guard")
+            return False
+        with self._catalog_transaction(native_event=batch["events"][0], fresh=True):
+            if not self._same_batch_version(batch) or not self.group_work_current(batch) or not self._turn_current(batch):
+                return True
+            summary = {key: result[key] for key in ("action", "reply", "selected", "requirements", "reason", "elapsed_ms")}
+            batch = self.store.put("batch", batch["id"], {**batch, "recognition_finished_at": self.clock(),
+                "recognition": {"intents": [], "purchase_agent": summary}, "state": "processed"})
+            demand = queue_agent_result(self.alliance_recall, result, batch, route, guard["source"], merchant)
+        if demand and self.settings.send_enabled:
+            record = self.alliance_recall.record(demand["id"])
+            if record and record.get("text"):
+                self.alliance_recall._send_record(record, demand)
+        return True
 
     def _assistant_source(self, batch: dict) -> str | None:
         events = batch.get("events") or []
@@ -1269,7 +1304,7 @@ class TradeService:
                     or self.group_whitelist.managed and self._group_related(current)
                     and reply_group_id not in (None, current["group_id"])):
                 return
-            if current.get("group_rule_source") or current.get("group_rule_routes"):
+            if current.get("agent_managed") or current.get("group_rule_source") or current.get("group_rule_routes"):
                 return
             if self.workbench_control is not None:
                 group = self.workbench_control.demand_group(current)

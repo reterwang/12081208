@@ -27,6 +27,7 @@ USER_CONFIG = {
     "request_timeout_seconds": 20,
     "alliance_pricing_budget": 0,
     "sandbox_model_max_requests": 600,
+    "purchase_agent_enabled": False,
 }
 
 
@@ -104,6 +105,7 @@ class Settings:
     sandbox_model_max_requests: int = USER_CONFIG["sandbox_model_max_requests"]
     sandbox_font_file: str = ""
     sandbox_source_url: str = ""
+    purchase_agent_enabled: bool = USER_CONFIG["purchase_agent_enabled"]
 
     def __post_init__(self):
         if self.purchase_internal_parse_key_file and not Path(self.purchase_internal_parse_key_file).is_absolute():
@@ -114,6 +116,8 @@ class Settings:
             raise ValueError("alliance pricing requires purchase parsing configuration")
         if type(self.publication_links_required) is not bool:
             raise ValueError("publication_links_required must be a boolean")
+        if type(self.purchase_agent_enabled) is not bool:
+            raise ValueError("purchase_agent_enabled must be a boolean")
         if type(self.reply_planning_enabled) is not bool:
             raise ValueError("reply_planning_enabled must be a boolean")
         if type(self.posting_compliance_enabled) is not bool or type(self.posting_reminders_enabled) is not bool:
@@ -180,7 +184,7 @@ class Settings:
             value = environment[variable]
             if field in {"send_enabled", "reply_planning_enabled", "background_enabled", "feishu_enabled", "sandbox_enabled", "alliance_sku_enabled",
                          "publication_links_required", "posting_compliance_enabled", "posting_reminders_enabled",
-                         "wecom_test_quote_enabled"}:
+                         "wecom_test_quote_enabled", "purchase_agent_enabled"}:
                 if value.lower() not in {"true", "false", "1", "0"}:
                     raise ValueError("invalid boolean configuration: " + variable)
                 value = value.lower() in {"true", "1"}

@@ -1,0 +1,80 @@
+import json
+
+import pytest
+
+from middle_platform.agent_runtime import AgentSessionStore, AgentTool, AgentUnavailable, run_tool_agent
+
+
+class ScriptedEndpoint:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+
+    def request(self, method, path, body, *, timeout=None):
+        self.requests.append(body)
+        return self.responses.pop(0)
+
+
+def tool_call(name, arguments, identifier="call-1"):
+    return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+        "id": identifier, "type": "function", "function": {
+            "name": name, "arguments": json.dumps(arguments)},
+    }]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}}
+
+
+def test_tool_agent_returns_only_accepted_submit_and_keeps_trace():
+    endpoint = ScriptedEndpoint([
+        tool_call("lookup", {"query": "x6"}),
+        tool_call("submit_response", {"answer": "done"}, "call-2"),
+    ])
+    called = []
+    tools = [
+        AgentTool("lookup", "read", {"type": "object", "properties": {"query": {"type": "string"}}},
+                  lambda arguments: called.append(arguments) or {"matches": 1}),
+        AgentTool("submit_response", "submit", {"type": "object", "properties": {"answer": {"type": "string"}}},
+                  lambda arguments: {"accepted": True, "result": arguments}),
+    ]
+
+    result = run_tool_agent(endpoint, "test-model", "system", [{"role": "user", "content": "find"}], tools,
+                            max_steps=2, deadline_seconds=10, request_timeout_seconds=2)
+
+    assert result["output"] == {"answer": "done"}
+    assert called == [{"query": "x6"}]
+    assert result["trace"]["usage"]["total_tokens"] == 24
+    assert [step["tools"][0]["name"] for step in result["trace"]["steps"]] == ["lookup", "submit_response"]
+
+
+def test_tool_agent_budget_failure_carries_tool_trace():
+    endpoint = ScriptedEndpoint([tool_call("lookup", {"query": "x6"})])
+    tools = [AgentTool("lookup", "read", {"type": "object"}, lambda _arguments: {"matches": 1}),
+             AgentTool("submit_response", "submit", {"type": "object"}, lambda _arguments: {})]
+
+    with pytest.raises(AgentUnavailable) as caught:
+        run_tool_agent(endpoint, "test-model", "system", [], tools, max_steps=1)
+
+    assert caught.value.trace["tool_calls"][0]["name"] == "lookup"
+    assert caught.value.trace["stop_reason"] == "budget_exhausted"
+
+
+def test_agent_sessions_are_isolated_and_retained_by_session(tmp_path):
+    sessions = AgentSessionStore(tmp_path / "sessions.sqlite3", retention_seconds=60, max_history_messages=4)
+    sessions.append("merchant-a:group-1", "event-1", user="first", assistant="reply", now=100)
+    sessions.append("merchant-a:group-2", "event-2", user="other group", assistant="reply", now=100)
+
+    assert [item["content"] for item in sessions.history("merchant-a:group-1", now=101)] == ["first", "reply"]
+    assert sessions.history("merchant-b:group-1", now=101) == []
+    assert sessions.history("merchant-a:group-1", now=161) == []
+
+
+def test_run_records_preserve_input_output_and_trace(tmp_path):
+    sessions = AgentSessionStore(tmp_path / "sessions.sqlite3")
+    run_id = sessions.record_run(session_key="merchant:group", event_id="event", now=10,
+                                 messages=[{"role": "user", "content": "find"}],
+                                 output={"action": "no_match"}, trace={"steps": []})
+
+    record = sessions.runs("merchant:group")[0]
+
+    assert record["run_id"] == run_id
+    assert record["input"][0]["content"] == "find"
+    assert record["output"]["action"] == "no_match"
+    assert record["trace"] == {"steps": []}

@@ -154,6 +154,8 @@
 
 `middle_platform/data/phone_catalog.json` 是用于离线回归的小型合成机型目录。连接真实来源时通过 `TRADE_PHONE_CATALOG_FILE` 指向独立的获准目录；平板可额外通过 `TRADE_TABLET_CATALOG_FILE` 指向由同一导入器生成的 `119` 类目目录。求购识别先使用 `parsePricingText`，接口无匹配或不可用时才按品类回退本地目录；目录只证明机型身份，不代表库存，成色不写入确定性条件。`deploy/build_phone_catalog.py` 提供本地转换，默认输出位于 Git 忽略的 `runtime/catalog/`，保留源表和生成目录在本地。
 
+单一求购 Agent 的 `parse_company_device` 优先采用与商户原文一致、能唯一确认的公司机型。`search_device_catalog` 可独立调用，本地缺项或模糊结果不否决已确认的同一机型。增量目录存放在 `TRADE_DATA_DIR` 下 `purchase-agent.sqlite3` 的 `company_models` 表，重启后重新加载；只记录品类、品牌、型号及对应编号，不改导入的目录文件，不写入求购条件或在架状态。接口失败、多解或与原文不符时不补录。型号确认不等于有货，版本、机况和其他条件仍需逐台核实。
+
 模型及其密钥文件由运行环境显式指定；连接真实模型前须确认消息可发送至该模型。独立沙箱还要求 `TRADE_SANDBOX_MODEL_ALLOWED_URL` 与 `TRADE_MODEL_URL` 完全匹配，且仅允许 HTTPS。
 
 默认测试不启动真实调度器。需要 Autoloop 源码集成时，设置 `AUTOLOOP_TEST_REPO` 指向同一固定版本的外部检出并运行 `python -m pytest -q tests/test_autoloop_bridge.py`；测试使用临时目录、临时凭据和回环模拟后端。

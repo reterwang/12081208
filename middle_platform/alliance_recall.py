@@ -15,6 +15,7 @@ import concurrent.futures
 import json
 import logging
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -22,7 +23,7 @@ from contextlib import closing, nullcontext
 from datetime import datetime
 
 from . import purchase_turns
-from .alliance_onsale import CONDITION_TOKENS, catalog_routes
+from .alliance_onsale import ACTIVE_ITEM, CONDITION_TOKENS, catalog_routes, listing_digest
 from .alliance_specs import BRAND_PATTERN, COLOR_PATTERN
 from .contracts import IntegrationUnavailable, filter_branches, validate_filters
 from .inbound import is_wecom_recovery
@@ -956,6 +957,10 @@ class AllianceDemandRecall:
         group = self._trade_group(route) if demand.get("group_id") == route["group_id"] else None
         same_request = (self._same_request(record, demand, route, source_event_id)
                         and record.get("trade_group") == group)
+        if demand.get("agent_managed"):
+            if not same_request or not record.get("agent"):
+                raise IntegrationUnavailable("purchase agent decision is no longer current")
+            return record
         reusable = same_request and record.get("pool_observed_at") == observed and status.get("available") is True
         if not force and reusable and record["state"] not in ("unavailable", "pending_refresh"):
             return record
@@ -1190,7 +1195,7 @@ class AllianceDemandRecall:
         for demand in reversed(self.store.list("demand")):
             if len(targets) >= limit:
                 break
-            if demand.get("state") not in ("active", "partial") or demand.get("human_paused"):
+            if demand.get("state") not in ("active", "partial") or demand.get("human_paused") or demand.get("agent_managed"):
                 continue
             group_id = demand.get("group_id")
             route = next((entry for entry in routes.values() if entry.get("group_id") == group_id), None)
@@ -1235,6 +1240,7 @@ class AllianceDemandRecall:
                      json_extract(dialog.body,'$.demand_id')=demand.id AND
                      json_extract(dialog.body,'$.source')=json_extract(demand.body,'$.purchase_turn.source')))
                 AND json_extract(demand.body,'$.state') IN ('active','partial')
+                AND NOT coalesce(json_extract(demand.body,'$.preview_only'),0)
                 AND NOT coalesce(json_extract(demand.body,'$.human_paused'),0)
                 AND NOT coalesce(json_extract(batch.body,'$.human_paused'),0)
                 AND NOT coalesce(json_extract(batch.body,'$.human_dismissed'),0)
@@ -1337,6 +1343,8 @@ class AllianceDemandRecall:
 
     def _send_gate(self, record, demand):
         route = record["route"]
+        if demand.get("agent_managed") and (demand.get("preview_only") or not self.service.settings.purchase_agent_enabled):
+            return "purchase_agent_preview_only"
         if not purchase_turns.current_turn(self.store, demand):
             return "superseded_purchase_turn"
         if demand.get("purchase_turn") and record["source_event_id"] != demand["purchase_turn"]["source"]:
@@ -1597,10 +1605,13 @@ class AllianceDemandRecall:
             assignments = {"model_indices": [item["model_index"] for item in items]} if "model_options" in record["filters"] else {}
             if record.get("browse"):
                 assignments["browse"] = record["browse"]
+            if demand.get("agent_managed") and current.get("agent"):
+                verified = self._verify_agent_items(items, group, record["pool_observed_at"])
+            else:
+                verified = self.pool.revalidate(record["filters"], [item["id"] for item in items],
+                                                group_id=group["group_id"], observed_at=record["pool_observed_at"], **assignments)
             if (any(item.get("seller_" + field) != group[field] for item in items
-                    for field in ("group_id", "group_name", "group_binding"))
-                    or not self.pool.revalidate(record["filters"], [item["id"] for item in items],
-                                                group_id=group["group_id"], observed_at=record["pool_observed_at"], **assignments)):
+                    for field in ("group_id", "group_name", "group_binding")) or not verified):
                 raise IntegrationUnavailable("alliance listing changed")
         elif record["state"] in ("empty", "partial", "declined"):
             status = self.pool.status()
@@ -1611,6 +1622,27 @@ class AllianceDemandRecall:
             if status.get("available") and status.get("observed_at") != record["pool_observed_at"]:
                 raise IntegrationUnavailable("alliance mirror recovered")
         return current, source, items
+
+    def _verify_agent_items(self, items, group, observed_at):
+        if not items or type(observed_at) not in (int, float):
+            return False
+        try:
+            with self.pool._connect() as connection:
+                if self.pool._snapshot(connection)["observed_at"] != observed_at:
+                    return False
+                identifiers = [item["id"] for item in items]
+                placeholders = ",".join("?" for _ in identifiers)
+                rows = connection.execute(
+                    f"SELECT * FROM items WHERE commodity_id IN ({placeholders}) AND refreshed_at=? AND {ACTIVE_ITEM}",
+                    [*identifiers, observed_at, group["group_id"]]).fetchall()
+            current = {row["commodity_id"]: row for row in rows}
+            return len(current) == len(items) and all(
+                row["price_fen"] / 100 == item["price"] and row["seller_uid"] == item["seller_uid"]
+                and listing_digest(row["title"], row["raw_text"]) == item["listing_digest"]
+                and all(row["seller_" + field] == group[field] for field in ("group_id", "group_name", "group_binding"))
+                for item in items for row in [current[item["id"]]])
+        except (sqlite3.Error, KeyError, TypeError, ValueError):
+            return False
 
     def _collection_link(self, current, items, key, trace):
         backend = self.service.backend

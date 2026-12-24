@@ -548,6 +548,8 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
             workers=USER_CONFIG["alliance_workers"],
             send_workers=USER_CONFIG["alliance_send_workers"],
             send_limit=USER_CONFIG["alliance_send_limit"])
+        if service.settings.purchase_agent_enabled:
+            server.configure_purchase_agent(service)
     service.backend = backend
     service.recognizer.direct_seller_supply = False
     service.message_supplies = GroupMessageSupplies(service)

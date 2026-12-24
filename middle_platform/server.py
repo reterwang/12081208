@@ -23,6 +23,9 @@ from .media import ScopedImageResolver
 from .notifications import FeishuIssueNotifier, IssueNotificationDispatcher
 from .phone_catalog import PhoneCatalog
 from .posting_compliance import ISSUE_REASON, PostingTextClassifier
+from .agent_runtime import AgentSessionStore
+from .purchase_agent import PurchaseAgent
+from .pricing_text import PricingText
 from .recognition import CloudCustomerService, ControlledRecognizer, TradeRecognizer
 from .store import TradeConflict, TradeStore
 
@@ -76,6 +79,8 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
         service = TradeService(store, backend, messenger, recognizer, settings, posting_classifier=posting_classifier,
                                group_route_reader=group_route_reader, posting_roster_reader=posting_roster_reader,
                                native_groups=native_groups, native_binding=native_binding)
+    if settings.purchase_agent_enabled and service.alliance_recall is not None:
+        configure_purchase_agent(service)
     if autoloop is None and settings.autoloop_url:
         autoloop = AutoloopClient(settings.autoloop_url, settings.autoloop_source_key_file,
                                   settings.autoloop_owner_key_file, timeout_seconds=settings.request_timeout_seconds)
@@ -351,6 +356,26 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
         notification_thread.start()
         application.extensions["notification_stop"] = notification_stop
     return application
+
+
+def configure_purchase_agent(service):
+    """Attach the Agent once its alliance pool and normal runtime are ready."""
+    settings = service.settings
+    if not settings.purchase_agent_enabled:
+        return None
+    if service.alliance_recall is None:
+        raise ValueError("purchase Agent requires the configured alliance on-sale pool")
+    agent = PurchaseAgent(
+        service.alliance_recall, JsonEndpoint(settings.model_url, settings.model_key_file,
+                                              timeout=settings.request_timeout_seconds), settings.model_name,
+        AgentSessionStore(Path(settings.data_dir) / "purchase-agent.sqlite3"),
+        max_picks=4,
+        max_steps=min(12, settings.model_max_calls), max_tokens=settings.model_max_tokens,
+        request_timeout_seconds=settings.request_timeout_seconds,
+        company_parser=(PricingText(settings.purchase_internal_parse_key_file)
+                        if settings.purchase_internal_parse_key_file else None))
+    service.purchase_agent = agent
+    return agent
 
 
 def application(environ, start_response):

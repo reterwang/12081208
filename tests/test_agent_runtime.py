@@ -56,6 +56,61 @@ def test_tool_agent_budget_failure_carries_tool_trace():
     assert caught.value.trace["stop_reason"] == "budget_exhausted"
 
 
+def test_final_rounds_request_only_the_named_submit_tool_and_validate_again():
+    endpoint = ScriptedEndpoint([
+        tool_call("lookup", {"offset": 0}, "first"),
+        tool_call("lookup", {"offset": 1}, "second"),
+        tool_call("finish", {"ids": ["unseen"]}, "rejected"),
+        tool_call("finish", {"ids": ["first"]}, "corrected"),
+    ])
+    received = []
+
+    def submit(arguments):
+        received.append(arguments)
+        if arguments["ids"] != ["first"]:
+            raise ValueError("only reviewed items are eligible")
+        return {"accepted": True, "result": arguments}
+
+    tools = [AgentTool("lookup", "read", {"type": "object"}, lambda args: {"next_offset": args["offset"] + 1}),
+             AgentTool("finish", "submit", {"type": "object"}, submit)]
+    result = run_tool_agent(endpoint, "test-model", "system", [], tools, max_steps=4, submit_tool="finish")
+    assert [request["tool_choice"] for request in endpoint.requests[:2]] == ["auto", "auto"]
+    for request in endpoint.requests[2:]:
+        assert request["tool_choice"] == {"type": "function", "function": {"name": "finish"}}
+        assert [tool["function"]["name"] for tool in request["tools"]] == ["finish"]
+    assert received == [{"ids": ["unseen"]}, {"ids": ["first"]}]
+    assert "only reviewed" in endpoint.requests[-1]["messages"][-1]["content"]
+    assert result["output"] == {"ids": ["first"]}
+
+
+def test_final_rounds_never_execute_late_lookups_when_model_ignores_tool_choice():
+    endpoint = ScriptedEndpoint([tool_call("lookup", {"offset": offset}, f"call-{offset}") for offset in range(4)])
+    offsets = []
+    tools = [AgentTool("lookup", "read", {"type": "object"}, lambda args: offsets.append(args["offset"]) or {}),
+             AgentTool("submit_response", "submit", {"type": "object"}, lambda args: {"accepted": True, "result": args})]
+    with pytest.raises(AgentUnavailable) as caught:
+        run_tool_agent(endpoint, "test-model", "system", [], tools, max_steps=4)
+    assert offsets == [0, 1]
+    assert len(endpoint.requests) == 4
+    assert "submit_response" in endpoint.requests[-1]["messages"][-1]["content"]
+    assert caught.value.trace["stop_reason"] == "budget_exhausted"
+
+
+def test_invalid_tool_call_explains_available_tools():
+    endpoint = ScriptedEndpoint([
+        tool_call("not_declared", {}, "bad"),
+        tool_call("submit_response", {"answer": "done"}, "good"),
+    ])
+    tools = [AgentTool("submit_response", "submit", {"type": "object"},
+                       lambda arguments: {"accepted": True, "result": arguments})]
+
+    result = run_tool_agent(endpoint, "test-model", "system", [], tools, max_steps=2)
+
+    invalid = result["trace"]["tool_calls"][0]["result"]["error"]
+    assert "无效工具调用" in invalid
+    assert "submit_response" in invalid
+
+
 def test_agent_sessions_are_isolated_and_retained_by_session(tmp_path):
     sessions = AgentSessionStore(tmp_path / "sessions.sqlite3", retention_seconds=60, max_history_messages=4)
     sessions.append("merchant-a:group-1", "event-1", user="first", assistant="reply", now=100)

@@ -168,15 +168,18 @@ def run_tool_agent(endpoint, model: str, system_prompt: str, messages: list[dict
         finalizing = max_steps >= 4 and step > max_steps - 2
         available = {submit_tool: declared[submit_tool]} if finalizing else declared
         instruction = system_prompt
+        final_instruction = f"查询已结束，不再翻页。立即单独调用 {submit_tool}，根据已取得的证据提交最终决定。"
         if finalizing:
-            instruction += f"\n本次查询已结束。立即单独调用 {submit_tool}，依据现有证据如实提交决定；不能核实的不要推荐。"
+            instruction += "\n" + final_instruction
         payload = {
             "model": model, "messages": [{"role": "system", "content": instruction}, *conversation],
-            "tools": [_tool_spec(tool) for tool in available.values()], "tool_choice": "auto",
+            "tools": [_tool_spec(tool) for tool in available.values()],
+            "tool_choice": {"type": "function", "function": {"name": submit_tool}} if finalizing else "auto",
             "max_tokens": max_tokens, "stream": False,
         }
         if model.casefold().startswith("deepseek"):
             payload["thinking"] = {"type": "disabled"}
+            payload["temperature"] = 0
         round_started = time.monotonic()
         try:
             response = endpoint.request("POST", "/chat/completions", payload,
@@ -206,7 +209,7 @@ def run_tool_agent(endpoint, model: str, system_prompt: str, messages: list[dict
         if not calls:
             content = message.get("content") if isinstance(message.get("content"), str) else ""
             conversation.append({"role": "assistant", "content": content})
-            conversation.append({"role": "user", "content": (
+            conversation.append({"role": "user", "content": final_instruction if finalizing else (
                 "还没有收到最终决定。先按需要调用工具；完成时只能调用 "
                 f"{submit_tool} 提交符合 Schema 的最终结果。")})
             continue
@@ -221,7 +224,10 @@ def run_tool_agent(endpoint, model: str, system_prompt: str, messages: list[dict
             if call["name"] == submit_tool and len(calls) > 1:
                 tool_result = {"error": f"请单独调用 {submit_tool}，不能与查询一起提交"}
             elif call["name"] == "invalid":
-                tool_result = {"error": "unknown_tool"}
+                valid_names = ", ".join(available)
+                tool_result = {"error": final_instruction if finalizing else (
+                    f"无效工具调用。当前可用工具：{valid_names}。请只调用这些工具，"
+                    f"完成时单独调用 {submit_tool}。")}
             elif call["argument_error"] is None:
                 try:
                     tool_result = declared[call["name"]].handler(call["arguments"])

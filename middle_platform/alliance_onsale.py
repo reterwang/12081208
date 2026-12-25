@@ -90,6 +90,19 @@ MODEL_EXTRACT_PROMPT = """你是二手手机和平板在架商品的结构化抽
 输出必须是严格 JSON：{"items":[{"index":0,"brand":"Apple","model":"iPhone 15 Pro","capacity":"256G","color":"黑色","condition":"靓机"}]}"""
 
 
+def active_items_by_id(connection, identifiers, observed_at, group_id):
+    """Read all selected listings within the caller's snapshot, in bounded SQL batches."""
+    rows = {}
+    for offset in range(0, len(identifiers), 500):
+        chunk = identifiers[offset:offset + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        result = connection.execute(
+            f"SELECT * FROM items WHERE refreshed_at=? AND ({ACTIVE_ITEM}) AND commodity_id IN ({placeholders})",
+            (observed_at, group_id, *chunk))
+        rows.update((row["commodity_id"], row) for row in result)
+    return rows
+
+
 def _normalized(value):
     return re.sub(r"[\s\-_/（）()【】\[\],，。:：+]", "", str(value or "")).casefold()
 
@@ -199,8 +212,8 @@ class AllianceOnsalePool:
                  pricing=None, sku_enabled=False, pricing_budget=0):
         if type(refresh_seconds) is not int or not 120 <= refresh_seconds <= 86400:
             raise ValueError("alliance pool refresh interval must be between 120 and 86400 seconds")
-        if type(max_rows) is not int or not 1000 <= max_rows <= 50000:
-            raise ValueError("alliance pool size must be between 1000 and 50000 rows")
+        if max_rows is not None and (type(max_rows) is not int or not 1000 <= max_rows <= 50000):
+            raise ValueError("alliance pool size must be between 1000 and 50000 rows or None")
         if type(model_budget) is not int or not 0 <= model_budget <= 2000:
             raise ValueError("alliance model extraction budget must be between 0 and 2000 rows")
         if type(pricing_budget) is not int or not 0 <= pricing_budget <= 100 or type(sku_enabled) is not bool:
@@ -388,14 +401,14 @@ class AllianceOnsalePool:
                 "last_error": meta["last_error"]}
 
     def _fetch(self):
-        limit = self.max_rows + 1
+        suffix, parameters = ("", ()) if self.max_rows is None else (" LIMIT %s", (self.max_rows + 1,))
         external = self.client.query(
             f"SELECT e.commodity_id, e.seller_uid, e.commodity_title, e.commodity_text, e.commodity_price, e.create_time, "
             f"CASE WHEN e.state=1 THEN e.commodity_state END AS commodity_state, other.commodity_id AS duplicate_id "
             f"FROM {EXTERNAL_VIEW} e LEFT JOIN (SELECT c.commodity_id FROM {INTERNAL_INDEX} c "
             f"JOIN {OWN_UID_TABLE} owner ON owner.uid=c.seller_uid WHERE c.terminal_source=2) other "
             f"ON other.commodity_id=e.commodity_id WHERE (e.commodity_state=1 OR e.commodity_state IS NULL) "
-            f"AND (e.state=1 OR e.state IS NULL) ORDER BY commodity_state DESC, e.commodity_id LIMIT %s", (limit,))
+            f"AND (e.state=1 OR e.state IS NULL) ORDER BY commodity_state DESC, e.commodity_id{suffix}", parameters)
         internal = self.client.query(
             f"SELECT c.commodity_id AS commodity_id, c.seller_uid AS seller_uid, "
             f"c.commodity_title AS commodity_title, c.commodity_text AS commodity_text, c.create_time, "
@@ -405,13 +418,13 @@ class AllianceOnsalePool:
             f"LEFT JOIN {STATE_TABLE} s ON s.commodity_id=c.commodity_id AND s.is_latest_by_commodity=1 "
             f"LEFT JOIN {EXTERNAL_VIEW} other ON other.commodity_id=c.commodity_id "
             f"WHERE c.terminal_source=2 AND (s.commodity_state=1 OR s.commodity_state IS NULL) "
-            f"AND (c.state=1 OR c.state IS NULL) ORDER BY commodity_state DESC, c.commodity_id LIMIT %s", (limit,))
-        complete = len(external) <= self.max_rows and len(internal) <= self.max_rows
+            f"AND (c.state=1 OR c.state IS NULL) ORDER BY commodity_state DESC, c.commodity_id{suffix}", parameters)
+        complete = self.max_rows is None or (len(external) <= self.max_rows and len(internal) <= self.max_rows)
         rows = []
         seen = set()
         duplicates = set()
         for batch, source in ((external, SOURCE_EXTERNAL), (internal, SOURCE_INTERNAL)):
-            for row in batch[:self.max_rows]:
+            for row in batch if self.max_rows is None else batch[:self.max_rows]:
                 identifier = str(row.get("commodity_id") or "")
                 if identifier in seen or row.get("duplicate_id") is not None:
                     duplicates.add(identifier)

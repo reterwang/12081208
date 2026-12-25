@@ -346,7 +346,8 @@ class DorisSupplyBackend:
                 or any(type(item) not in (int, str) or not str(item).strip() for item in product_ids)):
             raise ValueError("product links require unique product identities")
         identifiers = [str(item) for item in product_ids]
-        if len(set(identifiers)) != len(identifiers):
+        requested = set(identifiers)
+        if len(requested) != len(identifiers):
             raise ValueError("product links require unique product identities")
         expected = {}
         if expected_items is not None:
@@ -362,20 +363,23 @@ class DorisSupplyBackend:
         if alliance:
             external_fields += ", create_time"
             internal_fields += ", c.create_time"
-        placeholders = ",".join("%s" for _ in identifiers)
-        rows = _timed(timings, "product_sql_ms", self.client.query,
-            f"SELECT commodity_id, seller_uid, state, commodity_state, commodity_price{external_fields} "
-            f"FROM {EXTERNAL_VIEW} "
-            f"WHERE commodity_id IN ({placeholders}) UNION ALL "
-            f"SELECT c.commodity_id, c.seller_uid, c.state, s.commodity_state, c.commodity_price{internal_fields} "
-            f"FROM {INTERNAL_INDEX} c JOIN {OWN_UID_TABLE} owner ON owner.uid=c.seller_uid "
-            f"LEFT JOIN {STATE_TABLE} s ON s.commodity_id=c.commodity_id AND s.is_latest_by_commodity=1 "
-            f"WHERE c.terminal_source=2 AND c.commodity_id IN ({placeholders})", tuple(identifiers) * 2)
+        rows = []
+        for offset in range(0, len(identifiers), 400):
+            chunk = identifiers[offset:offset + 400]
+            placeholders = ",".join("%s" for _ in chunk)
+            rows.extend(_timed(timings, "product_sql_ms", self.client.query,
+                f"SELECT commodity_id, seller_uid, state, commodity_state, commodity_price{external_fields} "
+                f"FROM {EXTERNAL_VIEW} "
+                f"WHERE commodity_id IN ({placeholders}) UNION ALL "
+                f"SELECT c.commodity_id, c.seller_uid, c.state, s.commodity_state, c.commodity_price{internal_fields} "
+                f"FROM {INTERNAL_INDEX} c JOIN {OWN_UID_TABLE} owner ON owner.uid=c.seller_uid "
+                f"LEFT JOIN {STATE_TABLE} s ON s.commodity_id=c.commodity_id AND s.is_latest_by_commodity=1 "
+                f"WHERE c.terminal_source=2 AND c.commodity_id IN ({placeholders})", tuple(chunk) * 2))
         sellers, listings = {}, []
         for row in rows:
             identifier = str(row.get("commodity_id") or "")
             seller = str(row.get("seller_uid") or "").strip()
-            if identifier not in identifiers or identifier in sellers or not seller:
+            if identifier not in requested or identifier in sellers or not seller:
                 raise IntegrationUnavailable("商品或卖家身份无法唯一核实，无法生成商品集")
             if str(row.get("state")) != "1" or str(row.get("commodity_state")) != "1":
                 raise IntegrationUnavailable("商品已下架或在架状态无法核实，无法生成商品集")

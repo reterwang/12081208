@@ -242,6 +242,15 @@ def test_refresh_failure_keeps_previous_rows(tmp_path):
         source.matches({"model": "iPhone 15 Pro"})
 
 
+def test_uncapped_export_reads_both_sources_beyond_the_old_mirror_limit(tmp_path):
+    rows = [row(commodity_id=str(index)) for index in range(20001)]
+    client = QueuedClient([rows, [row(commodity_id="internal")]])
+    source = pool(tmp_path, client, max_rows=None)
+    exported, complete = source._fetch()
+    assert complete and len(exported) == 20002 and exported[-1]["id"] == "internal"
+    assert all("LIMIT" not in query and not params for query, params in client.queries)
+
+
 def test_truncated_export_marks_pool_incomplete(tmp_path):
     catalog = Catalog({"iPhone 15 Pro": [{"brand": "Apple", "model": "iPhone 15 Pro"}]})
     rows = [row(commodity_id=str(index)) for index in range(1001)]

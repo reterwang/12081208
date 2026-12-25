@@ -23,7 +23,7 @@ from contextlib import closing, nullcontext
 from datetime import datetime
 
 from . import purchase_turns
-from .alliance_onsale import ACTIVE_ITEM, CONDITION_TOKENS, catalog_routes, listing_digest
+from .alliance_onsale import CONDITION_TOKENS, active_items_by_id, catalog_routes, listing_digest
 from .alliance_specs import BRAND_PATTERN, COLOR_PATTERN
 from .contracts import IntegrationUnavailable, filter_branches, validate_filters
 from .inbound import is_wecom_recovery
@@ -421,9 +421,11 @@ class AllianceDemandRecall:
 
     def status(self):
         pool = self.pool.status() if self.pool is not None else None
+        agent = getattr(self.service, "purchase_agent", None) if self.service.settings.purchase_agent_enabled is True else None
         return {"enabled": self.available, "pool": pool,
                 "outbound_transport": "weiling_loopback" if self.live_transport else None,
-                "recommendation_model": self.model or None, "max_picks": self.max_picks,
+                "recommendation_model": agent.model if agent else self.model or None,
+                "max_picks": None if agent else self.max_picks,
                 "workers": self.workers, "send_workers": self.send_workers}
 
     def _model_options(self, default_tokens):
@@ -1542,10 +1544,10 @@ class AllianceDemandRecall:
                 self.store.put(REPLY_KIND, demand["id"], reply)
         return True
 
-    def _selected_items(self, record):
+    def _selected_items(self, record, *, agent_managed=False):
         picks = (record.get("recommendation") or {}).get("selected") or []
         counts = [0] * (len(record["filters"].get("model_options", [])) or 1)
-        if bool(picks) != (record["state"] == "matched") or len(picks) > self.max_picks * len(counts):
+        if bool(picks) != (record["state"] == "matched"):
             raise IntegrationUnavailable("invalid alliance selection size")
         candidates = {item["id"]: item for item in record["candidates"]}
         ordered = []
@@ -1555,7 +1557,7 @@ class AllianceDemandRecall:
                 raise IntegrationUnavailable("invalid alliance selection")
             index = self._model_index(item, len(counts))
             counts[index] += 1
-            if counts[index] > self.max_picks:
+            if not agent_managed and counts[index] > self.max_picks:
                 raise IntegrationUnavailable("invalid alliance per-model selection size")
             ordered.append(item)
         if len(counts) > 1 and record.get("recommendation") is not None:
@@ -1600,12 +1602,15 @@ class AllianceDemandRecall:
         source = self.outbound._approved_source(route, record["source_event_id"])
         if not source or is_wecom_recovery(source) or not _mentioned_assistant(route, source.get("content")):
             raise IntegrationUnavailable("alliance reply source changed")
-        items = self._selected_items(current)
+        agent_managed = bool(demand.get("agent_managed"))
+        if agent_managed != bool(current.get("agent")):
+            raise IntegrationUnavailable("alliance recommendation source changed")
+        items = self._selected_items(current, agent_managed=agent_managed)
         if items:
             assignments = {"model_indices": [item["model_index"] for item in items]} if "model_options" in record["filters"] else {}
             if record.get("browse"):
                 assignments["browse"] = record["browse"]
-            if demand.get("agent_managed") and current.get("agent"):
+            if agent_managed:
                 verified = self._verify_agent_items(items, group, record["pool_observed_at"])
             else:
                 verified = self.pool.revalidate(record["filters"], [item["id"] for item in items],
@@ -1631,11 +1636,7 @@ class AllianceDemandRecall:
                 if self.pool._snapshot(connection)["observed_at"] != observed_at:
                     return False
                 identifiers = [item["id"] for item in items]
-                placeholders = ",".join("?" for _ in identifiers)
-                rows = connection.execute(
-                    f"SELECT * FROM items WHERE commodity_id IN ({placeholders}) AND refreshed_at=? AND {ACTIVE_ITEM}",
-                    [*identifiers, observed_at, group["group_id"]]).fetchall()
-            current = {row["commodity_id"]: row for row in rows}
+                current = active_items_by_id(connection, identifiers, observed_at, group["group_id"])
             return len(current) == len(items) and all(
                 row["price_fen"] / 100 == item["price"] and row["seller_uid"] == item["seller_uid"]
                 and listing_digest(row["title"], row["raw_text"]) == item["listing_digest"]

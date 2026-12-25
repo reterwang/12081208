@@ -13,10 +13,12 @@ When creating or updating standalone scripts, especially batch/data-processing s
 
 ## Orca 分布式协作
 
-- **分流**：用户明确指定的执行位置优先。Sol 在本机做轻量查询、文档、小修复，以及依赖本机桌面、未提交改动或不能共享的数据的任务；能独立验收并减轻本机负载的模块开发、长时间构建或回归，条件齐备时优先通过 Orca 派给 Terra。单个重任务可只派一台；每台默认一个 Worker，写入范围不重叠才并行。
-- **共享基线**：只使用私有远端 `https://github.com/reterwang/automated-group-operations.git` 的 `origin/main`，每次派单固定一个实际存在的提交 SHA。各机独立检出，开发使用独立分支、工作树、端口和数据目录；不共享源码工作目录，也不把旧仓库历史或本地未提交改动同步到远端。验证默认用离线测试与合成数据；真群、正式货盘、凭据和运行中 SCRM 不交给 Worker，真实业务操作和部署须另行授权。
+仓库基线为公开 GitHub 主仓库 `https://github.com/reterwang/12081208.git`（旧名 `automated-group-operations`）。严禁向公开仓库提交凭据、真实群/商户数据、正式货盘、部署配置及本地回放等私密运行材料；`.scratch/`、数据库和运行快照默认保留在本机，提交前复核完整 Git 差异和跟踪文件。
 
-1. 从本机 Orca 管理的 Sol 会话派单，首次或版本变更先读 `orca skills get orchestration`。用 `orca host list --json` 选择 `laptop32` 或 `asus16` 的 `kind=environment` 配对项，而非同名 SSH 项。用 `orca project setups --environment <ID> --project github:reterwang/automated-group-operations --json` 确认目标机有 `setupState=ready`、`hostId=local` 的 Git 登记和自己的 `repoId`，核对 Agent 登录及所需依赖。各机可用同一个 GitHub 账号，但须为各机实际执行 Git／`gh` 的后台身份单独授权。需要联网时，在实际 Worker 会话中验证所需权限；桌面浏览器已登录不能替代后台授权。条件不齐时能安全在本机完成就继续，否则报缺项；不复制凭据补齐。
+- **分流**：用户明确指定的执行位置优先。Sol 在本机做轻量查询、文档、小修复，以及依赖本机桌面、未提交改动或不能共享的数据的任务；能独立验收并减轻本机负载的模块开发、长时间构建或回归，条件齐备时优先通过 Orca 派给 Terra。单个重任务可只派一台；每台默认一个 Worker，写入范围不重叠才并行。
+- **共享基线**：只使用 `https://github.com/reterwang/12081208.git` 的 `origin/main`，每次派单固定一个实际存在的提交 SHA。各机独立检出，开发使用独立分支、工作树、端口和数据目录；不共享源码工作目录，也不把旧仓库历史或本地未提交改动同步到远端。验证默认用离线测试与合成数据；真群、正式货盘、凭据和运行中 SCRM 不交给 Worker，真实业务操作和部署须另行授权。
+
+1. 从本机 Orca 管理的 Sol 会话派单，首次或版本变更先读 `orca skills get orchestration`。用 `orca host list --json` 选择 `laptop32` 或 `asus16` 的 `kind=environment` 配对项，而非同名 SSH 项。用 `orca project setups --environment <ID> --project github:reterwang/12081208 --json` 确认目标机有 `setupState=ready`、`hostId=local` 的 Git 登记和自己的 `repoId`，核对 Agent 登录及所需依赖。各机可用同一个 GitHub 账号，但须为各机实际执行 Git／`gh` 的后台身份单独授权。需要联网时，在实际 Worker 会话中验证所需权限；桌面浏览器已登录不能替代后台授权。条件不齐时能安全在本机完成就继续，否则报缺项；不复制凭据补齐。
 2. 用 `orca orchestration run-current --environment local --json` 查 Run，同一目标复用，新目标用 `orca orchestration run-create --environment local --objective <目标> --json`。任务文件写明目标、基准 SHA、允许改动范围、验收命令、交付物和停止条件，仅引用执行机可访问且获准的资料。需要 GitHub 跟踪时，由 Sol 创建或复用已授权的 Issue 并把链接随任务派发；Issue 不触发自动认领。
 3. 获准创建开发分支时，核对目标机上的 `<BASE_REF>` 解析到指定 SHA，再按下例派单。`--on` 只选工作机，Run 留在本机；`--spec-file` 由本机读取。Worker 开工前再次核对 SHA。
 

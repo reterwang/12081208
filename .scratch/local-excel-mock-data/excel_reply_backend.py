@@ -16,7 +16,7 @@ from middle_platform import server
 from middle_platform.alliance_echo import PurchaseEchoMonitor
 from middle_platform.alliance_shortlink import AllianceShortlinkClient
 from middle_platform.alliance_weiling import alliance_outbound
-from middle_platform.alliance_onsale import AllianceOnsalePool
+from middle_platform.alliance_onsale import MAX_POOL_ROWS, AllianceOnsalePool
 from middle_platform.alliance_recall import DEEPSEEK_FLASH_MODEL, RECOMMENDATION_LOGGER, AllianceDemandRecall
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.doris_supply import DATASET_ID, DorisClient, DorisSupplyBackend
@@ -536,6 +536,7 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
     if alliance["enabled"]:
         recognition_model = getattr(service.recognizer, "model", "") or ""
         pool = AllianceOnsalePool(alliance["db_file"], client, service.clock,
+            max_rows=None if service.settings.purchase_agent_enabled else MAX_POOL_ROWS,
             catalog=getattr(service.recognizer, "catalog", None), pricing=pricing,
             sku_enabled=service.settings.alliance_sku_enabled, pricing_budget=service.settings.alliance_pricing_budget,
             endpoint=getattr(service.recognizer, "endpoint", None),

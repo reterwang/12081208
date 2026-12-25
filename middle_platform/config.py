@@ -28,6 +28,9 @@ USER_CONFIG = {
     "alliance_pricing_budget": 0,
     "sandbox_model_max_requests": 600,
     "purchase_agent_enabled": False,
+    "purchase_knowledge_sync_enabled": True,
+    "purchase_knowledge_sync_interval_seconds": 600,
+    "purchase_knowledge_cli": "",
 }
 
 
@@ -106,6 +109,9 @@ class Settings:
     sandbox_font_file: str = ""
     sandbox_source_url: str = ""
     purchase_agent_enabled: bool = USER_CONFIG["purchase_agent_enabled"]
+    purchase_knowledge_sync_enabled: bool = USER_CONFIG["purchase_knowledge_sync_enabled"]
+    purchase_knowledge_sync_interval_seconds: int = USER_CONFIG["purchase_knowledge_sync_interval_seconds"]
+    purchase_knowledge_cli: str = USER_CONFIG["purchase_knowledge_cli"]
 
     def __post_init__(self):
         if self.purchase_internal_parse_key_file and not Path(self.purchase_internal_parse_key_file).is_absolute():
@@ -118,6 +124,10 @@ class Settings:
             raise ValueError("publication_links_required must be a boolean")
         if type(self.purchase_agent_enabled) is not bool:
             raise ValueError("purchase_agent_enabled must be a boolean")
+        if type(self.purchase_knowledge_sync_enabled) is not bool:
+            raise ValueError("purchase_knowledge_sync_enabled must be a boolean")
+        if not 60 <= self.purchase_knowledge_sync_interval_seconds <= 86400:
+            raise ValueError("purchase knowledge sync interval must be between 60 and 86400 seconds")
         if type(self.reply_planning_enabled) is not bool:
             raise ValueError("reply_planning_enabled must be a boolean")
         if type(self.posting_compliance_enabled) is not bool or type(self.posting_reminders_enabled) is not bool:
@@ -175,6 +185,7 @@ class Settings:
         environment = os.environ if environment is None else environment
         values = {}
         integer_fields = {"followup_daily_limit", "followup_start_hour", "followup_end_hour", "unanswered_limit", "alliance_pricing_budget",
+                          "purchase_knowledge_sync_interval_seconds",
                           "model_max_calls", "model_max_tokens", "request_timeout_seconds", "media_max_images", "media_max_bytes", "media_max_pixels", "sandbox_model_max_requests"}
         for field in cls.__dataclass_fields__:
             variable = {"autoloop_url": "AUTOLOOP_URL", "autoloop_source_key_file": "AUTOLOOP_SOURCE_KEY_FILE",
@@ -184,7 +195,7 @@ class Settings:
             value = environment[variable]
             if field in {"send_enabled", "reply_planning_enabled", "background_enabled", "feishu_enabled", "sandbox_enabled", "alliance_sku_enabled",
                          "publication_links_required", "posting_compliance_enabled", "posting_reminders_enabled",
-                         "wecom_test_quote_enabled", "purchase_agent_enabled"}:
+                         "wecom_test_quote_enabled", "purchase_agent_enabled", "purchase_knowledge_sync_enabled"}:
                 if value.lower() not in {"true", "false", "1", "0"}:
                     raise ValueError("invalid boolean configuration: " + variable)
                 value = value.lower() in {"true", "1"}

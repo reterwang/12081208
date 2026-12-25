@@ -25,6 +25,7 @@ from .phone_catalog import PhoneCatalog
 from .posting_compliance import ISSUE_REASON, PostingTextClassifier
 from .agent_runtime import AgentSessionStore
 from .purchase_agent import PurchaseAgent
+from .purchase_knowledge_sync import PurchaseKnowledgeSync, SNAPSHOT_NAME
 from .pricing_text import PricingText
 from .recognition import CloudCustomerService, ControlledRecognizer, TradeRecognizer
 from .store import TradeConflict, TradeStore
@@ -343,6 +344,7 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
         thread.start()
         application.extensions["outbox_stop"] = stop
     if settings.background_enabled:
+        start_purchase_knowledge_sync(application)
         notification_stop = threading.Event()
         def notify():
             while not notification_stop.is_set():
@@ -358,6 +360,20 @@ def create_app(settings: Settings | None = None, *, service=None, autoloop=None,
     return application
 
 
+def start_purchase_knowledge_sync(application):
+    service = application.extensions["trade_service"]
+    settings = service.settings
+    if (not settings.background_enabled or not settings.purchase_agent_enabled
+            or not settings.purchase_knowledge_sync_enabled or getattr(service, "purchase_agent", None) is None
+            or "purchase_knowledge_sync" in application.extensions):
+        return
+    sync = PurchaseKnowledgeSync(settings.data_dir, cli_path=settings.purchase_knowledge_cli,
+                                  interval_seconds=settings.purchase_knowledge_sync_interval_seconds,
+                                  stop_event=application.extensions.get("local_sample_stop"))
+    application.extensions["purchase_knowledge_sync"] = sync
+    sync.start()
+
+
 def configure_purchase_agent(service):
     """Attach the Agent once its alliance pool and normal runtime are ready."""
     settings = service.settings
@@ -369,8 +385,9 @@ def configure_purchase_agent(service):
         service.alliance_recall, JsonEndpoint(settings.model_url, settings.model_key_file,
                                               timeout=settings.request_timeout_seconds), settings.model_name,
         AgentSessionStore(Path(settings.data_dir) / "purchase-agent.sqlite3"),
-        max_steps=min(12, settings.model_max_calls), max_tokens=settings.model_max_tokens,
-        request_timeout_seconds=settings.request_timeout_seconds,
+        max_steps=min(8, settings.model_max_calls), deadline_seconds=15, max_tokens=settings.model_max_tokens,
+        request_timeout_seconds=min(settings.request_timeout_seconds, 15),
+        knowledge_path=Path(settings.data_dir) / SNAPSHOT_NAME,
         company_parser=(PricingText(settings.purchase_internal_parse_key_file)
                         if settings.purchase_internal_parse_key_file else None))
     service.purchase_agent = agent

@@ -937,13 +937,13 @@ class TradeService:
     def _run_purchase_agent(self, batch, messages):
         batch["recognition_started_at"] = self.clock()
         with self._catalog_transaction():
-            guard, _previous = self._purchase_context(batch)
+            guard, _previous = self._purchase_context(batch, agent=True)
         if not guard or guard["source"] not in {item["message_id"] for item in messages}:
             return False
         route = _coordinates(batch["events"][0])
         merchant = batch["merchant_id"]
         batch["purchase_guard"] = guard
-        if not self._same_batch_version(batch) or not self._turn_current(batch):
+        if not self._same_batch_version(batch) or not self._turn_current(batch, agent=True):
             return True
         events = [{"message_id": event["event_id"], "content": event["content"], "occurred_at": event["occurred_at"]}
                   for event in batch["events"] if event["event_id"] in {item["message_id"] for item in messages}]
@@ -953,9 +953,11 @@ class TradeService:
             batch.pop("purchase_guard")
             return False
         with self._catalog_transaction(native_event=batch["events"][0], fresh=True):
-            if not self._same_batch_version(batch) or not self.group_work_current(batch) or not self._turn_current(batch):
+            if (not self._same_batch_version(batch) or not self.group_work_current(batch)
+                    or not self._turn_current(batch, agent=True)):
                 return True
             summary = {key: result[key] for key in ("action", "reply", "selected", "requirements", "reason", "elapsed_ms")}
+            summary["similarity"] = result.get("similarity", [])
             batch = self.store.put("batch", batch["id"], {**batch, "recognition_finished_at": self.clock(),
                 "recognition": {"intents": [], "purchase_agent": summary}, "state": "processed"})
             demand = queue_agent_result(self.alliance_recall, result, batch, route, guard["source"], merchant)
@@ -978,7 +980,7 @@ class TradeService:
                 return event["event_id"]
         return None
 
-    def _purchase_context(self, batch):
+    def _purchase_context(self, batch, *, agent=False):
         source = self._assistant_source(batch)
         event = next((item for item in batch["events"] if item["event_id"] == source), None)
         if not event or not self.group_work_current(batch):
@@ -1010,13 +1012,13 @@ class TradeService:
         if guard["order"] <= dialog["order"]:
             return guard, {}
         guard["recognition_started_at"] = batch["recognition_started_at"]
-        previous = purchase_turns.resume(self.store, dialog, demand, guard)
+        previous = {} if agent else purchase_turns.resume(self.store, dialog, demand, guard)
         guard.update(demand_id=demand["id"], condition_version=demand["condition_version"],
-                     snapshot=stable_id(previous), paused=bool(demand.get("human_paused")))
+                     snapshot=demand["_version"] if agent else stable_id(previous), paused=bool(demand.get("human_paused")))
         return guard, {} if guard["paused"] else previous
 
-    def _turn_current(self, batch):
-        guard, _previous = self._purchase_context(batch)
+    def _turn_current(self, batch, *, agent=False):
+        guard, _previous = self._purchase_context(batch, agent=agent)
         if guard and guard == batch["purchase_guard"]:
             dialog = self.store.get(purchase_turns.DIALOG, guard["id"]) or {}
             if (not guard.get("paused") and guard["order"] > dialog.get("order", [])

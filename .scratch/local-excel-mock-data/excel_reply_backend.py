@@ -601,6 +601,7 @@ def create_doris_application(filename, config, doris, *, members_reader=None, re
         return response
 
     if start_worker:
+        server.start_purchase_knowledge_sync(application)
         runner.start_alliance_refresh_worker()
         runner.start_sale_worker(config["reply"]["poll_seconds"])
 

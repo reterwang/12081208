@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import re
 import sqlite3
-import unicodedata
+import re
 from contextlib import closing
 from threading import Lock
 
-from .alliance_specs import BRAND_PATTERN, MODEL_END, STORAGE, model_identity, normalized_choice
+from .alliance_specs import model_identity, normalized_choice
 from .phone_catalog import PhoneCatalog, model_aliases, normalize_name
 from .pricing_text import matched_candidate
 from .tablet_specs import tablet_scope
@@ -36,32 +35,23 @@ def covers_model(device, brand, query, category):
     return identity is not None and identity == model_identity(device["brand"], device["model"])
 
 
-def confirmed_device(candidates, query, original):
-    """A single candidate must also describe the model the merchant actually named."""
+def confirmed_device(candidates, query, brand=""):
+    """Validate the provider's identity against this tool query, not the whole conversation."""
     if len(candidates) != 1:
         return None
     candidate = candidates[0]
     if not all(candidate.get(field) for field in IDENTITY_FIELDS):
         return None
+    if brand and normalized_choice("brand", brand) != normalized_choice("brand", candidate["brand"]):
+        return None
+    scope = tablet_scope(query)
     if candidate["category"] == "tablet":
-        return matched_candidate(original, candidates, tablet=tablet_scope(original))[1]
-    if candidate["category"] != "phone" or tablet_scope(query) is not None:
+        return matched_candidate(query, candidates, tablet=scope)[1]
+    if candidate["category"] != "phone" or scope is not None or (not brand and normalize_name(query).isdecimal()):
         return None
-    source = unicodedata.normalize("NFKC", original).casefold()
-    normalized_query = normalize_name(query)
-    brands = {normalized_choice("brand", name) for name in re.findall(BRAND_PATTERN, source)}
-    if brands and normalized_choice("brand", candidate["brand"]) not in brands:
-        return None
-    for alias in _aliases(candidate):
-        if alias.isdecimal() or alias not in normalized_query:
-            continue
-        fragment = r"[\s_\-·.()\[\]]*".join(map(re.escape, alias))
-        boundary = MODEL_END
-        if alias[-1].isalpha() and alias[-1].isascii():
-            boundary = rf"(?:{MODEL_END}|(?=(?:{STORAGE}|128|256|512|1024)(?![a-z0-9])))"
-        if re.search(r"(?<![a-z0-9])" + fragment + boundary, source):
-            return candidate
-    return None
+    if covers_model(candidate, brand, query, "phone"):
+        return candidate
+    return matched_candidate(query, candidates, brand=brand)[1]
 
 
 def _key(record):
@@ -109,3 +99,20 @@ class AgentCatalog:
             except sqlite3.Error:
                 return "write_failed"
             return "added"
+
+    def hints(self, text: str, limit: int = 24) -> list[dict]:
+        if not self.current or not isinstance(text, str):
+            return []
+        normalized = normalize_name(text)
+        terms = set(re.findall(r"[a-z]+\d+[a-z0-9+]*|\d+[a-z]+[a-z0-9+]*|\d{2,}", normalized))
+        matches = []
+        for record in self.current.records:
+            aliases = _aliases(record)
+            score = max((len(alias) for alias in aliases if alias and alias in normalized), default=0)
+            score = max(score, max((len(term) for term in terms if term in aliases), default=0))
+            if score:
+                matches.append((score, record))
+        matches.sort(key=lambda item: (-item[0], item[1].get("category", "phone"),
+                                      item[1].get("brand", ""), item[1].get("model", "")))
+        return [{field: record.get(field) or ("phone" if field == "category" else "")
+                 for field in IDENTITY_FIELDS} for _, record in matches[:limit]]

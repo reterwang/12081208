@@ -61,13 +61,19 @@ def alliance_outbound(service, options, *, directory, purpose="demand_reply"):
             raise IntegrationUnavailable("Weiling account changed")
         return client
 
-    def roster(route):
+    def read_roster(route):
         client = client_for(route)
         reader = directory.WeComMembers({**options, "route": route, "client_id": client})
         members = reader._members(route)
         if client_for(route) != client:
             raise IntegrationUnavailable("Weiling client changed during group read")
         return {"route": route, "members": members}
+
+    def roster(route):
+        if purpose == "demand_reply" and hasattr(type(service.group_whitelist), "catalog_context"):
+            with service.group_whitelist.catalog_context(fresh=True):
+                return read_roster(route)
+        return read_roster(route)
 
     def merchant_for(route, sender):
         member = service.backend.resolve_member(sender, route["group_id"])

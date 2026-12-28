@@ -2,7 +2,7 @@
 
 import pymysql
 import pytest
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.doris_supply import (GROUP_TABLE, DorisClient, DorisSupplyBackend, clean_listing_text, listing_digest,
@@ -397,6 +397,23 @@ def test_alliance_link_failure_resumes_collection_only_after_reverification():
     assert link == "#小程序://侠客汇/TEST"
     assert fake.collection_create.call_count == 1
     assert fake.collection_link.call_args.args == ("9",)
+
+
+def test_one_connection_per_live_check_without_reusing_results_across_checks():
+    config = {"host": "offline.invalid", "port": 9030, "user": "test", "password": "test", "database": "fixture"}
+    connect = MagicMock()
+    connection = connect.return_value.__enter__.return_value
+    cursor = connection.cursor.return_value.__enter__.return_value
+    group = {**member(), "corp_id": "corp", "chat_id": "chat-" + member()["group_id"]}
+    cursor.fetchall.side_effect = [[seller()], [group], [member()], [{**seller(), "commodity_state": 0}]]
+    supply = backend(DorisClient(config, connect=connect), shortlink=shortlink())
+    timings = {}
+    assert supply.product_link(["2001"], "viewer", expected_items=selection(), timings=timings).endswith("/TEST")
+    assert connect.call_count == 1 and cursor.execute.call_count == 3
+    assert connect.return_value.__exit__.call_count == 1 and "connection_ms" in timings
+    with pytest.raises(IntegrationUnavailable, match="已下架"):
+        supply.verify_product_link(["2001"], expected_items=selection())
+    assert connect.call_count == 2 and connect.return_value.__exit__.call_count == 2
 
 
 def test_incomplete_collection_never_issues_link():

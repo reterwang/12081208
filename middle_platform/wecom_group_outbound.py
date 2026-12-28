@@ -264,7 +264,14 @@ class WeComGroupOutbound:
         purchase = identity.get("purchase_event_id", event_id)
         return purchase == event_id or self._approved_source(route, purchase) is not None
 
-    def attempt(self, key, identity, prepare, *, verify=None, retry_not_sent=False, timings=None):
+    @staticmethod
+    def can_retry(entry, max_attempts):
+        retries = entry.get("retries", 0)
+        steps = entry.get("steps", {})
+        return (entry.get("status") == "not_sent" and type(retries) is int and 0 <= retries < max_attempts - 1
+                and isinstance(steps, dict) and all(status == "not_sent" for status in steps.values()))
+
+    def attempt(self, key, identity, prepare, *, verify=None, retry_not_sent=False, timings=None, max_attempts=None):
         """Reserve durably; prepare and submit under the same ingest transaction lock.
 
         ``retry_not_sent`` re-opens a reservation whose preflight failed before any
@@ -274,7 +281,8 @@ class WeComGroupOutbound:
         with self.transaction_context():
             prior = self.store.get(self.kind, key)
             if prior is not None:
-                if not retry_not_sent or prior.get("status") != "not_sent":
+                if (not retry_not_sent or prior.get("status") != "not_sent"
+                        or max_attempts is not None and not self.can_retry(prior, max_attempts)):
                     return prior
                 self.store.put(self.kind, key, {**identity, "status": "unknown",
                                                 "reason": "attempt_not_reconciled",

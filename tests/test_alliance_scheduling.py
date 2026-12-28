@@ -39,15 +39,13 @@ def alliance(tmp_path):
     "找一些苹果13大花机", "帮我找苹果14 256小花以上", "找一些 15pm 花机", "找一台4000出头的华为X6",
     "帮我找4000左右的17air", "找华为MateX6 12➕512G 纯原", "帮我找Mate80非凡大师白色靓机",
 ])
-def test_complete_direct_purchase_becomes_runnable_after_one_second(alliance, request_text):
+def test_direct_purchase_is_immediately_runnable(alliance, request_text):
     event = alliance.event("@侠客联盟-AI小助手\u2005" + request_text, sender=BUYER)
     receipt = alliance.trade.ingest(event)
-    assert receipt["quiet_at"] == alliance.clock() + 1
+    assert receipt["quiet_at"] == alliance.clock()
     batch = alliance.store.get("batch", receipt["batch_id"])
     work = alliance.trade._work_key(batch)
     assert alliance.store.action(work)["due_at"] == alliance.store.action("batch:" + batch["id"])["due_at"] == receipt["quiet_at"]
-    assert alliance.store.pending_batch_work() == []
-    alliance.clock.advance(1)
     assert alliance.store.pending_batch_work() == [(work, batch["id"], True)]
 
 
@@ -55,31 +53,32 @@ def test_complete_direct_purchase_becomes_runnable_after_one_second(alliance, re
     "", "你好", "求购", "求购苹果17", "求购 iPhone 256G", "求购苹果17 256G，", "求购苹果17 256G 预算",
     "求购苹果17 256G 或者", "出售苹果17 256G", "求购苹果17 256G\n等一下", "求购苹果17 256G @别人",
 ])
-def test_incomplete_or_ambiguous_mentions_keep_five_seconds(alliance, text):
+def test_mention_scheduling_does_not_guess_request_completeness(alliance, text):
     receipt = alliance.trade.ingest(alliance.event("@侠客联盟-AI小助手 " + text, sender=BUYER))
-    assert receipt["quiet_at"] == alliance.clock() + 5
+    assert receipt["quiet_at"] == alliance.clock()
 
 
 @pytest.mark.parametrize("content", [
     {"media": [{"type": "image"}]}, {"wecom_posting": {"quote_status": "linked"}},
     {"mentions": [ROUTE["account_id"], "another"]},
 ])
-def test_non_standalone_requests_keep_five_seconds(alliance, content):
+def test_mention_with_extra_content_has_no_silent_window(alliance, content):
     event = alliance.event("@侠客联盟-AI小助手 求购苹果17 256G", sender=BUYER)
     event["content"].update(content)
-    assert alliance.trade.ingest(event)["quiet_at"] == alliance.clock() + 5
+    assert alliance.trade.ingest(event)["quiet_at"] == alliance.clock()
 
 
-def test_structured_mention_fast_path_reopens_normal_window_on_supplement(alliance):
+@pytest.mark.parametrize("delay", [0, 0.5])
+def test_structured_mention_never_absorbs_a_supplement(alliance, delay):
     original = alliance.event("求购苹果17 256G", sender=BUYER)
     original["content"]["mentions"] = [{"user_id": ROUTE["account_id"]}]
     first = alliance.trade.ingest(original)
-    assert first["quiet_at"] == alliance.clock() + 1
-    alliance.clock.advance(0.5)
+    assert first["quiet_at"] == alliance.clock()
+    alliance.clock.advance(delay)
     extra = alliance.trade.ingest(alliance.event("成色好一点", sender=BUYER))
-    assert extra["batch_id"] == first["batch_id"] and extra["quiet_at"] == alliance.clock() + 5
-    alliance.clock.advance(1)
-    assert alliance.store.pending_batch_work() == []
+    assert extra["batch_id"] != first["batch_id"] and extra["quiet_at"] == alliance.clock() + 30
+    assert alliance.store.get("batch", first["batch_id"])["events"] == [original]
+    assert alliance.store.pending_batch_work() == [("process:" + first["batch_id"], first["batch_id"], True)]
 
 
 def test_fast_path_does_not_extend_zero_policy_or_shorten_non_assistant_messages(alliance):
@@ -92,7 +91,7 @@ def test_fast_path_does_not_extend_zero_policy_or_shorten_non_assistant_messages
     assert receipt["quiet_at"] == alliance.clock()
 
 
-def test_mention_shortens_existing_context_and_followup_resets_window(alliance):
+def test_mention_joins_neither_adjacent_ordinary_batch(alliance):
     service = alliance.trade
     first = service.ingest(alliance.event("求购黑色", sender=BUYER))
     assert first["quiet_at"] == alliance.clock() + 30
@@ -100,18 +99,14 @@ def test_mention_shortens_existing_context_and_followup_resets_window(alliance):
     mention = alliance.event("iPhone 15 Pro", sender=BUYER)
     mention["content"]["mentions"] = [{"user_id": ROUTE["account_id"]}]
     second = service.ingest(mention)
-    assert second["quiet_at"] == alliance.clock() + 5
+    assert second["quiet_at"] == alliance.clock()
     alliance.clock.advance(4)
     last = service.ingest(alliance.event("256G", sender=BUYER))
-    assert first["batch_id"] == second["batch_id"] == last["batch_id"]
-    assert last["quiet_at"] == alliance.clock() + 5
-    batch = alliance.store.get("batch", first["batch_id"])
-    assert batch["last_ingested_at"] == alliance.clock()
-    assert len(batch["events"]) == 3
-    assert alliance.store.action(service._work_key(batch))["due_at"] == last["quiet_at"]
-    alliance.clock.advance(4)
-    assert alliance.store.pending_batch_work() == []
-    alliance.clock.advance(1)
+    assert len({first["batch_id"], second["batch_id"], last["batch_id"]}) == 3
+    assert last["quiet_at"] == alliance.clock() + 30
+    batch = alliance.store.get("batch", second["batch_id"])
+    assert batch["events"] == [mention]
+    assert alliance.store.action(service._work_key(batch))["due_at"] == second["quiet_at"]
     assert alliance.store.pending_batch_work() == [(service._work_key(batch), batch["id"], True)]
 
 
@@ -133,7 +128,7 @@ def test_active_sale_post_and_assistant_request_keep_separate_sources(tmp_path, 
         receipt = sales.ingest(event)
         if text == request:
             buyer, request_id = event, receipt["batch_id"]
-            assert receipt["quiet_at"] == sales.clock() + 5
+            assert receipt["quiet_at"] == sales.clock()
         else:
             seller, offer_id = event, receipt["batch_id"]
             assert receipt["quiet_at"] == sales.clock() + 30
@@ -151,7 +146,7 @@ def test_active_sale_post_and_assistant_request_keep_separate_sources(tmp_path, 
 
 @pytest.mark.usefixtures("forbid_network")
 @pytest.mark.parametrize("case", ["inactive", "quote", "other_link"])
-def test_untracked_link_does_not_close_the_assistant_window(tmp_path, case):
+def test_untracked_link_cannot_join_the_assistant_request(tmp_path, case):
     sales = Sales(tmp_path)
     sales.service.alliance_recall = Mock()
     if case == "inactive":
@@ -161,7 +156,7 @@ def test_untracked_link_does_not_close_the_assistant_window(tmp_path, case):
     link = "https://example.invalid/product" if case == "other_link" else LINK + "Next"
     quote = {"quote_status": "linked", "quoted": request} if case == "quote" else {}
     followup = sales.ingest(sales.event("参考 " + link, sender="seller", **quote))
-    assert followup["batch_id"] == first["batch_id"]
+    assert followup["batch_id"] != first["batch_id"]
 
 
 def test_catalog_intake_uses_open_windows_not_full_histories(alliance):
@@ -171,11 +166,11 @@ def test_catalog_intake_uses_open_windows_not_full_histories(alliance):
     alliance.store.list = Mock(wraps=alliance.store.list)
     first = service.ingest(alliance.event("请问", sender=BUYER))
     second = service.ingest(alliance.event("@侠客联盟-AI小助手", sender=BUYER))
-    assert first["batch_id"] == second["batch_id"]
+    assert first["batch_id"] != second["batch_id"]
     alliance.clock.advance(6)
     third = service.ingest(alliance.event("另一件事", sender=BUYER))
     assert third["batch_id"] != first["batch_id"]
-    service._process_batch(alliance.store.get("batch", first["batch_id"]))
+    service._process_batch(alliance.store.get("batch", second["batch_id"]))
     service.recognizer.recognize.assert_called_once()
     assert service.recognizer.recognize.call_args.args[1]["account_id"] == ROUTE["account_id"]
     for kind in ("batch", "demand", "publication", "clarification"):
@@ -183,7 +178,7 @@ def test_catalog_intake_uses_open_windows_not_full_histories(alliance):
 
 
 @pytest.mark.parametrize("delay", [0, 2])
-def test_second_mention_starts_new_batch_and_followup_joins_latest(alliance, delay):
+def test_second_mention_and_ordinary_followup_have_separate_batches(alliance, delay):
     service = alliance.trade
     original = alliance.event("@侠客联盟-AI小助手 求购 iPhone 15", sender=BUYER)
     first = service.ingest(original)
@@ -194,11 +189,12 @@ def test_second_mention_starts_new_batch_and_followup_joins_latest(alliance, del
     alliance.clock.advance(1)
     extra = alliance.event("256G", sender=BUYER)
     followup = service.ingest(extra)
-    assert first["batch_id"] != second["batch_id"] == followup["batch_id"]
+    assert len({first["batch_id"], second["batch_id"], followup["batch_id"]}) == 3
     prior = alliance.store.get("batch", first["batch_id"])
     latest = alliance.store.get("batch", second["batch_id"])
     assert prior["events"] == [original] and prior["quiet_at"] == first["quiet_at"]
-    assert latest["events"] == [next_event, extra] and latest["quiet_at"] == alliance.clock() + 5
+    assert latest["events"] == [next_event] and latest["quiet_at"] == second["quiet_at"]
+    assert not alliance.store.get("batch", followup["batch_id"]).get("assistant_mentioned")
 
 
 @pytest.mark.parametrize("prefix,mentions", [
@@ -327,13 +323,12 @@ def test_needs_review_keeps_issue_and_targets_latest_mention(alliance, reason, f
     service = alliance.trade
     service.ingest(alliance.event("求购", sender=BUYER))
     mention = alliance.event("@侠客联盟-AI小助手 iPhone 256G", sender=BUYER)
-    service.ingest(mention)
-    receipt = service.ingest(alliance.event("只要黑色", sender=BUYER))
-    alliance.clock.advance(5)
+    receipt = service.ingest(mention)
+    service.ingest(alliance.event("只要黑色", sender=BUYER))
     started_at = alliance.clock()
 
     def recognize(messages, context):
-        assert len(messages) == 3
+        assert [item["message_id"] for item in messages] == [mention["event_id"]]
         alliance.clock.advance(2)
         return {"intents": [], "purchase_intake": {"status": "needs_review", "reason": reason,
                 "intent": {"model_name": "iPhone", "filters": {"capacity": "256G", "color": "黑色"}}}}
@@ -542,7 +537,7 @@ def test_twenty_mentions_drain_through_polling_while_one_check_is_slow(alliance,
             event = alliance.event(text, sender=buyers[index % len(buyers)])
             alliance.recognizer.plans[text] = [{"intent": "buy", "filters": {"model": model}}]
             receipt = service.ingest(event)
-            assert receipt["quiet_at"] == alliance.clock() + 5
+            assert receipt["quiet_at"] == alliance.clock()
             originals[receipt["batch_id"]] = event, model
         assert len(originals) == 20
         alliance.clock.advance(5)

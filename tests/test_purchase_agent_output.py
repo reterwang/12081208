@@ -16,7 +16,7 @@ from middle_platform.wecom_group_outbound import WeComGroupOutbound
 from tests.test_agent_runtime import ScriptedEndpoint, tool_call
 from tests.test_group_posting_compliance import forbid_network
 from tests.test_purchase_turn_context import chat
-from tests.test_trade_group_patrol import ROUTE
+from tests.test_trade_group_patrol import BUYER, ROUTE
 
 
 def test_recommendation_reply_summarizes_count_and_price_range():
@@ -574,6 +574,119 @@ def test_recent_inventory_of_one_model_cannot_hide_another_selected_model(chat):
                                              tool_call("submit_response", choice)])
     assert [item["id"] for item in result["selected"]] == ["105", "101", "102", "103"]
     assert result["publication"]["extended_models"] == {"16pro": None}
+
+
+def test_rapid_mentions_isolate_prompts_and_keep_earlier_unsent_request_retryable(chat):
+    chat.doris.external("101", "华为 Mate X6 256G", price=310000)
+    chat.doris.external("102", "苹果 iPhone 15 Pro 256G", price=280000)
+    agent = attach_agent(chat, model_calls=[
+        tool_call("search_inventory", {"brand": "华为"}),
+        tool_call("submit_response", decision(requirement("model", "华为 Mate X6"))),
+        tool_call("search_inventory", {"brand": "苹果"}),
+        tool_call("submit_response", decision(requirement("model", "iPhone 15 Pro"), ids=["102"]))])
+    agent.respond = Mock(wraps=agent.respond)
+    chat.post.side_effect = [IntegrationUnavailable("offline"), {"collectionId": "1012"},
+                             {"link": "#小程序://侠客汇/B"}, {"collectionId": "1011"}, {"link": "#小程序://侠客汇/A"}]
+    first = chat.trade.ingest(chat.event("@侠客联盟-AI小助手 求购华为 Mate X6", sender=BUYER))
+    extra = chat.trade.ingest(chat.event("只要黑色", sender=BUYER))
+    second = chat.trade.ingest(chat.event("@侠客联盟-AI小助手 找苹果 15 Pro", sender=BUYER))
+    assert first["quiet_at"] == second["quiet_at"] == chat.clock()
+    assert len({row["batch_id"] for row in (first, extra, second)}) == 3
+    for receipt in (first, second):
+        chat.trade._process_batch(chat.store.get("batch", receipt["batch_id"]))
+    assert len(chat.channel.calls) == 1
+    prompts = [[entry["content"] for entry in request["messages"] if entry["role"] == "user"]
+               for request in agent.endpoint.requests[::2]]
+    assert len(prompts) == 2 and all(len(prompt) == 1 and "只要黑色" not in prompt[0] for prompt in prompts)
+    assert "求购华为 Mate X6" not in prompts[1][0]
+    chat.clock.advance(3)
+    assert len(list(chat.recall._due_demands(None, {ROUTE["group_id"]: ROUTE}))) == 1
+    assert chat.recall.send_due() == 1 and not chat.recall.send_due()
+    assert [(action["quote"]["event_id"], action["text"][-1]) for action in chat.channel.calls] == [
+        (second["event_id"], "B"), (first["event_id"], "A")]
+    dialog = chat.store.list("wecom_purchase_dialog")
+    assert len(dialog) == 1
+    assert dialog[0]["_version"] == 2
+    contexts = [call.args[1] for call in agent.respond.call_args_list]
+    assert {context["dialog_id"] for context in contexts} == {dialog[0]["id"]}
+    assert len({context["session_id"] for context in contexts}) == 2
+
+
+@pytest.mark.parametrize("change", ["refresh", "mirror", "live", "both", "group"])
+def test_agent_refresh_revalidates_original_selection_and_reprices_only_survivors(chat, change):
+    for index in range(3):
+        chat.doris.external(str(101 + index), "华为 Mate X6 256G", price=300000 + index * 10000)
+    agent = attach_agent(chat, model_calls=[tool_call("search_inventory", {"brand": "华为"}),
+        tool_call("submit_response", decision(requirement("model", "华为 Mate X6"), ids=["103", "102", "101"]))])
+    respond = agent.respond
+
+    def refresh_during_handoff(*args, **kwargs):
+        result = respond(*args, **kwargs)
+        chat.clock.advance(1)
+        assert chat.pool.refresh()["available"]
+        if change in ("mirror", "both"):
+            with chat.pool._connect() as connection:
+                connection.execute("UPDATE items SET price_fen=1 WHERE commodity_id='103'")
+        if change in ("live", "both"):
+            from middle_platform.doris_supply import EXTERNAL_VIEW
+            chat.doris.database.execute(f"UPDATE {EXTERNAL_VIEW} SET commodity_state=0 WHERE commodity_id='101'")
+        if change == "group":
+            result["candidates"][0]["seller_group_binding"] = "changed"
+        return result
+
+    agent.respond = refresh_during_handoff
+    demand = chat.process("找华为 Mate X6", [])
+    expected = {"refresh": ["103", "102", "101"], "mirror": ["102", "101"], "live": ["103", "102"],
+                "both": ["102"], "group": ["102", "101"]}[change]
+    record = chat.recall.record(demand["id"])
+    assert record["collection"]["item_ids"] == expected
+    assert [item["id"] for item in record["recommendation"]["selected"]] == expected
+    assert record["stats"]["selected"] == len(expected)
+    assert {proof["item_id"] for entry in record["agent"]["requirements"] for proof in entry["evidence"]} == set(expected)
+    action, = chat.channel.calls
+    assert f"{len(expected)} 台" in action["text"] and action["text"] == record["text"] + record["collection"]["link"]
+    assert ("¥3200" in action["text"]) == ("103" in expected)
+    assert ("¥3000" in action["text"]) == ("101" in expected)
+    assert not chat.recall.send_due()
+
+
+@pytest.mark.parametrize("remove", ["101", "102"])
+def test_filtered_collection_mentions_only_retained_corrections_and_actual_quantity(chat, remove):
+    chat.doris.external("101", "华为 Pura 70 256G", price=320000)
+    chat.doris.external("102", "华为 Mate X6 256G", price=290000)
+    choice = decision(requirement("model", "华为 Pura 70", "华为 Mate X6"), ids=["101", "102"])
+    choice["buyer_minimum"] = {"quantity": 2, "quote": "至少两台"}
+    agent = attach_agent(chat, model_calls=[
+        tool_call("search_device_catalog", {"brand": "荣耀", "query": "Pura 70"}),
+        tool_call("search_inventory", {"brand": "华为"}), tool_call("submit_response", choice)])
+    original = agent.respond
+
+    def delist(*args, **kwargs):
+        result = original(*args, **kwargs)
+        assert result["reply"].startswith("我理解您问的是华为 Pura 70。")
+        with chat.pool._connect() as connection:
+            connection.execute("UPDATE items SET onsale_state=0 WHERE commodity_id=?", (remove,))
+        return result
+
+    agent.respond = delist
+    demand = chat.process("求购荣耀 Pura 70、华为 Mate X6，至少两台", [])
+    action, = chat.channel.calls
+    assert ("华为 Pura 70" in action["text"]) == (remove != "101")
+    assert "1 台" in action["text"] and "数量还没凑齐" in action["text"]
+    assert remove not in chat.recall.record(demand["id"])["collection"]["item_ids"]
+
+
+def test_incomplete_mirror_cannot_identify_a_missing_item_for_removal(chat):
+    for identifier in ["101", "102"]:
+        chat.doris.external(identifier, "华为 Mate X6 256G")
+    agent = attach_agent(chat, sending=False)
+    result = preview(agent, "华为 Mate X6", [tool_call("search_inventory", {"brand": "华为"}),
+        tool_call("submit_response", decision(requirement("model", "华为 Mate X6"), ids=["101", "102"]))])
+    with chat.pool._connect() as connection:
+        connection.execute("UPDATE meta SET value='0' WHERE key='complete'")
+        connection.execute("DELETE FROM items WHERE commodity_id='101'")
+    with pytest.raises(IntegrationUnavailable, match="snapshot incomplete"):
+        chat.recall._verify_agent_items(result["candidates"], result["trade_group"], result["observed_at"])
 
 
 @pytest.mark.parametrize("change", ["receipt", "conditions", "pause"])
@@ -1393,7 +1506,8 @@ def test_cross_page_selection_exceeds_old_agent_sql_and_executor_caps(chat):
         chat.recall._selected_items(record)
     with chat.pool._connect() as connection:
         connection.execute("UPDATE items SET price_fen=1 WHERE commodity_id=?", (identifiers[-1],))
-    assert not chat.recall._verify_agent_items(record["candidates"], record["trade_group"], record["pool_observed_at"])
+    with pytest.raises(IntegrationUnavailable, match="mirror_listing_changed"):
+        chat.recall._verify_agent_items(record["candidates"], record["trade_group"], record["pool_observed_at"])
 
 
 def test_page_budget_never_marks_unseen_detail_as_reviewed(chat):

@@ -92,6 +92,10 @@ def current_turn(store, demand):
     turn = demand.get("purchase_turn")
     if not turn:
         return True
+    if demand.get("agent_managed") and turn.get("independent"):
+        return (bool(turn.get("source") and demand.get("last_batch_id"))
+                and demand.get("source_message_ids") == [turn["source"]]
+                and demand.get("source_batch_ids") == [demand["last_batch_id"]])
     dialog = store.get(DIALOG, turn["dialog_id"]) or {}
     return dialog.get("demand_id") == demand["id"] and dialog.get("source") == turn["source"]
 
@@ -116,6 +120,8 @@ def advance(store, guard, demand, previous, decision, text):
                                 or questions and not changed and action not in ("new", "repeat")
                                 and not decision.get("choices")),
             "cheap_first": bool(previous.get("cheap_first") or decision.get("cheap_first"))}
+    if demand.get("agent_managed"):
+        turn["independent"] = True
     if decision.get("browse"):
         turn["browse"] = decision["browse"]
     if decision.get("obstacle"):

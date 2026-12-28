@@ -1573,6 +1573,43 @@ def test_due_skips_historical_recovery_and_duplicate_event_after_new_condition_o
     assert [action["quote"]["message_id"] for action in harness.recall.outbound.channel.calls] == ["fresh", "next"]
 
 
+def test_preflight_retry_budget_survives_restart_and_is_scoped_to_one_event(tmp_path):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)] * 2)
+    demand = harness.demand(harness.source_event()["event_id"])
+    record = harness.recall.check(demand, ROUTE)
+    harness.recall._verify_dispatch = Mock(side_effect=IntegrationUnavailable("offline"))
+    for attempt in range(1, 4):
+        assert due(harness) == [demand["id"]]
+        assert harness.recall.send_due() == 1 and not harness.recall.send_due()
+        reply = harness.store.get(REPLY_KIND, demand["id"])
+        assert reply["attempts"] == attempt and reply["retryable"] == (attempt < 3)
+        assert reply["retry_exhausted"] == (attempt == 3)
+        harness.clock.advance(30)
+    assert not due(harness) and not harness.recall.send_due() and not harness.recall._send_record(record, demand)
+    assert len(harness.store.list(TRACE_KIND)) == 3
+    harness.recall = AllianceDemandRecall(harness.service, harness.pool, endpoint=harness.recall.endpoint, model="offline")
+    assert not due(harness) and not harness.recall.send_due()
+    fresh = harness.demand(harness.source_event(message_id="next")["event_id"], cv=2)
+    harness.recall.check(fresh, ROUTE)
+    assert due(harness) == [fresh["id"]] and harness.recall.send_due() == 1
+    assert harness.store.get(REPLY_KIND, demand["id"])["attempts"] == 1
+    assert len(harness.recall.outbound.channel.calls) == 1
+
+
+@pytest.mark.parametrize("retries,steps", [(6500, {}), (-1, {}), (None, {}), (0, None), (0, {"quote": "unknown"}),
+                                           (0, {"quote": "submitted"}), (0, {"quote": "submitted", "mention": "not_sent"})])
+def test_legacy_attempts_and_ambiguous_partial_receipts_do_not_reopen(tmp_path, retries, steps):
+    harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
+    source_id = harness.source_event()["event_id"]
+    demand = harness.demand(source_id)
+    record = harness.recall.check(demand, ROUTE)
+    key = harness.recall._action_key(ROUTE, source_id)
+    harness.store.put(WeComGroupOutbound.kind, key, {"status": "not_sent", "retries": retries, "steps": steps})
+    assert not due(harness) and not harness.recall.send_due()
+    assert not harness.recall._start(record, demand)
+    assert not harness.store.list(TRACE_KIND) and not harness.recall.outbound.channel.calls
+
+
 def test_due_retries_only_before_transport_and_sends_one_link_failure_notice(tmp_path):
     harness = Harness(tmp_path, candidates=[candidate()], recommendation=[completion(RECOMMENDED)])
     harness.service.backend.product_link.side_effect = IntegrationUnavailable("timeout")
@@ -1593,3 +1630,6 @@ def test_due_retries_only_before_transport_and_sends_one_link_failure_notice(tmp
     assert action["text"] == LINK_REPLY_TEXT
     assert len(harness.model_calls) == 1
     assert [trace["status"] for trace in harness.store.list(TRACE_KIND)] == ["blocked", "blocked", "submitted"]
+    assert harness.service.backend.product_link.call_count == 3
+    harness.recall = AllianceDemandRecall(harness.service, harness.pool, endpoint=harness.recall.endpoint, model="offline")
+    assert not due(harness) and not harness.recall.send_due()

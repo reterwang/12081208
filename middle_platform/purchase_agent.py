@@ -24,7 +24,7 @@ from . import purchase_turns
 from .agent_catalog import COMPANY, IDENTITY_FIELDS, AgentCatalog, confirmed_device, covers_model
 from .agent_runtime import MAX_TOOL_RESULT_CHARS, AgentSessionStore, AgentTool, AgentUnavailable, run_tool_agent
 from .alliance_onsale import ACTIVE_ITEM, active_items_by_id
-from .alliance_recall import CHECK_KIND, RULE_VERSION
+from .alliance_recall import CHECK_KIND, RULE_VERSION, collection_price_range, correction_message
 from .alliance_specs import MEMORY_PAIR, STORAGE, VERSION, model_identity, normalized_choice
 from .doris_supply import _business_time
 from .phone_catalog import model_aliases, normalize_name
@@ -211,7 +211,8 @@ def _correction_text(holder, selected_rows, action, requirements):
         if target["status"] != "corrected":
             continue
         if action == "recommend":
-            if not models or not any(_matches_device(row, target) for row in selected_rows):
+            matching_ids = [row["commodity_id"] for row in selected_rows if _matches_device(row, target)]
+            if not models or not matching_ids:
                 continue
         elif target["model_id"] not in holder.get("searched_models", ()):
             if action == "no_match":
@@ -222,7 +223,9 @@ def _correction_text(holder, selected_rows, action, requirements):
             continue
         if name not in names:
             names.append(name)
-    return "我理解您问的是" + "、".join(names) + "。" if names else ""
+        if action == "recommend":
+            holder.setdefault("correction_items", {})[name] = matching_ids
+    return correction_message(names)
 
 
 def _spec_proof(row: dict, field: str, value: str) -> tuple[str, str] | None:
@@ -782,10 +785,8 @@ class PurchaseAgent:
                 summary += "，分档报价未能逐一核实"
         if shortfall:
             summary += "，数量还没凑齐"
-        prices = [item["price"] for item in candidates if isinstance(item.get("price"), (int, float))]
-        if prices:
-            low, high = min(prices), max(prices)
-            price_text = f"¥{low:g}" if low == high else f"¥{low:g}～¥{high:g}"
+        price_text = collection_price_range(candidates)
+        if price_text:
             summary += f"，在架价约 {price_text}" if differences else f"，当前在架价格约 {price_text}"
         return summary + "，详情看下面合集。"
 
@@ -1041,6 +1042,8 @@ class PurchaseAgent:
         holder.update(observed_at=meta["observed_at"], candidates=candidates)
         return {"accepted": True, "rejected_items": rejected, "result": {
             "action": action, "reply": reply, "reason": reason.strip(), "correction": correction,
+            "correction_items": holder.get("correction_items", {}),
+            "buyer_minimum": arguments.get("buyer_minimum", {}).get("quantity", 1) if selected_ids else 1,
             "requirements": parsed_requirements, "confirmed_devices": list(holder.get("company_models", {}).values()),
             "selected_item_ids": selected_ids, "similarity": similarity, "publication": publication,
             "observed_at": meta["observed_at"], "complete_mirror": complete,
@@ -1056,7 +1059,7 @@ class PurchaseAgent:
         as_of = self.recall.service.clock()
         now = context.get("session_at") or as_of
         session_key = json.dumps([context["route"], group.get("epoch_id"), context["merchant_id"], group_id,
-                                  context.get("dialog_id")], sort_keys=True)
+                                  context.get("session_id", context.get("dialog_id"))], sort_keys=True)
         history = self.sessions.history(session_key, now=now, within_seconds=1800)
         stamped = [{"time": _display_time(float(event.get("occurred_at") or now)),
                     "text": (event.get("content") or event).get("text", ""),
@@ -1431,6 +1434,8 @@ class PurchaseAgent:
         return {"action": action, "reply": reply, "observed_at": observed_at, "trade_group": group,
                 "candidates": candidates, "selected": selected, "requirements": requirements,
                 "confirmed_devices": (output or {}).get("confirmed_devices", []),
+                "correction_items": (output or {}).get("correction_items", {}),
+                "buyer_minimum": (output or {}).get("buyer_minimum", 1),
                 "similarity": (output or {}).get("similarity", []),
                 "publication": (output or {}).get("publication"),
                 "reason": (output or {}).get("reason", ""),
@@ -1475,12 +1480,14 @@ def queue_agent_result(recall, result: dict, batch: dict, route: dict, source_ev
         "trade_group": result.get("trade_group"), "source_event_id": source_event_id, "batch_id": batch["id"],
         "rule_version": RULE_VERSION, "request_token": recall._request_token(demand, route), "filters": filters,
         "stats": {"agent": True, "selected": len(result["selected"]), "publication": result.get("publication")},
-        "timings": {"agent_ms": result["elapsed_ms"]}, "condition_version": 1, "checked_at": now,
+        "timings": {**recall._timings(batch, recall.store.event_record(source_event_id) or {}),
+                    "agent_ms": result["elapsed_ms"]}, "condition_version": 1, "checked_at": now,
         "pool_observed_at": result.get("observed_at"), "state": state, "candidates": result["candidates"],
         "recommendation": recommendation, "text": result["reply"], "assistant_mentioned": True,
         "purchase_question": {}, "prior_questions": 0,
         "agent": {**{key: result[key] for key in ("action", "requirements", "reason", "elapsed_ms")},
                   "similarity": result.get("similarity", []),
+                  "correction_items": result.get("correction_items", {}), "buyer_minimum": result.get("buyer_minimum", 1),
                   "confirmed_devices": result.get("confirmed_devices", []),
                   "version": MODEL_PREFIX, "trace": result["trace"]},
     }

@@ -522,26 +522,60 @@ def test_declined_grade_suggestion_never_adds_a_pick(flow):
     flow.post.assert_not_called()
 
 
-@pytest.mark.parametrize("change", [
-    f"UPDATE {STATE_TABLE} SET commodity_state=0 WHERE is_latest_by_commodity=1",
-    f"DELETE FROM {STATE_TABLE} WHERE is_latest_by_commodity=1",
-    f"UPDATE {INTERNAL_INDEX} SET commodity_price=commodity_price+1",
-    f"UPDATE {INTERNAL_INDEX} SET commodity_title='小米17 128G'",
-    f"UPDATE {INTERNAL_INDEX} SET commodity_text='实际容量128G'",
-    f"UPDATE {EXTERNAL_VIEW} SET commodity_title='苹果17 Pro 256G'",
-    f"UPDATE {EXTERNAL_VIEW} SET commodity_text='实际容量512G'",
-    f"UPDATE {EXTERNAL_VIEW} SET seller_uid='88'",
-    f"UPDATE {MEMBER_TABLE} SET active_flag=0 WHERE uid='88'",
-    f"UPDATE {MEMBER_TABLE} SET left_time='2026-01-02' WHERE uid='88'",
-    f"INSERT INTO {MEMBER_TABLE} VALUES ('88','eligible',NULL,1,0,'2026-01-03','2026-01-04',1)",
-    f"INSERT INTO {MEMBER_TABLE} VALUES ('88','eligible',NULL,1,0,'2026-01-01','2026-01-04',1)",
-    f"UPDATE {GROUP_TABLE} SET group_name='其他贸易群' WHERE group_id='eligible'",
-    f"UPDATE {EXTERNAL_VIEW} SET create_time='2026-01-01 12:05:00'",
-    f"UPDATE {GROUP_TABLE} SET chat_id='changed' WHERE group_id='eligible'",
-    f"INSERT INTO {EXTERNAL_VIEW} SELECT commodity_id,seller_uid,commodity_title,commodity_text,commodity_price,1,create_time,1 "
-    f"FROM {INTERNAL_INDEX}",
+@pytest.mark.parametrize("change,remaining", [
+    (f"UPDATE {STATE_TABLE} SET commodity_state=0 WHERE is_latest_by_commodity=1", "401"),
+    (f"DELETE FROM {STATE_TABLE} WHERE is_latest_by_commodity=1", "401"),
+    (f"UPDATE {INTERNAL_INDEX} SET commodity_price=commodity_price+1", "401"),
+    (f"UPDATE {INTERNAL_INDEX} SET commodity_title='小米17 128G'", "401"),
+    (f"UPDATE {INTERNAL_INDEX} SET commodity_text='实际容量128G'", "401"),
+    (f"UPDATE {EXTERNAL_VIEW} SET commodity_title='苹果17 Pro 256G'", "402"),
+    (f"UPDATE {EXTERNAL_VIEW} SET commodity_text='实际容量512G'", "402"),
+    (f"UPDATE {EXTERNAL_VIEW} SET seller_uid='88'", "402"),
+    (f"UPDATE {MEMBER_TABLE} SET active_flag=0 WHERE uid='88'", "401"),
+    (f"UPDATE {MEMBER_TABLE} SET left_time='2026-01-02' WHERE uid='88'", "401"),
+    (f"INSERT INTO {MEMBER_TABLE} VALUES ('88','eligible',NULL,1,0,'2026-01-03','2026-01-04',1)", "401"),
+    (f"INSERT INTO {MEMBER_TABLE} VALUES ('88','eligible',NULL,1,0,'2026-01-01','2026-01-04',1)", "401"),
+    (f"UPDATE {EXTERNAL_VIEW} SET create_time='2026-01-01 12:05:00'", "402"),
+    (f"DELETE FROM {EXTERNAL_VIEW}", "402"),
+    (f"INSERT INTO {EXTERNAL_VIEW} SELECT commodity_id,seller_uid,commodity_title,commodity_text,commodity_price,1,create_time,1 "
+     f"FROM {INTERNAL_INDEX}", "401"),
 ])
-def test_live_change_to_any_selected_listing_blocks_whole_collection(flow, change):
+def test_live_failure_removes_only_the_changed_listing(flow, change, remaining):
+    flow.doris.external("401", "苹果17 256G")
+    flow.doris.internal("402", "iPhone 17 256GB")
+    record = flow.check(selected=[0, 1])
+    flow.doris.database.execute(change)
+    assert flow.recall.send_due() == 1 and not flow.recall.send_due()
+    refreshed = flow.recall.record(record["demand_id"])
+    assert [item["id"] for item in refreshed["recommendation"]["selected"]] == [remaining]
+    assert refreshed["collection"]["item_ids"] == [remaining]
+    assert flow.post.call_args_list[0].args[1]["selection"]["itemIds"] == [remaining]
+    action, = flow.actions
+    assert action["text"] == refreshed["text"] + flow.link
+    assert "1 台" in action["text"] and ("¥2800" if remaining == "401" else "¥2900") in action["text"]
+    assert "～" not in action["text"]
+    trace, = flow.store.list(TRACE_KIND)
+    assert trace["stats"]["selected"] == 1 and set(trace["rejected_listings"]) == {"401", "402"} - {remaining}
+
+
+def test_live_membership_change_removes_only_the_listing_with_changed_group(flow):
+    flow.doris.external("451", "苹果17 256G")
+    flow.doris.internal("452", "iPhone 17 256GB")
+    record = flow.check(selected=[0, 1])
+    flow.doris.database.execute(f"UPDATE {MEMBER_TABLE} SET group_id='other', active_group_id='other' WHERE uid='77'")
+    assert flow.recall.send_due() == 1 and not flow.recall.send_due()
+    refreshed = flow.recall.record(record["demand_id"])
+    assert [item["id"] for item in refreshed["recommendation"]["selected"]] == ["452"]
+    assert refreshed["collection"]["item_ids"] == ["452"]
+    assert flow.actions[0]["text"] == refreshed["text"] + flow.link
+
+
+@pytest.mark.parametrize("change", [
+    f"UPDATE {GROUP_TABLE} SET group_name='其他贸易群' WHERE group_id='eligible'",
+    f"UPDATE {GROUP_TABLE} SET chat_id='changed' WHERE group_id='eligible'",
+    f"UPDATE {MEMBER_TABLE} SET active_flag=0",
+])
+def test_no_verified_listing_stops_without_link_or_retries(flow, change):
     flow.doris.external("401", "苹果17 256G")
     flow.doris.internal("402", "iPhone 17 256GB")
     record = flow.check(selected=[0, 1])
@@ -550,8 +584,124 @@ def test_live_change_to_any_selected_listing_blocks_whole_collection(flow, chang
     flow.recall.send_due()
     reply = flow.store.get(REPLY_KIND, record["demand_id"])
     assert reply["status"] == "blocked" and reply["reason"] == "product_link_unavailable"
+    assert not reply["retryable"]
+    flow.clock.advance(180)
+    assert not flow.recall.send_due()
     assert not flow.actions
     flow.post.assert_not_called()
+
+
+@pytest.mark.parametrize("delisted", [False, True])
+def test_collection_count_mismatch_requires_identifiable_failed_listing(flow, delisted):
+    flow.doris.external("418", "苹果17 256G")
+    flow.doris.external("419", "苹果17 256G")
+    record = flow.check(selected=[0, 1])
+
+    def save_or_issue(path, body):
+        if path == "/collection/link":
+            assert body == {"collectionId": "813"}
+            return {"link": flow.link}
+        if len(body["selection"]["itemIds"]) == 2:
+            if delisted:
+                flow.doris.database.execute(f"UPDATE {EXTERNAL_VIEW} SET commodity_state=0 WHERE commodity_id='418'")
+            return {"collectionId": "812", "selectedItemCount": 1}
+        return {"collectionId": "813", "selectedItemCount": 1}
+
+    flow.post.side_effect = save_or_issue
+    assert flow.recall.send_due() == 1 and not flow.recall.send_due()
+    current = flow.recall.record(record["demand_id"])
+    if delisted:
+        assert flow.post.call_count == 3 and len(flow.actions) == 1
+        assert current["collection"]["item_ids"] == ["419"] and current["collection"]["collection_id"] == "813"
+    else:
+        assert flow.post.call_count == 1 and not flow.actions and not current.get("collection")
+
+
+def test_changed_selection_never_reuses_a_cached_link_or_key(flow):
+    for identifier in ["420", "421", "422"]:
+        flow.doris.external(identifier, "苹果17 256G")
+    record = flow.check(selected=[2, 1, 0])
+    channel = flow.recall.outbound.channel
+    roster = channel.roster
+    channel.roster = lambda route: {"route": route, "members": []}
+    assert flow.recall.send_due() == 1 and not flow.actions
+    channel.roster = roster
+    flow.clock.advance(30)
+    flow.doris.database.execute(f"UPDATE {EXTERNAL_VIEW} SET commodity_price=1 WHERE commodity_id='421'")
+    flow.post.side_effect = [{"collectionId": "813"}, {"link": "#小程序://侠客汇/NEW"}]
+    assert flow.recall.send_due() == 1 and not flow.recall.send_due()
+    first, second = [call.args[1] for call in flow.post.call_args_list if call.args[0] == "/collection/save"]
+    assert first["requestKey"] != second["requestKey"]
+    assert second["selection"]["itemIds"] == ["422", "420"]
+    assert flow.recall.record(record["demand_id"])["collection"]["collection_id"] == "813"
+    action, = flow.actions
+    assert action["text"].endswith("/NEW") and "2 台" in action["text"]
+
+
+def test_late_change_after_link_creation_rebuilds_before_single_quote(flow):
+    flow.doris.external("430", "苹果17 256G")
+    flow.doris.internal("431", "苹果17 256G")
+    record = flow.check(selected=[0, 1])
+    flow.post.side_effect = [{"collectionId": "812"}, {"link": flow.link},
+                             {"collectionId": "813"}, {"link": "#小程序://侠客汇/NEW"}]
+    transport = Mock(return_value={"code": 200})
+
+    def check_client(route):
+        if flow.post.call_count == 2:
+            flow.clock.advance(LIVE_CHECK_MAX_AGE_SECONDS)
+            flow.doris.database.execute(f"UPDATE {EXTERNAL_VIEW} SET commodity_price=1")
+        return 7
+
+    flow.recall.outbound.channel = WeComExecChannel(
+        transport=transport, client_for=check_client, receipt_check=_receipt,
+        roster_reader=lambda route: {"route": route, "members": [
+            {"member_id": "buyer", "current": True, "verified": True}]},
+        merchant_for=lambda route, member: "buyer")
+    flow.recall = AllianceDemandRecall(flow.service, flow.pool, outbound=flow.recall.outbound)
+    assert flow.recall.send_due() == 1 and not flow.recall.send_due()
+    assert flow.recall.record(record["demand_id"])["collection"]["item_ids"] == ["431"]
+    transport.assert_called_once()
+    sent = transport.call_args.args[2]["text"]
+    assert sent.endswith("/NEW") and "1 台" in sent and "¥2900" in sent and "¥2800" not in sent
+    assert flow.store.get(REPLY_KIND, record["demand_id"])["attempts"] == 2
+
+
+@pytest.mark.parametrize("changes", [2, 3])
+def test_repeated_changes_at_dispatch_stop_at_three_reservations(flow, changes):
+    for identifier in ["441", "442", "443", "444"]:
+        flow.doris.external(identifier, "苹果17 256G")
+    record = flow.check(selected=[0, 1, 2, 3])
+    flow.post.side_effect = [{"collectionId": "811"}, {"link": flow.link},
+                             {"collectionId": "812"}, {"link": flow.link},
+                             {"collectionId": "813"}, {"link": "#小程序://侠客汇/LAST"}]
+    transport = Mock(return_value={"code": 200})
+
+    def check_client(route):
+        attempt = flow.post.call_count // 2
+        if attempt <= changes:
+            flow.clock.advance(LIVE_CHECK_MAX_AGE_SECONDS)
+            flow.doris.database.execute(f"UPDATE {EXTERNAL_VIEW} SET commodity_state=0 WHERE commodity_id=?",
+                                        (str(440 + attempt),))
+        return 7
+
+    flow.recall.outbound.channel = WeComExecChannel(
+        transport=transport, client_for=check_client, receipt_check=_receipt,
+        roster_reader=lambda route: {"route": route, "members": [
+            {"member_id": "buyer", "current": True, "verified": True}]},
+        merchant_for=lambda route, member: "buyer")
+    flow.recall = AllianceDemandRecall(flow.service, flow.pool, outbound=flow.recall.outbound)
+    assert flow.recall.send_due() == 1
+    reply = flow.store.get(REPLY_KIND, record["demand_id"])
+    assert reply["attempts"] == 3 and flow.post.call_count == 6
+    if changes == 2:
+        transport.assert_called_once()
+        assert transport.call_args.args[2]["text"].endswith("/LAST")
+        assert flow.recall.record(record["demand_id"])["collection"]["item_ids"] == ["443", "444"]
+    else:
+        transport.assert_not_called()
+        assert reply["retry_exhausted"] and not reply["retryable"]
+    flow.clock.advance(300)
+    assert not flow.recall.send_due() and len(flow.store.list(TRACE_KIND)) == 3
 
 
 @pytest.mark.parametrize("age", [0, 300, 301, None])

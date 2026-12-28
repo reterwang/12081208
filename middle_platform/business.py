@@ -12,7 +12,7 @@ from typing import Any
 
 from . import purchase_turns
 from .alliance_onsale import catalog_routes
-from .alliance_recall import _mentioned_assistant, has_mention, purchase_request_text
+from .alliance_recall import _mentioned_assistant, purchase_request_text
 from .contracts import (IntegrationUnavailable, MissingTradeBackend, exact_match, normalize_filters, query_goods_options,
                         validate_filters, validate_snapshot)
 from .group_product_csv import GroupTestInventory
@@ -24,7 +24,7 @@ from .posting_compliance import (GroupPostingCompliance, INTAKE_REPLY_REVIEW, IS
 from .purchase_agent import queue_agent_result
 from .posting_publication import PostingPublication
 from .posting_roster import PostingRoster
-from .recognition import CatalogPurchaseTradeRecognizer, complete_purchase_message
+from .recognition import CatalogPurchaseTradeRecognizer
 from .sale_announcements import SaleAnnouncements, has_sale_link
 from .sale_configuration import SaleConfiguration
 from .store import TradeConflict, TradeStore, encode
@@ -49,8 +49,6 @@ SIMPLE_BUY_CONDITION = re.compile(
     re.IGNORECASE,
 )
 NATIVE_MAX_INTAKE_DELAY = 30
-ALLIANCE_MENTION_SECONDS = 5
-ALLIANCE_COMPLETE_PURCHASE_SECONDS = 1
 
 
 def stable_id(*parts: Any) -> str:
@@ -367,17 +365,12 @@ class TradeService:
                        and all(item["events"][0].get(field, "") == event.get(field, "")
                                for field in ("group_id", "account_id", "binding_id"))
                        and not item.get("closed_by_outbound") and not item.get("closed_by_mention")
-                       and not item.get("group_rule_isolated")
+                       and not item.get("group_rule_isolated") and not item.get("assistant_mentioned")
                        and item["quiet_at"] >= self.clock()]
             batch = pending[-1] if pending and event["type"] == "wechat.message" else None
-            if alliance_input and batch:
-                tracked = batch.get("sale_activations", {})
-                prior_sale = mentioned and any(item["event_id"] in tracked and has_sale_link(item) for item in batch["events"])
-                end_request = batch.get("assistant_mentioned") and (
-                    has_mention(event["content"]) or activation and has_sale_link(event))
-                if prior_sale or end_request:
-                    self.store.put("batch", batch["id"], {**batch, "closed_by_mention": event["event_id"]})
-                    batch = None
+            if mentioned and batch:
+                self.store.put("batch", batch["id"], {**batch, "closed_by_mention": event["event_id"]})
+                batch = None
             if isolated:
                 batch = None
             if batch is None:
@@ -398,11 +391,9 @@ class TradeService:
                 batch["last_ingested_at"] = received_at
                 if mentioned:
                     batch["assistant_mentioned"] = True
+                    quiet_seconds = 0
                     if isinstance(self.recognizer, CatalogPurchaseTradeRecognizer):
                         batch["purchase_stream"] = stable_id(_coordinates(event), epoch, event["sender_id"])
-                if batch.get("assistant_mentioned"):
-                    fast = mentioned and len(batch["events"]) == 1 and complete_purchase_message(event["content"])
-                    quiet_seconds = min(quiet_seconds, ALLIANCE_COMPLETE_PURCHASE_SECONDS if fast else ALLIANCE_MENTION_SECONDS)
             batch["quiet_at"] = received_at + quiet_seconds
             batch = self.store.put("batch", batch["id"], batch)
             key = "batch:" + batch["id"]
@@ -647,7 +638,8 @@ class TradeService:
             self._hold_native_identity(batch)
             return
         merchant = member["merchant_id"]
-        if not self._batch_native_identity_current(batch, merchant):
+        single_mention = batch.get("assistant_mentioned") and len(batch["events"]) == 1
+        if not single_mention and not self._batch_native_identity_current(batch, merchant):
             self._hold_native_identity(batch)
             return
         claims = self.group_product_posts.evidence.observe_claims(batch, member)
@@ -936,19 +928,20 @@ class TradeService:
 
     def _run_purchase_agent(self, batch, messages):
         batch["recognition_started_at"] = self.clock()
-        with self._catalog_transaction():
+        with self._catalog_transaction(native_event=batch["events"][0]):
             guard, _previous = self._purchase_context(batch, agent=True)
-        if not guard or guard["source"] not in {item["message_id"] for item in messages}:
-            return False
+            if not guard or guard["source"] not in {item["message_id"] for item in messages}:
+                return False
+            batch["purchase_guard"] = guard
+            if not self._same_batch_version(batch) or not self._turn_current(batch, agent=True):
+                return True
         route = _coordinates(batch["events"][0])
         merchant = batch["merchant_id"]
-        batch["purchase_guard"] = guard
-        if not self._same_batch_version(batch) or not self._turn_current(batch, agent=True):
-            return True
         events = [{"message_id": event["event_id"], "content": event["content"], "occurred_at": event["occurred_at"]}
                   for event in batch["events"] if event["event_id"] in {item["message_id"] for item in messages}]
         result = self.purchase_agent.respond(events, {"route": route, "merchant_id": merchant,
-            "batch_id": batch["id"], "dialog_id": guard["id"]}, source_event_id=guard["source"])
+            "batch_id": batch["id"], "dialog_id": guard["id"], "session_id": guard["reply_key"]},
+            source_event_id=guard["source"])
         if result["action"] == "ignore":
             batch.pop("purchase_guard")
             return False

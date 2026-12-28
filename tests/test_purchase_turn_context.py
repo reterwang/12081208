@@ -900,17 +900,16 @@ def test_tablet_browse_and_year_followup_never_match_a_phone(chat):
     assert [item["id"] for item in refined["candidates"]] == ["102"]
 
 
-def test_one_batch_supplement_is_a_single_turn_quoting_the_mention(chat):
+def test_supplement_without_another_mention_does_not_change_the_quoted_request(chat):
     chat.ask("15Pro 256G", buy("15Pro", capacity="256G"))
     mention = chat.event("@侠客联盟-AI小助手 电池95以上", sender=BUYER)
     first = chat.trade.ingest(mention)
     supplement = chat.trade.ingest(chat.event("预算5000以内", sender=BUYER))
-    assert first["batch_id"] == supplement["batch_id"]
-    chat.clock.advance(6)
+    assert first["batch_id"] != supplement["batch_id"]
     chat.trade.recognizer.endpoint = ScriptedModel(*follow())
     chat.trade._process_batch(chat.store.get("batch", first["batch_id"]))
     demand, = chat.store.list("demand")
-    assert demand["filters"] == {**chat.demand["filters"], "battery_min": 95, "price_max": 5000}
+    assert demand["filters"] == {**chat.demand["filters"], "battery_min": 95}
     assert demand["condition_version"] == 2
     chat.recall.endpoint = ScriptedModel(model_completion('{"reply":"暂时没找到符合要求的，稍后可以再查。"}'))
     assert chat.recall.check(demand, ROUTE)["feedback"]["source"] == "model"

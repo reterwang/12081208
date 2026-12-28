@@ -15,7 +15,6 @@ import concurrent.futures
 import json
 import logging
 import re
-import sqlite3
 import threading
 import time
 import uuid
@@ -26,10 +25,11 @@ from . import purchase_turns
 from .alliance_onsale import CONDITION_TOKENS, active_items_by_id, catalog_routes, listing_digest
 from .alliance_specs import BRAND_PATTERN, COLOR_PATTERN
 from .contracts import IntegrationUnavailable, filter_branches, validate_filters
+from .doris_supply import ListingSelectionChanged
 from .inbound import is_wecom_recovery
 from .purchase_guidance import (REASK, adjustment_locked, alternative, clarification, condition_question,
                                 locked_fields, short_answer, validate_reply)
-from .wecom_group_outbound import WeComExecChannel, outbound_key
+from .wecom_group_outbound import WeComExecChannel, WeComGroupOutbound, outbound_key
 from .wecom_group_rules import BEIJING, _minutes, route_key
 
 
@@ -41,6 +41,8 @@ VERIFY_REPLY_TEXT = "这批货里有些条件还没核实，暂时无法核实�
 SYSTEM_REPLY_TEXT = "查询服务暂时不可用，这次没查成。稍后请重新 @小助手 发完整求购。"
 LINK_REPLY_TEXT = "这次商品合集没生成好，稍后请重新 @小助手 发完整求购。"
 LINK_RETRY_DELAYS = (3, 10)
+MAX_REPLY_ATTEMPTS = 3
+MAX_SELECTION_PASSES = 3
 MIRROR_WAIT_SECONDS = 30
 LIVE_CHECK_MAX_AGE_SECONDS = 10
 
@@ -241,6 +243,18 @@ def _recommendation_error(parsed, candidate_count, max_picks, diagnostic):
 
 def _elapsed(start):
     return round((time.monotonic() - start) * 1000)
+
+
+def collection_price_range(items):
+    prices = [item["price"] for item in items if isinstance(item.get("price"), (int, float))]
+    if not prices:
+        return ""
+    low, high = min(prices), max(prices)
+    return f"¥{low:g}" if low == high else f"¥{low:g}～¥{high:g}"
+
+
+def correction_message(names):
+    return "我理解您问的是" + "、".join(names) + "。" if names else ""
 
 
 def has_mention(content):
@@ -1238,7 +1252,8 @@ class AllianceDemandRecall:
             LEFT JOIN trade_entities dialog ON dialog.scope=demand.scope AND dialog.kind=?
                 AND dialog.id=json_extract(demand.body,'$.purchase_turn.dialog_id')
             WHERE demand.scope=? AND demand.kind='demand'
-                AND (json_extract(demand.body,'$.purchase_turn') IS NULL OR (
+                AND (json_extract(demand.body,'$.purchase_turn') IS NULL OR
+                    (json_extract(demand.body,'$.agent_managed')=1 AND json_extract(demand.body,'$.purchase_turn.independent')=1) OR (
                      json_extract(dialog.body,'$.demand_id')=demand.id AND
                      json_extract(dialog.body,'$.source')=json_extract(demand.body,'$.purchase_turn.source')))
                 AND json_extract(demand.body,'$.state') IN ('active','partial')
@@ -1267,6 +1282,8 @@ class AllianceDemandRecall:
                 continue
             token = self._request_token(demand, route)
             prior = json.loads(reply or "{}")
+            if demand.get("agent_managed") and not purchase_turns.current_turn(self.store, demand):
+                continue
             if prior.get("request_token") == token and (prior["status"] != "blocked"
                                                         or prior.get("retry_at", 0) > self.service.clock()):
                 continue
@@ -1284,7 +1301,7 @@ class AllianceDemandRecall:
                     and self.service.clock() < source["created_at"] + MIRROR_WAIT_SECONDS):
                 continue
             action = self.store.get(self.outbound.kind, self._action_key(route, source_id))
-            if action and action.get("status") != "not_sent":
+            if action and not WeComGroupOutbound.can_retry(action, MAX_REPLY_ATTEMPTS):
                 continue
             yield identifier, route
 
@@ -1411,9 +1428,10 @@ class AllianceDemandRecall:
         if not prior:
             return False
         if prior.get("status") == "blocked":
-            return (prior.get("source_event_id") == source_id
-                    and prior.get("reason") in ("group_outbound_disabled", "group_demand_reply_disabled",
-                                                "before_demand_reply_activation"))
+            return (prior.get("source_event_id") == source_id and (
+                prior.get("retry_exhausted") or prior.get("retryable") is False
+                or prior.get("reason") in ("group_outbound_disabled", "group_demand_reply_disabled",
+                                           "before_demand_reply_activation")))
         previous_source = prior.get("source_event_id")
         if not previous_source and prior.get("action_key"):
             old = self.store.get(self.outbound.kind, prior["action_key"])
@@ -1429,7 +1447,7 @@ class AllianceDemandRecall:
                 and prior.get("retry_at", 0) > self.service.clock()):
             return False
         action = self.store.get(self.outbound.kind, self._action_key(record["route"], source_id)) if source_id else None
-        return not action or action.get("status") == "not_sent"
+        return not action or WeComGroupOutbound.can_retry(action, MAX_REPLY_ATTEMPTS)
 
     def _send_record(self, record, demand):
         """Send one due check record; independent so send_due can fan out concurrently."""
@@ -1459,7 +1477,7 @@ class AllianceDemandRecall:
                 self.store.put(REPLY_KIND, record["demand_id"], {"route": record["route"],
                     "demand_id": record["demand_id"], "condition_version": record.get("condition_version"),
                     "source_event_id": record["source_event_id"], "request_token": record.get("request_token"),
-                    "retry_at": self.service.clock() + 30,
+                    "retryable": False,
                     "status": "blocked", "reason": reason, "created_at": self.service.clock()},
                     expected_version=prior["_version"] if prior else 0)
             except (ValueError, TypeError):
@@ -1482,11 +1500,23 @@ class AllianceDemandRecall:
         quote_checked = False
 
         def prepare():
+            nonlocal record
             trace["started_at"] = self.service.clock()
+            if record.get("checked_at") is not None:
+                timings["handoff_ms"] = max(0, round((trace["started_at"] - record["checked_at"]) * 1000))
             trace["retry"] = bool((self.store.get(self.outbound.kind, key) or {}).get("retries"))
             preparing = time.monotonic()
             try:
-                return self._prepare(record, demand, key, trace, failures)
+                for _pass_index in range(MAX_SELECTION_PASSES):
+                    try:
+                        return self._prepare(record, demand, key, trace, failures)
+                    except ListingSelectionChanged as error:
+                        reduced = self._prune_selection(record, error.rejected, trace)
+                        if reduced is None:
+                            return None, "product_link_unavailable"
+                        record = reduced
+                trace["unstable_selection"] = True
+                return None, "listing_changed_during_preparation"
             finally:
                 timings["prepare_ms"] = max(0, _elapsed(preparing) - timings["link_ms"])
 
@@ -1494,8 +1524,10 @@ class AllianceDemandRecall:
             nonlocal quote_checked
             before = time.monotonic()
             try:
-                _current, _source, items = self._verify_dispatch(record)
-                age = self.service.clock() - trace["started_at"]
+                current, _source, items = self._verify_dispatch(record)
+                if items and not trace.get("link_error") and current.get("collection") != trace.get("collection"):
+                    raise IntegrationUnavailable("alliance collection changed")
+                age = self.service.clock() - trace.get("live_check_started_at", trace["started_at"])
                 if (not quote_checked and items and not trace.get("link_error")
                         and not 0 <= age < LIVE_CHECK_MAX_AGE_SECONDS):
                     check_started = time.monotonic()
@@ -1504,8 +1536,16 @@ class AllianceDemandRecall:
                                                                  expected_items=items, timings=timings)
                     finally:
                         timings["final_check_ms"] = _elapsed(check_started)
-                    self._verify_dispatch(record)
+                    latest, _source, _items = self._verify_dispatch(record)
+                    if latest.get("collection") != trace.get("collection"):
+                        raise IntegrationUnavailable("alliance collection changed")
                 quote_checked = True
+            except ListingSelectionChanged as error:
+                if not quote_checked:
+                    trace["recheck_rejected"] = error.rejected
+                    selected = (trace.get("recommendation") or {}).get("selected", [])
+                    trace["all_rejected"] = all(item["id"] in error.rejected for item in selected)
+                raise
             finally:
                 timings["dispatch_check_ms"] = timings.get("dispatch_check_ms", 0) + _elapsed(before)
 
@@ -1514,9 +1554,13 @@ class AllianceDemandRecall:
         if demand.get("purchase_turn"):
             identity.update(purchase_question=record.get("purchase_question"), purchase_result=record["state"])
         attempt = self.outbound.attempt(key, identity,
-            prepare, verify=verify, retry_not_sent=True, timings=timings)
+            prepare, verify=verify, retry_not_sent=True, timings=timings, max_attempts=MAX_REPLY_ATTEMPTS)
         if "started_at" not in trace:
             return False
+        source = self.store.event_record(source_id)
+        finished = self.service.clock()
+        if source and finished >= source["payload"]["occurred_at"]:
+            timings["source_to_result_ms"] = round((finished - source["payload"]["occurred_at"]) * 1000)
         if trace.get("link_error") and attempt.get("purchase_question"):
             attempt = self.store.put(self.outbound.kind, key, {**attempt, "purchase_question": {},
                                      "purchase_result": "link_unavailable"}, expected_version=attempt["_version"])
@@ -1534,15 +1578,73 @@ class AllianceDemandRecall:
                          **purchase_turns.question_totals(demand["purchase_turn"], question, quote))
         if trace.get("link_error"):
             reply["link_failures"] = failures + 1
+        reply["attempts"] = attempt.get("retries", 0) + 1
         if status == "blocked":
-            delay = LINK_RETRY_DELAYS[failures] if trace.get("link_error") and failures < len(LINK_RETRY_DELAYS) else 30
-            reply["retry_at"] = self.service.clock() + delay
+            reply["retry_exhausted"] = reply["attempts"] >= MAX_REPLY_ATTEMPTS
+            reply["retryable"] = (not trace.get("all_rejected") and not trace.get("unstable_selection")
+                                  and WeComGroupOutbound.can_retry(attempt, MAX_REPLY_ATTEMPTS))
+            if reply["retryable"]:
+                delay = LINK_RETRY_DELAYS[failures] if trace.get("link_error") and failures < len(LINK_RETRY_DELAYS) else 30
+                reply["retry_at"] = self.service.clock() + (0 if trace.get("recheck_rejected") else delay)
+        reduced = None
         with self.store.transaction():
+            if reply.get("retryable") and trace.get("recheck_rejected"):
+                try:
+                    reduced = self._prune_selection(record, trace["recheck_rejected"], {})
+                except (IntegrationUnavailable, ValueError):
+                    reply.update(retryable=False, reason="decision_changed_before_retry")
+                    reply.pop("retry_at", None)
             self.store.put(TRACE_KIND, purchase_turns.trace_key(key, attempt), {**trace, **reply}, expected_version=0)
             current = self.record(demand["id"])
             if current and current.get("source_event_id") == source_id:
                 self.store.put(REPLY_KIND, demand["id"], reply)
+        if reduced:
+            self._send_record(reduced, demand)
         return True
+
+    def _prune_selection(self, record, rejected, trace):
+        current = self.record(record["demand_id"])
+        if not current or any(current.get(field) != value for field, value in record.items()
+                              if field not in ("collection", "_version", "updated_at")):
+            raise IntegrationUnavailable("alliance decision changed during collection")
+        recommendation = current["recommendation"]
+        selected = recommendation["selected"]
+        if not rejected or not rejected.keys() <= {item["id"] for item in selected}:
+            raise IntegrationUnavailable("invalid rejected listing identities")
+        kept = [item for item in selected if item["id"] not in rejected]
+        removed = {**current.get("rejected_listings", {}), **rejected}
+        trace["rejected_listings"] = removed
+        if not kept:
+            trace["all_rejected"] = True
+            return None
+        kept_ids = {item["id"] for item in kept}
+        agent = current.get("agent") or {}
+        qualifier = "相似货源，部分条件未匹配或未核实" if agent.get("similarity") else "货源"
+        if len(kept) < agent.get("buyer_minimum", 1):
+            qualifier += "，数量还没凑齐"
+        text = f"部分货源未通过复核，保留 {len(kept)} 台{qualifier}，当前在架价格约 {collection_price_range(kept)}，详情看下面合集。"
+        if agent:
+            for requirement in agent.get("requirements", []):
+                requirement["evidence"] = [proof for proof in requirement.get("evidence", []) if proof["item_id"] in kept_ids]
+            agent["correction_items"] = {name: [identifier for identifier in identifiers if identifier in kept_ids]
+                                         for name, identifiers in agent.get("correction_items", {}).items()
+                                         if kept_ids.intersection(identifiers)}
+            if agent["correction_items"]:
+                text = correction_message(agent["correction_items"]) + "\n" + text
+        recommendation = {**recommendation, "selected": kept, "text": text}
+        if recommendation.get("models"):
+            counts = [0] * len(recommendation["models"])
+            for item in current["candidates"]:
+                if item["id"] in kept_ids:
+                    counts[self._model_index(item, len(counts))] += 1
+            recommendation["models"] = [{**model, "selected_count": count} for model, count in zip(recommendation["models"], counts)]
+        stats = {**current["stats"], "selected": len(kept)}
+        current.update(recommendation=recommendation, stats=stats, text=text, rejected_listings=removed)
+        current.pop("collection", None)
+        trace.update(recommendation=recommendation, stats=stats, collection=None)
+        trace.pop("reply_text", None)
+        trace.pop("link_error", None)
+        return self.store.put(CHECK_KIND, current["id"], current, expected_version=current["_version"])
 
     def _selected_items(self, record, *, agent_managed=False):
         picks = (record.get("recommendation") or {}).get("selected") or []
@@ -1610,13 +1712,14 @@ class AllianceDemandRecall:
             assignments = {"model_indices": [item["model_index"] for item in items]} if "model_options" in record["filters"] else {}
             if record.get("browse"):
                 assignments["browse"] = record["browse"]
+            mismatched = {item["id"]: "alliance listing group changed" for item in items if any(
+                item.get("seller_" + field) != group[field] for field in ("group_id", "group_name", "group_binding"))}
+            if mismatched:
+                raise ListingSelectionChanged(mismatched)
             if agent_managed:
-                verified = self._verify_agent_items(items, group, record["pool_observed_at"])
-            else:
-                verified = self.pool.revalidate(record["filters"], [item["id"] for item in items],
-                                                group_id=group["group_id"], observed_at=record["pool_observed_at"], **assignments)
-            if (any(item.get("seller_" + field) != group[field] for item in items
-                    for field in ("group_id", "group_name", "group_binding")) or not verified):
+                self._verify_agent_items(items, group, record["pool_observed_at"])
+            elif not self.pool.revalidate(record["filters"], [item["id"] for item in items],
+                                          group_id=group["group_id"], observed_at=record["pool_observed_at"], **assignments):
                 raise IntegrationUnavailable("alliance listing changed")
         elif record["state"] in ("empty", "partial", "declined"):
             status = self.pool.status()
@@ -1630,20 +1733,25 @@ class AllianceDemandRecall:
 
     def _verify_agent_items(self, items, group, observed_at):
         if not items or type(observed_at) not in (int, float):
-            return False
-        try:
-            with self.pool._connect() as connection:
-                if self.pool._snapshot(connection)["observed_at"] != observed_at:
-                    return False
-                identifiers = [item["id"] for item in items]
-                current = active_items_by_id(connection, identifiers, observed_at, group["group_id"])
-            return len(current) == len(items) and all(
-                row["price_fen"] / 100 == item["price"] and row["seller_uid"] == item["seller_uid"]
-                and listing_digest(row["title"], row["raw_text"]) == item["listing_digest"]
-                and all(row["seller_" + field] == group[field] for field in ("group_id", "group_name", "group_binding"))
-                for item in items for row in [current[item["id"]]])
-        except (sqlite3.Error, KeyError, TypeError, ValueError):
-            return False
+            raise IntegrationUnavailable("invalid alliance snapshot")
+        with self.pool._connect() as connection:
+            snapshot = self.pool._snapshot(connection)
+            latest = snapshot["observed_at"]
+            if latest < observed_at:
+                raise IntegrationUnavailable("alliance mirror regressed")
+            current = active_items_by_id(connection, [item["id"] for item in items], latest, group["group_id"])
+        if len(current) != len(items) and not snapshot["complete"]:
+            raise IntegrationUnavailable("alliance snapshot incomplete")
+        rejected = {}
+        for item in items:
+            row = current.get(item["id"])
+            if (row is None or row["price_fen"] / 100 != item["price"] or row["seller_uid"] != item["seller_uid"]
+                    or row["commodity_created_at"] != item["commodity_created_at"]
+                    or listing_digest(row["title"], row["raw_text"]) != item["listing_digest"]
+                    or any(row["seller_" + field] != group[field] for field in ("group_id", "group_name", "group_binding"))):
+                rejected[item["id"]] = "mirror_listing_changed"
+        if rejected:
+            raise ListingSelectionChanged(rejected)
 
     def _collection_link(self, current, items, key, trace):
         backend = self.service.backend
@@ -1662,6 +1770,7 @@ class AllianceDemandRecall:
             current = self.store.put(CHECK_KIND, current["id"], {**current, "collection": collection},
                                      expected_version=current["_version"])
 
+        trace["live_check_started_at"] = self.service.clock()
         link = cached.get("link")
         if link:
             backend.verify_product_link(item_ids, expected_items=items, timings=trace["timings"])
@@ -1683,6 +1792,8 @@ class AllianceDemandRecall:
             started = time.monotonic()
             try:
                 text += self._collection_link(current, items, key, trace)
+            except ListingSelectionChanged:
+                raise
             except (IntegrationUnavailable, OSError) as error:
                 reason = "product_link_unavailable"
                 if str(error).startswith("短链接口登录态已过期"):
@@ -1692,8 +1803,7 @@ class AllianceDemandRecall:
                     return None, reason
                 text = "这次商品合集没生成好，暂时发不了链接。" if demand.get("purchase_turn") else LINK_REPLY_TEXT
             finally:
-                trace["timings"]["link_ms"] = _elapsed(started)
-            self._verify_dispatch(record)
+                trace["timings"]["link_ms"] += _elapsed(started)
         trace["reply_text"] = text
         if record.get("feedback"):
             trace["feedback"] = record["feedback"]
@@ -1702,6 +1812,6 @@ class AllianceDemandRecall:
             text=text, merchant=demand["merchant_id"], sender=source["sender_id"])
         if action is None:
             return None, reason
-        if self._send_gate(record, demand):
-            return None, "gates_changed"
+        if not isinstance(self.outbound.channel, WeComExecChannel):
+            self._verify_dispatch(record)
         return action, None

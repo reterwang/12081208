@@ -24,6 +24,7 @@ import math
 import re
 import time
 from collections import Counter, defaultdict
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -44,6 +45,14 @@ DATASET_ID = "doris-alliance-v1"
 
 PRICE_RE = re.compile(r"[¥￥]\s*(\d+(?:\.\d+)?)")
 CAPACITY_RE = re.compile(r"\b(\d+)\s*[gG](?![0-9a-zA-Z])")
+
+
+class ListingSelectionChanged(IntegrationUnavailable):
+    """Only item-local failures, never incomplete queries or a failed authorization."""
+
+    def __init__(self, rejected):
+        self.rejected = rejected
+        super().__init__(next(iter(rejected.values())))
 
 
 def _timed(timings, metric, operation, *args, **kwargs):
@@ -200,15 +209,28 @@ class DorisClient:
         self.config = config
         self.connect = connect or pymysql.connect
 
-    def query(self, sql, params=()):
+    @contextmanager
+    def session(self):
         try:
             with self.connect(**self.config, charset="utf8mb4", autocommit=True,
                               connect_timeout=10, read_timeout=30) as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute(sql, params)
-                    rows = cursor.fetchall()
+                yield _DorisSession(connection)
         except (OSError, pymysql.MySQLError, TypeError, ValueError) as error:
             raise IntegrationUnavailable("Doris supply query failed") from error
+
+    def query(self, sql, params=()):
+        with self.session() as session:
+            return session.query(sql, params)
+
+
+class _DorisSession:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def query(self, sql, params=()):
+        with self.connection.cursor() as cursor:
+            cursor.execute(sql, params)
+            rows = cursor.fetchall()
         if not isinstance(rows, (list, tuple)):
             raise IntegrationUnavailable("Doris supply query returned an invalid result")
         return list(rows)
@@ -363,11 +385,20 @@ class DorisSupplyBackend:
         if alliance:
             external_fields += ", create_time"
             internal_fields += ", c.create_time"
+        session = self.client.session() if alliance and isinstance(self.client, DorisClient) else nullcontext(self.client)
+        started = time.monotonic()
+        with session as client:
+            if timings is not None:
+                timings["connection_ms"] = timings.get("connection_ms", 0) + round((time.monotonic() - started) * 1000)
+            return self._check_group(client, identifiers, expected, external_fields, internal_fields, alliance, timings)
+
+    def _check_group(self, client, identifiers, expected, external_fields, internal_fields, alliance, timings):
+        requested = set(identifiers)
         rows = []
         for offset in range(0, len(identifiers), 400):
             chunk = identifiers[offset:offset + 400]
             placeholders = ",".join("%s" for _ in chunk)
-            rows.extend(_timed(timings, "product_sql_ms", self.client.query,
+            rows.extend(_timed(timings, "product_sql_ms", client.query,
                 f"SELECT commodity_id, seller_uid, state, commodity_state, commodity_price{external_fields} "
                 f"FROM {EXTERNAL_VIEW} "
                 f"WHERE commodity_id IN ({placeholders}) UNION ALL "
@@ -375,37 +406,57 @@ class DorisSupplyBackend:
                 f"FROM {INTERNAL_INDEX} c JOIN {OWN_UID_TABLE} owner ON owner.uid=c.seller_uid "
                 f"LEFT JOIN {STATE_TABLE} s ON s.commodity_id=c.commodity_id AND s.is_latest_by_commodity=1 "
                 f"WHERE c.terminal_source=2 AND c.commodity_id IN ({placeholders})", tuple(chunk) * 2))
-        sellers, listings = {}, []
+        by_id = defaultdict(list)
         for row in rows:
             identifier = str(row.get("commodity_id") or "")
-            seller = str(row.get("seller_uid") or "").strip()
-            if identifier not in requested or identifier in sellers or not seller:
+            if identifier not in requested:
                 raise IntegrationUnavailable("商品或卖家身份无法唯一核实，无法生成商品集")
+            by_id[identifier].append(row)
+        sellers, listings, rejected = {}, [], {}
+        for identifier in identifiers:
+            matches = by_id[identifier]
+            if len(matches) != 1:
+                rejected[identifier] = "商品不存在或已不在在架目录，无法生成商品集" if not matches else "商品或卖家身份无法唯一核实，无法生成商品集"
+                continue
+            row = matches[0]
+            seller = str(row.get("seller_uid") or "").strip()
+            if not seller:
+                rejected[identifier] = "商品或卖家身份无法唯一核实，无法生成商品集"
+                continue
             if str(row.get("state")) != "1" or str(row.get("commodity_state")) != "1":
-                raise IntegrationUnavailable("商品已下架或在架状态无法核实，无法生成商品集")
+                rejected[identifier] = "商品已下架或在架状态无法核实，无法生成商品集"
+                continue
             if expected:
-                self._check_selection(row, expected[identifier])
-            sellers[identifier] = seller
+                try:
+                    self._check_selection(row, expected[identifier])
+                except IntegrationUnavailable as error:
+                    rejected[identifier] = str(error)
+                    continue
             if alliance:
                 created = str(row.get("create_time") or "")
                 if not created or created != expected.get(identifier, {}).get("commodity_created_at"):
-                    raise IntegrationUnavailable("商品发布时间已变化或无法核实，无法生成商品集")
+                    rejected[identifier] = "商品发布时间已变化或无法核实，无法生成商品集"
+                    continue
                 listings.append({"id": identifier, "seller_uid": seller, "create_time": created})
-        if len(sellers) != len(identifiers):
-            raise IntegrationUnavailable("商品不存在或已不在在架目录，无法生成商品集")
+            sellers[identifier] = seller
+        if rejected and (not alliance or not sellers):
+            raise ListingSelectionChanged(rejected)
         uids = sorted(set(sellers.values()))
         if alliance:
-            directory = _timed(timings, "member_sql_ms", trade_groups, self.client)
-            live = _timed(timings, "member_sql_ms", listing_membership, self.client, listings, directory)
-            for identifier, entry in live.items():
-                if (entry.get("active_flag") != 1 or entry.get("left_time") is not None
-                        or any(entry[field] != expected[identifier].get("seller_" + field)
+            directory = _timed(timings, "member_sql_ms", trade_groups, client)
+            live = _timed(timings, "member_sql_ms", listing_membership, client, listings, directory)
+            for identifier, seller in sellers.items():
+                entry = live.get(identifier, {})
+                if (str(entry.get("uid")) != seller or entry.get("active_flag") != 1 or entry.get("left_time") is not None
+                        or any(entry.get(field) != expected[identifier].get("seller_" + field)
                                for field in ("group_id", "group_name", "group_binding"))):
-                    raise IntegrationUnavailable("商品发布群或卖家当前资格无法核实，无法生成商品集")
+                    rejected[identifier] = "商品发布群或卖家当前资格无法核实，无法生成商品集"
+            if rejected:
+                raise ListingSelectionChanged(rejected)
             members = live.values()
         else:
             uid_placeholders = ",".join("%s" for _ in uids)
-            members = self.client.query(
+            members = client.query(
                 f"SELECT m.uid, g.group_id AS group_id, g.group_name AS group_name "
                 f"FROM {MEMBER_TABLE} m "
                 f"LEFT JOIN {GROUP_TABLE} g ON g.group_id = COALESCE(m.active_group_id, m.group_id) "
@@ -443,6 +494,8 @@ class DorisSupplyBackend:
                              group["group_id"], identifiers, name=name, **options)
             count = created.get("selected_item_count")
             if count is not None and str(count) != str(len(identifiers)):
+                if expected_items is not None and len(identifiers) > 1:
+                    self.verify_product_link(identifiers, expected_items=expected_items, timings=timings)
                 raise IntegrationUnavailable("商品集数量与推荐清单不一致")
             collection_id = created["collection_id"]
             if on_created is not None:

@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from middle_platform.alliance_weiling import alliance_outbound
+from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.store import TradeStore
 from middle_platform.wecom_group_outbound import NATIVE_MENTION_AND_QUOTE
 
@@ -15,13 +16,15 @@ ROUTE = {"scope": "fixture", "account_id": "robot", "binding_id": "binding", "gr
 ENDPOINT = "http://127.0.0.1:8060/api/client/ExecCommand"
 
 
-def make_outbound(tmp_path, directory):
+def make_outbound(tmp_path, directory, *, whitelist=None):
     service = Mock()
     service.store = TradeStore(str(tmp_path / "fixture.sqlite3"), ROUTE["scope"])
     service.clock = service.store.clock
     service.settings.send_enabled = True
     service.group_whitelist.managed = True
     service.group_whitelist.permit.return_value = True
+    if whitelist is not None:
+        service.group_whitelist = whitelist
     service.wecom_source_current = None
     directory.read_registry.return_value = {"client_id": "7", "state": "active", "endpoint": ENDPOINT,
                                              "binding_id": ROUTE["binding_id"], "weling_user_id": ROUTE["account_id"]}
@@ -56,6 +59,45 @@ def attempt_twice(tmp_path, quote, mention=None, *, verify=None, client_error=Fa
     saved = outbound.store.get(outbound.kind, action["action_key"])
     assert "private-content" not in str(saved)
     return saved, sent
+
+
+@pytest.mark.parametrize("change", ["binding", "directory", "toggle"])
+def test_roster_reads_directory_once_but_checks_binding_twice_and_authorizes_again_at_send(tmp_path, change):
+    from middle_platform.wecom_group_whitelist import WeComGroupWhitelist
+
+    directory = Mock()
+    store = TradeStore(str(tmp_path / "groups.sqlite3"), ROUTE["scope"])
+    catalog = [{"route": ROUTE, "name": "synthetic"}]
+    whitelist = WeComGroupWhitelist(store, store.clock, "production", reader=lambda: catalog)
+    initial = whitelist.snapshot()
+    whitelist.save({"expected_version": initial["version"], "route_revision": initial["route_revision"],
+                    "selections": [{"route": ROUTE, "category": "production", "demand_reply": True}]}, "admin")
+    whitelist.refresh_reader = Mock(return_value=catalog)
+    outbound = make_outbound(tmp_path, directory, whitelist=whitelist)
+    directory.post_command.return_value = {"code": 200, "data": {"user_id": ROUTE["account_id"]}}
+    directory.WeComMembers.return_value._members.return_value = []
+    if change == "toggle":
+        def pause(route):
+            before = whitelist.snapshot()
+            whitelist.save({"expected_version": before["version"], "route_revision": before["route_revision"],
+                            "selections": [{"route": route, "category": "production", "demand_reply": False}]}, "admin")
+            return []
+
+        directory.WeComMembers.return_value._members.side_effect = pause
+        with pytest.raises(IntegrationUnavailable, match="disabled"):
+            outbound.channel.roster(ROUTE)
+        return
+    outbound.channel.roster(ROUTE)
+    assert whitelist.refresh_reader.call_count == 1
+    assert directory.read_registry.call_count == 2 and directory.post_command.call_count == 2
+    if change == "binding":
+        directory.read_registry.return_value["state"] = "inactive"
+    else:
+        whitelist.refresh_reader.return_value = []
+    result = outbound.channel.submit({"action_key": "key", "operation": "native_quote", "route": ROUTE,
+                                      "quote": {"message_id": "1"}, "text": "offline"})
+    assert result["status"] == "not_sent" and whitelist.refresh_reader.call_count == 2
+    assert directory.post_command.call_count == 2
 
 
 def test_interleaved_mentions_direct_each_buyer_to_their_own_quoted_message(tmp_path):

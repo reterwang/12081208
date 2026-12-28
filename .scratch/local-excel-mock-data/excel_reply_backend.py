@@ -83,13 +83,20 @@ def shortlink_settings(deployment):
     shortlink = deployment.get("alliance_shortlink")
     if shortlink is None:
         return {"enabled": False}
-    if (not isinstance(shortlink, dict) or set(shortlink) != {"enabled", "base_url", "cookie", "timeout_seconds"}
+    if (not isinstance(shortlink, dict) or not {"enabled", "base_url", "timeout_seconds"} <= set(shortlink)
+            or set(shortlink) - {"enabled", "base_url", "cookie", "timeout_seconds", "auth_mode", "zzcli_path"}
             or type(shortlink.get("enabled")) is not bool):
         raise ValueError("invalid alliance shortlink settings")
     if not shortlink["enabled"]:
         return {"enabled": False}
-    return {"enabled": True, "client": AllianceShortlinkClient(
-        {field: shortlink[field] for field in ("base_url", "cookie", "timeout_seconds")})}
+    auth_mode = shortlink.get("auth_mode", "cookie" if "cookie" in shortlink else "zzcli")
+    fields = {"base_url": shortlink["base_url"], "timeout_seconds": shortlink["timeout_seconds"],
+              "auth_mode": auth_mode}
+    if "cookie" in shortlink:
+        fields["cookie"] = shortlink["cookie"]
+    if "zzcli_path" in shortlink:
+        fields["zzcli_path"] = shortlink["zzcli_path"]
+    return {"enabled": True, "client": AllianceShortlinkClient(fields)}
 
 
 def validate_config(filename, excel_config=None):

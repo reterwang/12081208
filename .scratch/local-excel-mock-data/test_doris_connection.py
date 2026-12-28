@@ -19,6 +19,7 @@ import excel_reply_backend
 import main_backend
 import wecom_members
 from middle_platform.wecom_group_outbound import WeComExecChannel
+from middle_platform.alliance_shortlink import ZZCLI_API_BASE_URL
 from test_main_backend import configure_operating_scrm, deployment, write_json
 from test_local_reply_backend import ReplyHarness
 from tests.test_group_posting_compliance import forbid_network
@@ -30,6 +31,26 @@ DORIS = {"enabled": True, "host": "10.40.87.153", "port": 9030, "user": "chx_xh"
          "password": "offline-password", "database": "chx_doris_db_global"}
 BRIDGE = {"aes_key": "00" * 16}
 ENDPOINT = wecom_members.USER_CONFIG["endpoint"]
+
+
+def test_shortlink_settings_accepts_persistent_zzcli_auth_without_cookie(monkeypatch):
+    monkeypatch.setattr("middle_platform.alliance_shortlink.shutil.which", lambda name: "zzcli.exe")
+    settings = excel_reply_backend.shortlink_settings({
+        "alliance_shortlink": {"enabled": True, "base_url": ZZCLI_API_BASE_URL,
+                               "timeout_seconds": 15, "auth_mode": "zzcli"}
+    })
+    assert settings["enabled"]
+    assert settings["client"].auth_mode == "zzcli"
+    assert settings["client"].cookie is None
+
+
+def test_shortlink_settings_keeps_legacy_cookie_auth(monkeypatch):
+    settings = excel_reply_backend.shortlink_settings({
+        "alliance_shortlink": {"enabled": True, "base_url": "https://example.invalid/system/api/hero/alliance",
+                               "cookie": "sso_code=offline", "timeout_seconds": 5}
+    })
+    assert settings["client"].auth_mode == "cookie"
+    assert settings["client"].cookie == "sso_code=offline"
 
 
 def members_reader(route):

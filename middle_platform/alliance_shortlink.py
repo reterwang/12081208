@@ -18,14 +18,23 @@ Credentials live in the instance-level deployment config and never enter Git.
 from __future__ import annotations
 
 import json
+import os
+import re
+import shutil
+import subprocess
 import uuid
 import urllib.request
+from pathlib import Path
 
 from .contracts import IntegrationUnavailable
 
 
 CONFIG_FIELDS = {"base_url", "cookie", "timeout_seconds"}
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+ZZCLI_API_BASE_URL = "https://heromanage.zhuanspirit.com/system/api/hero/alliance"
+ZZCLI_COMMANDS = {"list": "alliance collection list", "save": "alliance collection save",
+                 "link": "alliance collection link"}
+ZZCLI_CONFIG_PATH = Path(__file__).with_name("alliance_shortlink_zzcli.json")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -41,20 +50,111 @@ class AllianceShortlinkClient:
     """Bounded transport for the alliance collection sharing endpoints."""
 
     def __init__(self, config):
-        if not isinstance(config, dict) or config.keys() != CONFIG_FIELDS:
-            raise ValueError("alliance shortlink config must contain base_url, cookie and timeout_seconds")
-        base_url = config["base_url"]
-        cookie = config["cookie"]
-        timeout_seconds = config["timeout_seconds"]
-        if (not isinstance(base_url, str) or not base_url
-                or not isinstance(cookie, str) or not cookie
+        if not isinstance(config, dict):
+            raise ValueError("invalid alliance shortlink config")
+        base_url = config.get("base_url")
+        timeout_seconds = config.get("timeout_seconds")
+        auth_mode = (config.get("auth_mode") or os.environ.get("TRADE_ALLIANCE_SHORTLINK_AUTH_MODE")
+                    or ("cookie" if "cookie" in config else "zzcli"))
+        common_fields = {"base_url", "timeout_seconds", "auth_mode"}
+        allowed_fields = common_fields | {"cookie", "zzcli_path"}
+        if (not {"base_url", "timeout_seconds"}.issubset(config) or config.keys() - allowed_fields
+                or not isinstance(base_url, str) or not base_url
                 or type(timeout_seconds) is not int or not 3 <= timeout_seconds <= 120):
             raise ValueError("invalid alliance shortlink settings")
+        if auth_mode not in ("cookie", "zzcli"):
+            raise ValueError("alliance shortlink auth_mode must be cookie or zzcli")
+        if auth_mode == "cookie" and (not isinstance(config.get("cookie"), str) or not config["cookie"]):
+            raise ValueError("cookie auth requires a shortlink cookie")
+        if auth_mode == "zzcli" and base_url.rstrip("/") != ZZCLI_API_BASE_URL:
+            raise ValueError("ZZ CLI auth requires the alliance API base URL")
         self.base_url = base_url.rstrip("/")
-        self.cookie = cookie
+        self.auth_mode = auth_mode
+        self.cookie = config.get("cookie") if auth_mode == "cookie" else None
         self.timeout_seconds = timeout_seconds
+        self.zzcli_path = None
+        self._zzcli_profile_verified = False
+        if auth_mode == "zzcli":
+            self.zzcli_path = (config.get("zzcli_path") or os.environ.get("TRADE_ALLIANCE_ZZCLI_PATH")
+                               or shutil.which("zzcli.exe") or shutil.which("zzcli"))
+            if not isinstance(self.zzcli_path, str) or not self.zzcli_path:
+                raise ValueError("ZZ CLI auth requires zzcli.exe on PATH or TRADE_ALLIANCE_ZZCLI_PATH")
+            if not ZZCLI_CONFIG_PATH.is_file():
+                raise ValueError("ZZ CLI alliance command config is missing")
+
+    def _zzcli_environment(self):
+        environment = os.environ.copy()
+        for name in ("NO_PROXY", "no_proxy"):
+            entries = [entry.strip() for entry in environment.get(name, "").split(",") if entry.strip()]
+            if "heromanage.zhuanspirit.com" not in entries:
+                entries.append("heromanage.zhuanspirit.com")
+            environment[name] = ",".join(entries)
+        return environment
+
+    def _zzcli_call(self, operation, body, *, dry_run=False):
+        command = ZZCLI_COMMANDS[operation]
+        args = [self.zzcli_path, "--config", str(ZZCLI_CONFIG_PATH)]
+        if dry_run:
+            args.extend(("-vv", "--dry-run"))
+        args.extend(("--body", "@-", *command.split()))
+        try:
+            result = subprocess.run(
+                args,
+                input=json.dumps(body, ensure_ascii=False),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.timeout_seconds + 5,
+                env=self._zzcli_environment())
+        except subprocess.TimeoutExpired:
+            raise IntegrationUnavailable("ZZ CLI alliance shortlink request timed out") from None
+        except OSError:
+            raise IntegrationUnavailable("ZZ CLI alliance shortlink request could not start") from None
+        if result.returncode != 0:
+            raise IntegrationUnavailable("ZZ CLI alliance shortlink request failed")
+        return result
+
+    def _verify_zzcli_bot_profile(self):
+        if self._zzcli_profile_verified:
+            return
+        result = self._zzcli_call("link", {"collectionId": "profile-check"}, dry_run=True)
+        output = "\n".join(part for part in (result.stdout, result.stderr) if part)
+        profile_source = re.search(
+            r"(?im)\[zzcli\]\s+profile\s+命中:\s+hostname=heromanage\.zhuanspirit\.com,"
+            r"\s+path=/system/api/hero/alliance/collection/link(?:,|\s)", output)
+        cookie_line = re.search(r"(?im)(?:^|\n)>\s*cookie:\s*([^\r\n]*)", output)
+        if not cookie_line:
+            cookie_line = re.search(r"(?im)\[zzcli\]\s+profile\s+cookie:\s*([^\r\n]*)", output)
+        if (not profile_source or not cookie_line
+                or not re.search(r"(?:^|;\s*)sso_code=BOT_[A-Za-z0-9_-]+(?:;|$)", cookie_line.group(1))):
+            raise IntegrationUnavailable("ZZ CLI has no persistent BOT Token profile for alliance shortlinks")
+        self._zzcli_profile_verified = True
+
+    @staticmethod
+    def _decode_payload(raw):
+        try:
+            payload = json.loads(raw.decode("utf-8") or "{}")
+        except (ValueError, UnicodeDecodeError) as error:
+            raise IntegrationUnavailable("alliance shortlink response is not valid JSON") from error
+        if not isinstance(payload, dict):
+            raise IntegrationUnavailable("alliance shortlink response is invalid")
+        if payload.get("ssoErrorCode") is not None:
+            raise IntegrationUnavailable(str(payload.get("ssoErrorMessage") or
+                                              f"alliance SSO error {payload['ssoErrorCode']}"))
+        code = payload.get("respCode")
+        if code not in (0, None):
+            raise IntegrationUnavailable(str(payload.get("errorMsg") or f"alliance respCode={code}"))
+        return payload.get("respData") or {}
 
     def _post(self, path, body):
+        if self.auth_mode == "zzcli":
+            operation = path.rsplit("/", 1)[-1]
+            if operation not in ZZCLI_COMMANDS:
+                raise ValueError("unsupported ZZ CLI alliance shortlink operation")
+            self._verify_zzcli_bot_profile()
+            result = self._zzcli_call(operation, body)
+            return self._decode_payload(result.stdout.encode("utf-8"))
         request = urllib.request.Request(
             self.base_url + path,
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -73,17 +173,14 @@ class AllianceShortlinkClient:
         if status in (301, 302):
             raise IntegrationUnavailable("短链接口登录态已过期（302 跳转 SSO），请重新扫码更新 Cookie")
         if status != 200:
+            try:
+                payload = json.loads(raw.decode("utf-8") or "{}")
+            except (ValueError, UnicodeDecodeError):
+                payload = None
+            if isinstance(payload, dict) and payload.get("ssoErrorCode") is not None:
+                return self._decode_payload(raw)
             raise IntegrationUnavailable(f"alliance shortlink http {status}")
-        try:
-            payload = json.loads(raw.decode("utf-8") or "{}")
-        except (ValueError, UnicodeDecodeError) as error:
-            raise IntegrationUnavailable("alliance shortlink response is not valid JSON") from error
-        if not isinstance(payload, dict):
-            raise IntegrationUnavailable("alliance shortlink response is invalid")
-        code = payload.get("respCode")
-        if code not in (0, None):
-            raise IntegrationUnavailable(str(payload.get("errorMsg") or f"alliance respCode={code}"))
-        return payload.get("respData") or {}
+        return self._decode_payload(raw)
 
     def collection_create(self, group_id, item_ids, *, name="", validity=None, request_key=None):
         """Create a collection; ``item_ids`` order is the collection order."""

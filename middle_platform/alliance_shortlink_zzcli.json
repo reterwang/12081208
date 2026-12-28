@@ -1,0 +1,63 @@
+{
+  "id": "alliance-shortlink",
+  "version": "1.0.0",
+  "metadata": {
+    "read_timeout_in_ms": 15000,
+    "write_timeout_in_ms": 15000,
+    "routing": {
+      "domainMappings": {
+        "hero": {
+          "type": "custom",
+          "defaultEnv": "online",
+          "envs": {
+            "online": "heromanage.zhuanspirit.com"
+          }
+        }
+      }
+    }
+  },
+  "commands": {
+    "alliance": {
+      "type": "group",
+      "description": "侠客联盟商品合集",
+      "children": {
+        "collection": {
+          "type": "group",
+          "description": "商品合集接口",
+          "children": {
+            "list": {
+              "type": "command",
+              "description": "查询商品合集",
+              "routing": {"domainMapping": "hero"},
+              "http_request_metadata": {
+                "method": "POST",
+                "path": "/system/api/hero/alliance/collection/list",
+                "bodySchema": {"type": "json"}
+              }
+            },
+            "save": {
+              "type": "command",
+              "description": "创建商品合集",
+              "routing": {"domainMapping": "hero"},
+              "http_request_metadata": {
+                "method": "POST",
+                "path": "/system/api/hero/alliance/collection/save",
+                "bodySchema": {"type": "json"}
+              }
+            },
+            "link": {
+              "type": "command",
+              "description": "生成商品合集短链",
+              "routing": {"domainMapping": "hero"},
+              "http_request_metadata": {
+                "method": "POST",
+                "path": "/system/api/hero/alliance/collection/link",
+                "bodySchema": {"type": "json"}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

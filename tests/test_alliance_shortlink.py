@@ -105,6 +105,19 @@ def test_zzcli_link_uses_persisted_bot_profile_and_stdin_body(monkeypatch):
     assert dry_run_kwargs["input"] == '{"collectionId": "profile-check"}'
 
 
+def test_zzcli_environment_removes_pythonhome_but_preserves_pythonpath(monkeypatch):
+    monkeypatch.setenv("PYTHONHOME", "C:/python312")
+    monkeypatch.setenv("PYTHONPATH", "C:/workbench/source")
+    monkeypatch.setattr(shortlink.shutil, "which", lambda name: "zzcli.exe")
+    client = AllianceShortlinkClient({"base_url": shortlink.ZZCLI_API_BASE_URL,
+                                      "timeout_seconds": 15, "auth_mode": "zzcli"})
+
+    environment = client._zzcli_environment()
+
+    assert "PYTHONHOME" not in environment
+    assert environment["PYTHONPATH"] == "C:/workbench/source"
+
+
 def test_zzcli_auth_rejects_missing_persisted_bot_token(monkeypatch):
     calls = []
 

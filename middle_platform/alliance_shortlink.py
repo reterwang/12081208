@@ -84,6 +84,7 @@ class AllianceShortlinkClient:
 
     def _zzcli_environment(self):
         environment = os.environ.copy()
+        environment.pop("PYTHONHOME", None)
         for name in ("NO_PROXY", "no_proxy"):
             entries = [entry.strip() for entry in environment.get(name, "").split(",") if entry.strip()]
             if "heromanage.zhuanspirit.com" not in entries:

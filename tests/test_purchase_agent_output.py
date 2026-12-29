@@ -6,52 +6,160 @@ from unittest.mock import Mock
 import pytest
 
 from middle_platform.agent_runtime import MAX_TOOL_RESULT_CHARS
-from middle_platform.alliance_recall import REPLY_KIND
+from middle_platform.alliance_recall import REPLY_KIND, AllianceDemandRecall
+from middle_platform.alliance_weiling import _receipt
 from middle_platform.contracts import IntegrationUnavailable
 from middle_platform.phone_catalog import PhoneCatalog
-from middle_platform.purchase_agent import PurchaseAgent, _catalog_search, _structured_proofs
+from middle_platform.purchase_agent import PurchaseAgent, _catalog_search, _structured_proofs, _tablet_variants
 from middle_platform.server import configure_purchase_agent
 from middle_platform.trade_knowledge import search_trade_knowledge
-from middle_platform.wecom_group_outbound import WeComGroupOutbound
+from middle_platform.wecom_group_outbound import WeComExecChannel, WeComGroupOutbound
 from tests.test_agent_runtime import ScriptedEndpoint, tool_call
 from tests.test_group_posting_compliance import forbid_network
 from tests.test_purchase_turn_context import chat
 from tests.test_trade_group_patrol import BUYER, ROUTE
 
 
-def test_recommendation_reply_summarizes_count_and_price_range():
-    reply = PurchaseAgent._recommendation_reply([
-        {"title": "手机 华为 Mate X6 12G+512G 曜石黑", "price": 5200},
-        {"title": "手机 华为 Mate X6 12G+256G 红色", "price": 5100},
+REDUCED = "先给你看这 {count} 台，挂价 {prices}，详情在合集里。"
+
+
+@pytest.mark.parametrize("bad_reply", [None, "已找到", "看这2台", "找到两台", "这台¥3300", "这台3300", "这台是512G", "卖家写的99新",
+                                        "这台是华为 Mate X5 Pro", "白色这台挺合适", "挂价2750～2800",
+                                        "电池98%", "充电9次", "看 https://example.invalid", "#小程序://伪造", "------",
+                                        "有货我通知你", "请重新发一下", "给你最低价"])
+def test_agent_reply_text_cannot_override_program_facts(chat, bad_reply):
+    chat.doris.external("101", "华为 Mate X5 256G", price=280000, text="原价3300，充电98次，电池93%")
+    agent = attach_agent(chat, sending=False)
+    invalid = {"action": "recommend", "selected_item_ids": ["#1"]}
+    if bad_reply is not None:
+        invalid["reply"] = bad_reply
+    result = preview(agent, "找华为X5，3300内", [
+        tool_call("find_stock", {"brand": "华为", "models": ["Mate X5"]}),
+        tool_call("submit_response", {**invalid, "reply": bad_reply})])
+    assert result["action"] == "recommend" and result["reply"] == "这次找到 1 台，在架价 ¥2800，详情看下面合集。"
+    assert not chat.post.called and not chat.channel.calls
+
+
+def test_valid_structured_selection_at_step_limit_uses_program_copy(chat):
+    chat.doris.external("101", "华为 Mate X6 256G")
+    agent = attach_agent(chat, model_calls=[tool_call("search_inventory", {"brand": "华为"}),
+        tool_call("submit_response", decision(requirement("brand", "华为"), reply="这台 ¥1"))])
+    agent.max_steps = 2
+    demand = chat.process("找华为", [])
+    record = chat.recall.record(demand["id"])
+    assert record["state"] == "matched" and "¥2800" in record["text"]
+    assert len(chat.channel.calls) == 1 and "¥2800" in chat.channel.calls[0]["text"]
+
+
+def test_preselection_rejection_uses_only_agent_subset_copy_and_remaining_price(chat):
+    chat.doris.external("101", "iPhone 15 Pro 256G", price=280000)
+    chat.doris.external("102", "iPhone 15 Pro Max 512G", price=310000, text="卖家标了99新")
+    selection = decision(requirement("model", "iPhone 15 Pro"), ids=["101", "102"],
+                         reply="有2台，2800～3100，贵的那台512G，卖家标了99新。",
+                         reduced="现在能看的有{count}台，挂价{prices}。")
+    agent = attach_agent(chat, model_calls=[tool_call("search_inventory", {"brand": "苹果"}),
+                                            tool_call("submit_response", selection)])
+    demand = chat.process("找 15 Pro", [])
+    record = chat.recall.record(demand["id"])
+    assert set(record["agent"]["trace"]["tool_calls"][-1]["result"]["rejected_items"]) == {"102"}
+    assert record["collection"]["item_ids"] == ["101"] and len(agent.endpoint.requests) == 2
+    assert chat.channel.calls[0]["text"] == "这次找到 1 台，在架价 ¥2800，详情看下面合集。" + record["collection"]["link"]
+
+
+def test_recommendation_copy_uses_program_facts_after_agent_selection(chat):
+    chat.doris.external("101", "iPhone 18 Pro Max 512G", price=1085000, text="全原装99新，电池100，充电4次")
+    chat.doris.external("102", "iPhone 18 Pro Max 256G", price=925000, text="纯原装98新，电池100%")
+    chat.doris.external("103", "iPhone 18 Pro Max 512G", price=1085000, text="电池100，充电6次")
+    agent = attach_agent(chat, sending=False)
+    reply = "找到3台18 Pro Max，9250～10850。两台卖家标注98新、99新，另一台写明充电6次但没写成色，放一起给你参考。"
+    result = preview(agent, "找18pro max 靓机", [
+        tool_call("find_stock", {"brand": "苹果", "models": ["iPhone 18 Pro Max"], "condition": ["靓机"]}),
+        tool_call("submit_response", {"action": "recommend", "reply": reply, "reduced_reply": REDUCED,
+                                       "requirements": [requirement("model", "iPhone 18 Pro Max"),
+                                                       requirement("condition", name="靓机", status="unverified")],
+                                       "selected_item_ids": ["#1", "#2", "#3"]}),
     ])
 
-    assert reply == "本群查到 2 台，当前在架价格约 ¥5100～¥5200，详情看下面合集。"
-    assert "Mate X6" not in reply
-    assert "曜石黑" not in reply
+    assert result["reply"] == "这次找到 3 台可参考的货源，成色或机况与需求有差异或尚未确认，在架价 ¥9250～¥10850，详情看下面合集。", result["trace"]
+    assert result["similarity"] == ["condition"]
+    assert [item["id"] for item in result["selected"]] == ["102", "101", "103"]
+    assert not chat.channel.calls and not chat.post.called
 
 
-def test_recommendation_reply_removes_link_and_separator_material():
-    reply = PurchaseAgent._recommendation_reply([
-        {"title": "iPhone 17 https://example.invalid/a ------ #小程序 256G", "price": 6000},
+def tablet_catalog(chat):
+    records = [{"brand_id": "test", "brand": "苹果", "series": "Pro", "series_id": "series", "category": "tablet",
+                "model_id": "tablet-" + size, "model": f"iPad Pro (2021) {size}英寸", "attributes": {}}
+               for size in ("11.0", "12.9")]
+    chat.pool.catalog = PhoneCatalog({"records": records}, "offline")
+    return [{field: record[field] for field in ("brand", "category", "model")} for record in records]
+
+
+@pytest.mark.parametrize("first_tool", ["find_stock", "search_device_catalog"])
+def test_confirmed_tablet_sizes_and_complete_other_year_pages_allow_agent_no_match(chat, first_tool):
+    variants = tablet_catalog(chat)
+    for index in range(7):
+        chat.doris.external(str(101 + index), "iPad Pro 2022款 11英寸 256G")
+    agent = attach_agent(chat, sending=False)
+    agent.max_steps = 10
+    agent.company_parser = Mock()
+    agent.company_parser.parse.return_value = []
+    reply = "iPad Pro 2021（11英寸和12.9英寸）两款都查过了，群里目前没有在架同款。"
+    query = {"models": ["iPad Pro 2021"]} if first_tool == "find_stock" else {"query": "iPad Pro 2021"}
+    broad = {"brand": "苹果", "model": "iPad Pro", "category": "tablet"}
+    result = preview(agent, "找 ipad 21pro", [
+        tool_call(first_tool, {**query, "brand": "苹果", "category": "tablet"}),
+        *(tool_call("search_inventory", variant) for variant in variants),
+        tool_call("search_inventory", {**broad, "limit": 3}), tool_call("search_inventory", {**broad, "offset": 3}),
+        tool_call("submit_response", {"action": "no_match", "reply": reply, "requirements": [], "selected_item_ids": []}),
     ])
-
-    assert reply == "本群查到 1 台，当前在架价格约 ¥6000，详情看下面合集。"
-
-
-def test_recommendation_reply_does_not_expose_listing_title():
-    reply = PurchaseAgent._recommendation_reply([
-        {"title": "华为 Pura X 12+256G", "agent_display_title": "华为 Pura X View 12+256G 幻夜黑", "price": 4980},
-    ])
-
-    assert reply == "本群查到 1 台，当前在架价格约 ¥4980，详情看下面合集。"
+    calls = result["trace"]["tool_calls"]
+    first = calls[0]["result"]
+    assert (first["groups"][0] if first_tool == "find_stock" else first)["variants"] == variants
+    assert [call["result"]["shown"] for call in calls[1:5]] == [0, 0, 3, 4]
+    assert result["action"] == "no_match", calls[-1]
+    assert "2021" in result["reply"] and "11" in result["reply"] and "12.9" in result["reply"]
+    assert not chat.channel.calls and not chat.post.called
 
 
-def test_recommendation_reply_limits_display_to_selected_short_records():
-    reply = PurchaseAgent._recommendation_reply([
-        {"title": f"iPhone 17 Pro {index}", "price": 5000 + index} for index in range(8)
-    ])
+@pytest.mark.parametrize("case", ["one_size", "filtered", "truncated", "truncated_declared", "incomplete", "in_stock", "unknown_year"])
+def test_partial_tablet_coverage_cannot_claim_absence(chat, case, monkeypatch):
+    variants = tablet_catalog(chat)
+    if case in {"in_stock", "unknown_year"}:
+        title = "iPad Pro 12.9英寸 2021款 128G" if case == "in_stock" else "iPad Pro 12.9英寸 128G"
+        chat.doris.external("101", title)
+    agent = attach_agent(chat, sending=False)
+    if case == "incomplete":
+        read_meta = agent._read_meta
+        monkeypatch.setattr(agent, "_read_meta", lambda connection: {**read_meta(connection), "complete": False})
+    if case == "filtered":
+        variants[1].update(capacity="256G", allow_similar=False)
+    missing = {"action": "no_match", "reply": "没有在架同款。", "selected_item_ids": []}
+    if case == "truncated_declared":
+        missing["requirements"] = [requirement("model", variants[0]["model"], status="missing")]
+    result = preview(agent, "找 ipad 21pro", [
+        tool_call("search_device_catalog", {"brand": "苹果", "query": "iPad Pro 2021", "category": "tablet",
+                                            "limit": 1 if case.startswith("truncated") else 8}),
+        *(tool_call("search_inventory", query) for query in variants[:1 if case == "one_size" else 2]),
+        tool_call("submit_response", missing),
+        tool_call("submit_response", {**missing, "action": "partial", "reply": "这款的尺寸还没查清。"})])
+    calls = result["trace"]["tool_calls"]
+    assert calls[-2]["result"].get("error") and result["action"] == "partial"
+    if case in {"in_stock", "unknown_year"}:
+        assert calls[2]["result"]["matching_rows"] == 1
+    assert not chat.channel.calls and not chat.post.called
 
-    assert reply == "本群查到 8 台，当前在架价格约 ¥5000～¥5007，详情看下面合集。"
+@pytest.mark.parametrize("change", ["fuzzy", "brand", "year", "family"])
+def test_ambiguous_catalog_records_are_not_size_variants(chat, change):
+    tablet_catalog(chat)
+    lookup = _catalog_search(chat.pool.catalog, "iPad Pro 2021", "苹果", "tablet", 8)
+    if change == "fuzzy":
+        lookup["match_type"] = "fuzzy"
+    elif change == "brand":
+        lookup["candidates"][1]["brand"] = "其他品牌"
+    else:
+        wrong = "iPad Air (2021)" if change == "family" else "iPad Pro (2022)"
+        lookup["candidates"][1]["model"] = wrong + " 12.9英寸"
+    assert not _tablet_variants(lookup)
 
 
 def requirement(field, *values, **extra):
@@ -59,8 +167,8 @@ def requirement(field, *values, **extra):
             "evidence": [], **extra}
 
 
-def decision(*requirements, ids=None):
-    return {"action": "recommend", "reply": "已找到", "reason": "已核对", "requirements": list(requirements),
+def decision(*requirements, ids=None, reply="这批在架的放在一起了，先给你参考。", reduced=REDUCED):
+    return {"action": "recommend", "reply": reply, "reduced_reply": reduced, "reason": "已核对", "requirements": list(requirements),
             "selected_item_ids": ids or ["101"]}
 
 
@@ -128,12 +236,13 @@ def test_batch_preserves_agent_price_matrix_and_uses_only_approved_inventory(cha
                         {"model": models[1], "capacity": "512G", "by_color": {"黑色": 3100, "蓝色": 3050}}],
                "condition": ["轻微磨损"]}
     result = preview(agent, "华为 X5 X6 蓝黑两色收价", [tool_call("find_stock", request),
-        tool_call("submit_response", {"action": "recommend", "selected_item_ids": ["#2", "#1", "#3", "103"]})])
+        tool_call("submit_response", decision(ids=["#2", "#1", "#3", "103"], reply="这几台高于收价。",
+                                               reduced="这 {count} 台挂价 {prices}，比收价高，先给你参考。"))])
 
     assert [item["id"] for item in result["selected"]] == ["102", "101"]
     assert agent.company_parser.parse.call_count == 2
     assert result["similarity"] == ["price", "condition"]
-    assert "同型号相似" in result["reply"]
+    assert result["reply"] == "这次找到 2 台可参考的货源，价格、成色或机况与需求有差异或尚未确认，在架价 ¥2650～¥3150，详情看下面合集。"
     prices = [term for term in result["requirements"] if term["field"] == "price"]
     assert [term["price_max"] for term in prices] == [2600, 2650, 3100, 3050]
     assert prices[2]["applies_to"] == {"models": [models[1]], "colors": ["黑色"], "capacities": ["512G"]}
@@ -149,11 +258,11 @@ def test_bid_dimensions_need_not_be_repeated_or_use_identical_units(chat, dimens
         {"model": "Mate X5", "capacity": "128GB", "by_color": {"黑": 1700, "蓝": 1950}},
         {"model": "Mate X5", "capacity": "256", "by_color": {"黑": 2100, "蓝": 2400}}]}
     result = preview(agent, "X5 黑蓝分档收", [tool_call("find_stock", request),
-        tool_call("submit_response", {"action": "recommend", "selected_item_ids": ["#1"]})])
+        tool_call("submit_response", decision(ids=["#1"], reply="黑色这台挂价2200，高于预算。"))])
     prices = [item for item in result["requirements"] if item["field"] == "price"]
     assert [item["price_max"] for item in prices] == [1700, 1950, 2100, 2400]
     assert [item["price_max"] for item in prices if item["status"] == "missing"] == [2100]
-    assert result["similarity"] == ["price"] and "高于预算" in result["reply"]
+    assert result["similarity"] == ["price"] and "价格与需求有差异" in result["reply"]
 
 
 @pytest.mark.parametrize("remaining,similar", [(None, True), (21, True), (40, False)])
@@ -162,12 +271,14 @@ def test_batch_dates_can_downgrade_exact_claim_without_removing_the_item(chat, r
     text = "在保" if remaining is None else "保修至" + (today + timedelta(days=remaining)).strftime("%y.%m.%d")
     chat.doris.external("101", "华为 Mate X5 256G 黑色", text=text)
     agent = attach_agent(chat, sending=False)
+    reply = "这台的保修没法按你的要求算，先给你参考。" if similar else "这台还剩40天保修。"
     result = preview(agent, "X5 保修40天以上", [
         tool_call("find_stock", {"brand": "华为", "models": ["Mate X5"], "warranty_days": 40}),
-        tool_call("submit_response", {"action": "recommend", "selected_item_ids": ["#1"], "verified": ["剩余保修≥40天"]})])
+        tool_call("submit_response", {**decision(ids=["#1"], reply=reply), "verified": ["剩余保修≥40天"]})])
 
     assert [item["id"] for item in result["selected"]] == ["101"]
-    assert ("相似" in result["reply"]) is similar
+    assert bool(result["similarity"]) is similar
+    assert ("可参考的货源" in result["reply"]) is similar
     assert result["trace"]["tool_calls"][0]["result"]["保修至少到"] == (today + timedelta(days=40)).isoformat()
 
 
@@ -182,9 +293,9 @@ def test_unbound_price_tiers_never_block_or_claim_an_exact_price(chat, pricing):
     agent = attach_agent(chat, sending=False)
     result = preview(agent, "X5 黑蓝 成色分三档", [
         tool_call("find_stock", {"brand": "华为", "models": ["Mate X5"], "colors": ["黑色", "蓝色"], **pricing}),
-        tool_call("submit_response", {"action": "recommend", "selected_item_ids": ["#1"]})])
+        tool_call("submit_response", decision(ids=["#1"], reply="黑色这台有，具体收价没对上档，先看看。"))])
     assert result["action"] == "recommend" and result["similarity"] == ["other"]
-    assert "分档报价未能逐一核实" in result["reply"]
+    assert "其他条件与需求有差异" in result["reply"]
     assert not any(term["field"] == "price" for term in result["requirements"])
     assert len(result["trace"]["steps"]) == 2
 
@@ -193,11 +304,13 @@ def test_unbound_price_tiers_never_block_or_claim_an_exact_price(chat, pricing):
 def test_battery_fact_corrects_an_overclaim_without_hiding_the_similar_listing(chat, detail, similar):
     chat.doris.external("101", "华为 Mate X5 256G 蓝色", text=detail)
     agent = attach_agent(chat, sending=False)
+    reply = f"卖家标了{detail}，先给你看看。"
     result = preview(agent, "找X5 电池98以上", [
         tool_call("find_stock", {"brand": "华为", "models": ["Mate X5"], "battery_health_min": 98}),
-        tool_call("submit_response", {"action": "recommend", "selected_item_ids": ["#1"], "verified": ["电池健康度≥98%"]})])
+        tool_call("submit_response", {**decision(ids=["#1"], reply=reply), "verified": ["电池健康度≥98%"]})])
     assert [item["id"] for item in result["selected"]] == ["101"]
-    assert ("电池健康度未能全部确认达标" in result["reply"]) is similar
+    assert bool(result["similarity"]) is similar
+    assert ("可参考的货源" in result["reply"]) is similar
     assert result["requirements"][-1]["status"] == ("unverified" if similar else "satisfied")
 
 
@@ -209,10 +322,11 @@ def test_shared_semantic_support_only_changes_claim_not_selection(chat, support,
     agent = attach_agent(chat, sending=False)
     result = preview(agent, "找品相好的华为X5", [
         tool_call("find_stock", {"brand": "华为", "models": ["Mate X5"], "condition": ["品相好"]}),
-        tool_call("submit_response", {"action": "recommend", "selected_item_ids": ["#2", "#1"],
+        tool_call("submit_response", {**decision(ids=["#2", "#1"], reply="卖家分别写了成色佳、外观如新，放一起给你看。"),
                                       "verified": ["品相好"], "support": support})])
     assert [item["id"] for item in result["selected"]] == ["102", "101"]
-    assert ("成色或机况未能全部核实" in result["reply"]) is similar
+    assert bool(result["similarity"]) is similar
+    assert ("成色或机况" in result["reply"]) is similar
     assert result["requirements"][-1]["status"] == ("unverified" if similar else "satisfied")
     assert not result["trace"]["tool_calls"][-1]["result"]["rejected_items"]
 
@@ -225,7 +339,7 @@ def test_compact_first_page_keeps_continuation_for_full_listings(chat, monkeypat
     result = preview(agent, "找华为X5", [
         tool_call("find_stock", {"brand": "华为", "models": ["Mate X5"]}),
         tool_call("search_inventory", {"brand": "华为", "model": "Mate X5", "offset": 1}),
-        tool_call("submit_response", {"action": "recommend", "selected_item_ids": ["#1", "page:2"]})])
+        tool_call("submit_response", decision(ids=["#1", "page:2"], reply="找到4台，放一起给你看。"))])
     group = result["trace"]["tool_calls"][0]["result"]["groups"][0]
     assert group["next_offset"] == 1 and group["items"][0][-1] == "简要描述" * 15
     assert len(result["selected"]) == 4
@@ -239,7 +353,7 @@ def test_batch_warranty_uses_the_selected_item_not_a_different_listing_or_activa
     agent = attach_agent(chat, sending=False)
     result = preview(agent, "X5 剩余保修60天以上", [
         tool_call("find_stock", {"brand": "华为", "models": ["Mate X5"], "warranty_days": 60}),
-        tool_call("submit_response", {"action": "recommend", "selected_item_ids": ["#1", "#2"], "verified": ["剩余保修≥60天"]})])
+        tool_call("submit_response", {**decision(ids=["#1", "#2"]), "verified": ["剩余保修≥60天"]})])
     assert [item["id"] for item in result["selected"]] == ["102"]
     assert not result["similarity"]
     group = result["trace"]["tool_calls"][0]["result"]["groups"][0]
@@ -252,7 +366,7 @@ def test_batch_keeps_order_and_all_selected_items_with_no_recommendation_count_c
     agent = attach_agent(chat, sending=False)
     result = preview(agent, "找华为X5", [
         tool_call("find_stock", {"brand": "华为", "models": ["Mate X5"]}),
-        tool_call("submit_response", {"action": "recommend", "selected_item_ids": [f"#{number}" for number in range(12, 0, -1)]})])
+        tool_call("submit_response", decision(ids=[f"#{number}" for number in range(12, 0, -1)], reply="X5 有 12 台，放一起了。"))])
     assert len(result["selected"]) == 12 and "12 台" in result["reply"]
     output = result["trace"]["tool_calls"][-1]["result"]["result"]
     assert output["selected_item_ids"] == [item["id"] for item in result["selected"]]
@@ -264,8 +378,8 @@ def test_batch_keeps_original_details_for_brand_browse_and_shows_uncertainty(cha
     agent = attach_agent(chat, sending=False)
     result = preview(agent, "华为 充新" + "。" * 170, [
         tool_call("find_stock", {"brand": "华为", "condition": ["充新"]}),
-        tool_call("submit_response", {"action": "recommend", "selected_item_ids": ["#1"]})])
-    assert "相似" in result["reply"] and "同型号" not in result["reply"]
+        tool_call("submit_response", decision(ids=["#1"], reply="这台换过电池，卖家说外观正常，没写充新。"))])
+    assert result["similarity"] == ["condition"] and "成色或机况" in result["reply"] and "同型号" not in result["reply"]
     assert result["trace"]["tool_calls"][0]["result"]["groups"][0]["items"][0][-1] == "机器换电池，外观正常"
 
 
@@ -297,7 +411,7 @@ def test_shared_family_and_omitted_model_use_declared_alternatives_in_one_submis
     assert set(trace[-1]["result"]["rejected_items"]) == {"103", "104", "105"}
     assert record["collection"]["item_ids"] == ["102", "101"]
     assert chat.post.call_args_list[0].args[1]["selection"]["itemIds"] == ["102", "101"]
-    assert len(chat.channel.calls) == 1 and "2 台，当前在架价格约 ¥2300～¥2900" in chat.channel.calls[0]["text"]
+    assert len(chat.channel.calls) == 1 and "在架价 ¥2300～¥2900" in chat.channel.calls[0]["text"]
 
 
 def test_declared_colors_and_semantic_conditions_do_not_require_merchant_or_glossary_keywords(chat):
@@ -371,7 +485,7 @@ def test_model_scoped_budgets_colors_and_storage_keep_only_each_matching_combina
     assert set(submit["result"]["rejected_items"]) == {"103", "104", "105", "106", "107", "page:404"}
     assert record["collection"]["item_ids"] == ["102", "101", "108"]
     assert [proof["item_id"] for proof in record["agent"]["requirements"][1]["evidence"]] == ["102"]
-    assert "3 台，当前在架价格约 ¥1850～¥3100" in chat.channel.calls[0]["text"]
+    assert "在架价 ¥1850～¥3100" in chat.channel.calls[0]["text"]
 
 
 def test_price_requirements_are_scoped_to_model_capacity_and_color(chat):
@@ -418,7 +532,8 @@ def test_higher_priced_same_model_is_sent_as_an_explicit_similar_recommendation(
     chat.doris.external("102", "华为 Mate X8 16G+512G 黑色", price=1505000, text="全套")
     chat.doris.external("103", "华为 Mate X6 16G+512G 黑色", price=1200000, text="全套")
     choice = decision(requirement("brand", "华为"), requirement("model", "华为 Mate X8"),
-                      requirement("price", price_max=14200), requirement("other", name="全套"), ids=["102", "101"])
+                      requirement("price", price_max=14200), requirement("other", name="全套"), ids=["102", "101"],
+                      reply="Mate X8 全套有 2 台，¥15050～¥15200，都高于预算，放一起给你参考。")
     attach_agent(chat, model_calls=[
         tool_call("search_inventory", {"brand": "华为", "model": "Mate X8", "price_max": 14200}),
         tool_call("submit_response", choice),
@@ -432,8 +547,8 @@ def test_higher_priced_same_model_is_sent_as_an_explicit_similar_recommendation(
     assert record["agent"]["requirements"][2]["price_max"] == 14200
     assert chat.post.call_args_list[0].args[1]["selection"]["itemIds"] == record["collection"]["item_ids"] == ["102", "101"]
     text = chat.channel.calls[0]["text"]
-    assert "没找到完全符合要求的货源，找到 2 台同型号相似货源" in text
-    assert "高于预算" in text and "¥15050～¥15200" in text and "#小程序" in text
+    assert text == record["text"] + record["collection"]["link"]
+    assert "价格与需求有差异" in text and "¥15050～¥15200" in text and "#小程序" in text
     assert "白色" not in text and "黑色" not in text
 
 
@@ -443,7 +558,8 @@ def test_similar_selection_keeps_the_agent_condition_judgment_and_original_color
     agent = attach_agent(chat, sending=False)
     choice = decision(requirement("model", "iPhone 15 Pro"), requirement("color", "白色", status="missing"),
                       requirement("condition", name="充新", status="partial"),
-                      requirement("other", name="全套", status="unverified", allow_similar=True), ids=["page:1"])
+                      requirement("other", name="全套", status="unverified", allow_similar=True), ids=["page:1"],
+                      reply="白色没找到，这台颜色是蓝色，成色方面卖家说边框有轻微使用痕迹，没写是不是全套。")
     result = preview(agent, "找15 Pro白色全套充新", [
         tool_call("search_inventory", {"model": "iPhone 15 Pro", "color": "白色"}),
         tool_call("submit_response", choice)])
@@ -521,12 +637,25 @@ def test_same_model_shortfall_reports_actual_count_without_substituting_another_
     chat.doris.external("101", "iPhone 15 Pro 256G 白色")
     chat.doris.external("102", "iPhone 15 Pro Max 256G 白色")
     agent = attach_agent(chat, sending=False)
-    choice = decision(requirement("model", "15pro"), ids=["page:1"])
+    choice = decision(requirement("model", "15pro"), ids=["page:1"],
+                      reduced="还有 {count} 台，挂价 {prices}，数量还没凑齐。")
     choice["buyer_minimum"] = {"quantity": 10, "quote": "要十台"}
     result = preview(agent, "15pro要十台", [tool_call("search_inventory", {"brand": "苹果"}),
                                          tool_call("submit_response", choice)])
     assert [item["id"] for item in result["selected"]] == ["101"]
-    assert "1 台" in result["reply"] and "数量还没凑齐" in result["reply"] and "相似" not in result["reply"]
+    assert "1 台" in result["reply"] and "还差 9 台" in result["reply"] and "相似" not in result["reply"]
+
+
+def test_program_reports_the_verified_shortfall_not_agent_text(chat):
+    chat.doris.external("101", "iPhone 15 Pro 256G")
+    agent = attach_agent(chat, sending=False)
+    selection = decision(requirement("model", "15pro"), reply="找到了1台，还差10台。")
+    selection["buyer_minimum"] = {"quantity": 10, "quote": "要10台"}
+    reply = "找到1台，还差9台，先看看这台。"
+    result = preview(agent, "15pro要10台", [tool_call("search_inventory", {"brand": "苹果"}),
+        tool_call("submit_response", selection)])
+    assert result["reply"] == "这次找到 1 台，离需要的数量还差 9 台，在架价 ¥2800，详情看下面合集。"
+    assert result["buyer_minimum"] == 10
 
 
 def test_exact_match_suppresses_similar_candidates_even_when_older_or_ranked_last(chat):
@@ -616,8 +745,9 @@ def test_rapid_mentions_isolate_prompts_and_keep_earlier_unsent_request_retryabl
 def test_agent_refresh_revalidates_original_selection_and_reprices_only_survivors(chat, change):
     for index in range(3):
         chat.doris.external(str(101 + index), "华为 Mate X6 256G", price=300000 + index * 10000)
+    original = "这 3 台 Mate X6 挂价 ¥3000～¥3200，放一起了。"
     agent = attach_agent(chat, model_calls=[tool_call("search_inventory", {"brand": "华为"}),
-        tool_call("submit_response", decision(requirement("model", "华为 Mate X6"), ids=["103", "102", "101"]))])
+        tool_call("submit_response", decision(requirement("model", "华为 Mate X6"), ids=["103", "102", "101"], reply=original))])
     respond = agent.respond
 
     def refresh_during_handoff(*args, **kwargs):
@@ -647,14 +777,81 @@ def test_agent_refresh_revalidates_original_selection_and_reprices_only_survivor
     assert f"{len(expected)} 台" in action["text"] and action["text"] == record["text"] + record["collection"]["link"]
     assert ("¥3200" in action["text"]) == ("103" in expected)
     assert ("¥3000" in action["text"]) == ("101" in expected)
+    assert record["text"].startswith(f"这次找到 {len(expected)} 台")
+    assert len(agent.endpoint.requests) == 2
     assert not chat.recall.send_due()
+
+
+@pytest.mark.parametrize("remove_all", [False, True])
+def test_agent_last_check_discards_stale_body_and_link_before_quote(chat, remove_all):
+    chat.doris.external("101", "华为 Mate X6 256G", price=265000, text="卖家标注99新")
+    chat.doris.external("102", "华为 Mate X6 256G", price=280000)
+    selected = decision(requirement("model", "华为 Mate X6"), ids=["101", "102"],
+                        reply="这2台挂价2650～2800，便宜那台卖家标了99新。",
+                        reduced="刚又看了下，还能看 {count} 台，挂价 {prices}。")
+    chat.post.side_effect = [{"collectionId": "812"}, {"link": "#小程序://侠客汇/OLD"},
+                             {"collectionId": "813"}, {"link": "#小程序://侠客汇/NEW"}]
+    transport = Mock(return_value={"code": 200})
+
+    def check_client(route):
+        if chat.post.call_count == 2:
+            with chat.pool._connect() as connection:
+                connection.execute("UPDATE items SET onsale_state=0 WHERE commodity_id='101' OR ?", (remove_all,))
+        return 7
+
+    chat.recall.outbound.channel = WeComExecChannel(
+        transport=transport, client_for=check_client, receipt_check=_receipt, roster_reader=chat.channel.roster,
+        merchant_for=lambda route, member: "business-" + member)
+    chat.recall = chat.trade.alliance_recall = AllianceDemandRecall(chat.trade, chat.pool, outbound=chat.recall.outbound)
+    agent = attach_agent(chat, model_calls=[tool_call("search_inventory", {"brand": "华为"}),
+                                            tool_call("submit_response", selected)])
+    demand = chat.process("找华为 Mate X6", [])
+    receipt = chat.store.get(REPLY_KIND, demand["id"])
+    assert not chat.recall.send_due() and len(agent.endpoint.requests) == 2
+    if remove_all:
+        assert not transport.called and not receipt["retryable"] and chat.post.call_count == 2
+    else:
+        first, second = [call.args[1] for call in chat.post.call_args_list if call.args[0] == "/collection/save"]
+        assert first["requestKey"] != second["requestKey"] and second["selection"]["itemIds"] == ["102"]
+        assert receipt["attempts"] == 2 and transport.call_count == 1
+        assert transport.call_args.args[2]["text"] == "这次找到 1 台，在架价 ¥2800，详情看下面合集。#小程序://侠客汇/NEW"
+
+
+@pytest.mark.parametrize("invalid", [None, "原来2台，现有{count}台，{prices}", "{count}台都是全新，{prices}",
+                                     "{count}台，{prices} #小程序://伪造", "{count}台，{prices}，请重新发一下"])
+def test_program_builds_safe_subset_copy_after_multi_item_handoff(chat, invalid):
+    for identifier in ("101", "102"):
+        chat.doris.external(identifier, "华为 Mate X6 256G", price=260000)
+    first = decision(requirement("brand", "华为"), ids=["page:1"], reply="找到2台，都是2600元。", reduced=invalid)
+    agent = attach_agent(chat, sending=False)
+    result = preview(agent, "找华为", [tool_call("search_inventory", {"brand": "华为"}),
+        tool_call("submit_response", first)])
+    assert result["reply"] == "这次找到 2 台，在架价 ¥2600，详情看下面合集。"
+    assert "reduced_reply" not in result
+    assert not chat.channel.calls and not chat.post.called
+
+
+def test_agent_link_failure_exhausts_retry_without_program_written_quote(chat):
+    chat.doris.external("101", "华为 Mate X6 256G")
+    attach_agent(chat, model_calls=[tool_call("search_inventory", {"brand": "华为"}),
+                                    tool_call("submit_response", decision(requirement("brand", "华为")))])
+    chat.post.side_effect = IntegrationUnavailable("offline")
+    demand = chat.process("找华为", [])
+    for delay in [3, 10]:
+        chat.clock.advance(delay)
+        assert chat.recall.send_due() == 1
+    receipt = chat.store.get(REPLY_KIND, demand["id"])
+    assert receipt["retry_exhausted"] and receipt["attempts"] == 3 and not receipt["retryable"]
+    assert not chat.channel.calls and not chat.recall.send_due()
 
 
 @pytest.mark.parametrize("remove", ["101", "102"])
 def test_filtered_collection_mentions_only_retained_corrections_and_actual_quantity(chat, remove):
     chat.doris.external("101", "华为 Pura 70 256G", price=320000)
     chat.doris.external("102", "华为 Mate X6 256G", price=290000)
-    choice = decision(requirement("model", "华为 Pura 70", "华为 Mate X6"), ids=["101", "102"])
+    choice = decision(requirement("model", "华为 Pura 70", "华为 Mate X6"), ids=["101", "102"],
+                      reply="按华为 Pura 70 和 Mate X6 找了2台，给你看看。",
+                      reduced="先给你看这 {count} 台{corrected}，挂价 {prices}，数量还没凑齐。")
     choice["buyer_minimum"] = {"quantity": 2, "quote": "至少两台"}
     agent = attach_agent(chat, model_calls=[
         tool_call("search_device_catalog", {"brand": "荣耀", "query": "Pura 70"}),
@@ -663,7 +860,7 @@ def test_filtered_collection_mentions_only_retained_corrections_and_actual_quant
 
     def delist(*args, **kwargs):
         result = original(*args, **kwargs)
-        assert result["reply"].startswith("我理解您问的是华为 Pura 70。")
+        assert result["reply"].startswith("按 华为 Pura 70 查找，这次找到 2 台")
         with chat.pool._connect() as connection:
             connection.execute("UPDATE items SET onsale_state=0 WHERE commodity_id=?", (remove,))
         return result
@@ -672,7 +869,7 @@ def test_filtered_collection_mentions_only_retained_corrections_and_actual_quant
     demand = chat.process("求购荣耀 Pura 70、华为 Mate X6，至少两台", [])
     action, = chat.channel.calls
     assert ("华为 Pura 70" in action["text"]) == (remove != "101")
-    assert "1 台" in action["text"] and "数量还没凑齐" in action["text"]
+    assert "1 台" in action["text"] and "还差 1 台" in action["text"]
     assert remove not in chat.recall.record(demand["id"])["collection"]["item_ids"]
 
 
@@ -748,19 +945,22 @@ def test_repeated_unusable_selection_finishes_as_unverified_without_a_collection
     chat.doris.external("102", "华为 Mate X5 256G", price=320000)
     selection = decision(requirement("model", "Mate X5"), requirement("price", price_max=3000, allow_similar=False),
                          ids=["101", "102"])
+    partial = {"action": "partial", "reply": "这批价格都超了，预算内的还没核实到。", "selected_item_ids": [],
+               "requirements": [{**item, "status": "unverified"} for item in selection["requirements"]]}
     agent = attach_agent(chat, model_calls=[tool_call("search_inventory", {"brand": "华为"}),
                                             tool_call("submit_response", selection),
-                                            tool_call("submit_response", {**selection, "selected_item_ids": retry_ids})])
+                                            tool_call("submit_response", {**selection, "selected_item_ids": retry_ids}),
+                                            tool_call("submit_response", partial)])
     demand = chat.process("华为 Mate X5，三千以内，超预算的别发", [])
     record = chat.recall.record(demand["id"])
     assert record["state"] == "partial" and not record["candidates"] and not record["recommendation"]
-    assert len(agent.endpoint.requests) == 3
-    first, retry = record["agent"]["trace"]["tool_calls"][1:]
+    assert len(agent.endpoint.requests) == 4
+    first, retry, final = record["agent"]["trace"]["tool_calls"][1:]
     assert "不在预算" in first["result"]["error"]
-    assert retry["result"]["accepted"] and set(retry["result"]["rejected_items"]) == set(retry_ids)
+    assert "partial" in retry["result"]["error"] and final["result"]["accepted"]
     assert all(item["status"] == "unverified" and not item["evidence"] for item in record["agent"]["requirements"])
     assert not chat.post.called and len(chat.channel.calls) == 1
-    assert "核实" in chat.channel.calls[0]["text"] and "无货" not in chat.channel.calls[0]["text"]
+    assert chat.channel.calls[0]["text"] == "这次有些条件还没核实清楚，先不推荐商品。"
 
 
 def test_new_details_allow_selection_to_be_corrected_but_rereading_old_details_does_not(chat):
@@ -770,13 +970,30 @@ def test_new_details_allow_selection_to_be_corrected_but_rereading_old_details_d
     selection = decision(requirement("price", price_max=3000))
     first = [tool_call("search_inventory", {"price_min": 3200}), tool_call("submit_response", selection)]
     result = preview(agent, "华为 Mate X5，三千以内", [*first, tool_call("get_inventory_items", {"ids": ["101"]}),
-                     tool_call("submit_response", selection)])
+                     tool_call("submit_response", selection), tool_call("submit_response", {
+                         "action": "partial", "reply": "预算内的还在核实。", "selected_item_ids": []})])
+    assert "重复提交" in result["trace"]["tool_calls"][3]["result"]["error"]
     assert result["action"] == "partial"
     result = preview(agent, "华为 Mate X5，三千以内", [*first, tool_call("get_inventory_items", {"ids": ["102", "103"]}),
                      tool_call("submit_response", {**selection, "selected_item_ids": ["102"]}),
                      tool_call("submit_response", {**selection, "selected_item_ids": ["103"]})])
     assert result["action"] == "recommend" and [item["id"] for item in result["selected"]] == ["103"]
     assert not chat.post.called and not chat.channel.calls
+
+
+def test_tablet_variant_with_noncanonical_title_can_be_recommended(chat):
+    variants = tablet_catalog(chat)
+    chat.doris.external("101", "iPad Pro 12.9英寸 2021款 128G")
+    agent = attach_agent(chat, sending=False)
+    reply = "2021款 iPad Pro 找到1台，12.9英寸，挂价2800。"
+    result = preview(agent, "找 ipad 21pro", [
+        tool_call("search_device_catalog", {"brand": "苹果", "query": "iPad Pro 2021", "category": "tablet"}),
+        *(tool_call("search_inventory", variant) for variant in variants),
+        tool_call("submit_response", decision(requirement("model", variants[1]["model"]), reply=reply)),
+    ])
+    assert result["action"] == "recommend" and "¥2800" in result["reply"]
+    assert [item["id"] for item in result["selected"]] == ["101"]
+    assert not chat.channel.calls and not chat.post.called
 
 
 def test_unresolved_catalog_attempt_only_blocks_absence_for_the_declared_target(chat):
@@ -802,7 +1019,8 @@ def test_company_model_overrides_missing_local_before_or_after_lookup_and_surviv
     company = tool_call("parse_company_device", {"text": "matex8", "brand": "华为"})
     selection = [tool_call("search_inventory", {"brand": "华为", "model": "Mate X8"}),
                  tool_call("get_inventory_items", {"ids": ["101"]}),
-                 tool_call("submit_response", decision(requirement("model", "Mate X8"), requirement("capacity", "512G")))]
+                 tool_call("submit_response", decision(requirement("model", "Mate X8"), requirement("capacity", "512G"),
+                                                       reply="Mate X8 512G 找到1台，挂价2800元。"))]
     result = preview(agent, "找华为matex8 512G", ([local] if local_first else []) + [company, local, *selection])
     calls = result["trace"]["tool_calls"]
     response = next(call["result"] for call in calls if call["name"] == "parse_company_device")
@@ -811,7 +1029,7 @@ def test_company_model_overrides_missing_local_before_or_after_lookup_and_surviv
     assert calls[-4]["result"]["resolution"] == response["resolution"]
     assert result["confirmed_devices"] == [company_model()]
     assert result["action"] == "recommend" and "我理解" not in result["reply"]
-    assert result["reply"] == "本群查到 1 台，当前在架价格约 ¥2800，详情看下面合集。"
+    assert result["reply"] == "这次找到 1 台，在架价 ¥2800，详情看下面合集。"
     assert not chat.channel.calls and not chat.post.called
     assert not any(item["model_id"] == "1527242" for item in chat.catalog.records)
     restarted = configure_purchase_agent(chat.trade)
@@ -830,7 +1048,7 @@ def test_company_success_is_not_a_correction_or_stock_and_does_not_clear_other_u
     missing = {"action": "no_match", "reply": "没找到符合要求的商品。", "requirements": [], "selected_item_ids": []}
     company = tool_call("parse_company_device", {"text": "华为 Nova 45"})
     result = preview(agent, "求购华为 Nova 45", [company, search, tool_call("submit_response", missing)])
-    assert result["action"] == "no_match" and result["reply"] == missing["reply"]
+    assert result["action"] == "no_match" and "暂时没有符合要求的商品" in result["reply"]
     assert result["confirmed_devices"] == agent.company_parser.parse.return_value
     partial = {**missing, "action": "partial", "reply": "还有一款型号没核实。"}
     result = preview(agent, "求购华为 Nova 45 或华为 Nova 99", [
@@ -920,7 +1138,7 @@ def test_agent_runs_from_original_mention_to_one_offline_quote(chat):
         tool_call("search_inventory", {"query": "15pro"}),
         tool_call("get_inventory_items", {"ids": ["101", "102"]}),
         tool_call("submit_response", decision(requirement("model", "iPhone 15 Pro"), requirement("capacity", "256G"),
-                                             requirement("color", "白色"))),
+                                             requirement("color", "白色"), reply="白色的 15 Pro，256G，挂价 ¥2800。")),
     ])
     demand = chat.process("找15pro 256白", [])
     assert demand["agent_managed"] and not demand["preview_only"]
@@ -1025,7 +1243,8 @@ def test_agent_corrects_from_directory_and_keeps_the_other_conditions(chat, stat
                                        "capacity": "256G", "price_max": 3000}),
         tool_call("get_inventory_items", {"ids": ["101"]}),
         tool_call("submit_response", decision(requirement("brand", brand), requirement("model", model),
-                                             requirement("capacity", "256G"), requirement("price", price_max=3000))),
+                                             requirement("capacity", "256G"), requirement("price", price_max=3000),
+                                             reply=f"按{model}找的，256G 有1台，¥2800。")),
     ])
     demand = chat.process(f"需要{stated} {fragment} 256G 3000以内", [])
     record = chat.recall.record(demand["id"])
@@ -1035,24 +1254,24 @@ def test_agent_corrects_from_directory_and_keeps_the_other_conditions(chat, stat
     assert calls[1]["result"]["matching_rows"] == 1
     assert chat.post.call_args_list[0].args[1]["selection"]["itemIds"] == ["101"]
     reply = chat.channel.calls[0]["text"]
-    assert reply.startswith(f"我理解您问的是{model}。\n") and "¥2800" in reply and "#小程序" in reply
+    assert reply.startswith(f"按 {model} 查找，这次找到 1 台") and "¥2800" in reply and "#小程序" in reply
     assert "？" not in reply and stated not in reply
 
 
 @pytest.mark.parametrize("action", ["partial", "no_match"])
 def test_agent_corrected_query_without_verified_items_keeps_explanation_and_no_link(chat, action):
-    submit = {"action": action, "reply": "暂未找到符合条件的在架商品。", "requirements": [], "selected_item_ids": []}
+    reply = "按华为 Pura 70 查的，容量还没确认。" if action == "partial" else "华为 Pura 70 的 1T 这次没找到。"
+    submit = {"action": action, "reply": reply, "requirements": [], "selected_item_ids": []}
     attach_agent(chat, model_calls=[
         tool_call("search_device_catalog", {"brand": "荣耀", "query": "Pura 70"}),
         tool_call("search_inventory", {"brand": "华为", "model": "华为 Pura 70"}),
-        tool_call("submit_response", {**submit, "reply": "目前只翻到256G白色，您要的容量暂无匹配。"}),
         tool_call("submit_response", submit),
     ])
     demand = chat.process("找荣耀 Pura 70 1T", [])
     record = chat.recall.record(demand["id"])["agent"]
     assert record["action"] == action
-    assert "替代商品" in record["trace"]["tool_calls"][2]["result"]["error"]
-    assert chat.channel.calls[0]["text"] == "我理解您问的是华为 Pura 70。\n" + submit["reply"]
+    assert "256G" not in chat.channel.calls[0]["text"]
+    assert chat.channel.calls[0]["text"].startswith("按 华为 Pura 70 查找，")
     assert not chat.post.called
 
 
@@ -1100,7 +1319,7 @@ def test_agent_never_substitutes_another_listing_or_accepts_free_text_correction
     chat.doris.external("101", "华为 Mate X5 256G")
     chat.doris.external("102", "华为 Mate X6 256G")
     wrong = decision(requirement("brand", "华为"), requirement("model", "华为 Mate X6"), ids=["101"])
-    right = decision(requirement("model", "华为 Mate X6"), ids=["102"])
+    right = decision(requirement("model", "华为 Mate X6"), ids=["102"], reply="按华为 Mate X6 查的，这台可以看看。")
     attach_agent(chat, model_calls=[
         tool_call("search_device_catalog", {"brand": "小米", "query": "Mate X6"}),
         tool_call("search_inventory", {"brand": "华为", "model": "Mate X6"}),
@@ -1132,12 +1351,12 @@ def test_unresolved_pair_cannot_guess_from_inventory_or_ask_again(chat):
     demand = chat.process("求购荣耀 15 Plus", [])
     record = chat.recall.record(demand["id"])
     assert record["state"] == "partial" and not chat.post.called
-    assert all(call["result"].get("error") for call in record["agent"]["trace"]["tool_calls"][3:6])
-    assert chat.channel.calls[0]["text"] == partial["reply"]
+    assert all(call["result"].get("error") for call in record["agent"]["trace"]["tool_calls"][3:5])
+    assert chat.channel.calls[0]["text"] == "这次有些条件还没核实清楚，先不推荐商品。"
 
 
 def test_incomplete_mirror_allows_corrected_partial_but_not_no_match(chat, monkeypatch):
-    partial = {"action": "partial", "reply": "这批货源信息不全，还没法核实容量。", "requirements": [], "selected_item_ids": []}
+    partial = {"action": "partial", "reply": "华为 Pura 70 这批信息不全，还没法核实容量。", "requirements": [], "selected_item_ids": []}
     agent = attach_agent(chat, model_calls=[
         tool_call("search_device_catalog", {"brand": "小米", "query": "Pura 70 1T"}),
         tool_call("search_inventory", {"brand": "华为", "model": "Pura 70", "capacity": "1T"}),
@@ -1150,7 +1369,7 @@ def test_incomplete_mirror_allows_corrected_partial_but_not_no_match(chat, monke
     record = chat.recall.record(demand["id"])
     assert "覆盖不完整" in record["agent"]["trace"]["tool_calls"][2]["result"]["error"]
     assert record["state"] == "partial" and not chat.post.called
-    assert chat.channel.calls[0]["text"] == "我理解您问的是华为 Pura 70。\n" + partial["reply"]
+    assert chat.channel.calls[0]["text"] == "按 华为 Pura 70 查找，这次有些条件还没核实清楚，先不推荐商品。"
 
 
 @pytest.mark.parametrize("query,kind,expected", [
@@ -1313,7 +1532,7 @@ def test_one_submission_keeps_only_verified_items_in_evidence_price_and_collecti
     assert all({proof["item_id"] for proof in item["evidence"]} == {"101", "102"}
                for item in record["agent"]["requirements"])
     assert chat.post.call_args_list[0].args[1]["selection"]["itemIds"] == ["102", "101"]
-    assert "2 台，当前在架价格约 ¥2000～¥2200" in chat.channel.calls[0]["text"]
+    assert "在架价 ¥2000～¥2200" in chat.channel.calls[0]["text"]
 
 
 @pytest.mark.parametrize("ages,window,count", [
@@ -1408,7 +1627,7 @@ def test_publication_widens_after_agent_selection_and_price_check_preserving_ran
     assert record["stats"]["publication"]["window_hours"] == 48 and record["stats"]["publication"]["verified"] == 5
     expected = ["107", "101", "105", "106"]
     assert record["collection"]["item_ids"] == chat.post.call_args_list[0].args[1]["selection"]["itemIds"] == expected
-    assert "4 台，当前在架价格约 ¥2100～¥2400" in chat.channel.calls[0]["text"]
+    assert "在架价 ¥2100～¥2400" in chat.channel.calls[0]["text"]
     assert all({proof["item_id"] for proof in item["evidence"]} == set(expected) for item in record["agent"]["requirements"][:2])
     assert record["agent"]["requirements"][2] == condition
 
@@ -1490,7 +1709,8 @@ def test_cross_page_selection_exceeds_old_agent_sql_and_executor_caps(chat):
                 for offset in range(0, len(identifiers), 110)]
     references = [f"page:{index + 1}" for index in range(len(searches))]
     selection = decision(requirement("brand", "苹果"), requirement("condition", name="整机近新", evidence=[
-        {"item_id": reference, "quote": "整机近新"} for reference in references]), ids=references)
+        {"item_id": reference, "quote": "整机近新"} for reference in references]), ids=references,
+        reply="汇总了 1001 台，挂价 ¥2000～¥3000，按匹配程度排好了。")
     agent = attach_agent(chat, model_calls=[*searches, tool_call("submit_response", selection)])
     agent.max_steps = 12
     demand = chat.process("找苹果整机近新的货", [])
@@ -1500,7 +1720,7 @@ def test_cross_page_selection_exceeds_old_agent_sql_and_executor_caps(chat):
     assert all(len(entry["evidence"]) == 1001 for entry in record["agent"]["requirements"])
     assert record["collection"]["item_ids"] == identifiers
     assert chat.post.call_args_list[0].args[1]["selection"]["itemIds"] == identifiers
-    assert len(chat.channel.calls) == 1 and "1001 台，当前在架价格约 ¥2000～¥3000" in chat.channel.calls[0]["text"]
+    assert len(chat.channel.calls) == 1 and chat.channel.calls[0]["text"] == record["text"] + record["collection"]["link"]
     assert chat.recall.send_due() == 0
     with pytest.raises(IntegrationUnavailable):
         chat.recall._selected_items(record)
@@ -1581,15 +1801,16 @@ def test_partial_after_unfinished_search_cannot_imply_confirmed_absence(chat):
     for identifier in ("101", "102", "103"):
         chat.doris.external(identifier, "iPhone 15 Pro 256G", text="整机全原" if identifier == "103" else "换屏")
     agent = attach_agent(chat, sending=False)
-    agent.max_steps = 4
+    agent.max_steps = 5
     pages = [tool_call("search_inventory", {"brand": "苹果", "limit": 1, "offset": offset}) for offset in (0, 1)]
     missing = {"action": "no_match", "reply": "本群暂时没有符合条件的商品。", "reason": "没查完",
                "selected_item_ids": [], "requirements": [requirement("brand", "苹果")]}
     result = preview(agent, "求购全原苹果手机", [*pages, tool_call("submit_response", missing),
-                                            tool_call("submit_response", {**missing, "action": "partial"})])
-    assert "未查完" in result["trace"]["tool_calls"][2]["result"]["error"]
+                                            tool_call("submit_response", {**missing, "action": "partial"}),
+                                            tool_call("submit_response", {**missing, "action": "partial",
+                                                                          "reply": "还没查完，原装情况还没核实。"})])
     assert result["action"] == "partial" and not result["selected"]
-    assert "核实" in result["reply"] and "没有" not in result["reply"]
+    assert "还没查完" in result["reply"] and "没有" not in result["reply"]
     assert not chat.post.called and not chat.channel.calls
 
 
@@ -1604,14 +1825,15 @@ def test_unconfirmed_numeric_model_without_brand_is_not_confirmed_absence(chat):
 
 
 @pytest.mark.parametrize("action", ["partial", "no_match"])
-def test_unverified_numbers_are_removed_without_resubmitting_the_decision(chat, action):
+@pytest.mark.parametrize("text,model", [("找苹果十三 256G", "苹果13"), ("找 ipad 21pro", "iPad Pro 2021")])
+def test_unconfirmed_model_numbers_require_agent_rewrite(chat, action, text, model):
     agent = attach_agent(chat, sending=False)
-    result = preview(agent, "找苹果十三 256G", [
-        tool_call("search_inventory", {"brand": "苹果"}),
-        tool_call("submit_response", {"action": action, "reply": "没找到符合条件的苹果13。",
-                                      "requirements": [], "selected_item_ids": []})])
-    assert result["action"] == action and "13" not in result["reply"]
-    assert len(result["trace"]["steps"]) == 2 and not chat.post.called
+    reply = "具体型号还没核实。" if action == "partial" else "这款群里暂时没找到。"
+    submit = {"action": action, "requirements": [], "selected_item_ids": []}
+    result = preview(agent, text, [tool_call("search_inventory", {"query": model}),
+        tool_call("submit_response", {**submit, "reply": model + "，" + reply})])
+    assert result["action"] == action and model not in result["reply"]
+    assert not chat.post.called and not chat.channel.calls
 
 
 def test_uncertain_hard_requirement_cannot_be_reported_as_no_stock(chat):

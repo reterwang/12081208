@@ -250,11 +250,35 @@ def collection_price_range(items):
     if not prices:
         return ""
     low, high = min(prices), max(prices)
-    return f"¥{low:g}" if low == high else f"¥{low:g}～¥{high:g}"
+
+    def display(value):
+        return f"{value:.2f}".rstrip("0").rstrip(".")
+
+    return f"¥{display(low)}" if low == high else f"¥{display(low)}～¥{display(high)}"
 
 
-def correction_message(names):
-    return "我理解您问的是" + "、".join(names) + "。" if names else ""
+def agent_recommendation_reply(items, requirements, similarity, buyer_minimum=1, corrections=(), *, request_complete=True):
+    count = len(items)
+    price = collection_price_range(items)
+    text = f"这次找到 {count} 台" if request_complete else f"先给你看这 {count} 台"
+    if similarity:
+        text += "可参考的货源"
+        alternative = next((item["alternative_model"] for item in requirements
+                            if item.get("field") == "model" and item.get("alternative_model")), None)
+        if alternative:
+            text = f"{alternative}有 {count} 台，可以作为备选"
+        labels = {"price": "价格", "color": "颜色", "capacity": "容量", "memory": "运存",
+                  "condition": "成色或机况", "other": "其他条件"}
+        differences = [labels[field] for field in similarity if field in labels]
+        if differences:
+            text += "，" + "、".join(differences) + "与需求有差异或尚未确认"
+    if request_complete and count < buyer_minimum:
+        text += f"，离需要的数量还差 {buyer_minimum - count} 台"
+    if price:
+        text += f"，在架价 {price}"
+    if corrections:
+        text = "按 " + "、".join(corrections) + " 查找，" + text
+    return text + "，详情看下面合集。"
 
 
 def has_mention(content):
@@ -1619,18 +1643,17 @@ class AllianceDemandRecall:
             return None
         kept_ids = {item["id"] for item in kept}
         agent = current.get("agent") or {}
-        qualifier = "相似货源，部分条件未匹配或未核实" if agent.get("similarity") else "货源"
-        if len(kept) < agent.get("buyer_minimum", 1):
-            qualifier += "，数量还没凑齐"
-        text = f"部分货源未通过复核，保留 {len(kept)} 台{qualifier}，当前在架价格约 {collection_price_range(kept)}，详情看下面合集。"
         if agent:
             for requirement in agent.get("requirements", []):
                 requirement["evidence"] = [proof for proof in requirement.get("evidence", []) if proof["item_id"] in kept_ids]
             agent["correction_items"] = {name: [identifier for identifier in identifiers if identifier in kept_ids]
                                          for name, identifiers in agent.get("correction_items", {}).items()
                                          if kept_ids.intersection(identifiers)}
-            if agent["correction_items"]:
-                text = correction_message(agent["correction_items"]) + "\n" + text
+            text = agent_recommendation_reply(kept, agent.get("requirements", []), agent.get("similarity", []),
+                                              agent.get("buyer_minimum", 1), agent["correction_items"],
+                                              request_complete=agent.get("request_complete", True))
+        else:
+            text = f"部分货源未通过复核，保留 {len(kept)} 台货源，当前在架价格约 {collection_price_range(kept)}，详情看下面合集。"
         recommendation = {**recommendation, "selected": kept, "text": text}
         if recommendation.get("models"):
             counts = [0] * len(recommendation["models"])
@@ -1799,7 +1822,7 @@ class AllianceDemandRecall:
                 if str(error).startswith("短链接口登录态已过期"):
                     reason += ": 短链接口登录态已过期"
                 trace["link_error"] = reason
-                if failures < len(LINK_RETRY_DELAYS):
+                if record.get("agent") or failures < len(LINK_RETRY_DELAYS):
                     return None, reason
                 text = "这次商品合集没生成好，暂时发不了链接。" if demand.get("purchase_turn") else LINK_REPLY_TEXT
             finally:

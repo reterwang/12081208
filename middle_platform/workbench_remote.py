@@ -23,7 +23,7 @@ from .workbench_group_send import UNAVAILABLE
 
 BRIDGE_PREFIX = "/api/workbench/bridge"
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
-MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024
+MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
 REQUEST_FAILED = "middle platform request failed; inspect external state before retrying a write"
 
 

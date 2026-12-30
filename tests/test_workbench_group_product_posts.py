@@ -78,6 +78,23 @@ def test_managed_whitelist_still_rejects_unselected_or_original_route_posts(tray
     assert posts(tray) == []
 
 
+def test_supply_maintenance_checks_group_membership_before_opening_write_transaction(tray, monkeypatch):
+    tray.ingest(offer(tray))
+    tray.run()
+    tray.backend.supply_check = lambda post: {"status": "waiting_listing", "products": []}
+    monkeypatch.setattr(type(tray.service.group_whitelist), "managed", property(lambda _self: True))
+
+    def current_without_store_transaction(_post):
+        assert getattr(tray.store._local, "connection", None) is None
+        return True
+
+    monkeypatch.setattr(tray.service.group_product_posts, "current", current_without_store_transaction)
+    tray.service.group_product_posts.maintain()
+
+    post, = tray.store.list("group_product_post")
+    assert post["supply_check"]["status"] == "waiting_listing"
+
+
 def test_authorized_post_keeps_original_evidence_after_day_change_and_restart(tray):
     event = offer(tray)
     assert tray.ingest(event)["status"] == "accepted"

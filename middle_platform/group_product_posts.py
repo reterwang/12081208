@@ -321,7 +321,7 @@ class GroupProductPosts:
                           "doris_uid": None, "products": []}
             with self.trade._catalog_transaction(native_event={**post, "scope": self.store.scope}):
                 current = self.store.get(self.kind, post["event_id"])
-                if not current or current["_version"] != post["_version"] or not self.current(current):
+                if not current or current["_version"] != post["_version"]:
                     continue
                 retry = result.get("status") in {"waiting_listing", "checking"}
                 retry_delay = 300 if result.get("status") == "no_bridge" else 60
